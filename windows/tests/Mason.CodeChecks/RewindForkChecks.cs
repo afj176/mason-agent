@@ -47,18 +47,19 @@ static class RewindForkChecks
             {
                 var (made, files) = CodeSessionTransfer.Fork(store, p.Session, first, restoreFiles: true);
                 (said, named) = (made.Detail, files!.Conflicts);
-                check(said == "Forked before “Request one”. Edit the request and send it. Files put back: 4; changed since and left alone: a.txt, d.txt.", name + ": the new session says what went back and names what stayed: " + said);
+                check(said == "Forked before “Request one”. Edit the request and send it. Files put back: 5; changed since and left alone: a.txt, d.txt.", name + ": the new session says what went back and names what stayed: " + said);
                 check(made.Turns.Count == 0 && made.Messages.Count == 0 && made.Draft == "Request one", name + ": the new session begins before the request");
             }
             else
             {
                 var plan = CodeTurnRewind.Plan(store, p.Session, first);
                 string listed = string.Join(", ", plan.Files.Select(f => f.Path + (f.Conflict ? " " + f.Left : " −" + f.Removed + " +" + f.Added)));
-                check(listed == "a.txt changed since, left alone, c.txt −1 +1, d.txt changed since, left alone, draft.txt −1 +1, one.txt −1 +0, two.txt −1 +0" && plan.BothDetail == "Undo 4 files and remove 2 replies",
+                // The second request's part of a.txt goes back, the first one's stays under the user's line.
+                check(listed == "a.txt −1 +1, c.txt −1 +1, d.txt changed since, left alone, draft.txt −1 +1, one.txt −1 +0, two.txt −1 +0" && plan.BothDetail == "Undo 5 files and remove 2 replies",
                     name + ": the question shows what goes back and names what stays: " + listed + " · " + plan.BothDetail);
                 var done = CodeTurnRewind.Apply(store, p.Session, first, RewindScope.Files);
                 (said, named) = (done.Summary, done.Files!.Conflicts);
-                check(said == "Rewound to before “Request one” · 4 files put back. Left as they are because they changed since: a.txt, d.txt.", name + ": the summary counts the one and names the other: " + said);
+                check(said == "Rewound to before “Request one” · 5 files put back. Left as they are because they changed since: a.txt, d.txt.", name + ": the summary counts the one and names the other: " + said);
             }
             check(Differences(wanted, p.Files()) == "", name + ": the requests' changes go back and the user's work stays: " + Differences(wanted, p.Files()));
             check(!git || p.Run("log", "--all", "--format=%H") == log, name + ": the commits stay");

@@ -466,6 +466,8 @@ static void test_design_live_system() {
     }
     SessionStore store(box.home);
     Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+    session.turns.emplace_back();
+    session.turns.back().request = "Which colours are there?";
     const std::vector<std::string> written = design::write_system(workspace, session, state.proposal(), "Shop");
     CHECK(!fs::exists(box.project / ".mason/design-proposal"));
     CHECK(written == (std::vector<std::string>{"design/DESIGN.md", "design/tokens.css"}));
@@ -476,6 +478,9 @@ static void test_design_live_system() {
     for (const char* section : {"## Purpose", "## Colours", "## Type", "## Spacing", "## Components", "## Do and don't"}) CHECK(doc.find(section) != std::string::npos);
     CHECK(session.pending_note.find("You kept") != std::string::npos);
     CHECK(state.now()->system && state.now()->system->name == "Shop");
+    // The thread has its card under the latest request.
+    const std::optional<design::SystemCard> card = design::system_card(session.turns.back(), *state.now(), workspace.root());
+    CHECK(session.turns.size() == 1 && card && card->headline == "Made the Shop design system");
 
     // Off-system: colours and fonts in a frame that the system does not have.
     const std::vector<design::Token> system = design::tokens_of(":root{--color-brand:#3b5bdb;--font-body:Inter, sans-serif}");

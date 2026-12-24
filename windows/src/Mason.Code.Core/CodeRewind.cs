@@ -3,10 +3,15 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Mason.Code;
 
-public sealed record TurnEdit(string Path,string? Before,bool Bom,string AfterHash,bool ExternalChange=false);
+public sealed record TurnEdit(string Path,string? Before,bool Bom,string AfterHash,bool ExternalChange=false)
+{
+    /// <summary><see cref="Before"/> is the version the user saved while the request worked (docs/design/review-fixes.md §2).</summary>
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] public bool Saved {get;init;}
+}
 public static class CodeRewind
 {
     /// <summary>The newest request whose whole effect (edit tools, commands, workflows) can be undone.</summary>
@@ -48,9 +53,10 @@ public static class CodeRewind
             :CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotBefore!.Value,turn.SnapshotAfter!.Value);
         if(undo)MarkUndone(session,[turn]);else{turn.Undone=false;turn.UndoNumber=null;}
         CodeTurnRewind.Follow(session,result,redo:!undo);
-        string summary=$"{(undo?"Undid":"Redid")} “{(turn.Text.Length>60?turn.Text[..60]+"…":turn.Text)}”: {result.Restored} restored, {result.Created} recreated, {result.Deleted} removed"+(result.Conflicts.Length>0?$", {result.Conflicts.Length} left as they are because they changed since":"")+
+        string summary=$"{(undo?"Undid":"Redid")} “{(turn.Text.Length>60?turn.Text[..60]+"…":turn.Text)}”: {result.Restored} restored, {result.Created} recreated, {result.Deleted} removed"+(result.Conflicts.Length>0?$", {result.Conflicts.Length} left as they are because they changed since: "+CodeTurnRewind.Names(result.Conflicts):"")+
             (result.NotPutBack.Length>0?$", {result.NotPutBack.Length} could not be put back: {result.NotPutBackWords}":"")+".";
-        session.Messages.Add(new("user",summary+" Re-read affected files before relying on earlier observations."+(result.Conflicts.Length>0?" Unchanged because of later edits: "+string.Join(", ",result.Conflicts.Take(20)):"")));
+        session.Messages.Add(new("user",summary+" Re-read affected files before relying on earlier observations."+(result.Conflicts.Length>0?" Unchanged because of later edits: "+string.Join(", ",result.Conflicts.Take(20)):"")+CodeTurnRewind.SavedForModel(result)));
+        if(result.Saved.Length>0)summary+=" "+result.SavedWords;
         session.State="Ready";session.Detail=summary;
         session.Activities.Add(new(){Tool=undo?"undo_turn":"redo_turn",State="Completed",Result=summary});
         store.Save(session);

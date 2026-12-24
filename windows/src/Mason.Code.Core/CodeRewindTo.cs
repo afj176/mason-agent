@@ -31,6 +31,7 @@ public sealed record RewindDone(RewindScope Scope, string Draft, SnapshotRestore
             var words = new StringBuilder("Rewound to before “" + CodeTurnRewind.Clip(Draft, 50) + "”");
             if (Files is { } f) words.Append(" · " + CodeTurnRewind.Count(f.Restored + f.Created + f.Deleted, "file", "files") + " put back");
             if (RemovedTurns > 0) words.Append(" · " + CodeTurnRewind.Count(RemovedTurns, "message", "messages") + " removed");
+            if (Files is { Saved.Length: > 0 } s) words.Append(". " + s.SavedWords[..^1]);
             if (Files is { Conflicts.Length: > 0 } c) words.Append(". Left as they are because they changed since: " + CodeTurnRewind.Names(c.Conflicts));
             if (Files is { NotPutBack.Length: > 0 } n) words.Append(". Could not be put back: " + n.NotPutBackWords);
             return words.Append('.').ToString();
@@ -94,6 +95,9 @@ public static class CodeTurnRewind
         return path;
     }
 
+    /// <summary>To the model, "you" is the model.</summary>
+    internal static string SavedForModel(SnapshotRestore files) => files.Saved.Length == 0 ? "" : " Back at the version the user saved while you worked: " + string.Join(", ", files.Saved.Take(20));
+
     static void Idle(CodeSession session)
     {
         if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the run first.");
@@ -139,7 +143,7 @@ public static class CodeTurnRewind
                 var (plan, versions, _) = CodeSnapshots.Plan(store.SettingsRoot, session.Workspace, Back(session, index));
                 foreach (var change in versions.InOrder(plan.Where(c => !c.There), c => c.To ?? ""))
                 {
-                    if (change.Conflict) { files.Add(new(Norm(change.Path), 0, 0, true)); continue; }
+                    if (change.Conflict && !change.Moves) { files.Add(new(Norm(change.Path), 0, 0, true)); continue; }
                     // A version nobody can read any more is left as it is, so it has nothing to count.
                     if ((change.Lost ? null : change.To == null ? [] : versions.Read(change.To)) is not { } bytes) { files.Add(new(Norm(change.Path), 0, 0, true) { Left = SnapshotRestore.VersionGone + ", left alone" }); continue; }
                     var full = Path.Combine(root, change.Path);
@@ -207,7 +211,7 @@ public static class CodeTurnRewind
             // The conversation stays, so the model is told the files moved under it.
             session.Messages.Add(new("user", "The user rewound the files to how they were before “" + Clip(turn.Text, 60) + "”. Re-read affected files before relying on earlier observations." +
                 (restored!.Conflicts.Length > 0 ? " Left as they are because they changed since: " + string.Join(", ", restored.Conflicts.Take(20)) : "") +
-                (restored.NotPutBack.Length > 0 ? " Could not be put back: " + restored.NotPutBackWords : "")));
+                (restored.NotPutBack.Length > 0 ? " Could not be put back: " + restored.NotPutBackWords : "") + SavedForModel(restored)));
         }
         var done = new RewindDone(scope, turn.Text, restored, removed);
         session.State = "Ready";
@@ -227,12 +231,15 @@ public static class CodeTurnRewind
             foreach (var path in moved.Moved.Select(Norm).Distinct(StringComparer.OrdinalIgnoreCase))
                 if (session.Changes.LastOrDefault(c => Norm(c.Path).Equals(path, StringComparison.OrdinalIgnoreCase)) is { Restored: true, Decision: CodeChangeDecisions.Undone } undone) { undone.Restored = false; undone.Decision = null; }
         var went = moved.Moved.Except(moved.Conflicts, StringComparer.OrdinalIgnoreCase).Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var saved = moved.Saved.Select(Norm).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var change in session.Changes.Where(c => !c.Restored))
         {
             try
             {
                 var current = File.Exists(scope.Resolve(change.Path)) ? scope.Read(change.Path) : null;
                 if (current?.Content == change.Before) { change.Restored = true; change.Decision = CodeChangeDecisions.Undone; continue; }
+                // Back at a version of the user's, which "Undo file" doesn't go past either.
+                if (saved.Contains(Norm(change.Path))) { CodeFileEdit.Close(change); continue; }
                 // What the user did to a file is not taken for Mason's.
                 if (!went.Contains(Norm(change.Path)) || (current == null ? change.AfterMissing : current.Sha256 == change.AfterHash)) continue;
                 (change.After, change.AfterHash, change.AfterMissing, change.Own, change.Decision) = (current?.Content ?? "", current?.Sha256 ?? "", current == null, null, null);

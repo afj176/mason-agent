@@ -133,7 +133,7 @@ struct FileChange {
         std::string blob = "";
     };
     std::optional<Version> since = std::nullopt;
-    /// The last step was the user's own, in the Design tab: what Mason does to the file after it is a change of its own.
+    /// The user's own step, in the Design tab: what Mason does to the file after it is a change of its own.
     bool yours = false;
     /// The file could be run when it was last taken away, by the request or by an undo: brought back, it can be again.
     bool executable = false;
@@ -179,6 +179,9 @@ struct Turn {
     /// Messages the user sent to steer this request while it ran, in order (docs/design/agent-loop.md §7).
     std::vector<std::string> steering;
     std::vector<FileChange> changes;
+    /// What the user changed in the Design tab after this request. It is in the Changes list, but it isn't the request's,
+    /// so undoing or rewinding that leaves these files as they are (docs/design/review-fixes.md §2).
+    std::vector<FileChange> design = {};
     /// Files whose content could not be read any more after a command (too large, a link, no access), each with what it
     /// was before. They are in no list; Undo compares them with the folder and names the ones that differ
     /// (docs/design/review-fixes.md §2).
@@ -209,6 +212,8 @@ struct Turn {
     /// when the request ends and is not kept with the session.
     double tokens_per_second = 0;
 
+    /// What the Changes list has of it, in order: its own changes, unless it is undone, and then the user's.
+    std::vector<const FileChange*> listed() const;
     /// Whether an undo has something to put back or to name.
     bool touched_files() const { return !changes.empty() || !unread.empty(); }
     /// Adds what a step did to a file (add_change). The first version the file had in this request stays, so Undo goes

@@ -1066,7 +1066,7 @@ final class AppModel: ObservableObject {
             // A saved step: the files changed so far, for the counts the window shows. Only a change redraws.
             guard let id = runningSession, var shown = sessions.first(where: { $0.id == id }), let last = shown.turns.indices.last,
                   shown.turns[last].changes != turn.changes else { return }
-            shown.turns[last].changes = turn.changes
+            shown.turns[last].changes = turn.changes; shown.turns[last].design = turn.design
             replace(shown)
         default: break
         }

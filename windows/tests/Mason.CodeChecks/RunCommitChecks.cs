@@ -294,6 +294,19 @@ static class RunCommitChecks
             check(Said(p) == "Not committed: a.txt had other uncommitted changes.", "a commit without it changes nothing: " + Said(p));
         });
 
+        await Case("saved while it works", async () =>
+        {
+            var p = On("during");
+            await Ask(p, "Do the work", null, [() => See("a.txt"), () => { p.Write("b.txt", "start\nmine\n"); return Edit("a.txt", "start", "by Mason"); }, .. Change("b.txt", "start", "by Mason"),
+                () => { p.Write("c.txt", "start\nmine\n"); return Shell("echo by a command>> c.txt"); }, () => Git("add", "c.txt"), () => Git("commit", "-q", "-m", "by the model"), () => { p.Write("c.txt", p.Read("c.txt") + "more of mine\n"); return See("c.txt"); },
+                () => Edit("c.txt", "start", "by Mason"), .. Change("d.txt", "start", "by Mason"), () => { p.Write("d.txt", p.Read("d.txt") + "mine\n"); return See("a.txt"); }]);
+            check(Said(p) == "Committed 2 files. b.txt and c.txt stay out: they had other uncommitted changes." && Held(p) == "M a.txt, M d.txt" && InHead(p, "d.txt") == "by Mason\nend",
+                "what you save before a step of the run changes the file stays out, and what you save after the last one stays in the folder: " + Said(p) + " " + Held(p));
+            check(Status(p) == " M b.txt,  M c.txt,  M d.txt", "nothing of it is lost: " + Status(p));
+            await Ask(p, "More", null, [.. Change("b.txt", "by Mason", "again by Mason"), .. Change("d.txt", "by Mason", "again by Mason"), .. Change("a.txt", "by Mason", "again by Mason")]);
+            check(Said(p) == "Committed 1 file. b.txt and d.txt stay out: they had other uncommitted changes.", "nor does the next request take it: " + Said(p));
+        });
+
         await Case("switched on while it works", async () =>
         {
             var p = On("switched"); p.Session.CommitAfterRun = false; p.Write("a.txt", "start\nmine\n");

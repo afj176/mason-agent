@@ -1110,6 +1110,7 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Green, $"  ✓ {result.Restored} restored, {result.Created} created, {result.Deleted} deleted") +
             (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : "") +
             (result.NotPutBack.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  could not be put back: {result.NotPutBackWords}") : ""));
+        if (result.Saved.Length > 0) Term.Line("  " + result.SavedWords);
     }
 
     void Agent(string rest)

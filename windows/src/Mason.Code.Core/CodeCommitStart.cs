@@ -38,6 +38,16 @@ public sealed record CodeCommitStart(string? Head, Dictionary<string, string>? O
         return began == null ? new(head, others) : began with { Others = others, GoesOnWith = paused!.Id };
     }
 
+    /// <summary>With the files the user saved while the request worked and a step of it changed after that: Mason's version holds that work,
+    /// wherever a commit of the run's own came in between.</summary>
+    internal CodeCommitStart And(IEnumerable<string> saved)
+    {
+        if (Others == null) return this;
+        var others = Copy(Others);
+        foreach (var path in saved) others[path] = "MM";
+        return this with { Others = others };
+    }
+
     static IEnumerable<string> Touched(CodeTurn request) => request.Edits.Select(e => e.Path).Concat(request.CommandPaths ?? []);
 
     static Dictionary<string, string> Copy(IEnumerable<KeyValuePair<string, string>>? files)

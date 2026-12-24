@@ -71,12 +71,17 @@ public enum Rewind {
     public static func plan(_ session: Session, turn index: Int) -> RewindPlan? {
         guard session.turns.indices.contains(index) else { return nil }
         var earliest: [String: FileChange] = [:], latest: [String: FileChange] = [:], order: [String] = []
-        for turn in session.turns[index...] where !turn.undone {
-            for change in turn.changes {
+        for turn in session.turns[index...] {
+            for change in turn.undone ? [] : turn.changes {
                 if latest[change.path] == nil { order.append(change.path) }
                 // Going back ends where you changed the file yourself.
                 if latest[change.path].map(change.follows) != true { earliest[change.path] = change }
                 latest[change.path] = change
+            }
+            // What you changed in the Design tab after it stays as it is, unless you brought back there what the request left.
+            for yours in turn.design ?? [] where latest[yours.path]?.left(yours.deleted ? nil : Data(yours.after.utf8)) != true {
+                order.removeAll { $0 == yours.path }
+                latest[yours.path] = nil
             }
         }
         let files = order.map { path -> RewindPlan.File in

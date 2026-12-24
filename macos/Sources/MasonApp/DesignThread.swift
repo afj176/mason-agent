@@ -113,7 +113,7 @@ struct DesignResultCard: View {
 enum DesignThread {
     @MainActor
     static func cards(_ turn: Turn, model: AppModel) -> [DesignCard] {
-        guard let session = model.session, !turn.changes.isEmpty, !turn.undone, let workspace = try? Workspace(path: session.workspace) else { return [] }
+        guard let session = model.session, !turn.listed.isEmpty, !turn.undone, let workspace = try? Workspace(path: session.workspace) else { return [] }
         let state = model.design.workspace == session.workspace ? model.design.state : DesignState.load(workspace, home: model.dataHome)
         return DesignCard.cards(turn, state: state, workspace: workspace, session: session)
     }

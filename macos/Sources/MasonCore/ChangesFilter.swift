@@ -23,15 +23,11 @@ public enum ChangesFilter: String, CaseIterable, Equatable, Sendable {
 
     /// This run when the latest request changed files, otherwise the whole session.
     public static func preferred(_ session: Session) -> ChangesFilter {
-        guard let last = session.turns.last, !last.undone, !last.changes.isEmpty else { return .wholeSession }
-        return .thisRun
+        session.turns.last?.listed.isEmpty == false ? .thisRun : .wholeSession
     }
 
-    /// The files the latest request changed (as the session recorded them).
-    public static func latestPaths(_ session: Session) -> Set<String> {
-        guard let last = session.turns.last, !last.undone else { return [] }
-        return Set(last.changes.map(\.path))
-    }
+    /// The files the latest request changed (as the session recorded them), and those you changed in the Design tab after it.
+    public static func latestPaths(_ session: Session) -> Set<String> { Set((session.turns.last?.listed ?? []).map(\.path)) }
 
     /// The session's files the filter shows. Not committed is read from Git with `uncommitted`.
     public static func files(_ files: [Keeping.File], filter: ChangesFilter, session: Session, uncommitted: Set<String> = []) -> [Keeping.File] {

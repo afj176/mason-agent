@@ -73,9 +73,10 @@ public sealed partial class CodeEngine
         var turn = session.Turns.Last(t => t.Role == "user");
         var report = new List<string>();
         string? firstWritten = null; bool firstCreated = false;
+        using var writing = Saves is { } saves ? await saves.Write() : null;
         foreach (var (path, before, after) in planned)
         {
-            var edit = OwnVersions(session, scope).Edit(turn, path, before);
+            var edit = OwnVersions(session, scope).Edit(turn, path, before, writing);
             void Journal(CodeFile? original, string? written) { edit.Writing(original, written); store.Save(session); }
             CodeFile edited;
             try

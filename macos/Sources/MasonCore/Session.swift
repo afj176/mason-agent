@@ -320,6 +320,9 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var rulesUnread: String?
     /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
     public var unread: [UnreadFile]?
+    /// What you changed in the Design tab after this request. The list of changed files has it, but it is not the request's:
+    /// undoing or rewinding that leaves these files as they are (docs/design/review-fixes.md §2).
+    public var design: [FileChange]?
     /// What was uncommitted when it began; only kept while "Also commit after each run" is on (docs/design/review-fixes.md §3).
     var commitStart: CommitStart?
 

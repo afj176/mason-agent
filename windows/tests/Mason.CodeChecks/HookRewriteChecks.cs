@@ -143,11 +143,11 @@ static class HookRewriteChecks
 
         await Case("the user's version", async () =>
         {
-            // The user saved it before the hook went over it: that is not taken for Mason's.
+            // The user saved it before the hook went over it: what the hook made of it begins there.
             var p = Fresh("the user's", Hook("PostToolUse", "Write", Format));
             await Do(p, "Change it", [.. edit, (Action)(() => p.Write("a.txt", "mine\n")), Make("b.txt", "bee\n")]);
-            string said = UndoFile(p, "a.txt");
-            check(p.Read("a.txt") == "mine\nformatted\n" && said == "a.txt changed after Mason's edit, so it was left as it is." && p.Session.Changes[0].After == Edited, "a version of the user's stays theirs, also when a hook goes over it: " + said);
+            string rows = Rows(p.Session), after = p.Read("a.txt"), said = UndoFile(p, "a.txt");
+            check(rows == "b.txt, a.txt" && after == "mine\nformatted\n" && p.Read("a.txt") == "mine\n" && p.Session.Changes[0].After == Edited, "a version of the user's stays theirs, also when a hook goes over it: " + rows + " · " + said + " " + Line(p.Read("a.txt")));
         });
     }
 }

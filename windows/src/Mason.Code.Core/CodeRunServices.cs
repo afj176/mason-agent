@@ -91,6 +91,8 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         }catch(OperationCanceledException)when(job.Stop.IsCancellationRequested&&!ct.IsCancellationRequested){if(unverified.GetValueOrDefault(job.Key)=="Outcome pending")unverified.Remove(job.Key);return new(JsonSerializer.Serialize(new{id,state="Stopped"}));}
     }
     public bool NeedsCollection=>jobs.Values.Any(j=>!j.Collected);
+    /// <summary>A job is at work, so files can change between two steps without the user.</summary>
+    public bool Working=>jobs.Values.Any(j=>!j.Task.IsCompleted);
     public CodeRepositoryMap Map { get; } = CodeRepositoryMap.For(scope);
     public CodeRepositorySearch Search {get;}=new(scope);
     public int WorkerCalls {get;set;}

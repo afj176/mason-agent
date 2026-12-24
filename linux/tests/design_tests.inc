@@ -366,7 +366,7 @@ static void test_design_edits() {
     CHECK(box.read("design/home.html").find("<h1>Hello</h1>") != std::string::npos);
     CHECK(!session.turns.back().notes.empty() && session.turns.back().notes.back().text == welcome.note && session.turns.back().notes.back().state == kNoteState);
     CHECK(session.pending_note.find("You changed text in home.html") != std::string::npos);
-    CHECK(std::any_of(session.turns.back().changes.begin(), session.turns.back().changes.end(), [](const FileChange& change) { return change.path == "design/home.html"; }));
+    CHECK(std::any_of(session.turns.back().design.begin(), session.turns.back().design.end(), [](const FileChange& change) { return change.path == "design/home.html"; }));
     const design::TextEdit twice = design::edit_text(workspace, session, "design/home.html", "Sign up", "Join");
     CHECK(!twice.written && twice.note == "Couldn't tell which \"Sign up\" to change: sent as a comment");
     CHECK(box.read("design/home.html").find("Join") == std::string::npos);
@@ -389,11 +389,12 @@ static void test_design_edits() {
     design::keep_variant(workspace, session, "design/home.html", "design/home.v3.html");
     CHECK(box.read("design/home.html") == "<p>three</p>" && !workspace.exists("design/home.v3.html") && !workspace.exists("design/home.v2.html"));
     CHECK(box.read("design/old/home.v2.html") == "<p>two</p>");
-    // Changes and Undo cover it: the request's changes name every file.
-    const Turn& turn = session.turns.back();
+    // The Changes list names every file. They are the user's changes, not the request's.
+    const std::vector<keep::File> listed = keep::files(session, box.home);
     for (const char* path : {"design/home.html", "design/home.v2.html", "design/home.v3.html", "design/old/home.v2.html", "design/tokens.css"}) {
-        CHECK(std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == path; }));
+        CHECK(std::any_of(listed.begin(), listed.end(), [&](const keep::File& file) { return file.path == path; }));
     }
+    CHECK(session.turns.back().changes.empty() && !session.turns.back().touched_files());
     CHECK(design::variants_hint("home.html") == "Keep this one replaces home.html; the others move to design/old/");
     CHECK(design::variant_task("design/home.html", "design/home.v2.html", "darker").find("Write design/home.v2.html: a variant of design/home.html") == 0);
 
@@ -474,6 +475,23 @@ static void test_design_cards_and_skills() {
     CHECK(made && made->headline == "Made the Kiln design system" && made->line == "design/DESIGN.md · design/tokens.css" && made->action == "Open");
     CHECK(made && made->swatches.size() == 5 && made->swatches[0] == std::make_pair(std::string("clay"), std::string("#c2410c")));
     CHECK(made && made->type_line == "Display · Heading · Body  Fraunces" && made->components == (std::vector<std::string>{"Button", "Card", "Input"}));
+    // What the user does in the Design tab after a run: a review there makes a design system, a value they keep does not, and
+    // a frame they changed was not drawn by the run. The same in a session that has no request yet.
+    FileChange my_home = home, my_doc = home, my_tokens = tokens;
+    my_doc.path = "design/DESIGN.md";
+    my_home.yours = my_doc.yours = my_tokens.yours = true;
+    for (const auto list : {&Turn::design, &Turn::changes}) {
+        Turn after;
+        after.*list = {my_home, my_tokens};
+        CHECK(!design::frames_card(after, snapshot) && !design::system_card(after, snapshot, workspace.root()));
+        after.*list = {my_doc, my_tokens};
+        CHECK(design::system_card(after, snapshot, workspace.root()) && !design::frames_card(after, snapshot));
+        after.undone = true;
+        CHECK(!design::system_card(after, snapshot, workspace.root()));
+    }
+    turn.changes = {phone};
+    turn.design = {my_home};
+    CHECK(design::frames_card(turn, snapshot)->headline == "Drew 1 frame");
     // No accent, primary or brand colour and no radius token: the first colour and 6 px.
     CHECK(made && made->family == "Fraunces" && made->accent == "#c2410c" && made->radius == 6);
     Sandbox bare;

@@ -37,7 +37,7 @@ public static class CodeSessionTransfer
         fork.Draft = turn.Text;
         fork.State = "Ready";
         fork.Detail = "Forked before “" + (turn.Text.Length > 50 ? turn.Text[..50] + "…" : turn.Text) + "”. Edit the request and send it." +
-            (files is { } f ? $" Files put back: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? "; changed since and left alone: " + CodeTurnRewind.Names(f.Conflicts) + "." : ".") + (f.NotPutBack.Length > 0 ? " Could not be put back: " + f.NotPutBackWords + "." : "")
+            (files is { } f ? $" Files put back: {f.Restored + f.Created + f.Deleted}" + (f.Conflicts.Length > 0 ? "; changed since and left alone: " + CodeTurnRewind.Names(f.Conflicts) + "." : ".") + (f.NotPutBack.Length > 0 ? " Could not be put back: " + f.NotPutBackWords + "." : "") + (f.Saved.Length > 0 ? " " + f.SavedWords : "")
                 : restoreFiles ? " The files stay as they are: Mason kept no undo point for this message." : "");
         store.Save(fork);
         return (fork, files);

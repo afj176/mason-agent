@@ -236,8 +236,8 @@ public enum Keeping {
     /// that (docs/design/review-fixes.md §2).
     static func merged(_ session: Session) -> [(change: FileChange, turn: UUID, started: Date?)] {
         var merged: [String: (change: FileChange, turn: UUID, started: Date?)] = [:], order: [String] = []
-        for turn in session.turns where !turn.undone {
-            for change in turn.changes {
+        for turn in session.turns {
+            for change in turn.listed {
                 let earlier = merged[change.path]
                 if earlier == nil { order.append(change.path) }
                 if let earlier, change.goesOn(from: earlier.change) {
@@ -437,11 +437,11 @@ public enum Keeping {
         if parts.count == 1 { return try undo(&session, path: path, store: store) }
         let reverted = revert(before: entry.change.before, current: current, hunk: hunk.index)
         try workspace.write(path, data: Data(reverted.utf8))
-        // The latest request's record follows the file, so undoing the run or the file later still matches it.
-        if let turnIndex = session.turns.firstIndex(where: { $0.id == entry.turn }), let changeIndex = session.turns[turnIndex].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turnIndex].changes[changeIndex].after = reverted
-            session.turns[turnIndex].changes[changeIndex].afterBlob = nil
-            session.turns[turnIndex].changes[changeIndex].afterMissing = nil
+        // The latest record of the file follows it, so undoing the run or the file later still matches it.
+        func follow(_ change: inout FileChange) { change.after = reverted; change.afterBlob = nil; change.afterMissing = nil }
+        if let at = session.turns.firstIndex(where: { $0.id == entry.turn }) {
+            if let index = session.turns[at].design?.firstIndex(where: { $0.path == path }) { follow(&session.turns[at].design![index]) }
+            else if let index = session.turns[at].changes.firstIndex(where: { $0.path == path }) { follow(&session.turns[at].changes[index]) }
         }
         session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user put back part of your change to \(path) (lines \(hunk.first)–\(hunk.last)). Read it again before relying on what you saw earlier."
         try store.save(session)

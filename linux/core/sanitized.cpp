@@ -141,14 +141,17 @@ private:
         made.request = clean(from.request);
         made.answer = clean(without_call(from.answer));
         made.steering = clean(from.steering);
-        for (const FileChange& change : from.changes) {
-            FileChange kept;
-            kept.path = clean(change.path);
-            if (change.before) kept.before = left_out(*change.before);
-            kept.after = left_out(change.after);
-            kept.after_missing = change.after_missing;
-            kept.by_command = change.by_command;
-            made.changes.push_back(std::move(kept));
+        for (const auto list : {&Turn::changes, &Turn::design}) {
+            for (const FileChange& change : from.*list) {
+                FileChange kept;
+                kept.path = clean(change.path);
+                if (change.before) kept.before = left_out(*change.before);
+                kept.after = left_out(change.after);
+                kept.after_missing = change.after_missing;
+                kept.by_command = change.by_command;
+                kept.yours = change.yours;
+                (made.*list).push_back(std::move(kept));
+            }
         }
         made.undone = from.undone;
         made.undo_number = from.undo_number;

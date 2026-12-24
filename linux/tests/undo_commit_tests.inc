@@ -924,6 +924,44 @@ static void test_undo_and_the_design_tab() {
     p.ask({line("sed -i 's/mine/by a command/' " + page)});
     in_tab("by a command", "by a command and me");
     goes_to(hi, "a command of Mason's begins after it too, and what the user does then goes with it");
+
+    // Undoing the run, or a rewind, leaves the page as the user made it. It is named, and the rest goes back.
+    for (const bool made : {false, true}) {
+        for (const bool typing : {false, true}) {
+            for (const std::string way : {"Undo", "Undo run", "a rewind", "a run that only answered, and Undo"}) {
+                const std::string what = way + (made ? ", a page the run made" : ", a page that was there") + (typing ? ", typed in before" : "");
+                Repository q(false);
+                q.write("b.txt", "bee\n");
+                if (!made) q.write(page, start);
+                q.ask({line("mkdir -p design; echo '<h1>Hello</h1>' > " + page + "; echo boo > b.txt")});
+                if (starts_with(way, "a run")) q.ask({});
+                if (typing) q.write(page, q.read(page) + "<p>mine</p>\n");
+                const std::string before = q.read(page);
+                design::edit_text(q.workspace, q.session, page, "Hello", "Welcome");
+                q.session = session_from_json(json::parse(to_json(q.session).dump()));
+                const std::string mine = q.read(page);
+                std::vector<std::string> left;
+                std::string words;
+                if (way == "a rewind") {
+                    const keep::Outcome said = keep::rewind(q.session, q.box.home, 0, keep::Rewind::Files);
+                    left = said.conflicts;
+                    words = said.message;
+                } else if (way == "Undo run") {
+                    const keep::Outcome said = keep::undo_run(q.session, q.box.home, q.session.turns.back().id);
+                    left = said.conflicts;
+                    words = said.message;
+                } else if (const std::optional<UndoResult> said = Agent::undo_latest(q.session, q.store)) {
+                    left = said->skipped;
+                }
+                expect(mine == replace_all(before, "Hello", "Welcome") && q.read(page) == mine && q.read("b.txt") == "bee\n" && left == std::vector<std::string>{page},
+                       what + ": the page stays: " + q.read(page) + q.read("b.txt") + join(left, ", ") + words);
+                expect(words.empty() || words == (way == "a rewind" ? "Put back 1 file." : "Undid the run: put back 1 file.") + std::string(" page.html changed after Mason edited it, so it was left alone."), what + ": " + words);
+                // The Changes list still has what the user did.
+                const keep::Outcome back = keep::undo_file(q.session, q.box.home, page);
+                expect(back.ok() && q.read(page) == before, what + ": and the user's own change can go back: " + back.message + " " + q.read(page));
+            }
+        }
+    }
 }
 
 /// A script that comes back can be run again, whatever took it away and whatever brings it.
@@ -1015,4 +1053,20 @@ static void test_undo_of_one_part() {
     same(undone("a\n2\n3\n4\nb\nc\n", "A\n2\n3\n4\n", 1), "A\n2\n3\n4\nb\nc\n", "lines that were deleted at the end");
     same(undone("a\r\r\nb\n3\n4\n5\nc\n", "a\r\r\nB\n3\n4\n5\nC\n", 0), "a\r\r\nb\n3\n4\n5\nC\n", "a CR that stands alone");
     same(undone("one\ntwo\n", "ONE\r\ntwo\r\n", 0), "one\ntwo\n", "with the only part the whole file goes back");
+
+    // A file the run made or deleted is one part, and that goes the way of Undo file.
+    for (const bool mine : {false, true}) {
+        Repository p(false);
+        p.write("old.txt", "one\n2\n3\n4\nfive\n");
+        p.ask({line("rm old.txt; echo new > new.txt")});
+        if (mine) {
+            p.write("old.txt", "mine\n");
+            p.write("new.txt", "mine\n");
+        }
+        for (const auto& [path, was, words] : std::vector<std::array<std::string, 3>>{{"new.txt", "<none>", "Removed new.txt."}, {"old.txt", "one\n2\n3\n4\nfive\n", "Put back old.txt."}}) {
+            const keep::Outcome said = keep::undo_part(p.session, p.box.home, path, 0);
+            expect(said.ok() == !mine && p.read(path) == (mine ? "mine\n" : was) && said.message == (mine ? path + " changed after Mason edited it, so it was left alone." : words),
+                   path + (mine ? ", with a file of the user's own there" : "") + ": " + said.message + " " + p.read(path));
+        }
+    }
 }

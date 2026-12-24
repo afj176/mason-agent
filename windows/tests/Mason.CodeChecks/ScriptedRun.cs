@@ -15,14 +15,14 @@ static class ScriptedRun
     public static CodeAction Patch(params string[] lines) => Tool("apply_patch", new { input = "*** Begin Patch\n" + string.Join("\n", lines) + "\n*** End Patch" });
     public static readonly CodeAction Finish = new("Done with that.", null, default);
 
-    /// <summary>What the model does next, and in between what the user does meanwhile (an <see cref="Action"/>).</summary>
+    /// <summary>What the model does next, or what says so then, and in between what the user does meanwhile (an <see cref="Action"/>).</summary>
     public sealed class Script(params object[] steps) : ICodeModel
     {
         int step;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken ct)
         {
             for (; step < steps.Length && steps[step] is Action user; step++) user();
-            return Task.FromResult(step < steps.Length ? (CodeAction)steps[step++] : Finish);
+            return Task.FromResult(step == steps.Length ? Finish : steps[step++] is Func<CodeAction> next ? next() : (CodeAction)steps[step - 1]);
         }
     }
 

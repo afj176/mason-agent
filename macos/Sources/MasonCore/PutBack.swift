@@ -164,10 +164,32 @@ extension FileChange {
 }
 
 extension Turn {
+    /// What the list of changed files has of it: its own changes, unless it is undone, together with yours.
+    public var listed: [FileChange] {
+        var all = undone ? [] : changes
+        for yours in design ?? [] {
+            if let index = all.firstIndex(where: { $0.path == yours.path }) { all[index] = all[index].then(yours) } else { all.append(yours) }
+        }
+        return all
+    }
+
     /// Adds what one step did to a file. The first "before" of each file stays, so undo returns to the state the request
     /// started from, or to the version you saved while it worked.
     mutating func add(_ change: FileChange) {
+        // What you did in the Design tab came before this, while the request was paused.
+        design?.removeAll { $0.path == change.path }
         if let index = changes.firstIndex(where: { $0.path == change.path }) { changes[index] = changes[index].then(change) } else { changes.append(change) }
+    }
+
+    /// Adds a change that you made in the Design tab after the request. A turn that is there for such a change, in a session
+    /// without a request, is yours altogether.
+    mutating func add(yours change: FileChange) {
+        if !undone, changes.contains(where: { $0.yours == true }) { return add(change) }
+        var all = design ?? []
+        // When you typed in the file in between, the change begins there now.
+        if let index = all.firstIndex(where: { $0.path == change.path }) { all[index] = change.follows(all[index]) ? all[index].then(change) : change } else { all.append(change) }
+        all.removeAll { !$0.isLeft }
+        design = all.isEmpty ? nil : all
     }
 
     mutating func note(executable path: String) {
@@ -186,6 +208,21 @@ extension Turn {
 }
 
 extension Session {
+    /// After Undo or Redo of a request, `went` being its files that went back, or came again: nothing of what you did to those in
+    /// the Design tab is left. One that stayed because of that is yours now with all that is in it, so Undo file still goes
+    /// back to before the request.
+    mutating func followDesign(_ index: Int, went: Set<String>) {
+        for at in index..<turns.count { turns[at].design?.removeAll { went.contains($0.path) } }
+        guard turns[index].undone else { return }
+        for change in turns[index].changes where !went.contains(change.path) {
+            for at in index..<turns.count {
+                guard let own = turns[at].design?.firstIndex(where: { $0.path == change.path }), let yours = turns[at].design?[own] else { continue }
+                if yours.follows(change) { turns[at].design?[own] = change.then(yours) }
+                break
+            }
+        }
+    }
+
     /// The latest request with files that Undo puts back or has to name.
     func nextToUndo() -> Int? {
         turns.lastIndex { !$0.undone && (!$0.changes.isEmpty || !PutBack.changed($0.unread, in: workspace).isEmpty) }

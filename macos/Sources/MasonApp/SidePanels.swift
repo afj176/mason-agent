@@ -486,7 +486,7 @@ struct WebsitePanel: View {
     var conversation: [PreviewItem] {
         var seen: Set<String> = [], items: [PreviewItem] = []
         for turn in session.turns {
-            for item in PreviewItem.items(in: turn.answer, changes: turn.undone ? [] : turn.changes) where seen.insert(item.id).inserted { items.append(item) }
+            for item in PreviewItem.items(in: turn.answer, changes: turn.listed) where seen.insert(item.id).inserted { items.append(item) }
         }
         return items
     }

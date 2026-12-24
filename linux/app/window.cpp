@@ -2649,7 +2649,7 @@ void MainWindow::refresh_transcript() {
         // A live turn is drawn again only when a steering message joined it, so its bubble shows under the request.
         std::string print = live ? "live|" + std::to_string(turn.steering.size()) : "done|" + shared;
         if (!live) {
-            print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
+            print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.changes.size() + turn.design.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
                      std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" + steps_print(turn) : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "");
             for (const Activity& activity : activities) print += activity.id.substr(0, 8) + activity.state[0] + std::to_string(activity.result.size()) + ",";
         }

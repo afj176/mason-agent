@@ -7557,6 +7557,16 @@ static void test_changes_filter() {
     session.turns.push_back(question);
     CHECK(keep::default_filter(session) == keep::Filter::WholeSession && keep::filtered(session, box.home, keep::Filter::ThisRun).empty());
     CHECK(keep::filter_caption(session, keep::Filter::ThisRun, 0) == "The latest request changed no files");
+    // What the user then changes in the Design tab is listed with that request.
+    design::record(session, "design/home.html", "<h1>Hi</h1>\n", "<h1>Hello</h1>\n", false, "Changed text in design/home.html");
+    const std::vector<keep::File> mine = keep::filtered(session, box.home, keep::Filter::ThisRun);
+    CHECK(keep::default_filter(session) == keep::Filter::ThisRun && mine.size() == 1 && mine[0].path == "design/home.html");
+    CHECK(keep::filter_caption(session, keep::Filter::ThisRun, mine.size()) == "From “What does this do?” · 1 file");
+    session.turns.erase(session.turns.begin(), session.turns.end() - 1);
+    Turn last;
+    last.changes = {FileChange{"index.html", std::nullopt, "<h1>Hi</h1>\n"}};
+    session.turns.push_back(last);
+    CHECK(keep::filter_footer(session, box.home, keep::Filter::ThisRun, keep::filtered(session, box.home, keep::Filter::ThisRun)).find("The 1 file from the first run") != std::string::npos);
 
     // Not committed: Git's working tree against the last commit, with files Mason did not change marked as outside.
     Sandbox repo;
@@ -8139,6 +8149,9 @@ static void test_file_mentions() {
     CHECK(all.count("A.JS") == 1);
     const fm::Marks kept = fm::marks(changed, {"b.js"});
     CHECK(kept.size() == 2 && !kept.count("b.js"));
+    // A file the request made stays new when the user changes it in the Design tab.
+    changed.turns[1].design = {FileChange{"d.js", std::string("d"), "e"}, FileChange{"b.js", std::string("new"), "newer"}};
+    CHECK(fm::marks(changed).at("d.js") == "A" && fm::marks(changed).at("b.js") == "M");
 }
 
 /// docs/design/harness-speed.md: the shared edit rules, the tools' new arguments, several calls per response, the

@@ -211,6 +211,9 @@ public sealed class CodeChange
     /// the last edit was one the user made in the Design tab.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Own { get; set; }
+    /// <summary><see cref="Before"/> is what the user saved while the run that made this change was at work, or the file was deleted then.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromSave { get; set; }
     /// <summary>A helper's change that goes on with one of the session it works for.</summary>
     internal bool GoesOn { get; set; }
     /// <summary>The user's decision on this change (docs/design/thread-first.md §4): null while undecided, then

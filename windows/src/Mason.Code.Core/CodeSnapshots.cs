@@ -37,6 +37,11 @@ public sealed record WorkspaceSnapshot(Guid Id, DateTimeOffset At, SnapshotFile[
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? Compared { get; init; }
     /// <summary>Files whose version at this snapshot can't be read.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? Lost { get; init; }
+    /// <summary>In the first snapshot of a request that has ended (<see cref="CodeUserSaves"/>): files that are listed as the user saved
+    /// them while it worked.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? Saved { get; init; }
+    /// <summary>In the same: files the user changed after the request had, so what it did to them stays and is named.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? Stays { get; init; }
 }
 public sealed record SnapshotChange(string Path, string? From, string? To, bool Conflict)
 {
@@ -51,6 +56,8 @@ public sealed record SnapshotChange(string Path, string? From, string? To, bool 
     /// <summary>The file is written, or removed. After several steps that can be true of one that is named as well: a later request's
     /// change in it goes back, to the version the user made before that.</summary>
     internal bool Moves { get; init; }
+    /// <summary>The version it leads to is the one the user saved during the run.</summary>
+    internal bool Saved { get; init; }
     public bool Lost => (FromLost || ToLost) && !There;
 }
 public sealed record SnapshotRestore(int Restored, int Created, int Deleted, string[] Conflicts)
@@ -59,6 +66,19 @@ public sealed record SnapshotRestore(int Restored, int Created, int Deleted, str
     public (string Path, string Why)[] NotPutBack { get; init; } = [];
     /// <summary>Every file that was written or removed.</summary>
     internal string[] Moved { get; init; } = [];
+    /// <summary>The ones that went back to the version the user saved during the run (docs/design/review-fixes.md §2).</summary>
+    public string[] Saved { get; init; } = [];
+    /// <summary>"a.txt went back to the version you saved during the run.", or nothing.</summary>
+    public string SavedWords => SavedIn(Saved);
+    /// <summary>"Left as they are because they changed since: a.txt.", or nothing.</summary>
+    public string LeftWords => Conflicts.Length == 0 ? "" : "Left as they are because they changed since: " + CodeTurnRewind.Names(Conflicts) + ".";
+    internal static string SavedIn(IReadOnlyList<string> files)
+    {
+        if (files.Count == 0) return "";
+        if (files.Count == 1) return files[0] + " went back to the version you saved during the run.";
+        int named = files.Count > 3 ? 3 : files.Count - 1;
+        return string.Join(", ", files.Take(named)) + " and " + (files.Count > 3 ? files.Count - 3 + " more" : files[^1]) + " went back to the versions you saved during the run.";
+    }
     public const string VersionGone = "its version can't be read from Git";
     /// <summary>"a.txt (its version can't be read from Git), b.txt (…)", or nothing.</summary>
     public string NotPutBackWords => string.Join(", ", NotPutBack.Take(5).Select(f => f.Path + " (" + f.Why + ")")) + (NotPutBack.Length > 5 ? " and " + (NotPutBack.Length - 5) + " more" : "");
@@ -176,7 +196,7 @@ public static partial class CodeSnapshots
         var scope = new CodeWorkspace(workspace);
         int restored = 0, created = 0, deleted = 0; var conflicts = new List<string>(); var kept = new List<(string, string)>();
         var (plan, versions, folder) = Plan(settingsRoot, workspace, steps);
-        var write = new List<SnapshotChange>(); var moved = new List<string>();
+        var write = new List<SnapshotChange>(); var moved = new List<string>(); var saved = new List<string>();
         // Files that go come first, so that a folder can take the place of a file and a file that of a folder.
         foreach (var change in plan)
         {
@@ -197,13 +217,13 @@ public static partial class CodeSnapshots
                 var temp = full + ".mason-restore-" + Guid.NewGuid().ToString("N")[..8];
                 try { File.WriteAllBytes(temp, target); File.Move(temp, full, true); }
                 catch { File.Delete(temp); throw; }
-                moved.Add(change.Path);
+                moved.Add(change.Path); if (change.Saved) saved.Add(change.Path);
                 if (Counts(change)) { if (existed) restored++; else created++; }
             });
-        return new(restored, created, deleted, conflicts.ToArray()) { NotPutBack = kept.ToArray(), Moved = moved.ToArray() };
+        return new(restored, created, deleted, conflicts.ToArray()) { NotPutBack = kept.ToArray(), Moved = moved.ToArray(), Saved = saved.Order(StringComparer.OrdinalIgnoreCase).ToArray() };
 
-        // A file one step moves and another leaves alone is named, not counted.
-        static bool Counts(SnapshotChange change) => !change.Lost && !change.Conflict;
+        // A file one step moves and another leaves alone is counted, and named as well.
+        static bool Counts(SnapshotChange change) => !change.Lost;
         // One file that can't be written must not leave the others half way.
         void Try(SnapshotChange change, Action<string> act)
         {
@@ -211,7 +231,7 @@ public static partial class CodeSnapshots
             {
                 var full = scope.Resolve(change.Path);
                 // Written to while the way was being worked out.
-                if (folder.Now(change.Path) != change.From) { if (Counts(change)) conflicts.Add(change.Path); return; }
+                if (folder.Now(change.Path) != change.From) { if (Counts(change) && !change.Conflict) conflicts.Add(change.Path); return; }
                 act(full);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { conflicts.Remove(change.Path); kept.Add((change.Path, Directory.Exists(Path.Combine(scope.Root, change.Path)) ? "a folder is in its place" : "it could not be written")); }

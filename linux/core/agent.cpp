@@ -3911,10 +3911,12 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
         auto existing = record_in(turn.changes);
         if (by != By::Command && existing != turn.changes.end() && !existing->left(change.before.get())) continue;
         if (by == By::Hook && existing == turn.changes.end()) continue;
-        if (existing != turn.changes.end() && !change.unread && !change.lost && (existing->yours || !existing->left(change.before.get()))) {
+        if (existing != turn.changes.end() && !change.unread && !change.lost && !existing->left(change.before.get())) {
             // Someone else wrote it after the request's last step on it.
             if (const Side found = side(change.before); found.saved) existing->since = FileChange::Version{found.text, found.blob};
         }
+        // As in Turn::add: the request goes on after what the user did in the Design tab.
+        if (existing != turn.changes.end()) std::erase_if(turn.design, [&](const FileChange& item) { return item.path == change.path; });
         if (const auto unread = record_in(turn.unread); unread != turn.unread.end() && !change.unread) {
             // It can be read again. Undo goes back to what it was before the request first changed it.
             if (existing == turn.changes.end()) {
@@ -3930,7 +3932,6 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             turn.changes.erase(existing);
         } else if (existing != turn.changes.end()) {
             existing->by_command = existing->by_command || by == By::Command;
-            existing->yours = false;
             existing->after = now.text.value_or("");
             existing->after_blob = now.blob;
             existing->after_missing = !change.after;

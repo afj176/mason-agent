@@ -167,7 +167,7 @@ public enum Compaction {
                 }
             }
         }
-        for turn in session.turns { for change in turn.changes { add(change.path) } }
+        for turn in session.turns { for change in turn.changes + (turn.design ?? []) { add(change.path) } }
         return Array(found.prefix(60))
     }
 

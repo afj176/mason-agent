@@ -208,6 +208,7 @@ public sealed partial class CodeEngine
             {
                 int i = parentTurn.Edits.FindIndex(e => e.Path.Equals(edit.Path, StringComparison.OrdinalIgnoreCase));
                 if (i < 0) parentTurn.Edits.Add(edit);
+                else if (edit.Saved) parentTurn.Edits[i] = edit;
                 else if (edit.AfterHash.Length == 0 && parentTurn.Edits[i].Before == null) parentTurn.Edits.RemoveAt(i);
                 else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
             }

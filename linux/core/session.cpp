@@ -258,31 +258,51 @@ bool FileChange::left(const std::string* text, const std::string& blob) const {
 }
 
 void Turn::add(FileChange change) {
+    // While the request was paused, the user may have changed the file in the Design tab. Its own change begins after that.
+    std::erase_if(design, [&](const FileChange& item) { return item.path == change.path; });
     const auto known = std::find_if(changes.begin(), changes.end(), [&](const FileChange& item) { return item.path == change.path; });
     if (known == changes.end()) {
         changes.push_back(std::move(change));
         return;
     }
     if (change.since) known->since = std::move(change.since);
-    else if ((known->yours && !change.yours) || !known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
+    else if (!known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
     known->after = std::move(change.after);
     known->after_blob = std::move(change.after_blob);
     known->after_missing = change.after_missing;
     known->by_command = known->by_command || change.by_command;
-    known->yours = change.yours;
     known->executable = known->executable || change.executable;
 }
 
+std::vector<const FileChange*> Turn::listed() const {
+    std::vector<const FileChange*> found;
+    for (const FileChange& change : changes) {
+        if (!undone) found.push_back(&change);
+    }
+    for (const FileChange& change : design) found.push_back(&change);
+    return found;
+}
+
 void add_change(Session& session, FileChange change) {
-    const auto of = [&](const Turn& turn) {
-        return std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+    const auto of = [&](std::vector<FileChange>& changes) {
+        return std::find_if(changes.begin(), changes.end(), [&](const FileChange& item) { return item.path == change.path; });
     };
     Turn& latest = session.turns.back();
-    if (!change.yours && !change.since && !change.lost() && of(latest) == latest.changes.end()) {
-        for (auto turn = session.turns.rbegin() + 1; turn != session.turns.rend(); ++turn) {
-            const auto last = of(*turn);
-            if (turn->undone || last == turn->changes.end()) continue;
-            if (last->yours) change.since = FileChange::Version{change.before, change.before_blob};
+    // A turn that the Design tab made is the user's own, and so are all changes in it.
+    if (change.yours && std::none_of(latest.changes.begin(), latest.changes.end(), [](const FileChange& item) { return item.yours; })) {
+        const auto known = of(latest.design);
+        if (known == latest.design.end()) return latest.design.push_back(std::move(change));
+        // When the user typed in the file in between, the change begins there now.
+        if (known->left(change.before ? &*change.before : nullptr)) change.before = std::move(known->before);
+        *known = std::move(change);
+        return;
+    }
+    if (!change.yours && !change.since && !change.lost()) {
+        for (auto turn = session.turns.rbegin(); turn != session.turns.rend(); ++turn) {
+            const bool after = of(turn->design) != turn->design.end();
+            const auto last = of(turn->changes);
+            if (!after && (turn->undone || last == turn->changes.end())) continue;
+            if (after || last->yours) change.since = FileChange::Version{change.before, change.before_blob};
             break;
         }
     }
@@ -313,6 +333,7 @@ json to_json(const Session& session) {
         if (!unread.empty()) saved["unread"] = std::move(unread);
         if (turn.undo_number) saved["undoNumber"] = *turn.undo_number;
         if (turn.first_message) saved["firstMessage"] = *turn.first_message;
+        for (const FileChange& change : turn.design) saved["design"].push_back(change_json(change));
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
@@ -524,6 +545,7 @@ Session session_from_json(const json& value) {
             }
         }
         for (const json& change : item.value("changes", json::array())) turn.changes.push_back(change_from_json(change));
+        for (const json& change : item.value("design", json::array())) turn.design.push_back(change_from_json(change));
         for (const json& file : item.value("unread", json::array())) turn.unread.push_back(change_from_json(file));
         session.turns.push_back(std::move(turn));
     }

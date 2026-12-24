@@ -196,7 +196,8 @@ static class UndoCommitChecks
         // What can't be read any more can't be put back safely, so it is named.
         var grown = new Project(store, root, "grown-too-large", git: false);
         grown.Write("a.txt", "a\n"); grown.Write("log.txt", "short\n");
-        await grown.Do("Fill the log", () => { using var log = File.OpenWrite(grown.At("log.txt")); log.SetLength(CodeSnapshots.MaxFileBytes + 1); }, Tool("write_file", new { path = "b.txt", content = "b\n" }));
+        using (var log = File.Create(Path.Combine(root, "large.log"))) log.SetLength(CodeSnapshots.MaxFileBytes + 1);
+        await grown.Do("Fill the log", null, Shell("copy /y ..\\large.log log.txt"), Tool("write_file", new { path = "b.txt", content = "b\n" }));
         var left = CodeRewind.Undo(store, grown.Session, grown.Request.Id);
         check(left.Conflicts.SequenceEqual(["log.txt"]) && grown.Read("b.txt") == "<none>", "a file that grew past the limit during the run is left as it is and named: " + left);
 

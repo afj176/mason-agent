@@ -969,21 +969,20 @@ std::vector<std::string> save_reply_pictures(const Workspace& workspace, const s
 }
 
 void record(Session& session, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool deleted, const std::string& action) {
-    if (session.turns.empty()) {
-        // A session with no request yet: the change gets a turn of its own, named by what the user did.
-        Turn turn;
-        turn.request = action.empty() ? "Changed " + path : action;
-        turn.first_activity = session.activities.size();
-        turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
-        session.turns.push_back(std::move(turn));
-    }
     FileChange change;
     change.path = path;
     change.before = before;
     change.after = deleted ? "" : after;
     change.after_missing = deleted;
     change.yours = !action.empty();
-    add_change(session, std::move(change));
+    if (!session.turns.empty()) return add_change(session, std::move(change));
+    // A session with no request yet: the change gets a turn of its own, named by what the user did.
+    Turn turn;
+    turn.request = action.empty() ? "Changed " + path : action;
+    turn.first_activity = session.activities.size();
+    turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
+    turn.add(std::move(change));
+    session.turns.push_back(std::move(turn));
 }
 
 namespace {
@@ -1179,7 +1178,7 @@ bool about_design_system(const std::string& request) {
 std::optional<FramesCard> frames_card(const Turn& turn, const Snapshot& snapshot) {
     FramesCard card;
     for (const Frame& frame : snapshot.frames) {
-        const bool written = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == frame.path && !change.deleted(); });
+        const bool written = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == frame.path && !change.deleted() && !change.yours; });
         if (!written) continue;
         card.rows.emplace_back(frame.name(), frame.size());
         card.paths.push_back(frame.path);
@@ -1193,10 +1192,13 @@ std::optional<FramesCard> frames_card(const Turn& turn, const Snapshot& snapshot
 std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot, const std::string& project) {
     if (!snapshot.system || turn.undone) return std::nullopt;
     const System& system = *snapshot.system;
-    const bool made = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) {
-        return !change.deleted() && (change.path == system.doc_path() || change.path == system.tokens_path());
-    });
-    if (!made) return std::nullopt;
+    // One of the two files is enough when the run wrote it. In the Design tab a review writes both, while a value that the
+    // user keeps there changes tokens.css alone.
+    int made = 0;
+    for (const FileChange* change : turn.listed()) {
+        if (!change->deleted() && (change->path == system.doc_path() || change->path == system.tokens_path())) made += change->yours ? 1 : 2;
+    }
+    if (made < 2) return std::nullopt;
     SystemCard card;
     card.headline = "Made the " + system.name + " design system";
     card.line = system.doc_path() + " · " + system.tokens_path();

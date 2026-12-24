@@ -78,6 +78,7 @@ Session import_session(const std::string& data, SessionStore& store, const std::
     target.turns = source.turns;
     for (Turn& turn : target.turns) {
         turn.changes.clear();
+        turn.design.clear();
         turn.unread.clear();
         turn.undone = false;
         turn.undo_number.reset();

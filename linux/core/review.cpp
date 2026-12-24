@@ -11,10 +11,9 @@ ReviewFindings findings(const Session& session, const Workspace& workspace, Chat
     std::vector<std::string> paths;
     std::string request;
     for (const Turn& turn : session.turns) {
-        if (turn.undone) continue;
-        if (!turn.changes.empty()) request = turn.request;
-        for (const FileChange& change : turn.changes) {
-            if (!change.opaque() && !change.deleted() && std::find(paths.begin(), paths.end(), change.path) == paths.end()) paths.push_back(change.path);
+        if (!turn.undone && !turn.changes.empty()) request = turn.request;
+        for (const FileChange* change : turn.listed()) {
+            if (!change->opaque() && !change->deleted() && std::find(paths.begin(), paths.end(), change->path) == paths.end()) paths.push_back(change->path);
         }
     }
     struct Source {

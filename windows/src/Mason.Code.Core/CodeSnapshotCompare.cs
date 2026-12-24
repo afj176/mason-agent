@@ -192,17 +192,23 @@ public static partial class CodeSnapshots
     static readonly ConcurrentDictionary<(Guid, Guid), bool> gone = new();
 
     /// <summary>Called when a run has ended, with its two snapshots: what they need from each other, or from the file system,
-    /// to be compared is found now, while it is all still there.</summary>
-    public static void Finish(string settingsRoot, string workspace, Guid before, WorkspaceSnapshot after)
+    /// to be compared is found now, while it is all still there. <paramref name="saves"/>: what the user saved meanwhile, which the
+    /// earlier one takes over.</summary>
+    public static void Finish(string settingsRoot, string workspace, Guid before, WorkspaceSnapshot after) => Finish(settingsRoot, workspace, before, after, null);
+    internal static void Finish(string settingsRoot, string workspace, Guid before, WorkspaceSnapshot after, CodeUserSaves? saves)
     {
         if (Read(settingsRoot, workspace, before) is not { } earlier) return;
+        var root = Path.GetFullPath(workspace); var folder = Folder(settingsRoot, workspace);
         after = LookedUp(settingsRoot, workspace, earlier, after);
-        if (!SnapshotView.Comparable(earlier, after)) { Compare(settingsRoot, workspace, earlier, after, fresh: true); return; }
-        if (!earlier.Stopped || earlier.LeftOut == null) return;
-        // The list was cut off, so a file only the later one has may have been there all along; its creation time says so.
-        var root = Path.GetFullPath(workspace); var listed = new SnapshotView(earlier); var began = (earlier.Began ?? earlier.At).UtcDateTime;
-        var older = after.Files.Where(f => listed.Find(f.Path) == null && !listed.LeftOut(f.Path) && File.GetCreationTimeUtc(Path.Combine(root, f.Path)) < began).Select(f => f.Path).ToArray();
-        if (older.Length > 0) Rewrite(Folder(settingsRoot, workspace), earlier with { LeftOut = [.. earlier.LeftOut, .. older] });
+        if (!SnapshotView.Comparable(earlier, after)) (earlier, after) = Completed(settingsRoot, workspace, earlier, after, fresh: true);
+        else if (earlier is { Stopped: true, LeftOut: not null })
+        {
+            // The list was cut off, so a file only the later one has may have been there all along; its creation time says so.
+            var listed = new SnapshotView(earlier); var began = (earlier.Began ?? earlier.At).UtcDateTime;
+            var older = after.Files.Where(f => listed.Find(f.Path) == null && !listed.LeftOut(f.Path) && File.GetCreationTimeUtc(Path.Combine(root, f.Path)) < began).Select(f => f.Path).ToArray();
+            if (older.Length > 0) Rewrite(folder, earlier = earlier with { LeftOut = [.. earlier.LeftOut, .. older] });
+        }
+        if (saves != null) TakeOver(folder, root, earlier, after, saves);
     }
 
     /// <summary>The later list, with what became of the files only it leaves out. They were known before, so the folder
@@ -303,8 +309,10 @@ public static partial class CodeSnapshots
             var current = folder.Hash(change.Path);
             if (!change.ToLost && (current == change.To || change.ToCommit && SameText(folder, change.Path, change.To))) return change with { There = true };
             if (change.FromLost) return change;
-            return change with { Conflict = current != change.From && !(change.FromCommit && SameText(folder, change.Path, change.From)) };
+            return change with { Conflict = current != change.From && !(change.FromCommit && SameText(folder, change.Path, change.From)), Saved = b.Saved?.Contains(change.Path, StringComparer.OrdinalIgnoreCase) == true };
         }).ToList();
+        // Both lists have these as the user left them.
+        changes.AddRange((b.Stays ?? []).Select(path => new SnapshotChange(path, folder.Hash(path), folder.Hash(path), true)));
         // What to go back to is known, and the list to leave could not see it: a file that is gone comes back, and one that
         // is no longer the same is left alone and named.
         if (a.At > b.At)

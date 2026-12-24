@@ -245,9 +245,10 @@ std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string
 std::vector<std::string> next_variants(const Workspace& workspace, const std::string& original, int count);
 /// The task one variant helper gets.
 std::string variant_task(const std::string& original, const std::string& file, const std::string& direction);
-/// Records a host change to a file in the session's latest request, merged per file like the model's writes, so
-/// Changes, Undo run and rewind cover it. A session with no request gets a turn of its own named by `action`, which is
-/// what the user did; it is empty for a change Mason made itself.
+/// Records a host change to a file with the session's latest request, merged per file like the model's writes. `action` is
+/// what the user did: the Changes list covers it, but it is the user's, so Undo run and rewind leave the file as it is
+/// (Turn::design). A session with no request gets a turn of its own, named by it. It is empty for a change Mason made
+/// itself, which is the request's.
 void record(Session& session, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool deleted = false,
             const std::string& action = "");
 /// What the model reads, once, with the next request after the user changed the design files in the tab.
@@ -315,7 +316,8 @@ struct SystemCard {
     double radius = 6;       ///< the corner radius the tokens give, in pixels
     std::string action = "Open";
 };
-/// The card of a run that made (or changed) the design system; nothing when it did not write DESIGN.md or tokens.css.
+/// The card of a run that made (or changed) the design system, or of a review that the user finished in the Design tab after
+/// it; nothing when neither wrote DESIGN.md or tokens.css.
 std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot, const std::string& project);
 
 // ---- rendering and export -------------------------------------------------------------------------------------

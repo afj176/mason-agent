@@ -40,30 +40,86 @@ final class BetweenRequestsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: project.at("plain.bin")), Data([0xff, 1]))
     }
 
-    /// A change you make in the Design tab joins the last request's. What you had typed in the file before that is still yours.
-    func testWhatYouTypedBeforeAChangeInTheDesignTabStays() throws {
-        for before in [nil, "<h1>Hi</h1>\n"] as [String?] {
-            let project = try project(), page = "design/page.html", mine = "<h1>Hello</h1>\n<p>mine</p>\n"
-            var drawn = Turn(request: "Draw it")
-            drawn.changes = [FileChange(path: page, before: before, after: "<h1>Hello</h1>\n")]
-            project.session.turns = [drawn]
+    /// A change in the Design tab, written and recorded as its tools do it.
+    private func inTab(_ project: RunProject, _ page: String, _ old: String, _ new: String, line: UInt = #line) throws {
+        let workspace = try Workspace(path: project.root.path), before = DesignRecord.read(workspace, [page])
+        try project.write(page, try XCTUnwrap(project.read(page)).replacingOccurrences(of: old, with: new))
+        XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: [page], note: "Changed text"), [page], line: line)
+    }
+    private func change(_ project: RunProject, _ path: String) -> FileChange? { ActivityScenes.sessionChanges(project.session).first { $0.path == path } }
+
+    /// Undo run and Rewind leave a page that you changed in the Design tab, and name it. The list of changed files goes on
+    /// covering it: Undo file goes back to before the request, or to what you had typed in the page before your change.
+    func testUndoRunLeavesWhatYouChangedInTheDesignTab() async throws {
+        let start = "<h1>Hi</h1>\n<p>text</p>\n", drawn = "<h1>Hello</h1>\n<p>text</p>\n", page = "page.html"
+        for (made, typed, asked) in [(false, false, false), (false, true, false), (true, false, true), (true, true, false)] {
+            let project = try project(), name = "made by the run: \(made), typed in: \(typed), a question after it: \(asked)"
+            try project.write("a.txt", "one\n"); if !made { try project.write(page, start) }
+            await project.run("Draw it", (made ? [call("write_file", ["path": page, "content": drawn])] : edit(page, "Hi", "Hello")) + edit("a.txt", "one", "two"))
+            let mine = typed ? drawn + "<p>mine</p>\n" : drawn, tab = mine.replacingOccurrences(of: "Hello", with: "Welcome"), first: String? = typed ? mine : made ? nil : start
             try project.write(page, mine)
-            _ = try DesignRecord.textEdit(&project.session, workspace: try Workspace(path: project.root.path), frame: page, old: "Hello", new: "Welcome", selector: "h1", description: "heading")
-            assertSame(project.read(page), "<h1>Welcome</h1>\n<p>mine</p>\n", "after your change in the tab")
-            let undone = try Agent.undoLatest(&project.session, store: project.store)
-            XCTAssertEqual(undone?.restored, [page]); XCTAssertEqual(undone?.saved, [], "you saved it after the run, not during it")
-            assertSame(project.read(page), mine, before == nil ? "a page the run made" : "a page that was there before")
+            if asked { await project.run("What does it say?", []) }
+            try inTab(project, page, "Hello", "Welcome")
+            func covered(_ when: String) { let found = change(project, page); XCTAssertEqual(found?.before, first, name + when); XCTAssertEqual(found?.after, tab, name + when) }
+            covered(": the list has your change")
+            XCTAssertEqual(Rewind.plan(project.session, turn: 0)?.files.map(\.path), ["a.txt"], name)
+            for redo in [false, true, false] {
+                let result = try Agent.undoLatest(&project.session, store: project.store, redo: redo)
+                XCTAssertEqual(result?.restored, ["a.txt"], name); XCTAssertEqual(result?.skipped, [page], name)
+                assertSame(project.read(page), tab, name); assertSame(project.read("a.txt"), redo ? "two\n" : "one\n", name)
+                covered(redo ? ": after Redo" : ": after Undo run")
+            }
+            _ = try Agent.undoLatest(&project.session, store: project.store, redo: true)
+            let back = try Rewind.apply(&project.session, turn: 0, choice: .files, store: project.store)
+            XCTAssertEqual(back.restored, ["a.txt"], name); XCTAssertEqual(back.skipped, [page], name); assertSame(project.read(page), tab, name)
+            XCTAssertEqual(try Keeping.undoAll(&project.session, store: project.store).done, [page], name)
+            XCTAssertEqual(project.read(page), first, name + ": Undo all takes your change back too")
         }
+    }
+
+    /// Nothing of yours is left in a page that you put back as the run had it, so it goes with the run again.
+    func testAChangeInTheDesignTabThatYouTookBack() async throws {
+        for (alone, typed) in [(false, false), (false, true), (true, false)] {
+            let project = try project(), page = "page.html", name = alone ? "after Undo file" : "after a second change in the tab, typed in before: \(typed)"
+            try project.write(page, "<h1>Hi</h1>\n")
+            await project.run("Draw it", edit(page, "Hi", "Hello"))
+            if typed { await project.run("What does it say?", []); try project.write(page, "<h1>Hey</h1>\n") }
+            try inTab(project, page, typed ? "Hey" : "Hello", "Welcome")
+            if alone { XCTAssertEqual(try Keeping.undo(&project.session, path: page, store: project.store).done, [page]) } else {
+                try inTab(project, page, "Welcome", "Hello")
+                XCTAssertEqual(Rewind.plan(project.session, turn: 0)?.files.map(\.path), [page], name + ": what a rewind says it puts back")
+            }
+            for redo in [false, true] {
+                XCTAssertEqual(try Agent.undoLatest(&project.session, store: project.store, redo: redo)?.skipped, [], name)
+                assertSame(project.read(page), redo ? "<h1>Hello</h1>\n" : "<h1>Hi</h1>\n", name)
+            }
+            XCTAssertEqual(change(project, page)?.after, "<h1>Hello</h1>\n", name + ": the list has what the run made of it"); XCTAssertEqual(change(project, page)?.before, "<h1>Hi</h1>\n", name)
+            XCTAssertEqual(try Keeping.undo(&project.session, path: page, store: project.store).done, [page], name); assertSame(project.read(page), "<h1>Hi</h1>\n", name)
+        }
+    }
+
+    /// While a request is paused the tab can be used. What the request does to the page after that begins at your version.
+    func testAChangeInTheDesignTabDuringAPause() async throws {
+        let project = try project(), page = "page.html"
+        try project.write(page, "<h1>Hi</h1>\n<p>text</p>\n")
+        let model = ScriptedModel(edit(page, "Hi", "Hello") + edit(page, "text", "more text") + [ModelReply(text: "The page is ready.")])
+        let agent = Agent(store: project.store, model: model, approve: { _ in true }, emit: { _ in })
+        agent.stepLimit = 2
+        await agent.run(&project.session, request: "Draw it")
+        XCTAssertEqual(project.session.ending?.code, "step_limit", project.session.detail)
+        try inTab(project, page, "Hello", "Welcome")
+        agent.stepLimit = nil
+        await agent.run(&project.session, request: "/continue")
+        XCTAssertEqual(project.session.ending?.code, "done", project.session.detail); XCTAssertEqual(project.session.turns.count, 1)
+        XCTAssertEqual(change(project, page)?.after, "<h1>Welcome</h1>\n<p>more text</p>\n")
+        XCTAssertEqual(try Agent.undoLatest(&project.session, store: project.store)?.restored, [page])
+        assertSame(project.read(page), "<h1>Welcome</h1>\n<p>text</p>\n", "back to your version")
     }
 
     /// A change in the Design tab is your own, made through Mason: it can be undone, and what Mason does next begins after it.
     func testWhatYouChangeInTheDesignTabIsYours() async throws {
         let project = try project(), workspace = try Workspace(path: project.root.path), page = "page.html", mine = "<h1>Hello there</h1>\n<p>text</p>\n"
-        func inTab(_ old: String, _ new: String) throws {
-            let before = DesignRecord.read(workspace, [page])
-            try project.write(page, try XCTUnwrap(project.read(page)).replacingOccurrences(of: old, with: new))
-            XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: [page], note: "Changed text"), [page])
-        }
+        func inTab(_ old: String, _ new: String, line: UInt = #line) throws { try self.inTab(project, page, old, new, line: line) }
         func undoFile(goesTo version: String, _ name: String) throws {
             assertSame(Keeping.files(project.session, workspace: workspace).first?.before, version, name + ": the list begins there")
             XCTAssertEqual(try Keeping.undo(&project.session, path: page, store: project.store).conflicts, [], name)

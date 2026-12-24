@@ -644,10 +644,10 @@ public enum DesignTextEdit {
     }
 }
 
-/// Changes made in the Design tab (Edit text, Keep on knobs, Keep this one) are file changes of the session, so
-/// Changes, Undo run and Rewind cover them (§4.7). They join the latest request's changes, merged per file as the
-/// model's own writes are, since they are made on what that request drew; a session with no request yet gets a turn
-/// of its own named by what was done.
+/// Changes made in the Design tab (Edit text, Keep on knobs, Keep this one) are file changes of the session, so the
+/// Changes list, Undo file and Undo all cover them (§4.7). They are kept beside the latest request's own, merged per file
+/// as the model's writes are: they are yours, so Undo run and Rewind leave them (docs/design/review-fixes.md §2). A session
+/// with no request yet gets a turn of its own named by what was done.
 public enum DesignRecord {
     /// Said when the Design tab is asked to change files while a run works on the session.
     public static let busy = "Mason is working on this session. Change the design when the run ends."
@@ -676,14 +676,15 @@ public enum DesignRecord {
             let old = before[path] ?? nil
             let new: String? = workspace.exists(path) ? (try? workspace.read(path)) : nil
             guard old != new else { continue }
+            let change = FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil, yours: true)
             if session.turns.isEmpty {
                 var turn = Turn(request: note, firstActivity: session.activities.count)
                 turn.started = Date(); turn.finished = Date()
                 turn.firstMessage = session.messages.count
+                turn.changes = [change]
                 session.turns.append(turn)
-            }
-            let last = session.turns.count - 1, turn = session.turns[last].id
-            session.turns[last].add(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil, yours: true))
+            } else { session.turns[session.turns.count - 1].add(yours: change) }
+            let turn = session.turns[session.turns.count - 1].id
             // That you kept or undid the file was said of how it was before this.
             session.decisions?.removeAll { $0.path == path && $0.turn == turn }
             changed.append(path)
@@ -937,10 +938,10 @@ public struct DesignCard: Equatable, Sendable {
     /// The frame Open in Design focuses.
     public var focus: String?
 
-    /// The frames a run wrote that are still there.
+    /// The frames a run wrote, and those you changed after it, that are still there.
     public static func framesWritten(_ turn: Turn, state: DesignState) -> [DesignFrame] {
         guard !turn.undone else { return [] }
-        return turn.changes.filter { !$0.deleted }.compactMap { state.frame($0.path) }
+        return turn.listed.filter { !$0.deleted }.compactMap { state.frame($0.path) }
     }
 
     /// True when the run also changed files that are not frames, so Ready to review shows below.
@@ -966,7 +967,7 @@ public struct DesignCard: Equatable, Sendable {
             cards.append(card)
         }
         if !turn.undone, let system = state.systems.first(where: { system in
-            [system.designFile, system.tokensFile].compactMap { $0 }.allSatisfy { file in turn.changes.contains { $0.path == file && !$0.deleted } } && system.designFile != nil && system.tokensFile != nil
+            [system.designFile, system.tokensFile].compactMap { $0 }.allSatisfy { file in turn.listed.contains { $0.path == file && !$0.deleted } } && system.designFile != nil && system.tokensFile != nil
         }) {
             let tokens = system.tokensFile.flatMap { try? workspace?.read($0) }.map(DesignState.tokens) ?? state.tokens
             var card = DesignCard(kind: .system, headline: DesignWords.made(system.name), line: DesignWords.madeLine, action: DesignWords.open)

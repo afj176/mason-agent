@@ -1038,10 +1038,7 @@ public sealed partial class MainWindow
             int toGo=open.Length;if(toGo==0)return;
             bool these=listed&&changesPanel.Scope==CodeChangeScope.ThisRun;
             if(!await Confirm((these?"Undo these ":"Undo all ")+(toGo==1?"1 change":toGo+" changes")+"?","The files go back to how they were before Mason changed them. Changes you kept stay.",these?"Undo these":"Undo all"))return;
-            var left=new List<string>();
-            foreach(var change in open)
-                try{CodeChangeDecisions.Undo(store,session,change.Path);}catch(Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException){left.Add(error.Message);}
-            if(left.Count>0)state.Text=string.Join(" ",left);
+            if(CodeChangeDecisions.UndoAll(store,session,open) is {Length:>0} said)state.Text=said;
             AfterDecision();
         }
         void KeepAllChanges(bool listed=false)
@@ -2846,7 +2843,11 @@ public sealed partial class MainWindow
                 case "Undo run":
                     if (RunInTheWay()) return;
                     if (!await Confirm("Undo this run?", "The files this run changed go back to how they were before it. Files you changed since are left alone.", "Undo run")) return;
-                    try { CodeChangeDecisions.UndoRun(store, owner, request.Id); state.Text = "Undid the run."; }
+                    try
+                    {
+                        var went = CodeChangeDecisions.UndoRun(store, owner, request.Id);
+                        state.Text = string.Join(" ", new[] { "Undid the run.", went.SavedWords, went.LeftWords }.Where(w => w.Length > 0));
+                    }
                     catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { state.Text = error.Message; }
                     AfterDecision();
                     break;

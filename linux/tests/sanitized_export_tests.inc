@@ -145,6 +145,7 @@ static void test_sanitized_copy() {
     turn.request = "Fix it";
     turn.steering = {"the password is password=" + kSecretValue};
     turn.changes = {{"src/cart.py", file, file + "more\n"}, {"gone.py", file, "", "", "", true}};
+    turn.design = {{"page.html", file, file + "mine\n"}};
     turn.notes = {{"text", "```json\n{\"name\": \"write_file\", \"content\": \"" + secret_line + "\"}\n```", 0, 0, ""}, {"thinking", "The token is token=" + kSecretValue, 0, 2, ""}};
     session.turns = {turn};
     ReviewComment comment;
@@ -160,6 +161,8 @@ static void test_sanitized_copy() {
     const Session made = session_from_json(json::parse(text)["session"]);
     const std::vector<FileChange>& changes = made.turns.at(0).changes;
     CHECK(changes.size() == 2 && changes[0].path == "src/cart.py" && changes[0].before == "[40 lines left out]" && changes[0].after == "[41 lines left out]" && changes[1].after_missing);
+    const std::vector<FileChange>& design = made.turns.at(0).design;
+    CHECK(design.size() == 1 && design[0].path == "page.html" && design[0].before == "[40 lines left out]" && design[0].after == "[41 lines left out]");
     const std::vector<ToolCall>& calls = made.messages.at(2).tool_calls;
     CHECK(calls.at(0).arguments == R"({"content":"[40 lines left out]","path":"src/cart.py"})");
     CHECK(calls.at(1).arguments == R"({"edits":[{"new_text":"[1 line left out]","old_text":"[2 lines left out]"}],"path":"src/cart.py"})");

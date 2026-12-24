@@ -150,6 +150,7 @@ final class SanitizedExportTests: XCTestCase {
         var turn = Turn(request: "Fix it")
         turn.steering = ["the password is password=\(value)"]
         turn.changes = [FileChange(path: "src/cart.py", before: file, after: file + "more\n"), FileChange(path: "gone.py", before: file, after: "", afterMissing: true)]
+        turn.design = [FileChange(path: "page.html", before: file, after: file + "mine\n", yours: true)]
         turn.notes = [TurnNote(at: 0, text: "```json\n{\"name\": \"write_file\", \"content\": \"\(secretLine)\"}\n```")]
         turn.answering = [ReviewComment(path: "src/cart.py", revision: "", original: false, line: 1, quote: secretLine, note: "why")]
         session.turns = [turn]
@@ -165,6 +166,7 @@ final class SanitizedExportTests: XCTestCase {
         XCTAssertEqual(made.turns[0].changes.map(\.before), ["[40 lines left out]", "[40 lines left out]"])
         XCTAssertEqual(made.turns[0].changes.map(\.after), ["[41 lines left out]", ""])
         XCTAssertEqual(made.turns[0].changes.map(\.path), ["src/cart.py", "gone.py"])
+        XCTAssertEqual(made.turns[0].design?.map { [$0.path, $0.before ?? "", $0.after] }, [["page.html", "[40 lines left out]", "[41 lines left out]"]], "what you changed in the Design tab")
         let calls = try XCTUnwrap(made.messages[2].toolCalls)
         XCTAssertEqual(calls[0].arguments, #"{"content":"[40 lines left out]","path":"src/cart.py"}"#)
         XCTAssertEqual(calls[1].arguments, #"{"edits":[{"new_text":"[1 line left out]","old_text":"[2 lines left out]"}],"path":"src/cart.py"}"#)

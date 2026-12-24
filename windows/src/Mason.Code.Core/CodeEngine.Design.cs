@@ -80,7 +80,9 @@ public sealed partial class CodeEngine
         store.BeginRun();
         try
         {
-            var before = await Task.Run(() => Snapshot(session));
+            Guid? before;
+            (userSaves, before) = await Task.Run(() => CodeUserSaves.Start(store.SettingsRoot, session.Workspace, () => Snapshot(session)));
+            ownVersions = null;
             var text = VariantsRequest(frame, count, direction);
             var user = new CodeTurn { Text = text, FirstActivity = session.Activities.Count, FirstCaught = session.Caught.Count, MessageIndex = session.Messages.Count, SnapshotBefore = before };
             session.Turns.Add(user);
@@ -144,7 +146,7 @@ public sealed partial class CodeEngine
         finally
         {
             live.Sync(session.Activities, session.Turns); live.Finish();
-            activeSession = null; CodeLive.Sink.Value = priorSink;
+            activeSession = null; CodeLive.Sink.Value = priorSink; userSaves = null;
             try { store.EndRun(session); }
             finally { Changed(); }
         }

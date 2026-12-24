@@ -61,7 +61,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     {
         waits.Start(); HelperOf?.waits.Start();
         CodeApproval Now() => activeSession is { } session ? CodeApprovalRules.Asked(store.SettingsRoot, session, request) : request;
-        try { return await (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(Now(), token), token); }
+        try { return await Paused(() => (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(Now(), token), token)); }
         finally { waits.Stop(); HelperOf?.waits.Stop(); }
     }
     /// <summary>Offers to switch to a model that reads images (models-page.md, "When the model can't read images"): the host
@@ -80,7 +80,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var (state, detail) = (session.State, session.Detail);
         session.State = "Awaiting review"; session.Detail = "Waiting for you"; store.Save(session); Changed();
         waits.Start();
-        try { await offer(session, ct); }
+        try { await Paused(async () => { await offer(session, ct); return true; }); }
         finally
         {
             waits.Stop();
@@ -144,7 +144,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     CodeCommandFiles? commandsRan;
     /// <summary>Which of the changed files are as Mason's own work left them, in the current request.</summary>
     CodeOwnVersions? ownVersions;
-    CodeOwnVersions OwnVersions(CodeSession session, CodeWorkspace scope) => ownVersions is { } own && own.For(session) ? own : ownVersions = new(session, scope);
+    CodeOwnVersions OwnVersions(CodeSession session, CodeWorkspace scope) => ownVersions is { } own && own.For(session) ? own : ownVersions = new(session, scope, Saves);
     WorkspaceSnapshot? CommandSnapshot(CodeSession session, CancellationToken ct)
     {
         try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace, ct, keep: false); }
@@ -238,7 +238,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 int turnsBefore=session.Turns.Count;
                 try{CodeSnapshots.RecoverSwap(store.SettingsRoot,session.Workspace);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){diagnostic?.Invoke(e);}
                 // The undo snapshot copies the workspace: it is taken off the UI thread (live-runs.md: no UI-thread IO).
-                var before=session.EditScope==null?await Task.Run(()=>Snapshot(session)):null;
+                Guid? before=null;
+                (userSaves,before)=session.EditScope==null?await Task.Run(()=>CodeUserSaves.Start(store.SettingsRoot,session.Workspace,()=>Snapshot(session))):(null,null);
                 requestStart=before;
                 if(before is {} undoPoint)CodeSnapshots.Hold(undoPoint);
                 try{
@@ -263,7 +264,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             try{EndComputer(session);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidOperationException){diagnostic?.Invoke(e);}
             live.Sync(session.Activities,session.Turns);live.Finish();
             if(CodeDesign.Live(designOwner.Id).DoneAll() is {Length:>0} stillDrawing)CodeDesign.Raise(session.Workspace,stillDrawing);
-            activeSession=null;CodeLive.Sink.Value=priorSink;
+            activeSession=null;CodeLive.Sink.Value=priorSink;userSaves=null;
             // Saves during the run were written in the background; the run's end puts them on disk.
             try { store.EndRun(session); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or AggregateException)
@@ -281,8 +282,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // Undo is a convenience: a snapshot failure must never block or fail the run.
         Guid? taken=null;
         try{
+            if(since!=null)userSaves?.Last();
             var snapshot=CodeSnapshots.Capture(store.SettingsRoot,session.Workspace);taken=snapshot.Id;
-            if(since is {} before)CodeSnapshots.Finish(store.SettingsRoot,session.Workspace,before,snapshot);
+            if(since is {} before)CodeSnapshots.Finish(store.SettingsRoot,session.Workspace,before,snapshot,userSaves);
         }
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or DirectoryNotFoundException){diagnostic?.Invoke(e);}
         return taken;
@@ -335,7 +337,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // What these make of a file is Mason's own work, as with every hook.
         ownVersions = null;
         string? hookedRequest; string hookRefusal;
-        using (hookRun.Any ? OwnVersions(session, scope).Work() : null)
+        await using (hookRun.Any ? await Work(session, scope) : null)
             (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
@@ -491,6 +493,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if(newTask)session.UnverifiedJobs.Clear();
         await using var services=new CodeRunServices(scope,cancellation,session.UnverifiedJobs,store.SettingsRoot);
         services.Hooks=hookRun;
+        Saves?.Jobs.Add(()=>services.Working||TerminalsRun(session));
         try
         {
             var workflows = services.Workflows.Workflows.Values;
@@ -706,7 +709,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     // §12: a Stop hook may send the model back to work with its reason, at most three times a request.
                     string? keepGoing;
-                    using(hookRun.Any?OwnVersions(session,scope).Work():null)keepGoing=await hookRun.Stop(action.Message,cancellation);
+                    await using(hookRun.Any?await Work(session,scope):null)keepGoing=await hookRun.Stop(action.Message,cancellation);
                     if(keepGoing!=null){session.Messages.Add(new("user",keepGoing));Save();continue;}
                     // agent-loop.md §7: a message the user sent while the model finished is answered before the run ends.
                     if(TakeSteering(session)){Save();continue;}
@@ -814,6 +817,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeToolResult result;
                 bool invalidPath = false, waited = false, pausedRepeat = false;
                 string? hookNote = null;
+                answered = null;
                 try
                 {
                     if (action.Unfinished) throw new CodeCutCallException();
@@ -844,16 +848,24 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(paused.TryGetValue(CodeSchema.Canonical(action.Tool),out var pausedWhy)){pausedRepeat=repeatedActions>1;throw new InvalidOperationException(pausedWhy);}
                     cancellation.ThrowIfCancellationRequested();
                     var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "apply_patch" or "create_file" or "replace_file" ? SeenStamps() : null;
-                    using var ownWork = action.Tool is "run_command" or "run_shell" or "run_workflow" || hookRun.Any && action.Tool != "delegate_task" ? OwnVersions(session, scope).Work() : null;
+                    await using var ownWork = LeavesFiles(action.Tool) ? null : await Work(session, scope);
+                    async Task<string?> Hook(Func<Task<string?>> run) { await using (hookRun.Any && ownWork == null ? await Work(session, scope) : null) return await run(); }
                     var clock = System.Diagnostics.Stopwatch.StartNew();
-                    hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
+                    hookNote = await Hook(() => hookRun.Before(action.Tool, action.Arguments, cancellation));
                     var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session, cancellation)) : null;
                     if (ChangesFiles(action.Tool) || action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "poll_job")
                     {
                         verificationDirty = true;
                         if (verified) { verified = false; session.Verification = "Project verification stale"; }
                     }
+                    // What the user saved while a question was open is not the step's work.
+                    answered = async () =>
+                    {
+                        if (seenBefore != null) seenBefore = SeenStamps();
+                        if (commandBefore != null) commandBefore = await Task.Run(() => CommandSnapshot(session, cancellation), cancellation);
+                    };
                     result = await Execute(scope, session, action, activity, services, cancellation);
+                    answered = null;
                     if (scope.ImportsLeftOut) LeftOut(session);
                     if (commandBefore != null)
                         foreach (var made in await Task.Run(() => CommandChanges(session, commandBefore, cancellation)))
@@ -870,7 +882,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         foreach (var (made, versions) in helperRan.Files) commandFiles[made] = (commandFiles.TryGetValue(made, out var earlier) ? earlier.From : versions.From, versions.To);
                         commandLast.UnionWith(helperRan.Last);
                     }
-                    hookNote = CodeHookRun.Join(hookNote, await hookRun.After(action.Tool, action.Arguments, result.Content, cancellation));
+                    hookNote = CodeHookRun.Join(hookNote, await Hook(() => hookRun.After(action.Tool, action.Arguments, result.Content, cancellation)));
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     if (frozen.RootIsOnlyDirectory && !madeFolder)
                         madeFolder = result.CreatedDirectory || result.ChangedFile is { } nested && nested.Replace('\\', '/').Contains('/') ||
@@ -1031,6 +1043,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var generated = commandFiles.Where(p => p.Value.From != p.Value.To).Select(p => p.Key).Order(StringComparer.OrdinalIgnoreCase).ToArray();
                 user.CommandPaths = generated.Length == 0 ? null : generated;
                 commandsRan = new(commandFiles, commandLast);
+                if (Commits(session))
+                {
+                    // Switched on while the run worked: the snapshot it began with knows what was there.
+                    user.CommitStart ??= CodeCommitStart.From(requestStart is { } from ? CodeSnapshots.Read(store.SettingsRoot, session.Workspace, from) : null);
+                    if (userSaves?.Under() is { Count: > 0 } saved) user.CommitStart = user.CommitStart?.And(saved);
+                }
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State),
                     changedFiles.Union(generated, StringComparer.OrdinalIgnoreCase).Count());
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -1038,14 +1056,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // A helper's are part of the run it works for.
                 if (session.State == "Completed" && Commits(session) && (changedFiles.Count > 0 || commandFiles.Count > 0 || user.CommitStart?.GoesOnWith != null))
                 {
-                    // Switched on while the run worked: the snapshot it began with knows what was there.
-                    user.CommitStart ??= CodeCommitStart.From(requestStart is { } from ? CodeSnapshots.Read(store.SettingsRoot, session.Workspace, from) : null);
                     var commit = new CodeActivity { Tool = CodeCommitStart.Tool, State = "Running" };
                     session.Activities.Add(commit);
                     try
                     {
-                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles, commandLast,
-                            CodeCommitStart.Unchecked(invalidJson, verificationRequired && !verified, session.Verification));
+                        string? said;
+                        // The commit's own hooks can change files too.
+                        if (userSaves != null) await userSaves.Enter();
+                        try
+                        {
+                            said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles, commandLast,
+                                CodeCommitStart.Unchecked(invalidJson, verificationRequired && !verified, session.Verification));
+                        }
+                        finally { if (userSaves != null) await userSaves.Leave(); }
                         // A run that changed nothing, by tool or command, has nothing to say about a commit.
                         if (said == null) session.Activities.Remove(commit);
                         commit.Result = said ?? "Nothing to commit."; commit.State = "Completed";
@@ -1079,7 +1102,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var hook=new CodeActivity{Tool=phase=="beforeVerify"?"workflow_before_verify":"workflow_"+phase,Arguments=JsonSerializer.Serialize(new{name}),Authorization=authorization,State="Running"};
                 session.Activities.Add(hook);Save();
                 try{
-                    using var ownWork=OwnVersions(session,scope).Work();
+                    await using var ownWork=await Work(session,scope);
                     var run=await services.Workflow(name,cancellation);hook.Result=JsonSerializer.Serialize(run);hook.ExitCode=run.ExitCode;
                     if(run.ExitCode!=0)throw new InvalidOperationException("Workflow hook "+name+" failed. "+run.Output);
                     hook.State="Completed";
@@ -1701,13 +1724,15 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             ct.ThrowIfCancellationRequested();
             var turn=session.Turns.Last(t=>t.Role=="user");
-            var edit = OwnVersions(session, scope).Edit(turn, path, prior);
+            using var writing = Saves is { } saves ? await saves.Write() : null;
+            var edit = OwnVersions(session, scope).Edit(turn, path, prior, writing);
             try
             {
                 void Journal(CodeFile? original,string written){ edit.Writing(original,written);store.Save(session); }
                 var edited = prior != null ? scope.ApplyEdits(path, prior.Sha256, [new CodeReplacement(prior.Content, next!)], (_, _) => { }, Journal)
                     : scope.Create(path, S(a, "content"), () => Journal(null, S(a, "content")));
                 edit.Written(edited);
+                writing?.Dispose();
                 session.Seen[edited.Path] = edited.Content;
                 // §9.1: a model write raises the design event directly, before the watcher sees it.
                 if (CodeDesign.InDesign(edited.Path)) { DesignWritten(session, scope, edited.Path, edited.Content); CodeDesign.Live((session.HelperParent ?? session).Id).Done(CodeDesign.Normalize(edited.Path)); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }

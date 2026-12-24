@@ -1520,7 +1520,7 @@ void MainWindow::design_export(const std::string& format) {
 Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
     design::DesignState* state = controller_.design_state();
     const Session* session = controller_.session();
-    if (!state || !session || turn.changes.empty() || turn.undone) return nullptr;
+    if (!state || !session) return nullptr;
     const auto snapshot = state->now();
     const std::optional<design::FramesCard> frames = design::frames_card(turn, *snapshot);
     const std::optional<design::SystemCard> system = design::system_card(turn, *snapshot, Workspace(session->workspace).root());

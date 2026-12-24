@@ -50,14 +50,15 @@ struct File {
     std::string state;    ///< "", "kept" or "undone"
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
     std::string turn;     ///< The latest request that changed it.
-    std::string began;    ///< The request the change begins with.
+    std::string began;    ///< The request the change begins with; empty when it begins with a step of the user's.
     bool saved = false;   ///< It begins at a version the user saved while that request ran.
     bool outside = false; ///< Not one of the session's changes: a file Git shows as not committed.
 };
 /// The session's changed files in the order they were first changed. `home` reads large and binary files' contents.
 std::vector<File> files(const Session& session, const fs::path& home);
-/// The files one request changed (for its result card), with their decisions.
-std::vector<File> files_of(const Session& session, const fs::path& home, const std::string& turn_id);
+/// The files one request changed (for its result card), with their decisions. Without `design` they are as the request
+/// itself left them, whatever the user did in the Design tab after it.
+std::vector<File> files_of(const Session& session, const fs::path& home, const std::string& turn_id, bool design = true);
 /// "1 kept · 1 undone · 4 to go. Nothing is final until you commit."
 std::string tally(const std::vector<File>& files);
 /// True when the session left changes to review: Review when done, and a file not yet kept or undone.

@@ -603,7 +603,9 @@ std::vector<std::string> files_touched(const Session& session, size_t to) {
         if (!path.empty() && std::find(files.begin(), files.end(), path) == files.end() && files.size() < 60) files.push_back(path);
     };
     for (const Turn& turn : session.turns) {
-        for (const FileChange& change : turn.changes) add(change.path);
+        for (const std::vector<FileChange>* made : {&turn.changes, &turn.design}) {
+            for (const FileChange& change : *made) add(change.path);
+        }
     }
     for (size_t index = 0; index < to && index < session.messages.size(); index++) {
         for (const ToolCall& call : session.messages[index].tool_calls) {

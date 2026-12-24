@@ -121,6 +121,7 @@ if(args.Length==2 && args[0]=="--undo-commit-checks"){int count=0;await UndoComm
 if(args.Length==2 && args[0]=="--rewind-fork-checks"){int count=0;await RewindForkChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rewind and fork checks passed.");return;}
 if(args.Length==2 && args[0]=="--undo-file-checks"){int count=0;await UndoFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo file checks passed.");return;}
 if(args.Length==2 && args[0]=="--hook-rewrite-checks"){int count=0;await HookRewriteChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" hook rewrite checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-during-run-checks"){int count=0;await SavedDuringARunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" saved during a run checks passed.");return;}
 if(args.Length==2 && args[0]=="--undo-part-checks"){int count=0;await UndoPartChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo part checks passed.");return;}
 if(args.Length==2 && args[0]=="--run-commit-checks"){int count=0;await RunCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--snapshot-keeping-checks"){int count=0;await SnapshotKeepingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" snapshot keeping checks passed.");return;}
@@ -458,6 +459,7 @@ try
     await UndoFileChecks.Run(root,Check);
     await HookRewriteChecks.Run(root,Check);
     await UndoPartChecks.Run(root,Check);
+    await SavedDuringARunChecks.Run(root,Check);
     await RunCommitChecks.Run(root,Check);
     await SnapshotKeepingChecks.Run(root,Check);
     await FarCommitChecks.Run(root,Check);

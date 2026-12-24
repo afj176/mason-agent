@@ -76,7 +76,7 @@ extension RunCommit {
         var found: [String: [FileChange]] = [:]
         for earlier in session.turns[..<turn] {
             guard let start = earlier.commitStart, start.others != nil else { continue }
-            for change in earlier.changes where change.yours == nil && !start.holds(change.path) { found[CommitStart.name(change.path), default: []].append(change) }
+            for change in earlier.changes where !start.holds(change.path) { found[CommitStart.name(change.path), default: []].append(change) }
         }
         return found
     }
@@ -116,7 +116,6 @@ extension RunCommit {
         let turn = session.turns[at], start = turn.commitStart ?? CommitStart(others: nil), left = versions(session, before: at)
         var found = Set<String>(), unsure: [FileChange] = []
         for change in turn.changes {
-            if change.yours != nil { found.insert(change.path); continue }
             if change.committed == true { continue }
             if start.holds(change.path) { found.insert(change.path); continue }
             let earlier = left[CommitStart.name(change.path)] ?? []

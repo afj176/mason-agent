@@ -370,7 +370,7 @@ std::vector<keep::File> MainWindow::shown_changes() {
     if (filter == keep::Filter::WholeSession) return controller_.changed_files();
     if (filter == keep::Filter::ThisRun) {
         for (auto turn = session->turns.rbegin(); turn != session->turns.rend(); ++turn) {
-            if (!turn->changes.empty() && !turn->undone) return controller_.changed_files(turn->id);
+            if (!turn->listed().empty()) return controller_.changed_files(turn->id);
         }
         return {};
     }

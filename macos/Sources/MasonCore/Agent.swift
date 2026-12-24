@@ -2310,6 +2310,7 @@ public final class Agent {
         let named = Set(moved.changed + moved.left.map(\.path)), more = PutBack.changed(unread, in: session.workspace).filter { !named.contains($0.path) }
         let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more, saved: moved.saved)
         session.turns[index].undone = !redo
+        session.followDesign(index, went: back)
         session.turns[index].undoNumber = redo ? nil : (session.turns.compactMap(\.undoNumber).max() ?? 0) + 1
         // Reapplied files are to decide again; undone ones need no decision.
         let paths = Set(session.turns[index].changes.map(\.path))

@@ -69,7 +69,7 @@ public enum Review {
     /// line it names; one that does not is dropped rather than shown. The findings come back as comments on those lines.
     public static func findings(_ session: Session, workspace: Workspace, model: ChatModel) async throws -> Findings {
         var paths: [String] = []
-        for turn in session.turns where !turn.undone { for change in turn.changes where !paths.contains(change.path) && !change.isOpaque && !change.deleted { paths.append(change.path) } }
+        for turn in session.turns { for change in turn.listed where !paths.contains(change.path) && !change.isOpaque && !change.deleted { paths.append(change.path) } }
         var sources: [(path: String, lines: [String], data: Data)] = [], size = 0
         for path in paths.prefix(12) {
             guard let data = try? workspace.data(path), let text = String(data: data, encoding: .utf8), size + text.count <= 120_000 else { continue }

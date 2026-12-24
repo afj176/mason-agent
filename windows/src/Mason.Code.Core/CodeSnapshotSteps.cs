@@ -41,7 +41,7 @@ public static partial class CodeSnapshots
     {
         var versions = new SnapshotVersions(settingsRoot, workspace); var folder = new FolderAhead(workspace, versions);
         var paths = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-        var left = new Dictionary<string, SnapshotChange>(StringComparer.OrdinalIgnoreCase);
+        var left = new Dictionary<string, SnapshotChange>(StringComparer.OrdinalIgnoreCase); var saved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         CodeIgnore? ignore = null;
         foreach (var step in steps)
         {
@@ -64,12 +64,13 @@ public static partial class CodeSnapshots
                 // A snapshot of an earlier version did not note what the ignore rules hid: such a file was never in it because of them.
                 if (change.To == null && to is { LeftOut: null } && (ignore ??= new CodeIgnore(Path.GetFullPath(workspace))).Ignored(change.Path, false)) continue;
                 folder.Move(change.Path, change.To); left.Remove(change.Path);
+                if (change.Saved) saved.Add(change.Path); else saved.Remove(change.Path);
             }
         }
         return (paths.Select(path =>
         {
             bool moves = folder.Moved(path) && folder.Hash(path) != folder.OnDisk(path);
-            var at = new SnapshotChange(path, folder.OnDisk(path), folder.Hash(path), false) { Moves = moves, There = !moves };
+            var at = new SnapshotChange(path, folder.OnDisk(path), folder.Hash(path), false) { Moves = moves, There = !moves, Saved = saved.Contains(path) };
             return left.TryGetValue(path, out var why) ? at with { Conflict = why.Conflict, FromLost = why.FromLost, ToLost = why.ToLost, There = false } : at;
         }).ToArray(), versions, folder);
     }
@@ -84,7 +85,7 @@ public static partial class CodeSnapshots
             var path = edit.Path.Replace('\\', '/');
             string? to = edit.Before == null ? null : versions.Give(CodeWorkspace.TextBytes(edit.Before, edit.Bom)), from = edit.AfterHash.Length == 0 ? null : edit.AfterHash;
             var current = folder.Hash(path);
-            changes[path] = new(path, from, to, current != to && (current != from || edit.ExternalChange)) { There = current == to };
+            changes[path] = new(path, from, to, current != to && (current != from || edit.ExternalChange)) { There = current == to, Saved = edit.Saved && to != null };
         }
         if (step is { From: { } later, To: { } earlier })
         {

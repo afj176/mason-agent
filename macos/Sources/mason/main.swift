@@ -1638,16 +1638,11 @@ final class CLI: ModelSelection {
     }
 
     func diff(_ filter: String) {
-        var merged: [String: FileChange] = [:]; var order: [String] = []
-        for turn in session.turns where !turn.undone {
-            for change in turn.changes where filter.isEmpty || change.path.localizedCaseInsensitiveContains(filter) {
-                if var existing = merged[change.path] { existing.after = change.after; existing.afterBlob = change.afterBlob; existing.afterMissing = change.afterMissing; merged[change.path] = existing } else { merged[change.path] = change; order.append(change.path) }
-            }
-        }
-        guard !order.isEmpty else { Term.line(Term.paint(Term.dim, filter.isEmpty ? "  This session has not changed any files." : "  No changed file matches \(filter).")); return }
+        let changes = ActivityScenes.sessionChanges(session).filter { filter.isEmpty || $0.path.localizedCaseInsensitiveContains(filter) }
+        guard !changes.isEmpty else { Term.line(Term.paint(Term.dim, filter.isEmpty ? "  This session has not changed any files." : "  No changed file matches \(filter).")); return }
         var budget = 400
-        for path in order {
-            guard let change = merged[path] else { continue }
+        for change in changes {
+            let path = change.path
             if change.isOpaque {
                 Term.line(); Term.line("  " + Term.paint(Term.bold, Visible.line(path)) + Term.paint(Term.dim, "  binary or large file, \(change.deleted ? "deleted" : change.created ? "created" : "changed")")); continue
             }

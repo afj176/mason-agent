@@ -223,6 +223,17 @@ final class WhatStaysOutOfTheCommitTests: XCTestCase {
         try await check("put aside while it commits something else", [shell("git stash -q"), shell("echo c >> c.txt; git commit -q -a -m half"), shell("git stash pop -q"), both], before: mine, stays: true)
     }
 
+    /// What you change in the Design tab between two requests is yours, also in a file that Mason changed before.
+    func testFilesYouChangedInTheDesignTab() async throws {
+        let project = try project(), mine = ["a.txt": "a\nmore\nmine\n", "c.txt": "c\nmine\n", "new.txt": "mine\n"], paths = mine.keys.sorted()
+        try await ask(project, [add("more", "a", "b"), add("never", "d")], stop: 2)
+        let workspace = try Workspace(path: project.root.path), before = DesignRecord.read(workspace, paths)
+        for (path, text) in mine { try project.write(path, text) }
+        XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: paths, note: "Changed text"), paths)
+        try await ask(project, [add("again", "a", "b", "c", "d", "new")])
+        XCTAssertEqual(project.session.detail, "Committed 2 files. a.txt, c.txt and new.txt stay out: they had other uncommitted changes."); XCTAssertEqual(try inHead(project), ["b.txt", "d.txt"])
+    }
+
     /// A pull brings commits that are older than the request: they took nothing in, and what they changed is nobody's open change.
     func testAPullWhileItWorks() async throws {
         let project = try project()

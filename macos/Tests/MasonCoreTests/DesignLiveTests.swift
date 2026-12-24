@@ -509,7 +509,7 @@ final class DesignLiveTests: XCTestCase {
         // Restore writes it back as the user's change.
         try DesignVersions.restore(&session, workspace: workspace, frame: "design/home.html", file: oldest.file)
         XCTAssertEqual(try workspace.read("design/home.html"), "<h1>named</h1>")
-        XCTAssertEqual(session.turns.last?.changes.first { $0.path == "design/home.html" }?.after, "<h1>named</h1>", "Undo covers it")
+        XCTAssertEqual(ActivityScenes.sessionChanges(session).first { $0.path == "design/home.html" }?.after, "<h1>named</h1>", "the list of changes covers it")
         XCTAssertTrue(session.pendingNote?.contains("Restored design/home.html to an earlier version (Before pricing change)") == true, "the model is told")
         XCTAssertEqual(DesignVersions.list(workspace, frame: "design/home.html").first?.who, "you")
         XCTAssertEqual(DesignVersions.folder(for: "design/pitch/01.html"), ".mason/design-versions/design__pitch__01.html")

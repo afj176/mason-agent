@@ -205,6 +205,17 @@ public static class CodeChangeDecisions
         return change.Before == null ? "Removed " + change.Path + ", which Mason created." : "Put " + change.Path + " back as it was.";
     }
 
+    /// <summary>Puts back each of these changes, as <see cref="Undo"/> does. Returns what there is to say about it: the files that went back to a
+    /// version saved during the run, and the ones left alone.</summary>
+    public static string UndoAll(CodeStore store, CodeSession session, IEnumerable<CodeChange> changes)
+    {
+        var saved = new List<string>(); var left = new List<string>();
+        foreach (var change in changes)
+            try { Undo(store, session, change.Path); if (change is { FromSave: true, Before: not null }) saved.Add(change.Path); }
+            catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { left.Add(e.Message); }
+        return string.Join(" ", saved.Count == 0 ? left : left.Prepend(SnapshotRestore.SavedIn(saved)));
+    }
+
     /// <summary>The parts of a change, between the file before it and what Mason last wrote.</summary>
     public static IReadOnlyList<CodeHunk> Hunks(CodeChange change)
     {
