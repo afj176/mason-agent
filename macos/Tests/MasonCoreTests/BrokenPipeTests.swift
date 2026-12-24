@@ -28,6 +28,20 @@ final class BrokenPipeTests: XCTestCase {
         XCTAssertEqual(hook.out, "said\n"); XCTAssertEqual(hook.code, 0)
     }
 
+    /// A long session asks about many symbols: what the helper answered through is closed each time.
+    func testAHelperThatAnsweredLeavesNoFileOpen() async throws {
+        let helper = folder.appendingPathComponent("helper.sh")
+        try "cat >/dev/null; echo x\n".write(to: helper, atomically: true, encoding: .utf8)
+        func open() throws -> Int { try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count }
+        _ = try await SymbolService.run(["/bin/sh", helper.path], input: Data("{}".utf8))  // what is opened once and kept
+        let before = try open()
+        for _ in 0..<20 {
+            let said = try await SymbolService.run(["/bin/sh", helper.path], input: Data("{}".utf8))
+            XCTAssertEqual(said, "x")
+        }
+        XCTAssertLessThan(try open(), before + 10)
+    }
+
     func testAServerThatEndedIsAnOrdinaryFailure() async throws {
         let link = try McpStdio(McpServer(name: "notes", executable: "/bin/sh", arguments: ["-c", "exec 0<&-; exit 0"], timeoutSeconds: 10))
         while link.process.isRunning { try await Task.sleep(nanoseconds: 10_000_000) }

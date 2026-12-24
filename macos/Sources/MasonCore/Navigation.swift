@@ -136,7 +136,10 @@ public enum SymbolService {
         do { try process.run() } catch { throw MasonError("The language service could not start: \(error.localizedDescription)") }
         // The request can be megabytes; it is written and the answer read on other threads so neither pipe fills up.
         DispatchQueue.global().async { try? stdin.fileHandleForWriting.write(contentsOf: input); try? stdin.fileHandleForWriting.close() }
-        let answer = Task.detached { stdout.fileHandleForReading.readDataToEndOfFile() }
+        let answer = Task.detached { () -> Data in
+            defer { try? stdout.fileHandleForReading.close() }  // On Linux it stays open otherwise, one for every question.
+            return stdout.fileHandleForReading.readDataToEndOfFile()
+        }
         let deadline = Date().addingTimeInterval(30)
         while process.isRunning {
             if Task.isCancelled || Date() > deadline { process.terminate(); if Task.isCancelled { throw CancellationError() }; throw MasonError("The language service did not answer in thirty seconds.") }
