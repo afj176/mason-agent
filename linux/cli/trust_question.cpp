@@ -2,6 +2,7 @@
 
 #include "terminal.hpp"
 #include "trust.hpp"
+#include "typing.hpp"
 #include "visible.hpp"
 
 #include <iostream>
@@ -23,18 +24,12 @@ bool ask_trust(const std::string& folder) {
     }
     for (const std::string& line : term::wrap(trust::kText, room)) term::line(bar + paint(term::dim, line));
     term::write("  " + paint(term::accent, "1") + " " + trust::kAccept + "   " + paint(term::accent, "2") + " " + trust::kLeave + "  › ");
-    term::raw(true);
-    term::drain_keys();
-    std::optional<bool> answer;
-    while (!answer) {
-        const int pressed = term::key();
-        if (pressed == '1') answer = true;
-        // Ctrl+C and Esc leave too, and so does a terminal that has closed.
-        else if (pressed == '2' || pressed == 3 || (pressed == 27 && term::was_escape_alone()) || (pressed < 0 && !isatty(0))) answer = false;
-    }
-    term::line(*answer ? trust::kAccept : trust::kLeave);
+    typing::listen();
+    // Ctrl+C and Esc leave too, and so does a terminal that has closed.
+    const bool accepts = typing::answer("12", [] { return !isatty(0); }) == '1';
+    term::line(accepts ? trust::kAccept : trust::kLeave);
     term::raw(false);
-    return *answer;
+    return accepts;
 }
 
 }  // namespace

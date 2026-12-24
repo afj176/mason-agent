@@ -24,14 +24,11 @@ extension CLI {
         repeat { Term.line(bar + rest.prefix(room)); rest = rest.dropFirst(room) } while !rest.isEmpty
         for line in Term.wrap(Trust.text, room) { Term.line(bar + Term.paint(Term.dim, line)) }
         Term.write("  " + Term.paint(Term.accent, "1") + " " + Trust.accept + "   " + Term.paint(Term.accent, "2") + " " + Trust.leave + "  › ")
-        Term.raw(true)
+        Typing.listen()
         defer { Term.raw(false) }
-        Term.drainKeys()
-        while true {
-            guard let key = Term.key() else { continue }
-            if key == UInt8(ascii: "1") { Term.line(Trust.accept); return true }
-            if key == UInt8(ascii: "2") || key == 3 || (key == 27 && Term.wasEscapeAlone()) { Term.line(Trust.leave); return false }
-        }
+        let accepts = Typing.answer("12") == "1"
+        Term.line(accepts ? Trust.accept : Trust.leave)
+        return accepts
     }
 
     private static let saidLeftOut = Box(false)

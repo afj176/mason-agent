@@ -108,9 +108,7 @@ internal sealed partial class Interactive
             if (second.Key == ConsoleKey.Escape) return PromptStart.Rewind;
             key = second;
         }
-        var keys = new List<ConsoleKeyInfo> { key };
-        while (Console.KeyAvailable) keys.Add(Console.ReadKey(true));
-        Term.Type(keys);
+        Term.Type([key, .. Term.Keys()]);
         return PromptStart.Typed;
     }
 }

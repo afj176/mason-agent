@@ -20,7 +20,12 @@ internal static class Term
     public static void Start()
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        if (!Console.IsInputRedirected) Console.InputEncoding = Encoding.UTF8;
+        if (!Console.IsInputRedirected)
+        {
+            Console.InputEncoding = Encoding.UTF8;
+            // The console's own reader stops at about 4,000 characters in a line, and then Enter doesn't end it either.
+            Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false), false, 1 << 18));
+        }
         Ansi = !Console.IsOutputRedirected;
         if (Ansi && OperatingSystem.IsWindows())
         {
@@ -356,6 +361,21 @@ internal static class Term
         [FieldOffset(16)] public uint Control;
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WriteConsoleInputW(IntPtr handle, KeyRecord[] records, uint length, out uint written);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ReadConsoleInputW(IntPtr handle, [Out] KeyRecord[] records, uint length, out uint read);
+
+    /// <summary>The keys that are waiting. They are read many at a time: one by one, a long pasted text takes many seconds.</summary>
+    public static List<ConsoleKeyInfo> Keys()
+    {
+        var keys = new List<ConsoleKeyInfo>(); var records = new KeyRecord[512];
+        while (!Console.IsInputRedirected && Console.KeyAvailable && ReadConsoleInputW(GetStdHandle(-10), records, (uint)records.Length, out var read))
+            foreach (var key in records.Take((int)read))
+            {
+                // A character made with Alt and the number pad comes as Alt goes up; Shift, Ctrl, Alt and the locks write nothing.
+                bool pressed = key.EventType == 1 && (key.KeyDown != 0 ? key.VirtualKey is not (0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91) : key.VirtualKey == 0x12 && key.Character != 0);
+                if (pressed) keys.AddRange(Enumerable.Repeat(new ConsoleKeyInfo(key.Character, (ConsoleKey)(key.VirtualKey & 0xFF), (key.Control & 0x10) != 0, (key.Control & 0x03) != 0, (key.Control & 0x0C) != 0), Math.Max(1, (int)key.Repeat)));
+            }
+        return keys;
+    }
 
     /// <summary>Puts keys back into the console's input, in order, so the next ReadLine sees them as typed: a prompt's
     /// first key once Esc Esc was ruled out, or your message put back on the prompt line after /rewind.</summary>
@@ -366,10 +386,11 @@ internal static class Term
         foreach (var key in keys)
         {
             uint control = (key.Modifiers.HasFlag(ConsoleModifiers.Shift) ? 0x10u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Control) ? 0x08u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Alt) ? 0x02u : 0);
-            foreach (int down in new[] { 1, 0 })
-                records.Add(new KeyRecord { EventType = 1, KeyDown = down, Repeat = 1, VirtualKey = (ushort)key.Key, Character = key.KeyChar, Control = control });
+            // Only the key going down: going up again, it would part a character that comes in two halves, such as an emoji.
+            records.Add(new KeyRecord { EventType = 1, KeyDown = 1, Repeat = 1, VirtualKey = (ushort)key.Key, Character = key.KeyChar, Control = control });
         }
-        if (records.Count > 0) WriteConsoleInputW(GetStdHandle(-10), records.ToArray(), (uint)records.Count, out _);
+        // The console takes only so many at a time.
+        foreach (var part in records.Chunk(1000)) WriteConsoleInputW(GetStdHandle(-10), part, (uint)part.Length, out _);
     }
     public static void Type(string text) => Type(text.ReplaceLineEndings(" ").Trim().Select(c => new ConsoleKeyInfo(c, 0, false, false, false)));
 

@@ -79,7 +79,7 @@ internal sealed partial class Interactive
         while (!work.IsCompleted)
         {
             Term.Status("  " + Term.Spinner + " Searching " + CodeWebSearchSettings.Name(choice.Provider) + " for “" + Term.Clip(query, 40) + "”");
-            if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+            if (EscapePressed()) stop.Cancel();
             await Task.WhenAny(work, Task.Delay(100));
         }
         Term.Status("");

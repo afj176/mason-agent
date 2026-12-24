@@ -216,7 +216,7 @@ final class CLI: ModelSelection {
         for bullet in AccessLevel.fullWarningBullets { Term.line(Term.paint(Term.dim, "  · " + bullet)) }
         guard Term.interactive else { Term.line(Term.paint(Term.yellow, "  Kept " + Access.level(session).name + ": there is no terminal to ask.")); return false }
         Term.write("  " + AccessLevel.fullWarningConfirm + "? [y/N] › ")
-        let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let answer = Typing.answerLine()?.lowercased() ?? ""
         guard answer == "y" || answer == "yes" else { Term.line(Term.paint(Term.dim, "  Kept " + Access.level(session).name + ".")); return false }
         AccessLevel.confirmFullAccess(home: home)
         return true
@@ -402,11 +402,18 @@ final class CLI: ModelSelection {
             if text.isEmpty { showBackgroundNotices() }
             if text.isEmpty, let footer = modelStatusLine() { Term.line(footer) }
             if text.isEmpty, !session.turns.isEmpty, case let strip = LiveStrip.parts(session), !strip.isEmpty { Term.line("  " + Term.paint(Term.dim, strip.joined(separator: " · "))) }
-            let seed = text.isEmpty ? typeAhead : ""
+            // What was put on the prompt, or was typed while Mason worked, is there to go on with.
+            var line = text.isEmpty ? typeAhead : ""
             typeAhead = ""
-            Term.write((text.isEmpty ? prompt : Term.paint(Term.dim, "  … ")) + seed)
-            guard let read = readLine() else { return text.isEmpty ? (seed.isEmpty ? nil : seed) : text }
-            let line = seed + read
+            if text.isEmpty, line.isEmpty { line = Typing.message.message; Typing.message.clear() }
+            if !line.isEmpty, Term.interactive {
+                line = Typing.edit(prompt: prompt, start: line)
+            } else {
+                Term.write(text.isEmpty ? prompt : Term.paint(Term.dim, "  … "))
+                guard let read = readLine() else { return text.isEmpty ? nil : text }
+                // Lines pasted at the prompt are one request.
+                line = Typing.cameWithMore() ? Typing.edit(prompt: prompt, start: read + "\n") : read
+            }
             if line.hasSuffix("\\") { text += line.dropLast() + "\n"; continue }
             return (text + line).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -445,7 +452,7 @@ final class CLI: ModelSelection {
         var command = try BackgroundCommand.read(rest, of: runs.count)
         func ask(_ question: String) -> String {
             Term.write("  " + question + "  › ")
-            return (readLine() ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            return Typing.answerLine()?.lowercased() ?? ""
         }
         func say(_ text: String) { for row in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + row) } }
         func run(_ command: BackgroundCommand) async throws -> String {
@@ -531,15 +538,13 @@ final class CLI: ModelSelection {
         }
         current.value = task
         Term.line()
-        Term.raw(true)
+        Typing.listen()
         Term.cursor(false)
         var stopping = false
-        // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
-        var typed: [UInt8] = []
         while !feed.done {
             let usingApp = using.value.map { [ComputerWords.statusLine($0)] } ?? []
             feed.screen.tick(extras: usingApp + (feed.caughtCount > 0 ? ["Mason caught \(feed.caughtCount)", "Esc to stop · type to queue"] : ["Esc to stop · type to queue"]),
-                             draft: String(decoding: typed, as: UTF8.self))
+                             draft: Typing.message.isEmpty ? nil : "Enter queues · start with ! to steer  › " + Typing.message.tail(max(10, Term.width - 50)))
             for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
             if let question = feed.questions.current {
@@ -558,31 +563,30 @@ final class CLI: ModelSelection {
                 Term.setStatus(""); Term.cursor(true)
                 let chosen = await modelForImages(need)
                 // Loading takes the interrupt and the keys for itself; both go back to the request.
-                current.value = task; Term.raw(true); Term.cursor(false)
+                current.value = task; Typing.listen(); Term.cursor(false)
                 answer.resume(returning: chosen)
                 continue
             }
             // A tenth of a second for a key; input that is not a terminal is not read while the run goes.
             guard Term.interactive else { usleep(50_000); continue }
-            if let key = Term.key() {
-                if key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
-                else if key == 13 || key == 10 {
-                    let line = String(decoding: typed, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-                    typed = []
-                    if !line.isEmpty {
+            if let press = Typing.press() {
+                if Typing.stops(press) { task.cancel() }
+                // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
+                else if press.kind == .enter, !Typing.moreFollows() {
+                    let line = Typing.message.message
+                    if line.isEmpty { Typing.message.clear() } else {
                         let steer = line.hasPrefix("!")
                         let text = steer ? String(line.dropFirst()) : line
                         do {
                             try agent.sendWhileRunning(text, steer: steer)
+                            // A message that is refused stays where it was typed.
+                            Typing.message.clear()
                             // A steer prints at once as the user's line, with when Mason reads it (run-fixes.md §2).
                             if steer { Term.line("  › " + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 40)) + " " + Term.paint(Term.dim, "(" + Agent.steerWaiting + ")")) }
                             else { Term.line(Term.paint(Term.dim, "  ＋ queued: ") + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 18))) }
                         } catch { Term.line(Term.paint(Term.yellow, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
                     }
-                } else if key == 127 || key == 8 {
-                    // Remove one whole character, which may be several bytes.
-                    while let last = typed.popLast(), last & 0xC0 == 0x80 {}
-                } else if key >= 32 { typed.append(key) }
+                } else { Typing.message.add(press) }
             }
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
         }
@@ -595,6 +599,7 @@ final class CLI: ModelSelection {
         session = box.value
         let drew = await drawnFrames(turnsBefore: turnsBefore)
         outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered, drew: drew)
+        if session.ask != nil { Typing.comesIntoView(below: true) }
         offerSuggestedNote(turnsBefore: turnsBefore)
     }
 
@@ -622,7 +627,7 @@ final class CLI: ModelSelection {
         if full { Term.line(Term.paint(Term.dim, "  \(ProjectNotes.limit) of \(ProjectNotes.limit). Remove one to add another.")) }
         guard Term.interactive else { return }
         Term.write("  " + (full ? "" : Term.paint(Term.accent, "y") + " remember   ") + Term.paint(Term.accent, "n") + " dismiss   " + Term.paint(Term.dim, "Enter skips") + "  › ")
-        let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let answer = Typing.answerLine()?.lowercased() ?? ""
         do {
             if !full, answer == "y" || answer == "yes" {
                 try ProjectNotes.add(suggestion.text, workspace: workspace, home: home)
@@ -826,19 +831,10 @@ final class CLI: ModelSelection {
             } else {
                 Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(request.offer == nil ? "" : Term.paint(Term.accent, "a") + " always for this project…   ")\(Term.paint(Term.accent, "n")) decline  › ")
             }
-            Term.drainKeys()
-            var choice: Character = " "
             // A command ask also takes its numbers: 1 is y, 2 all commands this session, 3 is a, 4 is n.
-            let keys: [Character: Character] = command ? ["1": "y", "2": "s", "3": "a", "4": "n"] : [:]
-            while choice == " " {
-                if current.value?.isCancelled == true || !waits() { Term.line("cancelled"); return false }
-                guard let key = Term.key() else { continue }
-                if key == 3 || key == 27 { choice = "n" } else if let scalar = Unicode.Scalar(UInt32(key)) {
-                    let typed = Character(Character(scalar).lowercased())
-                    if let mapped = keys[typed] { choice = mapped } else if "yan".contains(typed) { choice = typed }
-                    if choice == "a", request.offer == nil { choice = " " }
-                }
-            }
+            let keys = "yn" + (request.offer == nil ? "" : "a") + (command ? request.offer == nil ? "124" : "1234" : "")
+            guard let key = Typing.answer(keys, while: { current.value?.isCancelled != true && waits() }) else { Term.line("cancelled"); return false }
+            let choice = (["1": "y", "2": "s", "3": "a", "4": "n", QuestionKeys.escape: "n"] as [Character: Character])[key] ?? key
             if choice == "n" { Term.line(Term.paint(Term.yellow, "declined")); return false }
             if choice == "y" { Term.line(Term.paint(Term.green, "allowed once")); return true }
             if choice == "s" {
@@ -870,17 +866,11 @@ final class CLI: ModelSelection {
         } else {
             Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1)") + " " + $0.element }.joined(separator: "   ") + "  › ")
         }
-        Term.drainKeys()
-        while true {
-            if current.value?.isCancelled == true || !waits() { Term.line("cancelled"); return nil }
-            guard let key = Term.key() else { continue }
-            if key == 3 || key == 27 { Term.line(request.choices.last ?? ""); return request.choices.count - 1 }
-            if key >= 49, Int(key) - 49 < request.choices.count {
-                let picked = Int(key) - 49
-                Term.line(request.choices[picked])
-                return picked
-            }
-        }
+        let numbers = String("123456789".prefix(request.choices.count))
+        guard let key = Typing.answer(numbers, while: { current.value?.isCancelled != true && waits() }) else { Term.line("cancelled"); return nil }
+        let picked = key.wholeNumberValue.map { $0 - 1 } ?? request.choices.count - 1
+        Term.line(request.choices[picked])
+        return picked
     }
 
     /// Opens a file in $VISUAL or $EDITOR, when one is set, and waits for it to close.
@@ -898,7 +888,7 @@ final class CLI: ModelSelection {
     func confirm(_ question: String) -> Bool {
         guard Term.interactive else { Term.line("  \(question) Not confirmed: there is no terminal to ask."); return false }
         Term.write("  \(question)  \(Term.paint(Term.accent, "y")) yes   \(Term.paint(Term.accent, "n")) no  › ")
-        let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let answer = Typing.answerLine()?.lowercased() ?? ""
         return answer == "y" || answer == "yes"
     }
 
@@ -907,12 +897,12 @@ final class CLI: ModelSelection {
         let detail = Box(label), result = Box<Result<T, Error>?>(nil), started = Date()
         let task = Task { do { result.value = .success(try await work { detail.value = $0.isEmpty ? label : $0 }) } catch { result.value = .failure(error) } }
         current.value = task
-        Term.raw(true)
+        Typing.listen()
         var frame = 0
         while result.value == nil {
             // Without a terminal there are no keys, and a pipe that stays open would hold the work up.
             if isatty(0) == 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
-            else if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+            else if Typing.stopPressed() { task.cancel() }
             frame += 1
             Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)")
         }
@@ -955,7 +945,7 @@ final class CLI: ModelSelection {
                 let doomed = mine[number - 1]
                 guard Term.interactive else { Term.line("  Delete session \(number), \(doomed.title)? Not confirmed: there is no terminal to ask."); break }
                 Term.write("  Delete session \(number), \(doomed.title)? y/n ")
-                let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                let answer = Typing.answerLine()?.lowercased() ?? ""
                 guard answer == "y" || answer == "yes" else { Term.line(Term.paint(Term.dim, "  Kept.")); break }
                 try store.delete(doomed.id)
                 Term.line(Term.paint(Term.dim, "  Deleted \(doomed.title)."))
@@ -1182,7 +1172,7 @@ final class CLI: ModelSelection {
                 if count == 0 { Term.line(Term.paint(Term.dim, "  This project has no notes.")); break }
                 guard Term.interactive else { Term.line("  Clear all \(count) notes? Not confirmed: there is no terminal to ask."); break }
                 Term.write("  Clear all \(count) notes? [y/N] ")
-                let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                let answer = Typing.answerLine()?.lowercased() ?? ""
                 guard answer == "y" || answer == "yes" else { Term.line(Term.paint(Term.dim, "  Kept.")); break }
             }
             for line in try ProjectNotes.command(arguments, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -1335,7 +1325,7 @@ final class CLI: ModelSelection {
         let result = try Rewind.apply(&session, turn: plan.turn, choice: choice, store: store)
         Term.line(Term.paint(Term.green, "  ✓ ") + Rewind.summary(result, choice: choice))
         // The request goes back on the prompt line, ready to change and send again.
-        if choice != .files { typeAhead = result.request.replacingOccurrences(of: "\n", with: " ") }
+        if choice != .files { typeAhead = result.request }
     }
 
     /// /search, with the test search shown as a busy line that Esc cancels.
@@ -2276,10 +2266,10 @@ final class CLI: ModelSelection {
             catch { result.value = .failure(error) }
         }
         current.value = task
-        Term.raw(true)
+        Typing.listen()
         var frame = 0
         while result.value == nil {
-            if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+            if Typing.stopPressed() { task.cancel() }
             frame += 1
             if Term.tty { Term.redrawLine(stageLine(stage.value, frame: frame, seconds: Int(Date().timeIntervalSince(began)), failed: false, finished: false)) }
         }
@@ -2440,7 +2430,7 @@ final class CLI: ModelSelection {
         Term.line(Term.paint(Term.dim, ModelsWords.picksFootnote))
         guard Term.interactive else { return }
         Term.write("  Download which? Type a number, or press Enter to skip: ")
-        guard let number = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? ""), number >= 1, number <= picks.count else { return }
+        guard let number = Int(Typing.answerLine() ?? ""), number >= 1, number <= picks.count else { return }
         let choice = picks[number - 1]
         if let candidate = candidates.first(where: { $0.id == choice.repository }) {
             _ = try await fetch(choice.build, from: candidate.repository)
@@ -2478,7 +2468,7 @@ final class CLI: ModelSelection {
             Term.line("  Nothing is answering yet. Models on this Mac:")
             for (index, model) in choices.enumerated() { Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, Term.clip(model.name, 60)))" + Term.paint(Term.dim, "  \(model.size)")) }
             Term.write("  Start which? Type a number, or press Enter to skip: ")
-            if let number = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? ""), number >= 1, number <= choices.count { _ = try await start(choices[number - 1]) }
+            if let number = Int(Typing.answerLine() ?? ""), number >= 1, number <= choices.count { _ = try await start(choices[number - 1]) }
             else { Term.line(Term.paint(Term.dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server.")) }
         } catch is CancellationError { Term.line(Term.paint(Term.yellow, "  Cancelled.") + Term.paint(Term.dim, " /models continues when you are ready.")) }
         catch { Term.line(Term.paint(Term.red, "  ✗ " + ((error as? MasonError)?.description ?? error.localizedDescription))) }

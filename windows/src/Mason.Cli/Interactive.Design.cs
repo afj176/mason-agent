@@ -111,7 +111,7 @@ internal sealed partial class Interactive
                     if (result.Diffs.Count > 0 && Term.Interactive)
                     {
                         Term.Line("  " + CodeDesign.Words.FixDifferences + "? (y/N)");
-                        if ((Console.ReadLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase)) await Send(result.FixRequest(framePic, builtPic));
+                        if ((AnswerLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase)) await Send(result.FixRequest(framePic, builtPic));
                     }
                     return;
                 }

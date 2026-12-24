@@ -30,8 +30,8 @@ extension CLI {
         let offer = request.offer ?? "", what = request.files != nil ? "changes to" : Activity.label(request.tool) + (request.command != nil ? " when it starts with" : " for")
         Term.raw(false)
         Term.write("  Allow \(what) [\(Term.paint(Term.cyan, offer))] (Enter keeps it, a single - cancels): ")
-        let typed = readLine()?.trimmingCharacters(in: .whitespaces)
-        Term.raw(true)
+        let typed = Typing.answerLine()
+        Typing.listen()
         guard let typed, typed != "-" else { return false }
         return addRule { try ApprovalRules.make(request, typed: typed, project: workspace.root.path) }
     }

@@ -33,14 +33,14 @@ internal sealed partial class Interactive
     /// <summary>Runs work off the console thread with a spinner. Esc or Ctrl+C cancels it.</summary>
     async Task<T> Busy<T>(string label, Func<CancellationToken, Task<T>> work)
     {
-        using var stop = new CancellationTokenSource(); var outer = run; run = stop;
+        using var stop = new CancellationTokenSource(); var outer = run; run = stop; progress = "";
         try
         {
             var task = Task.Run(() => work(stop.Token));
             var clock = Stopwatch.StartNew(); int frame = 0;
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {label}{(progress.Length > 0 ? "  ·  " + Term.Clip(progress, 40) : "")}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to stop");
                 await Task.Delay(80);
             }

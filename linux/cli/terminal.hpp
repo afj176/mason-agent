@@ -245,6 +245,7 @@ inline std::mutex lock;
 inline std::vector<std::string> rows;
 inline std::string status;
 inline bool raw_on = false;
+inline bool pastes_marked = false;
 inline bool cursor_hidden = false;
 /// Half a line break at the end of what streamed last.
 inline std::string half;
@@ -350,22 +351,24 @@ inline void raw(bool on) {
     } else if (!on && detail::raw_on) {
         tcsetattr(0, TCSANOW, &detail::saved);
         detail::raw_on = false;
+        if (std::exchange(detail::pastes_marked, false)) detail::put("\x1b[?2004l");
         if (detail::cursor_hidden) {
             detail::cursor_hidden = false;
             detail::put("\x1b[?25h");
         }
     }
 }
+/// Has the terminal put marks around a pasted text until raw mode ends.
+inline void mark_pastes() {
+    std::lock_guard<std::mutex> guard(detail::lock);
+    if (!styled || !detail::raw_on || detail::pastes_marked) return;
+    detail::pastes_marked = true;
+    detail::put("\x1b[?2004h");
+}
 /// One key in raw mode, or -1 after a tenth of a second with none.
 inline int key() {
     unsigned char byte = 0;
     return read(0, &byte, 1) == 1 ? byte : -1;
-}
-/// True when the key just read (27) was the Esc key itself and not the start of an arrow or function key sequence.
-inline bool was_escape_alone() {
-    if (key() < 0) return true;
-    while (key() >= 0) {}
-    return false;
 }
 inline void drain_keys() { while (key() >= 0) {} }
 /// One key in raw mode, waiting at most `ms` milliseconds, so a run's status redraws at its own pace.
@@ -444,6 +447,15 @@ inline void draw(const std::vector<std::string>& lines, int& drawn) {
 inline void rewrite_above(int up, const std::string& text) {
     std::lock_guard<std::mutex> guard(detail::lock);
     detail::put("\x1b[" + std::to_string(up) + "A\r\x1b[2K" + shown(text) + "\x1b[" + std::to_string(up) + "B\r");
+}
+/// Replaces the `drawn` rows that end where the cursor is, and leaves the cursor behind the last one; `hint` is dim behind it.
+inline void redraw(const std::vector<std::string>& rows, const std::string& hint, size_t& drawn) {
+    std::lock_guard<std::mutex> guard(detail::lock);
+    std::string out = (drawn > 1 ? "\x1b[" + std::to_string(drawn - 1) + "A" : "") + "\r\x1b[J";
+    for (size_t i = 0; i < rows.size(); i++) out += (i > 0 ? "\r\n" : "") + shown(rows[i]);
+    if (!hint.empty()) out += shown(paint(dim, hint)) + "\x1b[" + std::to_string(columns(hint)) + "D";
+    drawn = rows.size();
+    detail::put_frame(out);
 }
 /// Replaces the line the cursor is on, without a newline, and puts the cursor `back` characters before its end.
 inline void overwrite(const std::string& text, size_t back = 0) {

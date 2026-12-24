@@ -183,7 +183,7 @@ internal sealed partial class Interactive
             Term.Line(text.Length == 0 ? ModelStatusLine() ?? "" : "");
             Term.Write(text.Length == 0 ? Term.Paint(Term.Dim, (label ?? AccessLine()) + " ") + Term.Paint(Term.Accent + Term.Bold, "› ") : Term.Paint(Term.Dim, "  … "));
             // Esc Esc on an empty prompt opens /rewind (steps-and-rewind.md §5).
-            var start = text.Length == 0 && label == null && Term.Interactive && Term.Ansi ? await FirstKey() : PromptStart.Typed;
+            var start = text.Length == 0 && !PutBack(text) && label == null && Term.Interactive && Term.Ansi ? await FirstKey() : PromptStart.Typed;
             if (start == PromptStart.Rewind) { Term.Line(); return "/rewind"; }
             var line = start == PromptStart.Interrupt ? null : Console.ReadLine();
             if (line == null)
@@ -207,20 +207,6 @@ internal sealed partial class Interactive
         }
     }
     static void DrainKeys() { if (Console.IsInputRedirected) return; while (Console.KeyAvailable) Console.ReadKey(true); }
-    /// <summary>Waits for one of the given keys. Returns '\0' when cancelled or when there is no terminal to ask.</summary>
-    static char Choose(string keys, CancellationToken cancellation)
-    {
-        if (!Term.Interactive) return '\0';
-        DrainKeys();
-        while (!cancellation.IsCancellationRequested)
-        {
-            if (!Console.KeyAvailable) { Thread.Sleep(30); continue; }
-            var pressed = Console.ReadKey(true);
-            char value = pressed.Key == ConsoleKey.Escape ? '\x1b' : char.ToLowerInvariant(pressed.KeyChar);
-            if (keys.Contains(value)) return value;
-        }
-        return '\0';
-    }
 
     // ---- models ------------------------------------------------------------------------------------------------
 
@@ -389,7 +375,7 @@ internal sealed partial class Interactive
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
         }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = Path.Combine(scope.Root, ".mason", "out"), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
-        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var typed = new StringBuilder(); var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
+        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
         Term.Cursor(false);
@@ -420,29 +406,30 @@ internal sealed partial class Interactive
                     continue;
                 }
                 // run-fixes.md §2: a line typed during the run is sent at Enter (the model reads it at its next step) and
-                // printed at once; Esc clears what is typed, or stops the run when nothing is.
-                while (Term.Interactive && Console.KeyAvailable)
+                // printed at once; Esc clears what is typed, or stops the run when nothing is. A pasted text is one message.
+                var keys = Term.Interactive ? Term.Keys() : [];
+                for (int at = 0; at < keys.Count; at++)
                 {
-                    var key = Console.ReadKey(true);
-                    if (key.Key == ConsoleKey.Escape) { if (typed.Length > 0) typed.Clear(); else if (!stopping) cancellation.Cancel(); continue; }
-                    if (key.Key == ConsoleKey.Enter)
+                    var key = keys[at];
+                    if (key.Key == ConsoleKey.Escape) { if (!Typed.Empty) Typed.Clear(); else if (!stopping) cancellation.Cancel(); continue; }
+                    if (CodeTypedAhead.IsEnter(key) && at == keys.Count - 1 && !MoreFollows())
                     {
-                        var line = typed.ToString().Trim(); typed.Clear();
+                        var line = Typed.Message;
+                        if (line.Length == 0) Typed.Clear();
                         if (line.Length == 0 || stopping) continue;
                         Pump(printer, ref shown); Term.Status("");
-                        try { engine.SendWhileRunning(session, line, steer: true); Term.Line("  " + Term.Paint(Term.Accent + Term.Bold, CodeSteer.CliLine(line)) + " " + Term.Paint(Term.Dim, CodeSteer.CliNote)); }
+                        try { engine.SendWhileRunning(session, line, steer: true); Typed.Clear(); Term.Line("  " + Term.Paint(Term.Accent + Term.Bold, CodeSteer.CliLine(line)) + " " + Term.Paint(Term.Dim, CodeSteer.CliNote)); }
                         catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException) { Term.Line(Term.Paint(Term.Yellow, "  " + error.Message)); }
                         continue;
                     }
-                    if (key.Key == ConsoleKey.Backspace) { if (typed.Length > 0) typed.Length--; continue; }
-                    if (!char.IsControl(key.KeyChar) && typed.Length < 16000) typed.Append(key.KeyChar);
+                    Typed.Add(key);
                 }
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Pump(printer, ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 Pump(printer, ref shown);
                 if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
                 var live = session.Live?.Snapshot();
                 // computer-use.md §4.5 (board D): while Mason uses an app the status line says so.
-                if (typed.Length > 0) Term.Status("  " + Term.Paint(Term.Accent + Term.Bold, "›") + " " + (typed.Length > Math.Max(20, Term.Width - 24) ? "…" + typed.ToString()[^(Math.Max(20, Term.Width - 24) - 1)..] : typed.ToString()) + Term.Paint(Term.Dim, "  · Enter sends"));
+                if (!Typed.Empty) Term.Status(TypedLine("Enter sends"));
                 else if (CodeComputer.Current(session.Id) is { } usingApp) Term.Status("  " + Term.Paint(Term.Accent, CodeComputerText.StatusLine(usingApp)));
                 else Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
                 await Task.Delay(33);
@@ -453,6 +440,8 @@ internal sealed partial class Interactive
         Pump(printer, ref shown, final: true);
         ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
         Outcome(first, turns, clock.Elapsed, failure, printer);
+        // The answer to an open question is typed at the prompt.
+        if (session.Ask != null) ComesIntoView(below: true);
         OfferSuggestedNote();
     }
 

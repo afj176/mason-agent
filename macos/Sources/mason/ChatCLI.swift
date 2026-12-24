@@ -102,8 +102,17 @@ final class ChatCLI: ModelSelection {
         while true {
             Term.line()
             if text.isEmpty, !attachments.isEmpty { Term.line(Term.paint(Term.dim, "  attached: " + attachments.map(\.name).joined(separator: ", "))) }
-            Term.write(text.isEmpty ? prompt : Term.paint(Term.dim, "  … "))
-            guard let line = readLine() else { return text.isEmpty ? nil : text }
+            // What was typed while the answer was written is there to go on with.
+            var line = text.isEmpty && Term.interactive ? Typing.message.message : ""
+            if !line.isEmpty {
+                Typing.message.clear()
+                line = Typing.edit(prompt: prompt, start: line)
+            } else {
+                Term.write(text.isEmpty ? prompt : Term.paint(Term.dim, "  … "))
+                guard let read = readLine() else { return text.isEmpty ? nil : text }
+                // Lines pasted at the prompt are one message.
+                line = Typing.cameWithMore() ? Typing.edit(prompt: prompt, start: read + "\n") : read
+            }
             if line.hasSuffix("\\") { text += line.dropLast() + "\n"; continue }
             return (text + line).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -279,14 +288,14 @@ final class ChatCLI: ModelSelection {
             feed.end(failure)
         }
         Term.line()
-        Term.raw(true)
+        Typing.listen()
         Term.cursor(false)
         var stopping = false
         while !feed.done {
-            feed.screen.tick(extras: ["Esc to stop"])
+            feed.screen.tick(extras: ["Esc to stop"], draft: Typing.message.isEmpty ? nil : Typing.line)
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request, task: task)); Term.cursor(false); continue }
             if Term.interactive {
-                if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+                if Typing.stopPressed() { task.cancel() }
             } else { usleep(50_000) }
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
         }
@@ -327,17 +336,11 @@ final class ChatCLI: ModelSelection {
         guard Term.interactive else { Term.line(bar + "Declined: there is no terminal to ask."); return .no }
         let always = request.tool == "network" ? "always for every chat" : "always"
         Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) \(always)   \(Term.paint(Term.accent, "n")) no  › ")
-        Term.drainKeys()
-        while true {
-            if task.isCancelled { Term.line("cancelled"); return .no }
-            guard let key = Term.key() else { continue }
-            if key == 3 || key == 27 { Term.line(Term.paint(Term.yellow, "no")); return .no }
-            switch Character(Unicode.Scalar(key)).lowercased() {
-            case "y": Term.line(Term.paint(Term.green, "once")); return .once
-            case "a": Term.line(Term.paint(Term.green, "always")); return .always
-            case "n": Term.line(Term.paint(Term.yellow, "no")); return .no
-            default: continue
-            }
+        switch Typing.answer("yan", while: { !task.isCancelled }) {
+        case nil: Term.line("cancelled"); return .no
+        case "y": Term.line(Term.paint(Term.green, "once")); return .once
+        case "a": Term.line(Term.paint(Term.green, "always")); return .always
+        default: Term.line(Term.paint(Term.yellow, "no")); return .no
         }
     }
 }

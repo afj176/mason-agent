@@ -10506,6 +10506,7 @@ static void test_small_model_harness() {
 #include "edit_apply_tests.inc"
 #include "apply_run_tests.inc"
 #include "trust_tests.inc"
+#include "typing_tests.inc"
 #include "sandbox_git_tests.inc"
 #include "chat_shortening_tests.inc"
 
@@ -10533,6 +10534,7 @@ int main(int argc, char** argv) {
         {"computer use: two sessions of one Mason", test_two_sessions_of_one_mason}, {"computer use: Esc and two programs", test_escape_goes_with_the_computer},
         {"saved files: a damaged session", test_damaged_session},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
+        {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},
         {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},
         {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},
         {"sandbox: Git's own files, listed", test_sandbox_git_files}, {"sandbox: Git's own files, kept", test_sandbox_git_commands},

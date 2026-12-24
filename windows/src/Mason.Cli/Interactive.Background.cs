@@ -163,7 +163,7 @@ internal sealed partial class Interactive
                 if (status.Decision is { } waiting) ShowRequest(waiting.Approval);
             }
             Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Term.Clip(line, Math.Max(20, Term.Width - 30))}  ·  Esc stops watching");
-            if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) { Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Still running in the background. /bg lists it.")); return; }
+            if (EscapePressed()) { Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Still running in the background. /bg lists it.")); return; }
             if (!Term.Interactive) { Term.Line("  " + line); return; }
             await Task.Delay(250);
         }
@@ -184,7 +184,7 @@ internal sealed partial class Interactive
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {files[i].Path}  {Term.Paint(Term.Green, "+" + files[i].Added)} {Term.Paint(Term.Red, "−" + files[i].Removed)}" +
                 Term.Paint(Term.Dim, "  " + files[i].Hunks + (files[i].Hunks == 1 ? " hunk" : " hunks")));
         Term.Write($"  Apply {Term.Paint(Term.Accent, "a")}ll {files.Length} files, or type their numbers (1 3), or Enter to cancel › ");
-        var answer = Term.Interactive ? Console.ReadLine() ?? "" : "";
+        var answer = AnswerLine() ?? "";
         var chosen = CodeBackground.Chosen(answer, files);
         if (chosen.Length == 0) { Lines("Nothing applied."); return; }
         var results = await Busy("Applying " + chosen.Length + (chosen.Length == 1 ? " file" : " files"), token => CodeBackground.Apply(spec, chosen, token));

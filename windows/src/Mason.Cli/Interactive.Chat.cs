@@ -227,8 +227,8 @@ internal sealed partial class Interactive
             });
             while (!preparing.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) cancellation.Cancel();
-                Term.Status(printer.Status(live.Snapshot(), "Getting ready") + (note.Length > 0 ? "  ·  " + note : ""));
+                if (EscapePressed()) cancellation.Cancel();
+                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(live.Snapshot(), "Getting ready") + (note.Length > 0 ? "  ·  " + note : ""));
                 await Task.Delay(33);
             }
             (server, prepared) = await preparing;
@@ -264,11 +264,11 @@ internal sealed partial class Interactive
                 (ChatApprovalRequest Request, TaskCompletionSource<ChatApprovalAnswer> Answer)? waiting = null;
                 lock (chatApprovals) if (chatApprovals.Count > 0) waiting = chatApprovals.Dequeue();
                 if (waiting is { } ask) { printer.Pump(live.Snapshot()); Term.Status(""); Term.Cursor(true); ask.Answer.TrySetResult(ChatApprove(ask.Request, cancellation.Token)); Term.Cursor(false); continue; }
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
+                if (EscapePressed() && !stopping) cancellation.Cancel();
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 var snapshot = live.Snapshot();
                 printer.Pump(snapshot);
-                Term.Status(printer.Status(snapshot, "Waiting for the model") + "  ·  Esc to stop");
+                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(snapshot, "Waiting for the model") + "  ·  Esc to stop");
                 await Task.Delay(33);
             }
         }

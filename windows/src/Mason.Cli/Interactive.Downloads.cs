@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Mason;
+using Mason.Code;
 
 /// <summary>
 /// Model downloads in the terminal session, with the app's words (models-page.md M4): progress as
@@ -138,12 +139,12 @@ internal sealed partial class Interactive
             {
                 job = queue.Snapshot().First(j => j.Id == id);
                 if (job.State is "Ready in library" or "Cancelled" or "Needs attention" or "Paused") break;
-                if (Term.Interactive && Console.KeyAvailable)
-                {
-                    var key = Console.ReadKey(true).Key;
-                    if (key == ConsoleKey.Escape) stop.Cancel();
-                    else if (key == ConsoleKey.Enter && !pausing) break;
-                }
+                bool leave = false;
+                if (Term.Interactive) foreach (var key in Term.Keys())
+                    if (key.Key == ConsoleKey.Escape) stop.Cancel();
+                    else if (CodeTypedAhead.IsEnter(key) && !pausing) leave = true;
+                    else Typed.Add(key);
+                if (leave) break;
                 if (stop.IsCancellationRequested && !pausing) { pausing = true; queue.Pause(id); }
                 string line = job.State == "Verifying files" ? $"Verifying files · {job.VerifiedFiles} of {job.Files.Length}" : ModelsPage.DownloadChip(DownloadName(job), job.State, job.Percent) + " · " + DownloadProgress(job);
                 Term.Status($"  {line}  ·  Esc pauses · Enter keeps it going in the background");

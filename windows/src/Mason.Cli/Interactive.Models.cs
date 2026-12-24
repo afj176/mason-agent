@@ -99,7 +99,7 @@ internal sealed partial class Interactive
             var task = Task.Run(() => work(stop.Token, text => detail = text));
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Term.Clip(detail.ReplaceLineEndings(" "), Math.Max(20, Term.Width - 34))}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to cancel");
                 await Task.Delay(80);
             }
@@ -399,7 +399,7 @@ internal sealed partial class Interactive
             var task = Task.Run(() => work(stop.Token, _ => { }, phase => stage = (int)phase));
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 frame++;
                 Term.Status(Line(false) + $"      {clock.Elapsed:m\\:ss} · esc cancels");
                 await Task.Delay(80);
@@ -593,7 +593,7 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, ModelsPage.PicksFootnote));
         if (!Term.Interactive) return;
         Term.Write("  Download which? Type a number, or press Enter to skip: ");
-        var answer = Console.ReadLine()?.Trim();
+        var answer = AnswerLine()?.Trim();
         if (!int.TryParse(answer, out var number) || number < 1 || number > picks.Length) return;
         var choice = picks[number - 1];
         await DownloadVariant(hub, options.First(o => o.Option == choice).Repository, choice.Variant);
@@ -693,7 +693,7 @@ internal sealed partial class Interactive
             Term.Line("  No model is running. Models on this computer:");
             for (int i = 0; i < choices.Length; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, Term.Clip(choices[i].Name, 60))}" + Term.Paint(Term.Dim, $"  {choices[i].Size}"));
             Term.Write("  Start which? Type a number, or press Enter to skip: ");
-            var answer = Console.ReadLine()?.Trim();
+            var answer = AnswerLine()?.Trim();
             if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading, StartSetup(chosen, reading)) is { } pick) await StartModel(chosen, pick, reading); }
             else Term.Line(Term.Paint(Term.Dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server."));
         }

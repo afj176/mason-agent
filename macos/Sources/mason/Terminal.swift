@@ -176,7 +176,17 @@ enum Term {
         } else if var previous = saved {
             tcsetattr(0, TCSANOW, &previous)
             saved = nil
+            lock.lock(); defer { lock.unlock() }
+            if pastesMarked { pastesMarked = false; put(ESC + "[?2004l") }
         }
+    }
+    private static var pastesMarked = false
+    /// Has the terminal put marks around a pasted text until raw mode ends.
+    static func markPastes() {
+        lock.lock(); defer { lock.unlock() }
+        guard tty, saved != nil, !pastesMarked else { return }
+        pastesMarked = true
+        put(ESC + "[?2004h")
     }
     /// One line typed without showing it on screen, for an API key. Echo comes back on afterwards, whatever happens.
     static func readHidden() -> String? {
@@ -194,12 +204,6 @@ enum Term {
     static func key() -> UInt8? {
         var byte: UInt8 = 0
         return read(0, &byte, 1) == 1 ? byte : nil
-    }
-    /// True when the key just read (27) was the Esc key itself and not the start of an arrow or function key sequence.
-    static func wasEscapeAlone() -> Bool {
-        guard key() != nil else { return true }
-        while key() != nil {}
-        return false
     }
     static func drainKeys() { while key() != nil {} }
 
@@ -286,6 +290,12 @@ enum Term {
     static func redrawLine(_ text: String) { draw("\r\u{1B}[2K" + shown(text)) }
     /// Replaces the line the cursor is on and ends it.
     static func finishLine(_ text: String) { draw("\r\u{1B}[2K" + shown(text) + newline) }
+    /// Replaces the `previous` rows that end where the cursor is, and leaves the cursor behind the last one.
+    static func redrawRows(_ rows: [String], previous: Int) {
+        draw(syncOn + (previous > 1 ? "\u{1B}[\(previous - 1)A" : "") + "\r\u{1B}[J" + rows.map(shown).joined(separator: "\r\n") + syncOff)
+    }
+    /// The columns a text takes, without its colours.
+    static func columns(_ text: String) -> Int { DiscoverText.columns(text) }
     /// Replaces the `previous` lines just written with `lines`, cursor ending below them.
     static func redraw(_ lines: [String], previous: Int) {
         var text = previous > 0 ? "\u{1B}[\(previous)A\r\u{1B}[J" : ""

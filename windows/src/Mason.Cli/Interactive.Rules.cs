@@ -37,7 +37,7 @@ internal sealed partial class Interactive
     {
         string what = request.Files != null ? "Allow changes to" : "Allow " + request.Tool.Replace('_', ' ') + (CodeCommandRules.IsCommandTool(request.Tool) ? " when it starts with" : " for");
         Term.Write($"  {what} [{Term.Paint(Term.Cyan, request.Offer ?? "")}] (Enter keeps it, a single - cancels): ");
-        var typed = Console.ReadLine();
+        var typed = AnswerLine();
         if (typed is null || typed.Trim() == "-") return false;
         return AddRule(CodeApprovalRules.Make(request, typed, scope.Root));
     }

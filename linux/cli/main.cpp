@@ -56,6 +56,7 @@
 #include "scenes.hpp"
 #include "discover.hpp"
 #include "terminal.hpp"
+#include "typing.hpp"
 #include "trust.hpp"
 #include "trust_question.hpp"
 #include "live.hpp"
@@ -732,34 +733,10 @@ private:
     /// The request /rewind put back, for the next prompt to start with.
     std::string prefill_;
 
-    /// The prompt with `start` already typed: Backspace, Ctrl+U and Esc edit it, Enter sends, Ctrl+C or Ctrl+D leaves it.
+    /// The prompt with `start` already typed. After /design new's "Design ", the placeholder shows dim behind it until more is typed.
     std::optional<std::string> edit_line(const std::string& start) {
-        std::string text = replace_all(start, "\n", " ");
-        term::raw(true);
-        // After /design new's "Design ", the placeholder shows dim after the cursor until more is typed.
-        auto draw = [&] {
-            if (!design::start_placeholder_shows(text)) { term::overwrite(prompt() + text); return; }
-            const std::string hint = design::kStartPlaceholder;
-            term::overwrite(prompt() + text + paint(term::dim, hint), utf8_length(hint));
-        };
-        draw();
-        while (true) {
-            if (g_ending) { term::raw(false); return std::nullopt; }
-            const int pressed = term::read_key();
-            if (pressed == term::kNoKey || pressed == term::kUp || pressed == term::kDown || pressed == term::kLeft || pressed == term::kRight) continue;
-            if (pressed == term::kEnter) break;
-            if (pressed == 3 || pressed == 4) { text.clear(); break; }
-            if (pressed == term::kEscape || pressed == 21) text.clear();
-            else if (pressed == 127 || pressed == 8) {
-                // Back one whole character, not one byte of it.
-                while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) text.pop_back();
-                if (!text.empty()) text.pop_back();
-            } else if (pressed >= 32 && pressed < 256) text += static_cast<char>(pressed);
-            draw();
-        }
-        term::raw(false);
-        term::line();
-        return trim(text);
+        return typing::edit(prompt(), start, [] { return g_ending != 0; },
+                            [](const std::string& text) { return design::start_placeholder_shows(text) ? std::string(design::kStartPlaceholder) : std::string(); });
     }
 
     /// /rewind (docs/design/steps-and-rewind.md §4): pick one of your messages with the arrow keys, then Enter rewinds the
@@ -865,15 +842,19 @@ private:
         }
     }
 
+    /// The answer to a question that is answered with a line.
+    std::string answer_line() {
+        typing::comes_into_view();
+        return typing::answered(trim(read_line().value_or("")));
+    }
+
     /// One request. A trailing backslash continues on the next line.
     std::optional<std::string> read_request() {
-        if (!prefill_.empty()) {
-            const std::string start = prefill_;
-            prefill_.clear();
-            if (term::interactive) {
-                term::line();
-                return edit_line(start);
-            }
+        // What /rewind put back, or what was typed while Mason worked, is at the prompt to go on with.
+        std::string start = std::exchange(prefill_, "");
+        if (start.empty()) {
+            start = typing::message.message();
+            typing::message.clear();
         }
         std::string text;
         while (true) {
@@ -882,12 +863,20 @@ private:
             if (text.empty()) {
                 if (const std::string footer = running_footer(); !footer.empty()) term::line(footer);
             }
+            if (!start.empty() && term::interactive) {
+                const std::optional<std::string> edited = edit_line(std::exchange(start, ""));
+                if (!edited || !ends_with(*edited, "\\")) return edited;
+                text = edited->substr(0, edited->size() - 1) + "\n";
+                continue;
+            }
             // A key typed to leave the model list starts the next request.
             const std::string typed = text.empty() ? pending_input_ : "";
             pending_input_.clear();
             term::write((text.empty() ? prompt() : paint(term::dim, "  … ")) + typed);
             std::optional<std::string> line = read_line();
             if (line) line = typed + *line;
+            // Lines pasted at the prompt are one request.
+            if (line && typing::came_with_more()) line = edit_line(*line + "\n");
             if (!line) return text.empty() ? std::nullopt : std::optional<std::string>(trim(text));
             if (!line->empty() && line->back() == '\\') { text += line->substr(0, line->size() - 1) + "\n"; continue; }
             return trim(text + *line);
@@ -897,11 +886,13 @@ private:
     bool confirm(const std::string& question) {
         if (!term::interactive) { term::line("  " + question + " Not confirmed: there is no terminal to ask."); return false; }
         term::write("  " + question + "  " + paint(term::accent, "y") + " yes   " + paint(term::accent, "n") + " no  › ");
-        const std::string answer = to_lower(trim(read_line().value_or("")));
+        const std::string answer = to_lower(answer_line());
         return answer == "y" || answer == "yes";
     }
 
-    /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it.
+    static bool stops(const typing::Press& pressed) { return pressed.kind == typing::Press::Kind::Escape || pressed.kind == typing::Press::Kind::Interrupt; }
+
+    /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it; anything else typed waits for the prompt.
     template <typename T>
     T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work, const std::string& escape = "Esc to cancel") {
         const CancelToken cancel = make_cancel();
@@ -910,12 +901,12 @@ private:
         auto progress = [&](const std::string& text) { std::lock_guard<std::mutex> guard(lock); detail = text.empty() ? label : text; };
         std::future<T> result = std::async(std::launch::async, [&] { return work(progress, cancel); });
         g_running_cancel = cancel.get();
-        term::raw(true);
+        typing::listen();
         const auto started = std::chrono::steady_clock::now();
         int frame = 0;
         while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            const int pressed = term::key_within(100);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
+            if (const typing::Press pressed = typing::press(100); stops(pressed)) cancel->store(true);
+            else typing::message.add(pressed);
             std::string shown;
             { std::lock_guard<std::mutex> guard(lock); shown = detail; }
             const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
@@ -984,7 +975,7 @@ private:
                 }
                 term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
                 term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
-                const std::string answer = to_lower(trim(read_line().value_or("")));
+                const std::string answer = to_lower(answer_line());
                 if (answer == "y" || answer == "yes") start("init");
                 else {
                     background::remember_here(workspace_, home);
@@ -1000,7 +991,7 @@ private:
             say(background::apply_text(n, chosen, "", home));
             if (!term::interactive || state.active() || !chosen.isolated() || background::discarded(chosen.id, home)) return;
             term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
-            const std::string answer = trim(read_line().value_or(""));
+            const std::string answer = answer_line();
             if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + n + " shows them again.")); return; }
             say(background::apply_text(n, chosen, answer, home));
             return;
@@ -1012,7 +1003,7 @@ private:
             // A finished run's session can be continued here, in its worktree.
             if (!term::interactive) { term::line(paint(term::dim, "  /resume lists its session; continuing it works in the run's worktree.")); return; }
             term::write("  Continue this run here? [y/N] ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
+            const std::string answer = to_lower(answer_line());
             if (answer != "y" && answer != "yes") return;
             const std::optional<Session> found = store_.open(state.session);
             if (!found) throw Error("This run's session could not be read.");
@@ -1042,7 +1033,7 @@ private:
         say(said.substr(0, said.rfind(" /bg discard")));
         if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + n + " yes does it.")); return; }
         term::write("  Discard it? [y/N] ");
-        const std::string answer = to_lower(trim(read_line().value_or("")));
+        const std::string answer = to_lower(answer_line());
         if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
         say(background::discard_text(n, run, true, store_.home()));
     }
@@ -1091,11 +1082,11 @@ private:
         });
         g_running_cancel = cancel.get();
         term::line();
-        term::raw(true);
+        typing::listen();
         LivePrinter printer([this](const Activity& activity) { show(activity); }, workspace_.root());
         bool stopping = false;
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
-        std::string typed;
+        typing::Text& typed = typing::message;
         // The app computer use is in, for the status line "● Mason is using Paint · Esc to stop".
         std::string computer_app;
         while (true) {
@@ -1136,19 +1127,22 @@ private:
                 feed.answered.notify_all();
                 continue;
             }
-            const int pressed = term::key_within(40);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) {
+            const typing::Press pressed = typing::press(40);
+            if (stops(pressed)) {
                 cancel->store(true);
-            } else if (!term::interactive || pressed < 0) {
-            } else if (pressed == 13 || pressed == 10) {
-                const std::string line = trim(typed);
-                typed.clear();
-                if (!line.empty()) {
+            } else if (!term::interactive) {
+            } else if (pressed.kind == typing::Press::Kind::Enter && !typing::more_follows()) {
+                const std::string line = typed.message();
+                if (line.empty()) {
+                    typed.clear();
+                } else {
                     const bool steer = line.front() == '!';
                     const std::string text = trim(steer ? line.substr(1) : line);
                     term::set_status("");
                     try {
                         agent.send_while_running(text, steer);
+                        // A message that is refused stays where it was typed.
+                        typed.clear();
                         // A steer prints at once as the user's line, with when Mason reads it (docs/design/run-fixes.md §2).
                         if (steer) term::line("  › " + term::clip(text, std::max(20, term::width() - 44)) + " " + paint(term::dim, std::string("(") + live::kSteerCaption + ")"));
                         else term::line(paint(term::dim, "  ＋ queued: ") + term::clip(text, std::max(20, term::width() - 18)));
@@ -1156,15 +1150,8 @@ private:
                         term::line(paint(term::yellow, std::string("  ") + error.what()));
                     }
                 }
-            } else if (pressed == 127 || pressed == 8) {
-                // Remove one whole character, which may be several bytes.
-                while (!typed.empty()) {
-                    const unsigned char last = static_cast<unsigned char>(typed.back());
-                    typed.pop_back();
-                    if ((last & 0xC0) != 0x80) break;
-                }
-            } else if (pressed >= 32) {
-                typed += static_cast<char>(pressed);
+            } else {
+                typed.add(pressed);
             }
             if (cancel->load() && !stopping) { stopping = true; term::line(paint(term::dim, "  Stopping…")); }
             // One status line: the phase and the whole run's time (`Writing · 4s`), then the strip. Rows carry the rest.
@@ -1186,7 +1173,7 @@ private:
                                  (strip.empty() ? "" : paint(term::accent, strip) + "  ·  ") + "Esc to stop · type to queue");
             } else {
                 term::set_status("  " + spin + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
-                                 utf8_suffix(typed, static_cast<size_t>(std::max(10, term::width() - 50))));
+                                 typed.tail(std::max(10, term::width() - 50)));
             }
         }
         worker.join();
@@ -1337,7 +1324,10 @@ private:
         } else if (!session_.detail.empty()) {
             term::line("  " + paint(term::dim, session_.detail));
         }
-        if (turn && session_.ask) show_ask(*session_.ask);
+        if (turn && session_.ask) {
+            show_ask(*session_.ask);
+            typing::comes_into_view(true);
+        }
         if (turn && !session_.suggested_note.empty()) suggested_note();
     }
 
@@ -1376,7 +1366,7 @@ private:
         term::line("  “" + text + "”");
         if (!term::interactive) return;
         term::write("  " + paint(term::accent, "y") + " remember   " + paint(term::accent, "n") + " dismiss   " + paint(term::dim, "Enter to skip") + "  › ");
-        const std::string answer = to_lower(trim(read_line().value_or("")));
+        const std::string answer = to_lower(answer_line());
         if (answer != "y" && answer != "yes" && answer != "n" && answer != "no") return;
         try {
             if (answer[0] == 'y') {
@@ -1417,17 +1407,10 @@ private:
                 term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + (rule ? paint(term::accent, "a") + " always for this project…   " : "") +
                             paint(term::accent, "n") + " decline  › ");
             }
-            term::drain_keys();
-            char choice = 0;
-            while (choice == 0) {
-                if (cancel->load()) { term::line("cancelled"); return false; }
-                const int pressed = term::key();
-                if (pressed < 0) continue;
-                if (pressed == 3 || pressed == 27) choice = 'n';
-                else if (commands && pressed >= '1' && pressed <= '4') choice = "ysan"[pressed - '1'];
-                else if (std::string(commands ? "ysan" : "yan").find(static_cast<char>(std::tolower(pressed))) != std::string::npos) choice = static_cast<char>(std::tolower(pressed));
-                if (choice == 'a' && !rule) choice = 0;
-            }
+            char choice = typing::answer(std::string(commands ? "124ysn" : "yn") + (!rule ? "" : commands ? "3a" : "a"), [&] { return cancel->load(); });
+            if (choice == 0) { term::line("cancelled"); return false; }
+            if (choice == 27) choice = 'n';
+            if (choice >= '1' && choice <= '4') choice = "ysan"[choice - '1'];
             if (choice == 'n') { term::line(paint(term::yellow, "declined")); return false; }
             if (choice == 'y') { term::line(paint(term::green, "allowed once")); return true; }
             if (choice == 's') {
@@ -1452,8 +1435,9 @@ private:
             const bool edit = !request.files.empty();
             term::raw(false);
             term::write((edit ? std::string("  Allow changes to [") : "  Allow " + label_of(request.tool) + " when it starts with [") + paint(term::cyan, *request.offer) + "] (Enter keeps it, a single - cancels): ");
-            const std::string typed = trim(read_line().value_or("-"));
-            term::raw(true);
+            typing::comes_into_view();
+            const std::string typed = typing::answered(trim(read_line().value_or("-")));
+            typing::listen();
             if (typed != "-" && add_rule(edit ? saved_rules::kEdits : request.tool, typed.empty() ? *request.offer : typed, true)) return true;
         }
     }
@@ -1513,14 +1497,11 @@ private:
         std::string offered;
         for (size_t i = 0; i < request.choices.size(); i++) offered += paint(term::accent, std::to_string(i + 1) + (app_ask ? "." : "")) + " " + request.choices[i] + (app_ask ? "  " : "   ");
         term::write("  " + offered + "› ");
-        term::drain_keys();
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return pick(last) && false; }
-            const int pressed = term::key();
-            if (pressed < 0) continue;
-            if (pressed == 3 || pressed == 27) return pick(last);
-            if (pressed >= '1' && pressed < '1' + static_cast<int>(request.choices.size())) return pick(static_cast<size_t>(pressed - '1'));
-        }
+        std::string numbers;
+        for (size_t i = 0; i < request.choices.size() && i < 9; i++) numbers += static_cast<char>('1' + i);
+        const char answer = typing::answer(numbers, [&] { return cancel->load(); });
+        if (answer == 0) { term::line("cancelled"); return pick(last) && false; }
+        return pick(answer == 27 ? last : static_cast<size_t>(answer - '1'));
     }
 
     /// "NAME can't read images": keep going without, or switch to a model here that can. The request waits and carries on.
@@ -1535,14 +1516,9 @@ private:
         term::line(bar + model_card::image_ask(request.detail, found));
         const std::string keep = request.choices.front(), change = request.choices.back();
         term::write("  " + paint(term::accent, "1") + " " + keep + (found ? "   " + paint(term::accent, "2") + " " + change : paint(term::dim, "   ·  /models search finds one that can")) + "  › ");
-        term::drain_keys();
-        bool switching = false;
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return false; }
-            const int pressed = term::key();
-            if (pressed == '1' || pressed == 3 || pressed == 27) break;
-            if (pressed == '2' && found) { switching = true; break; }
-        }
+        const char answer = typing::answer(found ? "12" : "1", [&] { return cancel->load(); });
+        if (answer == 0) { term::line("cancelled"); return false; }
+        const bool switching = answer == '2';
         term::line(paint(switching ? term::green : term::yellow, switching ? change : keep));
         if (request.chosen) *request.chosen = switching ? 1 : 0;
         if (!switching) return true;
@@ -1566,7 +1542,7 @@ private:
             if (before) start(*before, kept.context, kept.cpu, kept.cache);
         }
         g_running_cancel = running;
-        term::raw(true);
+        typing::listen();
         if (endpoint && request.switched) *request.switched = *endpoint;
         return true;
     }
@@ -1610,7 +1586,7 @@ private:
                 const std::string question = "Delete session " + std::to_string(chosen) + ", " + doomed.title + "?";
                 if (!term::interactive) { term::line("  " + question + " Not confirmed: there is no terminal to ask."); return true; }
                 term::write("  " + question + " y/n ");
-                const std::string answer = to_lower(trim(read_line().value_or("")));
+                const std::string answer = to_lower(answer_line());
                 if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept.")); return true; }
                 store_.remove(doomed.id);
                 term::line(paint(term::dim, "  Deleted " + doomed.title + "."));
@@ -1802,7 +1778,7 @@ private:
                 if (count > 0) {
                     if (!term::interactive) { term::line("  Not cleared: there is no terminal to ask."); return true; }
                     term::write("  Clear all " + std::to_string(count) + (count == 1 ? " note" : " notes") + "? [y/N] ");
-                    const std::string answer = to_lower(trim(read_line().value_or("")));
+                    const std::string answer = to_lower(answer_line());
                     if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept them.")); return true; }
                 }
             }
@@ -1957,7 +1933,7 @@ private:
                 for (const char* bullet : access_tools::full_bullets()) term::line(paint(term::dim, "  · ") + bullet);
                 if (!term::interactive) { term::line(paint(term::dim, "  Not turned on: there is no terminal to ask. mason --full-access starts a session at Full access.")); return true; }
                 term::write("  " + std::string(access_tools::kFullConfirm) + "? y/N ");
-                const std::string answer = to_lower(trim(read_line().value_or("")));
+                const std::string answer = to_lower(answer_line());
                 if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept " + mode_name() + ".")); return true; }
                 access_tools::confirm_full_access(store_.home());
             }
@@ -2083,13 +2059,13 @@ private:
             items = design_state_->proposal();
             sources = design_state_->proposal_sources();
             term::write("  " + std::string(design::kSystemToReview) + " · " + design::kept_line(items) + ". " + design::kOpenReview + "? Y/n ");
-            const std::string again = to_lower(trim(read_line().value_or("")));
+            const std::string again = to_lower(answer_line());
             if (again == "n" || again == "no") items.clear();
         }
         if (items.empty()) {
             if (!design::has_code(workspace_.root())) return false;
             term::write("  " + std::string(design::kReadFromProject) + "? Y/n ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
+            const std::string answer = to_lower(answer_line());
             if (answer == "n" || answer == "no") return false;
             items = busy<std::vector<design::Proposal>>("Reading the project", [&](const auto&, const CancelToken&) { return design::read_system_from(workspace_.root(), &sources); });
             if (items.empty()) {
@@ -2106,7 +2082,7 @@ private:
                        item.value + (item.detail.empty() ? "" : paint(term::dim, "  " + item.detail)) + (item.kept ? "" : paint(term::dim, "  dropped")));
         }
         term::write("  Numbers to drop (Enter keeps the rest): ");
-        for (const std::string& part : split(replace_all(read_line().value_or(""), ",", " "), ' ', false)) {
+        for (const std::string& part : split(replace_all(answer_line(), ",", " "), ' ', false)) {
             const int number = std::atoi(part.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= items.size()) items[static_cast<size_t>(number - 1)].kept = false;
         }
@@ -3639,12 +3615,8 @@ private:
         term::write("    " + paint(term::accent, "y") + " start anyway   " +
                     (smaller ? paint(term::accent, "s") + " use " + context_label(suggestion.context) + " instead   " : paint(term::accent, "c") + " use CPU   ") +
                     paint(term::accent, "n") + " cancel  " + paint(term::accent, "› "));
-        term::raw(true);
-        int pressed = term::kNoKey;
-        while (!g_ending) {
-            pressed = term::read_key();
-            if (pressed == 'y' || pressed == 'n' || pressed == term::kEscape || pressed == 3 || (smaller && pressed == 's') || (!smaller && pressed == 'c')) break;
-        }
+        typing::listen();
+        const char pressed = typing::answer(smaller ? "yns" : "ync", [] { return g_ending != 0; });
         term::raw(false);
         if (pressed == 'y') { term::line("start anyway"); return std::make_pair(context, false); }
         if (pressed == 's') { term::line("use " + context_label(suggestion.context)); return std::make_pair(suggestion.context, false); }
@@ -4219,7 +4191,7 @@ private:
         term::line(paint(term::dim, picks_note()));
         if (!term::interactive) return;
         term::write("  Download which? Type a number, or press Enter to skip: ");
-        const int number = std::atoi(trim(read_line().value_or("")).c_str());
+        const int number = std::atoi(answer_line().c_str());
         if (number < 1 || static_cast<size_t>(number) > picks.size()) return;
         fetch(picks[static_cast<size_t>(number) - 1].build, picks[static_cast<size_t>(number) - 1].repository);
     }
@@ -4260,7 +4232,7 @@ private:
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].bytes)));
             }
             term::write("  Start which? Type a number, or press Enter to skip: ");
-            const int number = std::atoi(trim(read_line().value_or("")).c_str());
+            const int number = std::atoi(answer_line().c_str());
             if (number >= 1 && static_cast<size_t>(number) <= choices.size()) start(choices[static_cast<size_t>(number) - 1]);
             else term::line(paint(term::dim, "  Later: /models list shows them · /models setup suggests a download · /model switches to a running server."));
         } catch (const Cancelled&) {
@@ -4325,10 +4297,13 @@ public:
                 for (const ChatAttachment& file : attachments_) names.push_back(file.name);
                 term::line(paint(term::dim, "  attached: " + join(names, ", ")));
             }
-            term::write(paint(std::string(term::accent) + term::bold, "chat › "));
-            const std::optional<std::string> input = read_line();
+            const std::string prompt = paint(std::string(term::accent) + term::bold, "chat › "), start = typing::message.message();
+            typing::message.clear();
+            if (start.empty() || !term::interactive) term::write(prompt);
+            // What was typed while the answer was written is at the prompt to go on with.
+            const std::optional<std::string> input = start.empty() || !term::interactive ? read_line() : typing::edit(prompt, start, [] { return g_ending != 0; });
             if (!input) { term::line(); return; }
-            const std::string text = trim(*input);
+            const std::string text = trim(start.empty() && typing::came_with_more() ? typing::edit(prompt, *input + "\n", [] { return g_ending != 0; }).value_or("") : *input);
             if (text.empty()) continue;
             try {
                 if (text[0] == '/') { if (!command(text)) return; }
@@ -4412,15 +4387,11 @@ private:
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return ChatAnswer::No; }
         const bool host = request.tool == "network";
         term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + (host ? " always in Chat   " : " always   ") + paint(term::accent, "n") + " no  › ");
-        term::drain_keys();
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return ChatAnswer::No; }
-            const int pressed = term::key();
-            if (pressed < 0) continue;
-            const int lowered = std::tolower(pressed);
-            if (pressed == 3 || pressed == 27 || lowered == 'n') { term::line(paint(term::yellow, "no")); return ChatAnswer::No; }
-            if (lowered == 'y') { term::line(paint(term::green, "once")); return ChatAnswer::Once; }
-            if (lowered == 'a') { term::line(paint(term::green, "always")); return ChatAnswer::Always; }
+        switch (typing::answer("yan", [&] { return cancel->load(); })) {
+            case 0: term::line("cancelled"); return ChatAnswer::No;
+            case 'y': term::line(paint(term::green, "once")); return ChatAnswer::Once;
+            case 'a': term::line(paint(term::green, "always")); return ChatAnswer::Always;
+            default: term::line(paint(term::yellow, "no")); return ChatAnswer::No;
         }
     }
 
@@ -4454,7 +4425,7 @@ private:
             feed.done = true;
         });
         g_running_cancel = cancel.get();
-        term::raw(true);
+        typing::listen();
         const auto started = std::chrono::steady_clock::now();
         LivePrinter printer([this](const Activity& step) { show_step(step); });
         while (true) {
@@ -4477,15 +4448,17 @@ private:
                 feed.answered.notify_all();
                 continue;
             }
-            const int pressed = term::key_within(40);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
+            const typing::Press pressed = typing::press(40);
+            if (pressed.kind == typing::Press::Kind::Escape || pressed.kind == typing::Press::Kind::Interrupt) cancel->store(true);
+            else typing::message.add(pressed);
             const auto now = std::chrono::steady_clock::now();
             const std::vector<std::string> rows = printer.rows(now);
             term::set_rows(rows);
             const std::string shown = printer.doing(now);
             const int room = std::max(20, term::width() - 34);
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
-            term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
+            if (!typing::message.empty()) term::set_status(typing::message_line());
+            else term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
                              (static_cast<int>(utf8_length(shown)) > room ? utf8_prefix(shown, static_cast<size_t>(room - 1)) + "…" : shown) + " · " + term::pad(live::elapsed(seconds), 6) + "  ·  Esc to stop");
         }
         worker.join();
