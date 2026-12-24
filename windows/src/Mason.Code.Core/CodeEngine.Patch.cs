@@ -62,19 +62,8 @@ public sealed partial class CodeEngine
         foreach (var item in planned) if (item.After != null) _ = CodeWorkspace.Bytes(item.After, item.Before?.Bom == true);
         if (session.Permission == CodePermission.ReviewEdits)
         {
-            var rows = new System.Text.StringBuilder();
-            int shown = 0;
-            foreach (var item in planned)
-            {
-                rows.Append(item.After != null ? item.Before != null ? "Edit " : "Create " : "Delete ").Append(item.Path).Append('\n');
-                foreach (var row in CodeProtocol.Diff(item.Before?.Content ?? "", item.After ?? ""))
-                {
-                    if (row.Kind == ' ' || shown >= 60) continue;
-                    rows.Append(row.Kind).Append(' ').Append(row.Text).Append('\n');
-                    shown++;
-                }
-            }
-            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), rows.ToString().TrimEnd('\n')) { Subject = planned[0].Path, Files = planned.Select(p => p.Path).ToArray(), Exact = CodeContext.Hash(input.Trim()) });
+            var shown = CodeEditRows.Question(planned.Select(p => ((p.After == null ? "Delete " : p.Before == null ? "Create " : "Edit ") + p.Path, p.Before?.Content, p.After)));
+            await review(new("apply_patch", "Apply a patch to " + planned.Count + (planned.Count == 1 ? " file" : " files"), shown) { Subject = planned[0].Path, Files = planned.Select(p => p.Path).ToArray(), Exact = CodeContext.Hash(input.Trim()) });
             CodeEdits.StillAsShown(scope, session, planned.Select(p => (p.Path, p.Before)));
         }
         ct.ThrowIfCancellationRequested();

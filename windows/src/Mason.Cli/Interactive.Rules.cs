@@ -10,16 +10,26 @@ internal sealed partial class Interactive
         ("/rules allow|deny edits PATH", "The same for changes to a file or a folder: /rules deny edits secrets/"),
     ];
 
-    /// <summary>What is asked about. A command is shown whole, wrapped to the window; a long diff says how much it leaves out.</summary>
+    /// <summary>What is asked about. A command is shown whole, wrapped to the window; a long edit says how much it leaves out.</summary>
     static void ShowRequest(CodeApproval request)
     {
         string bar = Term.Paint(Term.Yellow, "  ▌ "); int width = Math.Max(20, Term.Width - 6);
         bool edit = CodeEditRules.IsEditTool(request.Tool), command = CodeCommandRules.IsCommandTool(request.Tool);
         foreach (var line in CodeVisible.Wrap(request.Description, width)) Term.Line(bar + line);
-        var detail = (edit ? CodeVisible.Text(request.Detail).ReplaceLineEndings("\n").Split('\n').Select(l => Term.Clip(l, width)) : CodeVisible.Wrap(request.Detail, width)).ToArray();
-        int shown = command ? detail.Length : Math.Min(40, detail.Length);
+        var detail = (edit ? EditRows(request, 40).Select(l => Term.Clip(l, width)) : CodeVisible.Wrap(request.Detail, width)).ToArray();
+        int shown = command || edit ? detail.Length : Math.Min(40, detail.Length);
         foreach (var line in detail.Take(shown)) Term.Line(bar + Term.Paint(!edit ? Term.Dim : line.StartsWith('+') ? Term.Green : line.StartsWith('-') ? Term.Red : Term.Dim, line));
         if (detail.Length - shown is > 0 and var more) Term.Line(bar + Term.Paint(Term.Dim, $"… {more} more line{(more == 1 ? "" : "s")}"));
+    }
+
+    static IReadOnlyList<string> EditRows(CodeApproval request, int most) => CodeEditRows.Cut(CodeVisible.Text(request.Detail).Replace("\r\n", "\n").Split('\n'), most);
+
+    /// <summary>The same for /task show, which has room for a few lines.</summary>
+    static IReadOnlyList<string> FirstRows(CodeApproval request, int most)
+    {
+        if (CodeEditRules.IsEditTool(request.Tool)) return EditRows(request, most);
+        var lines = request.Detail.ReplaceLineEndings("\n").Split('\n'); int more = lines.Length - most;
+        return more <= 0 ? lines : [.. lines.Take(most), $"… {more} more line{(more == 1 ? "" : "s")}"];
     }
 
     /// <summary>"Always allow…": what was offered, or what the user types instead. True when the rule is saved.</summary>

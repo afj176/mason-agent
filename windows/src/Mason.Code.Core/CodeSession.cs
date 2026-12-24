@@ -950,8 +950,14 @@ public static class CodeProtocol
         }
         else
         {
-            for (int i = prefix; i < left.Length - suffix; i++) rows.Add(new('-', i + 1, null, left[i]));
-            for (int i = prefix; i < right.Length - suffix; i++) rows.Add(new('+', null, i + 1, right[i]));
+            // Few changes far apart in a long file: what is between them did not change.
+            int x = prefix, y = prefix;
+            foreach (var (i, j) in (CodeEditRows.Shared(left, right, prefix, n, m) ?? []).Append((n, m)))
+            {
+                for (; x < prefix + i; x++) rows.Add(new('-', x + 1, null, left[x]));
+                for (; y < prefix + j; y++) rows.Add(new('+', null, y + 1, right[y]));
+                if (i < n) rows.Add(new(' ', ++x, ++y, left[x - 1]));
+            }
         }
         for (int i = 0; i < suffix; i++) rows.Add(new(' ', left.Length - suffix + i + 1, right.Length - suffix + i + 1, left[left.Length - suffix + i]));
         var visible = new bool[rows.Count];

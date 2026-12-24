@@ -158,6 +158,55 @@ static void test_edits_keep_line_endings() {
     expect(all.matches.size() == 2 && edits::apply("a\r\nx\r\nb\r\nx\r\n", all, "\ny", true) == "a\r\ny\r\nb\r\ny\r\n", "every place of several");
 }
 
+/// The question for a long edit says how much it leaves out, in the app and in the terminal, which has less room.
+static void test_long_edit_questions() {
+    const auto lines = [](int count, const std::string& word = "line") {
+        std::string text;
+        for (int i = 1; i <= count; i++) text += word + " " + std::to_string(i) + "\n";
+        return text;
+    };
+    const auto asked = [](const ModelReply& step, const std::map<std::string, std::string>& files = {}) {
+        Repository p(false);
+        for (const auto& [path, text] : files) p.write(path, text);
+        p.session.permission = Permission::ReviewEdits;
+        ScriptedModel model;
+        for (const auto& [path, text] : files) model.replies.push_back(call("read_file", {{"path", path}}));
+        model.replies.push_back(step);
+        model.replies.push_back(say("All right, nothing is changed."));
+        std::vector<std::string> rows;
+        Agent(p.store, model, [&](const ApprovalRequest& request) { rows = split(request.detail, '\n'); return false; }, [](const AgentEvent&) {}).run(p.session, "Change the files");
+        return rows.empty() ? std::vector<std::string>{"<nothing asked>"} : rows;
+    };
+    std::vector<std::string> rows = asked(call("write_file", {{"path", "a.txt"}, {"content", lines(300)}}));
+    expect(rows.size() == 61 && rows.front() == "+ line 1" && rows[59] == "+ line 60" && rows.back() == "… 240 more changed lines", "the first 60 lines, and how many more there are: " + rows.back());
+    expect(asked(call("write_file", {{"path", "a.txt"}, {"content", lines(61)}})).back() == "… 1 more changed line", "one more");
+    expect(asked(call("write_file", {{"path", "a.txt"}, {"content", lines(60)}})).back() == "+ line 60", "nothing is missing, so nothing is said");
+    rows = asked(call("edit_file", {{"path", "a.txt"}, {"old_text", "one\n"}, {"new_text", lines(100)}}), {{"a.txt", "one\ntwo\n"}});
+    expect(rows.front() == "- one" && rows.back() == "… 41 more changed lines", "an edit: " + rows.back());
+    rows = asked(call("edit_file", {{"path", "a.txt"}, {"edits", {{{"old_text", "one\n"}, {"new_text", lines(50)}}, {{"old_text", "two\n"}, {"new_text", lines(50, "more")}}}}}), {{"a.txt", "one\ntwo\n"}});
+    expect(rows.back() == "… 42 more changed lines", "several edits: " + rows.back());
+
+    // Every file of a patch is named, also when there is no room left for its lines.
+    std::string sections;
+    for (int file = 1; file <= 5; file++) sections += "*** Add File: " + std::to_string(file) + ".txt\n+" + replace_all(trim(lines(50)), "\n", "\n+") + "\n";
+    rows = asked(call("apply_patch", {{"input", "*** Begin Patch\n" + sections + "*** Delete File: old.txt\n*** End Patch"}}), {{"old.txt", "old\n"}});
+    std::string words;
+    for (const std::string& row : rows) {
+        if (!starts_with(row, "+ ")) words += row + "|";
+    }
+    expect(words == "Create 1.txt|… 10 more changed lines|Create 2.txt|… 10 more changed lines|Create 3.txt|… 12 more changed lines|Create 4.txt|… 50 more changed lines|Create 5.txt|… 50 more changed lines|Delete old.txt|… 1 more changed line|",
+           "a patch of many files: " + words);
+
+    // Where there is less room it is cut once more.
+    const std::vector<std::string> longer = split(edits::question(std::nullopt, lines(300)), '\n');
+    expect(edits::cut(longer, 40).size() == 41 && edits::cut(longer, 40)[39] == "+ line 40" && edits::cut(longer, 40).back() == "… 260 more changed lines", "the numbers add up: " + edits::cut(longer, 40).back());
+    expect(edits::cut(longer, 60) == longer && edits::cut(longer, 100) == longer, "with room for all of it nothing changes");
+    const std::vector<std::string> small = split(edits::question({{"Edit a.txt", "one\n", lines(3)}, {"Create b.txt", std::nullopt, "x\n"}, {"Delete c.txt", "c\n", std::nullopt}}), '\n');
+    expect(small == std::vector<std::string>{"Edit a.txt", "- one", "+ line 1", "+ line 2", "+ line 3", "Create b.txt", "+ x", "Delete c.txt", "- c"}, "a small patch: " + join(small, "|"));
+    expect(edits::cut(small, 4).back() == "… 3 more changed lines and 2 more files" && edits::cut(small, 7).back() == "… 1 more changed line and 1 more file" && edits::cut(small, 8).back() == "… 1 more changed line", "files that are not named are counted too: " + edits::cut(small, 4).back());
+    expect(edits::question("… 5 more changed lines\n", lines(60)).find("… 1 more changed line") != std::string::npos, "a line of the file that reads like Mason's counts as one line");
+}
+
 /// Applying a background run: a file is written only when all its changes fit, and the others go on.
 static void test_background_files_whole() {
     const auto lines = [](const std::map<int, std::string>& changed) {

@@ -3,6 +3,7 @@
 
 #include "background.hpp"
 #include "delivery.hpp"
+#include "edits.hpp"
 #include "network.hpp"
 #include "shell.hpp"
 #include "visuals.hpp"
@@ -2442,7 +2443,9 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     if (!command && !request.detail.empty()) {
         auto* lines = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
         std::vector<std::string> detail = split(replace_all(visible::text(request.detail), "\r\n", "\n"), '\n');
-        if (detail.size() > 200) {
+        if (saved_rules::is_edit(request.tool)) {
+            detail = edits::cut(std::move(detail), 200);
+        } else if (detail.size() > 200) {
             const size_t more = detail.size() - 200;
             detail.resize(200);
             detail.push_back("… " + std::to_string(more) + (more == 1 ? " more line" : " more lines"));

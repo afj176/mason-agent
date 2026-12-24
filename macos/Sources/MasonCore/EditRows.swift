@@ -33,6 +33,11 @@ public enum EditRows {
         return rows.prefix(most) + ["… " + missing.filter { !$0.isEmpty }.joined(separator: " and ")]
     }
 
+    /// What a card shows of what is asked about.
+    public static func shown(_ request: ApprovalRequest, most: Int) -> [String] {
+        EditRules.isEditTool(request.tool) ? cut(Visible.lines(request.detail), most: most) : Visible.lines(request.detail, most: most)
+    }
+
     /// How many lines a line that `cut` added stands for.
     private static func left(_ row: String) -> Int? {
         let words = row.split(separator: " ")

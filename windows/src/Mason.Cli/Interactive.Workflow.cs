@@ -264,7 +264,7 @@ internal sealed partial class Interactive
         {
             var id = Find(); var status = tasks.Status(id);
             var text = TaskLine(tasks, id);
-            if (status.Decision is { } waiting && status.Active) text += "\n" + waiting.Approval.Description + (waiting.Approval.Detail.Length > 0 ? "\n" + string.Join("\n", waiting.Approval.Detail.ReplaceLineEndings("\n").Split('\n').Take(20)) : "");
+            if (status.Decision is { } waiting && status.Active) text += "\n" + waiting.Approval.Description + (waiting.Approval.Detail.Length > 0 ? "\n" + string.Join("\n", FirstRows(waiting.Approval, 20)) : "");
             foreach (var line in tasks.Tail(id).TakeLast(12))
             {
                 try

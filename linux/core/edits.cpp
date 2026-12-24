@@ -323,6 +323,55 @@ std::string changed_region(const std::optional<std::string>& before, const std::
     return out;
 }
 
+namespace {
+
+/// How many lines a line that `cut` added stands for; 0 for any other line.
+size_t missing(const std::string& row) {
+    static const std::string mark = "… ", words = " more changed line";
+    const size_t at = row.find(words);
+    if (!starts_with(row, mark) || at == std::string::npos) return 0;
+    const std::string number = row.substr(mark.size(), at - mark.size());
+    return number.empty() || number.size() > 9 || number.find_first_not_of("0123456789") != std::string::npos ? 0 : std::stoul(number);
+}
+
+std::vector<std::string> changed_rows(const std::optional<std::string>& before, const std::string& after, size_t most) {
+    std::vector<std::string> rows;
+    for (const DiffLine& row : diff_lines(before, after)) {
+        if (row.kind != ' ') rows.push_back(std::string(1, row.kind) + " " + row.text);
+    }
+    return cut(std::move(rows), most);
+}
+
+}  // namespace
+
+std::vector<std::string> cut(std::vector<std::string> rows, size_t most) {
+    if (rows.size() <= most) return rows;
+    size_t lines = 0, files = 0;
+    for (size_t i = most; i < rows.size(); i++) {
+        if (starts_with(rows[i], "+ ") || starts_with(rows[i], "- ")) lines++;
+        else if (const size_t more = missing(rows[i]); more > 0) lines += more;
+        else files++;
+    }
+    const auto counted = [](size_t count, const std::string& what) { return std::to_string(count) + " more " + what + (count == 1 ? "" : "s"); };
+    rows.resize(most);
+    rows.push_back("… " + (lines == 0 ? "" : counted(lines, "changed line")) + (lines == 0 || files == 0 ? "" : " and ") + (files == 0 ? "" : counted(files, "file")));
+    return rows;
+}
+
+std::string question(const std::optional<std::string>& before, const std::string& after) { return join(changed_rows(before, after, 60), "\n"); }
+
+std::string question(const std::vector<Asked>& files) {
+    std::vector<std::string> rows;
+    size_t room = 120;
+    for (const Asked& file : files) {
+        rows.push_back(file.title);
+        const std::vector<std::string> own = changed_rows(file.before, file.after.value_or(""), std::min<size_t>(40, room));
+        rows.insert(rows.end(), own.begin(), own.end());
+        room -= std::min(room, own.size());
+    }
+    return join(rows, "\n");
+}
+
 std::string current_region(const std::string& text, const std::string& old_text) {
     const std::vector<std::string> lines = plain_lines(text);
     if (lines.size() <= 80) return numbered(text, 1, static_cast<int>(lines.size()));

@@ -1651,9 +1651,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             else if (prior != null) (next, whitespace) = CodeEdits.Apply(prior.Path, prior.Content, edits);
             if (session.Permission == CodePermission.ReviewEdits)
             {
-                string diff = prior == null ? S(a, "content") : whole ? string.Join("\n", CodeProtocol.Diff(prior.Content, next!).Where(r => r.Kind != ' ').Take(120).Select(r => r.Kind + " " + r.Text))
-                    : string.Join("\n\n", edits.Select(e => "Replace" + (e.ReplaceAll ? " every match of" : "") + ":\n" + e.OldText + "\nWith:\n" + e.NewText));
-                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, diff) { Subject = path, Files = [path], Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
+                await Review(new(tool, (prior != null ? "Edit " : "Create ") + path, CodeEditRows.Question(prior?.Content, next ?? S(a, "content"))) { Subject = path, Files = [path], Exact = CodeContext.Hash(whole ? [new CodeEdit("", S(a, "content"), true)] : edits) });
                 CodeEdits.StillAsShown(scope, session, [(path, prior)]);
             }
             ct.ThrowIfCancellationRequested();

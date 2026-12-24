@@ -3360,14 +3360,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             const size_t changes = arguments["edits"].size();
             if (session.permission == Permission::ReviewEdits) {
-                std::string rows;
-                int shown = 0;
-                for (const DiffLine& row : diff_lines(before, after)) {
-                    if (row.kind == ' ' || shown >= 60) continue;
-                    rows += std::string(1, row.kind) + " " + row.text + "\n";
-                    shown++;
-                }
-                ApprovalRequest request = exactly({call.name, "Edit " + *path + " (" + std::to_string(changes) + " changes)", rows, *path}, seen_key(workspace, *path) + "\n" + written(texts));
+                ApprovalRequest request = exactly({call.name, "Edit " + *path + " (" + std::to_string(changes) + " changes)", edits::question(before, after), *path}, seen_key(workspace, *path) + "\n" + written(texts));
                 request.files = {*path};
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined these edits. Do not retry them; ask what they want instead.");
@@ -3431,14 +3424,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 texts = *content;
             }
             if (session.permission == Permission::ReviewEdits) {
-                std::string rows;
-                int shown = 0;
-                for (const DiffLine& row : diff_lines(before, after)) {
-                    if (row.kind == ' ' || shown >= 60) continue;
-                    rows += std::string(1, row.kind) + " " + row.text + "\n";
-                    shown++;
-                }
-                ApprovalRequest request = exactly({call.name, (before ? "Edit " : "Create ") + *path, rows, *path}, key + "\n" + written(texts));
+                ApprovalRequest request = exactly({call.name, (before ? "Edit " : "Create ") + *path, edits::question(before, after), *path}, key + "\n" + written(texts));
                 request.files = {*path};
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined this edit. Do not retry it; ask what they want instead.");
@@ -3546,17 +3532,9 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const auto turn_of = [&](const Planned& file) { return file.after ? 1 : in_the_way.count(file.path) ? 0 : 2; };
             planned.sort([&](const Planned& a, const Planned& b) { return turn_of(a) < turn_of(b); });
             if (session.permission == Permission::ReviewEdits) {
-                std::string rows;
-                int shown = 0;
-                for (const Planned& item : planned) {
-                    rows += (item.after ? (item.before ? "Edit " : "Create ") : "Delete ") + item.path + "\n";
-                    for (const DiffLine& row : diff_lines(item.before, item.after.value_or(""))) {
-                        if (row.kind == ' ' || shown >= 60) continue;
-                        rows += std::string(1, row.kind) + " " + row.text + "\n";
-                        shown++;
-                    }
-                }
-                ApprovalRequest request = exactly({call.name, "Apply a patch to " + std::to_string(planned.size()) + (planned.size() == 1 ? " file" : " files"), rows, planned.front().path}, trim(*input));
+                std::vector<edits::Asked> asked;
+                for (const Planned& item : planned) asked.push_back({(item.after ? (item.before ? "Edit " : "Create ") : "Delete ") + item.path, item.before, item.after});
+                ApprovalRequest request = exactly({call.name, "Apply a patch to " + std::to_string(planned.size()) + (planned.size() == 1 ? " file" : " files"), edits::question(asked), planned.front().path}, trim(*input));
                 request.files = named;
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined this patch. Do not retry it; ask what they want instead.");

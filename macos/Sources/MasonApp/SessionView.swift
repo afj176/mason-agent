@@ -308,7 +308,7 @@ struct ApprovalCard: View {
             if !request.detail.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(Visible.lines(request.detail, most: 200).enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(EditRows.shown(request, most: 200).enumerated()), id: \.offset) { _, line in
                             Text(line.isEmpty ? " " : line)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(line.hasPrefix("+") ? Brand.success : line.hasPrefix("-") ? Brand.critical : Color.secondary)

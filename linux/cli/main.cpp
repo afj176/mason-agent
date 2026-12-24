@@ -18,6 +18,7 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "agent.hpp"
+#include "edits.hpp"
 #include "changes_card.hpp"
 #include "keep.hpp"
 #include "downloads.hpp"
@@ -1458,8 +1459,8 @@ private:
         const int width = std::max(20, term::width() - 6);
         const bool command = saved_rules::is_command(request.tool), edit = saved_rules::is_edit(request.tool);
         for (const std::string& row : term::fold(request.title, width)) term::line(bar + (command ? paint(term::cyan, row) : row));
-        const std::vector<std::string> detail = edit ? term::lines_of(request.detail) : term::fold(request.detail, width);
-        const size_t shown = command ? detail.size() : std::min<size_t>(40, detail.size());
+        const std::vector<std::string> detail = edit ? edits::cut(term::lines_of(request.detail), 40) : term::fold(request.detail, width);
+        const size_t shown = command || edit ? detail.size() : std::min<size_t>(40, detail.size());
         for (size_t i = 0; i < shown; i++) {
             const std::string& row = detail[i];
             term::line(bar + paint(edit && starts_with(row, "+") ? term::green : edit && starts_with(row, "-") ? term::red : term::dim, edit ? term::clip(row, width) : row));

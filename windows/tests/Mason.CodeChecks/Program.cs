@@ -99,6 +99,8 @@ if(args.Length==2 && args[0]=="--undo-commit-checks"){int count=0;await UndoComm
 if(args.Length==2 && args[0]=="--rewind-fork-checks"){int count=0;await RewindForkChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rewind and fork checks passed.");return;}
 if(args.Length==2 && args[0]=="--undo-file-checks"){int count=0;await UndoFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo file checks passed.");return;}
 if(args.Length==2 && args[0]=="--run-commit-checks"){int count=0;await RunCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--snapshot-keeping-checks"){int count=0;await SnapshotKeepingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" snapshot keeping checks passed.");return;}
+if(args.Length==2 && args[0]=="--edit-question-checks"){int count=0;await EditQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit question checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-apply-checks"){int count=0;await EditApplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit and apply checks passed.");return;}
 if(args.Length==2 && args[0]=="--partly-written-patch-checks"){int count=0;await PartlyWrittenPatchChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" partly written patch checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-endings-checks"){int count=0;EditEndingsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit endings checks passed.");return;}
@@ -408,6 +410,8 @@ try
     await RewindForkChecks.Run(root,Check);
     await UndoFileChecks.Run(root,Check);
     await RunCommitChecks.Run(root,Check);
+    await SnapshotKeepingChecks.Run(root,Check);
+    await EditQuestionChecks.Run(root,Check);
     await EditApplyChecks.Run(root,Check);
     await PartlyWrittenPatchChecks.Run(root,Check);
     EditEndingsChecks.Run(Check);

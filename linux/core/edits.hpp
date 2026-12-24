@@ -59,6 +59,21 @@ std::string changed_while_waiting(const std::string& path, const std::optional<s
 /// changed region on the following lines.
 std::string result(const std::string& verb, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool loose, const std::string& extra = "");
 
+/// A file as the question about a patch shows it: "Edit src/a.txt", and its text before and after (none: it goes).
+struct Asked {
+    std::string title;
+    std::optional<std::string> before, after;
+};
+
+/// What the question about an edit shows: the changed lines, each with its sign. What it leaves out it says, in a line of
+/// its own: "… 240 more changed lines" (docs/design/review-fixes.md §22).
+std::string question(const std::optional<std::string>& before, const std::string& after);
+/// The same for the files of a patch: every file is named, and the lines share the room.
+std::string question(const std::vector<Asked>& files);
+/// At most `most` of these lines, and what is missing then. Where there is less room they can be cut again: the numbers
+/// add up.
+std::vector<std::string> cut(std::vector<std::string> rows, size_t most);
+
 /// What edit_file says when old_text matched more than once: how many and where.
 std::string several(const std::string& path, const Found& found);
 

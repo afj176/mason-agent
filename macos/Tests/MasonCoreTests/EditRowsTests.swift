@@ -49,5 +49,7 @@ final class EditRowsTests: XCTestCase {
         XCTAssertEqual(EditRows.cut(patch, most: 4), ["Edit a.txt", "- one", "+ line 1", "+ line 2", "… 2 more changed lines and 2 more files"])
         XCTAssertEqual(EditRows.cut(patch, most: 7).last, "… 1 more file")
         XCTAssertEqual(EditRows.of(before: "… 5 more changed lines\n", after: "", most: 0), ["… 1 more changed line"], "a line of the file that reads like one of Mason's counts as one line")
+        let edit = ApprovalRequest(tool: "edit_file", title: "Edit 2 files", detail: patch.joined(separator: "\n"), subject: "a.txt, b.txt"), command = ApprovalRequest(tool: "run_command", title: "ls", detail: "a\nb\nc", subject: "ls")
+        XCTAssertEqual(EditRows.shown(edit, most: 4).last, "… 2 more changed lines and 2 more files"); XCTAssertEqual(EditRows.shown(command, most: 1), ["a", "… 2 more lines"])
     }
 }
