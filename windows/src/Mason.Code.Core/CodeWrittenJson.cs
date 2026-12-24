@@ -99,7 +99,7 @@ public readonly record struct CodeWrittenJson(CodeWritten State, string Json, in
         return new(CodeWritten.Cut, Parses(part) ? part : closers.Length > 0 && closers[^1] == ']' ? "[]" : "{}", at, open.Count);
     }
 
-    static bool Parses(string json)
+    internal static bool Parses(string json)
     {
         try { using var _ = JsonDocument.Parse(json); return true; }
         catch (JsonException) { return false; }

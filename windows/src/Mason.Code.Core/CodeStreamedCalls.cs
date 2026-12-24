@@ -41,8 +41,14 @@ public sealed class CodeStreamedCalls
 
         // A piece without a name carries on with the call, whatever id it has. A name begins a new one, unless it is said
         // again with every piece or comes in pieces itself.
-        bool Continues(Call known) => name.Length == 0 || known.Name.Length == 0 ||
-            (id.Length > 0 && known.Id.Length > 0 ? id == known.Id : number != null && (name == known.Name || known.Arguments.Length == 0));
+        bool Continues(Call known)
+        {
+            if (name.Length == 0 || known.Name.Length == 0) return true;
+            if (id.Length > 0 && known.Id.Length > 0) return id == known.Id;
+            if (number == null || name != known.Name && known.Arguments.Length > 0) return false;
+            // Both whole: the same tool twice.
+            return !arguments.AsSpan().TrimStart().StartsWith('{') || !CodeWrittenJson.Parses(known.Arguments.ToString());
+        }
     }
 
     /// <summary>The calls of the whole reply: those with a name, up to the most that run. One without an id gets one.

@@ -85,7 +85,7 @@ public enum ToolCallRecovery {
         }
         guard !calls.isEmpty else { return ([], problem, text) }
         let before = written[0..<first].replacingOccurrences(of: #"```[A-Za-z_]*\s*$"#, with: "", options: .regularExpression)
-        return (calls, nil, before.trimmingCharacters(in: .whitespacesAndNewlines))
+        return (Array(calls.prefix(ModelReply.mostCalls)), nil, before.trimmingCharacters(in: .whitespacesAndNewlines))
     }
     static func unreadable(_ why: String) -> String {
         "Your tool call was written as text and could not be read: " + why + ". Call the tool again through the tool-call channel, or write it as JSON with name and arguments."

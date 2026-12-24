@@ -617,7 +617,10 @@ public sealed partial class LocalAiClient
         }
         while (!ended)
         {
-            var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
+            int read; IOException? broken = null;
+            try { read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false); }
+            // What arrived before the connection broke counts as it does at the end of the stream.
+            catch (IOException e) when (!cancellation.IsCancellationRequested) { read = 0; broken = e; }
             if (read == 0)
             {
                 // The last line may come without its line break. When the reply was cut off in the middle of it, it says nothing.
@@ -626,7 +629,7 @@ public sealed partial class LocalAiClient
                 if (ended) break;
                 // The reason it finished is as good as the closing marker.
                 if (finish != null) { End(); break; }
-                throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
+                throw broken ?? new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
             }
             received?.Invoke();
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);

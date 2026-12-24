@@ -62,8 +62,8 @@ struct WrittenJSON: Equatable {
                 written.append(byte); at += 1
                 comma = nil; complete = written.count; next = .end
                 guard closers.isEmpty else { continue }
-                let whole = made(written[...])
-                return parses(whole) ? WrittenJSON(state: .whole, json: whole, end: at) : WrittenJSON(end: at)
+                guard let whole = readable(made(written[...])) else { return WrittenJSON(end: at) }
+                return WrittenJSON(state: .whole, json: whole, end: at)
             case UInt8(ascii: ","):
                 guard next == .end else { break loop }
                 comma = written.count; complete = written.count; next = .item
@@ -95,11 +95,10 @@ struct WrittenJSON: Equatable {
         }
         let missing = Array(closers.reversed()), ends = at == bytes.count || bytes[at] == UInt8(ascii: "<") || bytes[at] == UInt8(ascii: "`")
         if !stopped, ends, next == .item || next == .end {
-            let closed = made(written[..<(comma ?? written.count)], missing)
-            if parses(closed) { return WrittenJSON(state: .closed, json: closed, end: at, open: closers.count) }
+            let closed = readable(made(written[..<(comma ?? written.count)], missing))
+            if let closed { return WrittenJSON(state: .closed, json: closed, end: at, open: closers.count) }
         }
-        let part = made(written[..<complete], missing)
-        guard stopped, parses(part) else { return WrittenJSON(end: at, open: closers.count) }
+        guard stopped, let part = readable(made(written[..<complete], missing)) else { return WrittenJSON(end: at, open: closers.count) }
         return WrittenJSON(state: .cut, json: part, end: at, open: closers.count)
     }
 
@@ -111,6 +110,40 @@ struct WrittenJSON: Equatable {
         }
     }
     static func parses(_ json: String) -> Bool { (try? JSONSerialization.jsonObject(with: Data(json.utf8))) != nil }
+
+    /// The object a text holds, with its broken characters mended; nil when it holds none.
+    static func object(_ json: String) -> [String: Any]? {
+        func read(_ text: String) -> Any? { try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
+        return (read(json) ?? read(mended(json))) as? [String: Any]
+    }
+    /// The text as JSON, with its broken characters mended when it has some; nil when it is none.
+    private static func readable(_ json: String) -> String? {
+        if parses(json) { return json }
+        guard json.contains("\\u") else { return nil }
+        let better = mended(json)
+        return parses(better) ? better : nil
+    }
+    /// The same JSON with "�" for half of a character pair (\ud83d without its \ude00), which is no text. A broken character
+    /// ends no reply (docs/design/review-fixes.md §7).
+    static func mended(_ json: String) -> String {
+        let bytes = Array(json.utf8), backslash = UInt8(ascii: "\\")
+        var made: [UInt8] = [], at = 0
+        // What the \uXXXX at a place stands for.
+        func unit(_ at: Int) -> Int {
+            guard at + 6 <= bytes.count, bytes[at] == backslash, bytes[at + 1] == UInt8(ascii: "u") else { return 0 }
+            return Int(String(decoding: bytes[(at + 2)..<(at + 6)], as: UTF8.self), radix: 16) ?? 0
+        }
+        while at < bytes.count {
+            let first = unit(at)
+            // What follows a backslash belongs to it.
+            var length = bytes[at] == backslash ? 2 : 1
+            if (0xD800...0xDBFF).contains(first), (0xDC00...0xDFFF).contains(unit(at + 6)) { length = 12 }
+            else if (0xD800...0xDFFF).contains(first) { made += Array("\\ufffd".utf8); at += 6; continue }
+            made += bytes[at..<min(at + length, bytes.count)]
+            at += length
+        }
+        return String(decoding: made, as: UTF8.self)
+    }
 
     /// What a tool call's arguments say, and whether the reply stopped inside them. nil when they are not a JSON object.
     static func arguments(_ written: String, lengthLimit: Bool = false) -> (json: String, cut: Bool)? {

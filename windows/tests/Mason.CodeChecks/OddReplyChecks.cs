@@ -18,22 +18,28 @@ static class OddReplyChecks
     static string Call(string? place, string? id, string? name, string arguments) => "{" + (place == null ? "" : "\"index\":" + place + ",") + (id == null ? "" : "\"id\":\"" + id + "\",") +
         "\"type\":\"function\",\"function\":{" + (name == null ? "" : "\"name\":\"" + name + "\",") + "\"arguments\":" + JsonSerializer.Serialize(arguments) + "}}";
 
-    static Task<(AiChatResult Result, string Text, string Thinking)> Of(string stream) => Of(Encoding.UTF8.GetBytes(stream));
-    static async Task<(AiChatResult Result, string Text, string Thinking)> Of(byte[] stream)
+    /// <summary>A reply whose connection breaks where it stops.</summary>
+    sealed class Broken(byte[] sent) : MemoryStream(sent)
     {
-        var text = new StringBuilder(); var thinking = new StringBuilder(); using var bytes = new MemoryStream(stream);
+        public const string Words = "The response ended prematurely.";
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => await base.ReadAsync(buffer, ct) is > 0 and var read ? read : throw new IOException(Words);
+    }
+    static Task<(AiChatResult Result, string Text, string Thinking)> Of(string stream, bool breaks = false) => Of(Encoding.UTF8.GetBytes(stream), breaks);
+    static async Task<(AiChatResult Result, string Text, string Thinking)> Of(byte[] stream, bool breaks = false)
+    {
+        var text = new StringBuilder(); var thinking = new StringBuilder(); using var bytes = breaks ? new Broken(stream) : new MemoryStream(stream);
         var result = await LocalAiClient.ReadChatStream(bytes, part => text.Append(part), default, part => thinking.Append(part), allowToolCalls: true);
         return (result, text.ToString(), thinking.ToString());
     }
-    static async Task<string> Seen(string stream)
+    static async Task<string> Seen(string stream, bool breaks = false)
     {
-        try { var reply = await Of(stream); return string.Join(" ", reply.Result.ToolCalls.Select(c => c.Id + ":" + c.Name + c.Arguments + (c.Cut ? "!" : ""))) + "|" + reply.Text + "|" + reply.Result.FinishReason; }
+        try { var reply = await Of(stream, breaks); return string.Join(" ", reply.Result.ToolCalls.Select(c => c.Id + ":" + c.Name + c.Arguments + (c.Cut ? "!" : ""))) + "|" + reply.Text + "|" + reply.Result.FinishReason; }
         catch (Exception error) { return error.GetType().Name + ": " + error.Message; }
     }
 
     public static async Task Run(string root, Action<bool, string> check)
     {
-        async Task Same(string stream, string expected, string what) { var seen = await Seen(stream); check(seen == expected, what + (seen == expected ? "" : ": " + (seen.Length > 300 ? seen[..300] : seen))); }
+        async Task Same(string stream, string expected, string what, bool breaks = false) { var seen = await Seen(stream, breaks); check(seen == expected, what + (seen == expected ? "" : ": " + (seen.Length > 300 ? seen[..300] : seen))); }
         const string end = "data: {\"model\":\"scripted\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" + Done;
 
         // Names, ids and numbers.
@@ -42,6 +48,7 @@ static class OddReplyChecks
         await Same(Calls(Call("0", null, "read_file", Read) + "," + Call("1", "", "list_files", "{}")) + end, "call_1:read_file" + Read + " call_2:list_files{}||tool_calls", "a call without an id gets one");
         await Same(Calls(Call("0", new string('x', 200), "read_file", Read)) + end, "call_1:read_file" + Read + "||tool_calls", "so does one with an id no server takes back");
         await Same(Calls(Call("0", "a", "read_file", Read)) + Calls(Call("0", "b", "list_files", "{}")) + end, "a:read_file" + Read + " b:list_files{}||tool_calls", "two calls with the same number are two calls");
+        await Same(Calls(Call("0", null, "read_file", Read)) + Calls(Call("0", null, "read_file", "{\"path\":\"b.txt\"}")) + end, "call_1:read_file" + Read + " call_2:read_file{\"path\":\"b.txt\"}||tool_calls", "so are two of the same tool, without an id");
         await Same(Calls(Call(null, null, "read_file", Read) + "," + Call(null, null, "read_file", "{\"path\":\"b.txt\"}")) + end, "call_1:read_file" + Read + " call_2:read_file{\"path\":\"b.txt\"}||tool_calls", "calls without a number are read one by one");
         await Same(Calls(Call("0", "a", "read_file", "{\"path\":")) + Calls(Call("0", "b", null, "\"a.txt\"}")) + end, "a:read_file" + Read + "||tool_calls", "a new id with every piece doesn't split a call");
         await Same(Calls(Call("0", "a", "read_file", "{\"path\":")) + Calls(Call("0", null, "read_file", "\"a.txt\"}")) + end, "a:read_file" + Read + "||tool_calls", "nor does its name said again");
@@ -71,13 +78,20 @@ static class OddReplyChecks
         check((await Of(Event(new { content = "Hello." }, "stop") + Counts)).Result is { PromptTokens: 7, CompletionTokens: 3 }, "and what the server counted");
         // Cut off at any character, a reply is whole only once the reason it finished has come.
         var whole = Event(new { content = "Hel" }) + Event(new { content = "lo é." }) + Calls(Call("0", "a", "read_file", Read)); var said = Event(new { }, "stop").TrimEnd(); var stream = Encoding.UTF8.GetBytes(whole + said + "\n\n" + Counts + "\n\n" + Done);
-        int reached = Encoding.UTF8.GetByteCount(whole + said); var wrong = new List<string>();
-        for (int cut = 0; cut <= stream.Length; cut++)
+        int reached = Encoding.UTF8.GetByteCount(whole + said);
+        foreach (var breaks in new[] { false, true })
         {
-            string seen; try { var part = await Of(stream[..cut]); seen = part.Text + "|" + part.Result.ToolCalls.Count + "|" + part.Result.FinishReason; } catch (Exception error) { seen = error.GetType().Name + ": " + error.Message; }
-            if (seen != (cut < reached ? Cut : "Hello é.|1|tool_calls")) wrong.Add(cut + ": " + seen);
+            var wrong = new List<string>();
+            for (int cut = 0; cut <= stream.Length; cut++)
+            {
+                string seen; try { var part = await Of(stream[..cut], breaks); seen = part.Text + "|" + part.Result.ToolCalls.Count + "|" + part.Result.FinishReason; } catch (Exception error) { seen = error.GetType().Name + ": " + error.Message; }
+                if (seen != (cut >= reached ? "Hello é.|1|tool_calls" : breaks ? "IOException: " + Broken.Words : Cut)) wrong.Add(cut + ": " + seen);
+            }
+            check(wrong.Count == 0, "a reply that stops in the middle of a line was cut off, wherever that is" + (breaks ? " and the connection breaks" : "") + (wrong.Count == 0 ? "" : ": " + wrong.Count + " wrong, first " + wrong[0]));
         }
-        check(wrong.Count == 0, "a reply that stops in the middle of a line was cut off, wherever that is" + (wrong.Count == 0 ? "" : ": " + wrong.Count + " wrong, first " + wrong[0]));
+        // The connection breaks right after the last line: what the server said until then counts.
+        foreach (var line in new[] { Reason, "data: " + Reason, "error: {\"message\":\"CUDA out of memory\"}" }) await Same(Event(new { content = "Hel" }) + line, Shown, "the server's reason counts when the connection breaks after it (" + line[..6] + "…)", breaks: true);
+        await Same(Event(new { content = "Hel" }) + Event(new { content = "lo." }, "stop").TrimEnd(), "|Hello.|stop", "so does the end of its reply", breaks: true);
 
         // The shape of the pieces.
         await Same(Wire("{\"delta\":null}") + Wire("null") + "data: ping\n\n" + "data: \"\"\n\n" + Wire("{\"delta\":{\"content\":\"Hello.\",\"tool_calls\":{}},\"finish_reason\":\"stop\"}") + Done, "|Hello.|stop", "empty pieces and signs of life are passed over");
@@ -85,9 +99,9 @@ static class OddReplyChecks
         await Same(Event(new { content = "Hel" }) + "data: {\"model\":\"scripted\",\"choices\":[{\"index\":0,\"del\n\n" + Event(new { content = "lo." }, "stop") + Done, "CodeModelStreamCutException: A part of the model server's reply could not be read.", "a piece that can't be read is never skipped: the reply is asked for again");
 
         // Long replies: a long thought, and a call whose arguments come in one piece.
-        string page = string.Concat(Enumerable.Repeat("<p>\"a line\"</p>\n", 20_000)); var whole = JsonSerializer.Serialize(new { path = "page.html", content = page });
-        var large = await Seen(Event(new { reasoning_content = new string('m', 300_000) }) + Calls(Call("0", "a", "write_file", whole)) + end);
-        check(large == "a:write_file" + whole + "||tool_calls", "a reply is read whatever its length: " + (large.Length > 200 ? large.Length + " characters" : large));
+        string page = string.Concat(Enumerable.Repeat("<p>\"a line\"</p>\n", 20_000)); var written = JsonSerializer.Serialize(new { path = "page.html", content = page });
+        var large = await Seen(Event(new { reasoning_content = new string('m', 300_000) }) + Calls(Call("0", "a", "write_file", written)) + end);
+        check(large == "a:write_file" + written + "||tool_calls", "a reply is read whatever its length: " + (large.Length > 200 ? large.Length + " characters" : large));
 
         // The format for models without tools: a call without a name is no call.
         string Written(string reply) { try { var read = CodeProtocol.Parse(reply); return string.Join(",", new[] { read }.Concat(read.More).Select(a => a.Tool ?? "answer")) + "|" + read.Message; } catch (Exception e) { return e.Message; } }
@@ -119,9 +133,9 @@ static class OddReplyChecks
         // A question beside the run, such as /review changes, to a server that leaves the shape of the answer to the model.
         foreach (var answer in new[] { "{\"findings\":[]}", "{\"Items\":null}", "[]", "It looks fine." })
         {
-            string said = "nothing to flag"; var other = new Server(Event(new { content = answer }, "stop") + Done);
-            try { await new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(other)).ReviewChanges("Tidy up.", [new("a.py", "x = 1\n", "x = 2\n", "")], default); } catch (Exception e) { said = e.Message; }
-            check(said == "The model's answer could not be read. Try again, or choose another model.", "a review answered with " + answer + ": " + said);
+            string words = "nothing to flag"; var other = new Server(Event(new { content = answer }, "stop") + Done);
+            try { await new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(other)).ReviewChanges("Tidy up.", [new("a.py", "x = 1\n", "x = 2\n", "")], default); } catch (Exception e) { words = e.Message; }
+            check(words == "The model's answer could not be read. Try again, or choose another model.", "a review answered with " + answer + ": " + words);
         }
         check(server.Asked("/v1/models") == 2, "a reply under another name has Mason look whether the model is still there: " + server.Asked("/v1/models"));
     }
