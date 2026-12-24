@@ -548,14 +548,15 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     auto* once = Gtk::make_managed<Gtk::Button>("Once");
     once->add_css_class("suggested-action");
-    once->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::Once); });
+    const auto counts = answers_count(*card);
+    once->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::Once); });
     auto* always = Gtk::make_managed<Gtk::Button>("Always");
     always->set_tooltip_text(request.tool == "network" ? "Keep this host for every chat on this computer" : "Keep this call allowed in Chat");
-    always->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::Always); });
+    always->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::Always); });
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     auto* no = Gtk::make_managed<Gtk::Button>("No");
-    no->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::No); });
+    no->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::No); });
     buttons->append(*once);
     buttons->append(*always);
     buttons->append(*spacer);

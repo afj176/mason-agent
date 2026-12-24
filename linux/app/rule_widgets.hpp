@@ -1,5 +1,5 @@
 // A project's saved rules in the app (docs/design/review-fixes.md §1): the row in Settings that adds one, and "Always
-// Allow…" on a question. And the command a question is about, all of it (§22).
+// Allow…" on a question. And the command a question is about, all of it (§22), and when an answer to a question counts.
 #pragma once
 #include <adwaita.h>
 #include <gtkmm.h>
@@ -26,5 +26,9 @@ Gtk::Widget* always_allow(const ApprovalRequest& request, std::function<void(con
 
 /// A command as it can be shown, in a monospace box that wraps and scrolls past about eight lines.
 Gtk::Widget* command_box(const std::string& command);
+
+/// Whether an answer on a question's card counts: once the card has been on screen for 0.4 seconds, each time it comes into
+/// view. A double click that answered one question never answers the next, which nobody has read yet.
+std::function<bool()> answers_count(Gtk::Widget& card);
 
 }  // namespace mason::app

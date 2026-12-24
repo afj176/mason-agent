@@ -4,6 +4,7 @@
 
 #include "discover_page.hpp"
 #include "models_parts.hpp"
+#include "rule_widgets.hpp"
 #include "style.hpp"
 
 namespace mason::app {
@@ -368,8 +369,9 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
     words->append(*wrapped(model_card::image_ask(request.detail, found), {"mp-muted"}));
     card->append(*words);
     auto* row = buttons();
-    row->append(*button("Keep going without", [&controller] { soon([&controller] { controller.answer_images(false); }); }));
-    if (found) row->append(*button("Switch model", [&controller] { soon([&controller] { controller.switch_for_images(); }); }, true));
+    const auto counts = answers_count(*card);
+    row->append(*button("Keep going without", [&controller, counts] { if (counts()) soon([&controller] { controller.answer_images(false); }); }));
+    if (found) row->append(*button("Switch model", [&controller, counts] { if (counts()) soon([&controller] { controller.switch_for_images(); }); }, true));
     else row->append(*button("Open Models", [&controller] { soon([&controller] { controller.models_requested.emit(); }); }, true));
     card->append(*row);
     return placed;

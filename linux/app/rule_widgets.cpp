@@ -4,6 +4,9 @@
 #include "visible.hpp"
 #include "window.hpp"
 
+#include <chrono>
+#include <memory>
+
 namespace mason::app {
 
 namespace {
@@ -145,6 +148,13 @@ Gtk::Widget* command_box(const std::string& command) {
     scroll->set_propagate_natural_height(true);
     scroll->add_css_class("command-box");
     return scroll;
+}
+
+std::function<bool()> answers_count(Gtk::Widget& card) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = std::make_shared<Clock::time_point>(Clock::now());
+    card.signal_map().connect([since] { *since = Clock::now(); });
+    return [since] { return Clock::now() - *since >= std::chrono::milliseconds(400); };
 }
 
 }  // namespace mason::app

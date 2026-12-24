@@ -2387,10 +2387,11 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
         card->append(*top);
         if (!request.detail.empty()) card->append(*text_label(visible::text(visible::part(request.detail, 1200))));
         auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        const auto counts = answers_count(*card);
         for (size_t i = 0; i < request.choices.size(); i++) {
             auto* button = Gtk::make_managed<Gtk::Button>(request.choices[i]);
             if (i == 0) button->add_css_class("suggested-action");
-            button->signal_clicked().connect([this, i] { controller_.answer_choice(i); });
+            button->signal_clicked().connect([this, i, counts] { if (counts()) controller_.answer_choice(i); });
             buttons->append(*button);
         }
         card->append(*buttons);
@@ -2468,17 +2469,18 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     auto* allow = Gtk::make_managed<Gtk::Button>("Allow Once");
     allow->add_css_class("suggested-action");
-    allow->signal_clicked().connect([this] { controller_.answer(true); });
+    const auto counts = answers_count(*card);
+    allow->signal_clicked().connect([this, counts] { if (counts()) controller_.answer(true); });
     Gtk::Widget* always = always_allow(request, [this](const std::string& typed) { controller_.allow_always(typed); });
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     auto* decline = Gtk::make_managed<Gtk::Button>("Decline");
-    decline->signal_clicked().connect([this] { controller_.answer(false); });
+    decline->signal_clicked().connect([this, counts] { if (counts()) controller_.answer(false); });
     buttons->append(*allow);
     // A command's ask (docs/design/access.md, board B): this command and every later one in the session, in memory only.
     if (command) {
         auto* session_wide = Gtk::make_managed<Gtk::Button>(access_tools::kAllowAllCommands);
-        session_wide->signal_clicked().connect([this] { controller_.allow_commands_this_session(); });
+        session_wide->signal_clicked().connect([this, counts] { if (counts()) controller_.allow_commands_this_session(); });
         buttons->append(*session_wide);
     }
     if (always) buttons->append(*always);
@@ -2516,6 +2518,7 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
         card->append(*detail);
     }
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    const auto counts = answers_count(*card);
     const std::string id = task.id;
     if (!asked.choices.empty()) {
         // The sandbox question: one button per answer, as in the foreground; the last is the no.
@@ -2524,15 +2527,17 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
             if (i == 0) choice->add_css_class("suggested-action");
             const bool yes = i + 1 < asked.choices.size();
             const int picked = static_cast<int>(i);
-            choice->signal_clicked().connect([this, id, yes, picked] { Glib::signal_idle().connect_once([this, id, yes, picked] { controller_.background_answer(id, yes, picked); }); });
+            choice->signal_clicked().connect([this, id, yes, picked, counts] {
+                if (counts()) Glib::signal_idle().connect_once([this, id, yes, picked] { controller_.background_answer(id, yes, picked); });
+            });
             buttons->append(*choice);
         }
     } else {
         auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
         allow->add_css_class("suggested-action");
-        allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
+        allow->signal_clicked().connect([this, id, counts] { if (counts()) Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
         auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
-        deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
+        deny->signal_clicked().connect([this, id, counts] { if (counts()) Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
         buttons->append(*allow);
         buttons->append(*deny);
     }
