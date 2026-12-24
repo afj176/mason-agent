@@ -100,7 +100,7 @@ public static class CodeHelpers
         _ => "failed"
     };
 
-    internal static List<CodeHelperFile> Files(CodeSession child) => child.Changes.Where(c => !c.Restored && c.AfterHash.Length > 0).Select(c =>
+    internal static List<CodeHelperFile> Files(CodeSession child) => child.Changes.Where(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing)).Select(c =>
     {
         var rows = CodeProtocol.Diff(c.Before, c.After).ToArray();
         return new CodeHelperFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'));
@@ -216,6 +216,6 @@ public sealed partial class CodeEngine
         }
         ct.ThrowIfCancellationRequested();
         var report = helper.Report!;
-        return new(report.Json(), Failed: !report.Done) { HelperChanged = report.FilesChanged.Select(f => f.Path).ToArray() };
+        return new(report.Json(), Failed: !report.Done) { HelperChanged = report.FilesChanged.Select(f => f.Path).ToArray(), HelperCommands = engine.commandsRan };
     }
 }

@@ -415,6 +415,62 @@ static void test_commit_after_own_commits() {
     expect(gone.said == "Committed 2 files." && gone.run("git show --format= --summary HEAD") == "delete mode 100644 a.txt\n create mode 100755 run.sh" && gone.run("git status --porcelain").empty(), "a removed file and a runnable one: " + gone.said);
 }
 
+/// "Also commit after each run" holds every file the run changed, whichever tool did it and however the model wrote its
+/// name, with the mode it has, and says so also when Git's index can't follow at once.
+static void test_commit_holds_every_file() {
+    const auto start = [](Repository& project) {
+        project.session.commit_after_run = true;
+        for (const char* name : {"a.txt", "b.txt", "src/d.txt", "src/e.txt", "src/f.txt"}) project.write(name, "one\ntwo\nthree\n");
+        project.commit("start");
+    };
+    const auto held = [](const Repository& project) { return replace_all(project.run("git show --name-status --no-renames --format= HEAD"), "\t", " "); };
+    Repository moved, spelled, runs, busy, stale;
+    start(moved);
+    const std::string patch = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: sub/moved.txt\n@@\n-two\n+TWO\n*** Delete File: b.txt\n*** Add File: c/new.txt\n+new\n*** End Patch";
+    const auto before = moved.files();
+    moved.ask({call("read_file", {{"path", "a.txt"}}), call("read_file", {{"path", "b.txt"}}), call("apply_patch", {{"input", patch}})});
+    expect(held(moved) == "D a.txt\nD b.txt\nA c/new.txt\nA sub/moved.txt" && moved.said == "Committed 4 files." && moved.run("git status --porcelain").empty(), "files a patch moved, deleted and added: " + held(moved) + " · " + moved.said);
+    expect(moved.changed().size() == 4 && moved.session.ending->kept == 4, "the card counts the same files");
+    Agent::undo_latest(moved.session, moved.store);
+    expect(moved.files() == before, "and Undo puts all of them back: " + differences(before, moved.files()));
+
+    // "./x", doubled slashes, the whole path and a linked folder all mean one file, under the name Git has.
+    start(spelled);
+    spelled.run("ln -s src link && git add link && git commit -q -m link");
+    const std::string whole = spelled.workspace.root() + "/src/e.txt";
+    spelled.ask({call("read_file", {{"path", "./a.txt"}}), call("edit_file", {{"path", "./a.txt"}, {"old_text", "one"}, {"new_text", "ONE"}}), call("read_file", {{"path", "src//d.txt"}}),
+                 call("edit_file", {{"path", "src//d.txt"}, {"edits", {{{"old_text", "one"}, {"new_text", "ONE"}}, {{"old_text", "two"}, {"new_text", "TWO"}}}}}), call("write_file", {{"path", "./src/./new.txt"}, {"content", "new\n"}}),
+                 call("apply_patch", {{"input", "*** Begin Patch\n*** Update File: ./b.txt\n@@\n-one\n+ONE\n*** Update File: " + whole + "\n@@\n-one\n+ONE\n*** Update File: link/f.txt\n@@\n-one\n+ONE\n*** Update File: src/f.txt\n@@\n-two\n+TWO\n*** End Patch"}}),
+                 line("echo four >> a.txt")});
+    expect(held(spelled) == "M a.txt\nM b.txt\nM src/d.txt\nM src/e.txt\nM src/f.txt\nA src/new.txt" && spelled.said == "Committed 6 files." && spelled.run("git status --porcelain").empty(), "files the model named in other ways: " + held(spelled) + " · " + spelled.said);
+    expect(spelled.changed() == std::vector<std::string>{"a.txt", "b.txt", "src/d.txt", "src/e.txt", "src/f.txt", "src/new.txt"} && spelled.read("src/f.txt") == "ONE\nTWO\nthree\n", "each is one file in the list, and gets both sections of a patch: " + join(spelled.changed(), ", "));
+
+    // Mason's own version of a file the user changed again is committed as runnable as the file is.
+    start(runs);
+    runs.write("run.sh", "#!/bin/sh\necho one\n");
+    runs.run("chmod +x run.sh && git add -A && git commit -q -m script");
+    runs.ask({call("read_file", {{"path", "run.sh"}}), call("edit_file", {{"path", "run.sh"}, {"old_text", "echo one"}, {"new_text", "echo two"}})}, [&] { runs.write("run.sh", "#!/bin/sh\necho mine\n"); });
+    expect(runs.run("git ls-tree HEAD run.sh").substr(0, 6) == "100755" && runs.run("git show HEAD:run.sh") == "#!/bin/sh\necho two" && runs.read("run.sh") == "#!/bin/sh\necho mine\n" && runs.said == "Committed 1 file.",
+           "a runnable file stays runnable: " + runs.run("git ls-tree HEAD run.sh") + " · " + runs.said);
+
+    // Another program holds the index: for a moment, and for good.
+    const std::vector<ModelReply> edit = {call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", "one"}, {"new_text", "ONE"}})};
+    start(busy);
+    std::thread done;
+    busy.ask(edit, [&] {
+        busy.write(".git/index.lock", "");
+        done = std::thread([file = busy.box.project / ".git/index.lock"] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            fs::remove(file);
+        });
+    });
+    if (done.joinable()) done.join();
+    expect(busy.said == "Committed 1 file." && busy.commits() == "The files are ready now | start" && busy.run("git status --porcelain").empty(), "the index follows as soon as it is free: " + busy.said + " · " + busy.run("git status --porcelain"));
+    start(stale);
+    stale.ask(edit, [&] { stale.write(".git/index.lock", ""); });
+    expect(stale.said == "Committed 1 file." && stale.commits() == "The files are ready now | start", "a commit that was made is said to be made: " + stale.said);
+}
+
 /// Sessions an earlier version saved, and lists that were cut off.
 static void test_undo_of_old_records() {
     Repository project(false);

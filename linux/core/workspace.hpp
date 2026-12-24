@@ -41,6 +41,9 @@ public:
     /// Any other path comes back unchanged; `corrected`, when given, says whether it was one of these.
     std::string relative_form(const std::string& path, bool* corrected = nullptr) const;
     fs::path resolve(const std::string& relative) const;
+    /// The one name a file has in Mason's lists, the same as Git's: no "./", no doubled slashes, and not by way of a link
+    /// to a folder. Throws for a path `resolve` refuses.
+    std::string name_of(const std::string& path) const;
     std::string read(const std::string& relative) const;
     bool exists(const std::string& relative) const;
     void write(const std::string& relative, const std::string& content) const;

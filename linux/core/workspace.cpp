@@ -88,6 +88,14 @@ fs::path Workspace::resolve(const std::string& given) const {
     return full;
 }
 
+std::string Workspace::name_of(const std::string& path) const {
+    const fs::path file = resolve(path);
+    std::error_code failure;
+    const fs::path folder = fs::weakly_canonical(file.parent_path(), failure);
+    const std::string whole = (failure ? file : folder / file.filename()).string();
+    return whole.size() > root_.size() + 1 ? whole.substr(root_.size() + 1) : path;
+}
+
 std::string Workspace::read(const std::string& relative) const {
     const fs::path path = resolve(relative);
     std::error_code failure;

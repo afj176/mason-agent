@@ -137,6 +137,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     }
     /// <summary>The snapshot taken before the current request.</summary>
     Guid? requestStart;
+    /// <summary>What the commands of the last request changed: a helper's go to the run it worked for.</summary>
+    CodeCommandFiles? commandsRan;
     /// <summary>Which of the changed files are as Mason's own work left them, in the current request.</summary>
     CodeOwnVersions? ownVersions;
     CodeOwnVersions OwnVersions(CodeSession session, CodeWorkspace scope) => ownVersions is { } own && own.For(session) ? own : ownVersions = new(session, scope);
@@ -488,7 +490,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             // agent-loop.md §2: what Mason has when the model answers goes back to it at most once a request.
             bool handedBack = false;
             // In a Git repository each command is bracketed by a git-status snapshot, so the files it changed go into the commit (agent-loop.md §10).
-            bool gitRequest = requestStart is { } startedAt && CodeSnapshots.Read(store.SettingsRoot, session.Workspace, startedAt)?.Git == true;
+            // For a project that is a folder inside one, a snapshot reads the folder, so only when there will be a commit. What a
+            // helper's commands change belongs to the run it works for.
+            bool gitRequest = (requestStart ?? HelperOf?.requestStart) is { } startedAt && (CodeSnapshots.Read(store.SettingsRoot, session.Workspace, startedAt)?.Git == true ||
+                CodeChangesSettings.CommitOf(session.HelperParent ?? session, store.SettingsRoot) && CodeOwnGit.InCheckout(scope.Root));
             // agent-loop.md §3: the system message holds the instructions, the tool rules and the project instructions, the
             // same for the whole session. What changes per request goes at the start of the request's user message.
             {
@@ -828,6 +833,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         }
                     if (result.ChangedFile != null) commandLast.Remove(result.ChangedFile);
                     if (result.HelperChanged != null) commandLast.ExceptWith(result.HelperChanged);
+                    if (result.HelperCommands is { } helperRan)
+                    {
+                        foreach (var (made, versions) in helperRan.Files) commandFiles[made] = (commandFiles.TryGetValue(made, out var earlier) ? earlier.From : versions.From, versions.To);
+                        commandLast.UnionWith(helperRan.Last);
+                    }
                     hookNote = CodeHookRun.Join(hookNote, await hookRun.After(action.Tool, action.Arguments, result.Content, cancellation));
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     if (frozen.RootIsOnlyDirectory && !madeFolder)
@@ -988,11 +998,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 var generated = commandFiles.Where(p => p.Value.From != p.Value.To).Select(p => p.Key).Order(StringComparer.OrdinalIgnoreCase).ToArray();
                 user.CommandPaths = generated.Length == 0 ? null : generated;
+                commandsRan = new(commandFiles, commandLast);
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State),
                     changedFiles.Union(generated, StringComparer.OrdinalIgnoreCase).Count());
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 // "Also commit after each run" (agent-loop.md §10): a finished run's files, its commands' included, become one local commit.
-                if (session.State == "Completed" && session.Mode == "build" && (changedFiles.Count > 0 || commandFiles.Count > 0) && session.BackgroundTask == null &&
+                // A helper's are part of the run it works for.
+                if (session.State == "Completed" && session.Mode == "build" && session.HelperParent == null && (changedFiles.Count > 0 || commandFiles.Count > 0) && session.BackgroundTask == null &&
                     !invalidJson && (!verificationRequired || verified) && CodeChangesSettings.CommitOf(session, store.SettingsRoot))
                 {
                     var commit = new CodeActivity { Tool = "commit_run", State = "Running" };

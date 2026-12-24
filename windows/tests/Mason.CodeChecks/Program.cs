@@ -98,6 +98,7 @@ if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await Harne
 if(args.Length==2 && args[0]=="--undo-commit-checks"){int count=0;await UndoCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo and commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--rewind-fork-checks"){int count=0;await RewindForkChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rewind and fork checks passed.");return;}
 if(args.Length==2 && args[0]=="--undo-file-checks"){int count=0;await UndoFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo file checks passed.");return;}
+if(args.Length==2 && args[0]=="--run-commit-checks"){int count=0;await RunCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-apply-checks"){int count=0;await EditApplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit and apply checks passed.");return;}
 if(args.Length==2 && args[0]=="--own-git-checks"){int count=0;await OwnGitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" own Git checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
@@ -403,6 +404,7 @@ try
     await UndoCommitChecks.Run(root,Check);
     await RewindForkChecks.Run(root,Check);
     await UndoFileChecks.Run(root,Check);
+    await RunCommitChecks.Run(root,Check);
     await EditApplyChecks.Run(root,Check);
     await HarnessCodexClaudeChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");

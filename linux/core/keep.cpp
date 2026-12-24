@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <thread>
 
 #include "git_state.hpp"
 #include "harness.hpp"
@@ -583,8 +584,13 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
         if (committed.empty()) return outcome;
         write_file_atomic(scratch / "message", commit_message(turn.answer, committed));
         git({"commit", "-q", "-F", (scratch / "message").string()}, {.use = own_git::Use::Commit, .seconds = 120});
-        // The user's index follows the new commit for these files only; anything else they staged stays staged.
-        own_git::run(root, programs, {"reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.input = names});
+        // The user's index follows the new commit for these files only; anything else they staged stays staged. An editor
+        // that looks at the repository holds the index for a moment, so this waits for it. The commit stands either way.
+        for (int tries = 0; tries < 20; tries++) {
+            const own_git::Result said = own_git::run(root, programs, {"reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.input = names});
+            if (said.code == 0 || said.error.find("index.lock") == std::string::npos) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     } catch (const Error& error) {
         outcome.conflicts = paths;
         outcome.message = std::string("Couldn't commit: ") + error.what();

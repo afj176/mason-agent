@@ -24,6 +24,9 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
         return change.Own == null ? now == after : change.Own.Length > 0 && (now == after || now == change.Own);
     }
 
+    /// <summary>The hash of a file as Mason left it, with what a command or a hook made of it after the last edit. Null: no file.</summary>
+    internal static string? Left(CodeChange change) => change.Own is { Length: > 0 } own ? own == None ? null : own : change.AfterMissing ? null : change.AfterHash;
+
     /// <summary>Whether a file with this text is as the change left it.</summary>
     internal static bool Same(CodeChange change, string? text) => change.AfterMissing ? text == null
         : text != null && (text == change.After || IsOwn(change, HashOf(text, false)) || IsOwn(change, HashOf(text, true)));

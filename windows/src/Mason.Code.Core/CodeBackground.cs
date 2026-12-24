@@ -113,7 +113,7 @@ public static partial class CodeBackground
         return status with
         {
             Step = session.Turns.Skip(firstTurn).Count(t => t.Role == "assistant"), Caught = session.Caught.Count,
-            Files = session.Changes.Count(c => !c.Restored && c.AfterHash.Length > 0)
+            Files = session.Changes.Count(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing))
         };
     }
 
@@ -272,7 +272,7 @@ public static partial class CodeBackground
     public static async Task<BackgroundFile[]> Files(LocalTaskSpec spec, CodeSession? session, CancellationToken ct)
     {
         if (spec.Origin is not { } origin || spec.Branch == null)
-            return (session?.Changes ?? []).Where(c => !c.Restored && c.AfterHash.Length > 0).Select(c =>
+            return (session?.Changes ?? []).Where(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing)).Select(c =>
             {
                 var rows = CodeProtocol.Diff(c.Before, c.After).ToArray();
                 return new BackgroundFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'), 0);

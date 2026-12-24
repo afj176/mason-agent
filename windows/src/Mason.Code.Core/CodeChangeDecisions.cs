@@ -291,67 +291,92 @@ public static class CodeChangeDecisions
             .Where(f => paths.Contains(f.Key, StringComparer.OrdinalIgnoreCase) && !edited.Contains(f.Key, StringComparer.OrdinalIgnoreCase))
             .Select(f => new SnapshotChange(f.Key, f.Value.From, f.Value.To, false)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
         if (paths.Length == 0) return null;
-        try { await CodeExperiment.Git(scope, ["rev-parse", "--is-inside-work-tree"], ct); }
-        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return "Not committed: this project isn't a Git repository."; }
+        // The project can be a folder inside the repository. Git runs at the top, where its names for files begin.
+        string top, folder;
+        try
+        {
+            var said = (await CodeOwnGit.Ask(scope.Root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-cdup", "--show-toplevel"], ct, raw: true)).Split('\n');
+            if (said.Length < 4 || said[0].Trim() != "true") return NoRepository;
+            // A drive letter can stand for a folder inside the repository, and then the way up ends below the top; but a Git from
+            // another toolset names the top in a way Windows doesn't know ("/c/work").
+            (folder, top) = (said[1], Path.TrimEndingDirectorySeparator(Path.IsPathFullyQualified(said[3]) ? Path.GetFullPath(said[3]) : Path.GetFullPath(Path.Combine(scope.Root, said[2]))));
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return NoRepository; }
         // What the current commit already has needs no other: the model may have committed its work itself, or moved to
         // another commit (docs/design/review-fixes.md §3). Ignored files are not Git's either.
-        var open = await Task.Run(() => CodeSnapshotGit.Dirty(scope.Root, ct), ct);
+        var open = await Task.Run(() => CodeSnapshotGit.Dirty(top, folder, ct), ct);
         edited = edited.Where(open.Contains).ToArray();
         byCommands.RemoveAll(f => !open.Contains(f.Path));
         if (edited.Length + byCommands.Count == 0) return null;
-        if (CodeOwnGit.MidMerge(scope.Root)) return "Not committed: a merge or rebase is not finished yet.";
-        var latest = edited.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (CodeOwnGit.MidMerge(top)) return "Not committed: a merge or rebase is not finished yet.";
+        if (await CodeOwnGit.Busy(top)) return "Not committed: another Git program is working in this repository.";
+        // The run's version of each file: its hash (null: no file), and its content for when the file is another by now.
+        var versions = edited.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase)))
+            .Select(c => (c.Path, Hash: CodeOwnVersions.Left(c), Content: (Func<byte[]>)(() => Written(c))))
+            .Concat(byCommands.Select(f => (f.Path, Hash: f.To, Content: (Func<byte[]>)(() => CodeSnapshots.Content(settingsRoot!, session.Workspace, f.To!))))).ToArray();
         int requestAt = session.Turns.IndexOf(request);
         var answer = session.Turns.Skip(requestAt + 1).LastOrDefault(t => t.Role == "assistant" && t.Text.Trim().Length > 0)?.Text ?? "";
         string[] committed;
-        bool hasHead;
-        try { await CodeExperiment.Git(scope, ["rev-parse", "--verify", "--quiet", "HEAD"], ct, snapshotIdentity: false); hasHead = true; }
-        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { hasHead = false; }
         string index = Path.Combine(Path.GetTempPath(), "mason-commit-index-" + Guid.NewGuid().ToString("N"));
+        Task<string> Git(string[] args, IEnumerable<string>? names = null, GitUse use = GitUse.Look, bool raw = false) => CodeOwnGit.Ask(top, args, ct, List(names ?? []), index, raw, use, 90);
+        static string List(IEnumerable<string> names) => string.Concat(names.Select(n => n + "\0"));
         try
         {
-            if (hasHead) await CodeExperiment.Git(scope, ["read-tree", "HEAD"], ct, index: index, snapshotIdentity: false);
-            foreach (var change in latest)
+            bool hasHead;
+            try { await Git(["rev-parse", "--verify", "--quiet", "HEAD"]); hasHead = true; }
+            catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { hasHead = false; }
+            if (hasHead) await Git(["read-tree", "HEAD"]);
+            var gone = new List<string>(); var asIs = new List<(string Name, string? Bit)>(); var other = new List<string>();
+            foreach (var (path, hash, content) in versions)
             {
-                if (change.AfterMissing) { await CodeExperiment.Git(scope, ["rm", "--cached", "--quiet", "--ignore-unmatch", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
-                bool unchanged;
-                try { unchanged = scope.Read(change.Path).Sha256 == change.AfterHash; }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { unchanged = false; }
-                if (unchanged) { await CodeExperiment.Git(scope, ["add", "--", change.Path], ct, index: index, snapshotIdentity: false, use: GitUse.Add); continue; }
-                // The user changed the file after Mason did: Mason's version is committed, theirs stays in the working tree.
-                var blob = (await CodeExperiment.Git(scope, ["hash-object", "-w", "--stdin", "--path=" + change.Path], ct, change.After, snapshotIdentity: false, use: GitUse.Add)).Trim();
-                await CodeExperiment.Git(scope, ["update-index", "--add", "--cacheinfo", "100644," + blob + "," + change.Path], ct, index: index, snapshotIdentity: false);
-            }
-            foreach (var change in byCommands)
-            {
-                if (change.To == null) { await CodeExperiment.Git(scope, ["rm", "--cached", "--quiet", "--ignore-unmatch", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
-                var full = scope.Resolve(change.Path);
-                bool same;
-                try { same = File.Exists(full) && CodeProtocol.Hash(File.ReadAllBytes(full)) == change.To; }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { same = false; }
-                if (same) { await CodeExperiment.Git(scope, ["add", "--", change.Path], ct, index: index, snapshotIdentity: false, use: GitUse.Add); continue; }
-                // Changed again since the run ended: the run's version is committed, the newer one stays in the work tree.
-                var copy = Path.Combine(Path.GetTempPath(), "mason-commit-" + Guid.NewGuid().ToString("N"));
-                try
+                var names = open[path].ToArray();
+                var file = hash == null ? null : names.LastOrDefault(n => n.InIndex != null) ?? names[^1];
+                gone.AddRange(names.Select(n => n.Name).Where(n => n != file?.Name));
+                if (file == null) continue;
+                // Windows has no executable bit, so a file keeps the one Git has for it.
+                string mode = file.InIndex ?? names.Select(n => n.InHead).FirstOrDefault(m => m != null) ?? Plain;
+                string? now = null;
+                try { var full = scope.Resolve(path); if (File.Exists(full)) now = CodeProtocol.Hash(File.ReadAllBytes(full)); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+                if (now == hash)
                 {
-                    File.WriteAllBytes(copy, CodeSnapshots.Content(settingsRoot!, session.Workspace, change.To));
-                    var blob = (await CodeExperiment.Git(scope, ["hash-object", "-w", "--path=" + change.Path, "--", copy], ct, snapshotIdentity: false, use: GitUse.Add)).Trim();
-                    await CodeExperiment.Git(scope, ["update-index", "--add", "--cacheinfo", "100644," + blob + "," + change.Path], ct, index: index, snapshotIdentity: false);
+                    bool same = mode == (names.FirstOrDefault(n => n.Name == file.Name && n.InHead != null)?.InHead ?? Plain);
+                    asIs.Add((file.Name, same ? null : mode == Runs ? "--chmod=+x" : mode == Plain ? "--chmod=-x" : null));
+                    continue;
                 }
-                finally { if (File.Exists(copy)) File.Delete(copy); }
+                // The file is another since: the run's version is committed, the newer one stays in the work tree.
+                var blob = await CodeOwnGit.Ask(top, ["hash-object", "-w", "--stdin", "--path=" + file.Name], content(), ct, use: GitUse.Add, seconds: 90);
+                other.Add(mode + " " + blob + "\t" + file.Name);
             }
+            if (gone.Count > 0) await Git(["update-index", "--force-remove", "-z", "--stdin"], gone);
+            foreach (var group in asIs.GroupBy(f => f.Bit, f => f.Name))
+                await Git(["add", .. group.Key is { } bit ? [bit] : Array.Empty<string>(), "--pathspec-from-file=-", "--pathspec-file-nul"], group, GitUse.Add);
+            if (other.Count > 0) await Git(["update-index", "-z", "--index-info"], other);
             // "A", path, "M", path…: what the commit will hold, against the current one (or nothing, before the first).
-            var staged = (await CodeExperiment.Git(scope, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z"], ct, index: index, raw: true, snapshotIdentity: false)).Split('\0', StringSplitOptions.RemoveEmptyEntries).Chunk(2).Where(f => f.Length == 2).ToArray();
+            var staged = (await Git(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z"], raw: true)).Split('\0', StringSplitOptions.RemoveEmptyEntries).Chunk(2).Where(f => f.Length == 2).ToArray();
             if (staged.Length == 0) return null;
             committed = staged.Select(f => f[1]).ToArray();
             string message = CommitMessage(answer, committed, staged.Where(f => f[0] == "A").Select(f => f[1]).ToArray());
-            await CodeExperiment.Git(scope, ["commit", "--quiet", "-m", message], ct, index: index, snapshotIdentity: false, use: GitUse.Commit);
+            await Git(["commit", "--quiet", "-m", message], use: GitUse.Commit);
         }
         finally { foreach (var file in new[] { index, index + ".lock" }) if (File.Exists(file)) File.Delete(file); }
-        // The real index follows the new commit for these files only; anything else the user staged stays staged.
-        await CodeExperiment.Git(scope, ["reset", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, string.Join('\0', committed) + "\0", snapshotIdentity: false);
+        // The real index follows the new commit for these files only; anything else the user staged stays staged. The commit is
+        // made by now, so another Git program in the way is no reason to say it wasn't.
+        string behind = " Another Git program kept Mason from updating what is staged. Run git reset when it is done.";
+        for (int tries = 0; tries < 3 && behind.Length > 0; tries++)
+            try { await CodeOwnGit.Ask(top, ["reset", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, List(committed), seconds: 90); behind = ""; }
+            catch (Exception e) when (e is InvalidDataException or IOException) { await CodeOwnGit.Busy(top); }
         foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null)) change.Decision = Kept;
-        return committed.Length == 1 ? "Committed 1 file." : $"Committed {committed.Length} files.";
+        return (committed.Length == 1 ? "Committed 1 file." : $"Committed {committed.Length} files.") + behind;
+    }
+
+    const string NoRepository = "Not committed: this project isn't a Git repository.", Plain = "100644", Runs = "100755";
+
+    /// <summary>What Mason last wrote to a file, byte for byte.</summary>
+    static byte[] Written(CodeChange change)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(change.After); byte[] marked = [0xEF, 0xBB, 0xBF, .. bytes];
+        return CodeProtocol.Hash(marked) == change.AfterHash ? marked : bytes;
     }
 
     internal static bool MatchesRun(CodeWorkspace scope, CodeSession session, CodeTurn request,
@@ -367,7 +392,7 @@ public static class CodeChangeDecisions
                 {
                     var edit = session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
                     if (edit == null) return false;
-                    expected = edit.AfterMissing ? null : edit.AfterHash;
+                    expected = CodeOwnVersions.Left(edit);
                 }
                 string full = scope.Resolve(path);
                 if (expected == null)

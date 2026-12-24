@@ -78,9 +78,11 @@ internal static class CodeOwnGit
 
     /// <summary>One Git call off the caller's thread: what it printed, or an exception with Git's words when it failed.</summary>
     internal static Task<string> Ask(string root, IEnumerable<string> args, CancellationToken ct, string input = "", string? index = null, bool raw = false,
+        GitUse use = GitUse.Look, int seconds = 60, long limit = 2 * 1024 * 1024) => Ask(root, args, Encoding.UTF8.GetBytes(input), ct, index, raw, use, seconds, limit);
+    internal static Task<string> Ask(string root, IEnumerable<string> args, byte[] input, CancellationToken ct, string? index = null, bool raw = false,
         GitUse use = GitUse.Look, int seconds = 60, long limit = 2 * 1024 * 1024) => Task.Run(() =>
         {
-            var said = Run(root, Programs(root, ct), args, Encoding.UTF8.GetBytes(input), index, use, seconds, limit, ct);
+            var said = Run(root, Programs(root, ct), args, input, index, use, seconds, limit, ct);
             if (said.Code != 0) throw new InvalidDataException("git failed: " + said.Error.Trim());
             return raw ? said.Text : said.Text.Trim();
         }, ct);
@@ -323,18 +325,34 @@ internal static class CodeOwnGit
         return Path.Combine(git, "lfs", "objects", hash[..2], hash[2..4], hash);
     }
 
-    /// <summary>The checkout's Git folder. A linked worktree's .git is a file that names it.</summary>
+    /// <summary>The checkout's Git folder; the project may be a folder inside the checkout. A linked worktree's .git is a file
+    /// that names it.</summary>
     static string Folder(string root)
     {
-        var git = Path.Combine(root, ".git");
-        try { if (File.Exists(git) && File.ReadAllText(git).Trim() is { } link && link.StartsWith("gitdir:", StringComparison.Ordinal)) return Path.GetFullPath(Path.Combine(root, link[7..].Trim())); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
-        return git;
+        for (var at = root; at != null; at = Path.GetDirectoryName(at))
+        {
+            var git = Path.Combine(at, ".git");
+            if (File.Exists(Path.Combine(git, "HEAD"))) return git;
+            try { if (File.Exists(git) && File.ReadAllText(git).Trim() is { } link && link.StartsWith("gitdir:", StringComparison.Ordinal)) return Path.GetFullPath(Path.Combine(at, link[7..].Trim())); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+        }
+        return Path.Combine(root, ".git");
     }
+
+    /// <summary>Whether the folder belongs to a Git checkout, as its top or inside it.</summary>
+    internal static bool InCheckout(string root) => File.Exists(Path.Combine(Folder(root), "HEAD"));
 
     /// <summary>Whether a merge, rebase, cherry-pick or revert was begun and not finished: the next commit would conclude it.</summary>
     internal static bool MidMerge(string root) =>
         new[] { "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply" }.Any(name => Path.Exists(Path.Combine(Folder(root), name)));
+
+    /// <summary>Whether another Git program is changing the list of staged files, after a short wait for it to end.</summary>
+    internal static async Task<bool> Busy(string root)
+    {
+        var locked = Path.Combine(Folder(root), "index.lock");
+        for (int i = 0; i < 20; i++) { if (!File.Exists(locked)) return false; await Task.Delay(100); }
+        return true;
+    }
 
     static (bool CrLf, bool Lf, bool Binary) Endings(ReadOnlySpan<byte> bytes)
     {

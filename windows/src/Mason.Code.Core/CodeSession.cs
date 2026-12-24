@@ -716,11 +716,16 @@ public sealed class CodeResponseException(string message, string response) : Exc
 {
     public string Response { get; } = response.Length > 8000 ? response[..8000] + " [clipped]" : response;
 }
+/// <summary>The files commands changed in one request, by path: what each was and became (null: no file), and which of them no
+/// edit came after.</summary>
+sealed record CodeCommandFiles(IReadOnlyDictionary<string, (string? From, string? To)> Files, IReadOnlySet<string> Last);
 public sealed record CodeToolResult(string Content, string? ArtifactKind = null, string? ArtifactTarget = null, bool Failed = false)
 {
     internal string? ChangedFile { get; init; }
     /// <summary>Files a helper changed (delegate_task), which count as this run's changes.</summary>
     internal string[]? HelperChanged { get; init; }
+    /// <summary>Files a helper's commands changed.</summary>
+    internal CodeCommandFiles? HelperCommands { get; init; }
     internal bool CreatedDirectory { get; init; }
     /// <summary>What the model reads instead of <see cref="Content"/> when they differ (a command's "exit N" text).</summary>
     internal string? ModelContent { get; init; }

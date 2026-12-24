@@ -3376,7 +3376,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             before_edit(workspace, *path);
             workspace.write(*path, after);
-            session.turns.back().add({*path, before, after});
+            session.turns.back().add({workspace.name_of(*path), before, after});
             seen_[seen_key(workspace, *path)] = after;
             return finish("completed", edits::result("Edited", *path, before, after, loose, " with " + std::to_string(changes) + (changes == 1 ? " change" : " changes")));
         }
@@ -3447,7 +3447,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             before_edit(workspace, *path);
             workspace.write(*path, after);
-            session.turns.back().add({*path, before, after});
+            session.turns.back().add({workspace.name_of(*path), before, after});
             seen_[key] = after;
             const std::string said = edits::result(before ? "Edited" : "Created", *path, before, after, loose);
             // small-model-harness.md §2: a write answers with one line, "Created path (+24 −0)."; no file text comes
@@ -3497,10 +3497,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             // Each section works on what the ones before it left (docs/design/review-fixes.md §24), so a file may have
             // several. A list keeps its items in place while more are added.
             std::list<Planned> planned;
-            const auto open = [&](const std::string& path) -> Planned& {
-                if (!scope_.empty() && !helpers::in_scope(scope_, path)) throw Error(helpers::not_written(scope_));
+            const auto open = [&](const std::string& given) -> Planned& {
+                if (!scope_.empty() && !helpers::in_scope(scope_, given)) throw Error(helpers::not_written(scope_));
+                const std::string path = workspace.name_of(given);
                 for (Planned& file : planned) {
-                    if (seen_key(workspace, file.path) == seen_key(workspace, path)) return file;
+                    if (file.path == path) return file;
                 }
                 std::optional<std::string> before;
                 if (workspace.exists(path)) before = workspace.read(path);

@@ -99,12 +99,29 @@ static class CodeSnapshotGit
         return snapshot;
     }
 
-    /// <summary>The files that differ from HEAD now, untracked ones included and ignored ones not.</summary>
-    internal static HashSet<string> Dirty(string root, CancellationToken ct)
+    /// <summary>A file that differs from HEAD, by the name Git has for it, from the top of the repository. A mode is null where
+    /// HEAD, or the index, does not have the file.</summary>
+    internal sealed record Changed(string Name, string? InHead, string? InIndex);
+
+    /// <summary>The files of a folder that differ from HEAD now, untracked ones included and ignored ones not, by their path from
+    /// that folder. <paramref name="folder"/> is its path from the top of the repository: "" or "apps/web/". Git can have two
+    /// names for one path here, when only letter case tells them apart.</summary>
+    internal static ILookup<string, Changed> Dirty(string top, string folder, CancellationToken ct)
     {
-        var said = CodeOwnGit.Run(root, CodeOwnGit.Programs(root, ct), ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"], ct: ct);
+        string[] status = ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all", "--no-renames"];
+        // The folder may be written another way here than in Git: Windows does not tell letter case apart.
+        var said = CodeOwnGit.Run(top, CodeOwnGit.Programs(top, ct), folder.Length == 0 ? status : ["--no-literal-pathspecs", .. status, "--", ":(literal,icase)" + folder.TrimEnd('/')], ct: ct);
         if (said.Code != 0) throw new InvalidDataException("git failed: " + said.Error.Trim());
-        return said.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).Select(Entry).Where(e => e != null).Select(e => e!.Value.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = new List<(string Path, Changed File)>();
+        foreach (var record in said.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (Entry(record) is not var (kind, name, _) || !name.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) continue;
+            // "1 XY sub mH mI …"; of an unmerged file, "u XY sub m1 m2 …", the second one is HEAD's.
+            var parts = kind == 'T' ? record.Split(' ', 6) : [];
+            string? Mode(int at) => parts.Length > at && parts[at] != "000000" ? parts[at] : null;
+            found.Add((name[folder.Length..], record[0] == 'u' ? new(name, Mode(4), null) : new(name, Mode(3), Mode(4))));
+        }
+        return found.ToLookup(f => f.Path, f => f.File, StringComparer.OrdinalIgnoreCase);
     }
 
     static bool Protected(string path) => path.Split('/').Any(CodeWorkspace.Forbidden);
