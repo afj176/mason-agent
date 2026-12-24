@@ -78,7 +78,9 @@ public sealed class LocalTasks
         try {
             using var process = Process.GetProcessById(result.Pid);
             if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == result.Started) return result;
-        } catch (ArgumentException) { } catch (InvalidOperationException) { }
+        }
+        // Windows gives a process id out again. Its new owner can be a program of the system's that Mason may not ask about.
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
         return result with {State="Interrupted", Detail="The worker exited. Its journal is retained. Tools were not replayed.", Decision=null};
     }
     public void Update(Guid id, LocalTaskStatus status) => Write(Path.Combine(Folder(id),"status.json"),status,true);
