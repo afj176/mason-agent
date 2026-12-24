@@ -65,7 +65,7 @@ public static class CodeShells
         {
             CodeShellKind.GitBash => new[] { "--noprofile", "--norc", "-c", ForBash(script) },
             CodeShellKind.PowerShell => new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script },
-            CodeShellKind.CommandPrompt => new[] { "/d", "/s", "/c", script },
+            CodeShellKind.CommandPrompt => new[] { "/d", "/s", "/c", CodeCommand.OneLine(script) },
             _ => throw new ArgumentException("Unsupported shell selection.")
         };
         return new(Path.GetFullPath(executable), arguments);
@@ -92,6 +92,6 @@ public static class CodeShells
     };
     public static string Describe(CodeSession session) => "Operating system: Windows. Selected shell: " + Name(Effective(session)) +
         (session.Shell == CodeShellKind.Direct ? ". No shell: run_command runs one program with its arguments, without pipes, redirection or chains. Use list_files for inventory." :
-        ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session),session.Workspace):session.ShellExecutable) + ". run_command runs each command line in it: use " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+
+        ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session),session.Workspace):session.ShellExecutable) + ". run_command runs each command line in it: use " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax" + (Effective(session) == CodeShellKind.CommandPrompt ? ", on one line with && or & between commands" : "") + ". Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+
         (Effective(session)==CodeShellKind.GitBash?" From Python or Node, pass bash.exe's full path to subprocess APIs; a bare bash can start Windows' WSL launcher before PATH.":"");
 }

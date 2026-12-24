@@ -85,6 +85,7 @@ if(args.Length==2 && args[0]=="--odd-reply-checks"){int count=0;await OddReplyCh
 if(args.Length==2 && args[0]=="--workflow-file-checks"){int count=0;await WorkflowFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" workflow file checks passed.");return;}
 if(args.Length==2 && args[0]=="--typed-ahead-checks"){int count=0;TypedAheadChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed ahead checks passed.");return;}
 if(args.Length==2 && args[0]=="--output-letter-checks"){int count=0;await OutputLetterChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" output letter checks passed.");return;}
+if(args.Length==2 && args[0]=="--command-prompt-checks"){int count=0;await CommandPromptChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" command prompt checks passed.");return;}
 if(args.Length==2 && args[0]=="--taskbar-checks"){int count=0;TaskbarChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" taskbar checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-history-checks"){int count=0;ChatHistoryChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat history checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat text checks passed.");return;}
@@ -239,6 +240,7 @@ try
     await WorkflowFileChecks.Run(root, Check);
     TypedAheadChecks.Run(Check);
     await OutputLetterChecks.Run(root, Check);
+    await CommandPromptChecks.Run(root, Check);
     await McpServerChecks.Run(Path.Combine(root, "mcp-servers"), Check);
     await McpSilentChecks.Run(root, Check);
     await TrustChecks.Run(root, Check);

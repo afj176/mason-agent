@@ -103,6 +103,14 @@ def main(cli, area):
         saved = json.loads((home / "chat-library.json").read_text(encoding="utf-8"))["Conversations"]
         asked = sorted([turn["Text"] for turn in chat["Turns"] if turn["Role"] == "user"] for chat in saved)
         check(asked == [["To the first"], ["To the second"]], "two mason chats at once each keep their own messages", f"{asked}\n" + "\n".join(said))
+
+        # A server that is added is saved with its model, so /model has it.
+        home, project = place("connection")
+        server_url = f"http://127.0.0.1:{server.server_port}/"
+        said = mason(home, project, [f"/models connections add {server_url}", "/model", f"/models connections add {server_url}", f"/models connections add {server_url} other-model", "/models connections add http://127.0.0.1:9/"])
+        saved = [(c["Name"], c["Endpoint"], c["Model"]) for c in json.loads((home / "ai-connections.json").read_text(encoding="utf-8"))]
+        check(saved == [(name, server_url, name) for name in ("stand-in", "other-model")] and f" 1  ● stand-in  {server_url}" in said and "Already saved: stand-in" in said and "Nothing answered at http://127.0.0.1:9/. Nothing was saved." in said,
+              "a server is added with its model, and /model lists it", f"{saved}\n{said}")
     finally:
         server.shutdown()
     if failed:

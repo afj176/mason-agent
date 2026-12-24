@@ -257,9 +257,17 @@ public static class CodeCommand
             if(switches.Any(a=>!a.StartsWith('/')||a.Any(char.IsWhiteSpace)||a.Contains('"')||a.Equals("/k",StringComparison.OrdinalIgnoreCase)))throw new ArgumentException("Use individual CMD switches before /c and one literal script after it.");
             if(!switches.Contains("/d",StringComparer.OrdinalIgnoreCase))switches.Add("/d");
             if(!switches.Contains("/s",StringComparer.OrdinalIgnoreCase))switches.Add("/s");
-            return Quote(executable)+" "+string.Join(" ",switches)+" /c \""+arguments[command+1]+"\"";
+            return Quote(executable)+" "+string.Join(" ",switches)+" /c \""+OneLine(arguments[command+1])+"\"";
         }
         return string.Join(" ",new[]{executable}.Concat(arguments).Select(Quote));
+    }
+    /// <summary>cmd /c runs the first line it is given and leaves the others out without a word, so a command of several lines
+    /// isn't run at all. From a file the same text means something else: % is read differently there, and a program that is a
+    /// script itself, as npm is, never comes back to the next line.</summary>
+    internal static string OneLine(string script)
+    {
+        script=script.Trim('\r','\n');
+        return script.AsSpan().IndexOfAny('\r','\n')<0?script:throw new ArgumentException("Command Prompt runs one line. Put the commands on one line, with && or & between them.");
     }
     /// <summary>A command as the user is asked about it: the program and its arguments, as they were written.</summary>
     internal static string Shown(string executable,IReadOnlyList<string> arguments)
