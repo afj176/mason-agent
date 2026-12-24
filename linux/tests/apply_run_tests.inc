@@ -188,6 +188,153 @@ static void test_background_files_meanwhile() {
     expect(p.run("git ls-files -s") == index, "what you staged stays staged");
 }
 
+/// Where a change may go in a file, and how its lines end there.
+static void test_places_of_a_change() {
+    const auto apply = [](const std::string& hunks, const std::string& file, bool as_found = false) {
+        return patch_places::applied("diff --git a/f b/f\n--- a/f\n+++ b/f\n" + hunks, file, as_found).value_or("<no place>");
+    };
+    const auto is = [](const std::string& got, const std::string& wanted, const std::string& what) { expect(got == wanted, what + ": " + got); };
+    const std::string change = "@@ -2,3 +2,3 @@\n a\n-b\n+B\n c\n", none = "<no place>";
+    is(apply(change, "x\na\nb\nc\na\nb\nc\n", true), "x\na\nB\nc\na\nb\nc\n", "where the run made it, although the lines are there twice");
+    is(apply(change, "x\na\nb\nc\na\nb\nc\n"), none, "not in a file that changed since: it could be the other place");
+    is(apply(change, "new\nx\na\nb\nc\n"), "new\nx\na\nB\nc\n", "elsewhere, when it is the only place");
+    is(apply(change, "new\nx\na\nb\nc\n", true), none, "a file is only as the run found it when the lines are at their place");
+    is(apply(change, "x\na\nc\n"), none, "not when a line is gone");
+    const std::string two = "@@ -1 +1 @@\n-one\n+ONE\n@@ -9 +9 @@\n-nine\n+NINE\n";
+    is(apply(two, "zero\none\nnine\n"), "zero\nONE\nNINE\n", "two changes");
+    is(apply(two, "nine\none\n"), none, "two changes that traded places");
+    is(apply(two, "one\n"), none, "one of two");
+    is(apply("@@ -0,0 +1 @@\n+first\n", "", true), "first\n", "an empty file");
+    is(apply("@@ -0,0 +1 @@\n+first\n", "mine\n"), none, "one that is not empty any more");
+    is(apply("GIT binary patch\n", "x\n"), none, "what is no text");
+    is(apply("@@ -1,3 +1,4 @@\n a\n-b\n+B\n+new\n c\n", "a\r\nb\r\nc\r\nd\r\n"), "a\r\nB\r\nnew\r\nc\r\nd\r\n", "in a file whose endings the repository keeps another way");
+    is(apply("@@ -1,3 +1,4 @@\n a\r\n-b\n+B\n+new\r\n c\n", "0\na\r\nb\nc\n"), "0\na\r\nB\nnew\r\nc\n", "as the run wrote them, where both are used");
+    is(apply("@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n", "0\na\nb"), "0\na\nb\nc", "a last line without an ending");
+    is(apply("@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+B\n\\ No newline at end of file\n", "a\nb\nmine\n"), none, "which is not the last one any more");
+    is(apply("@@ -1,3 +1,3 @@\n a\n-x\fy\rz\n+X\n\n", "\xEF\xBB\xBF" "0\na\nx\fy\rz\n\n"), "\xEF\xBB\xBF" "0\na\nX\n\n", "only a line feed ends a line, and a blank one may come without its space");
+}
+
+/// "top", twelve equal blocks of three lines with one of them changed, and three lines more at the top.
+static std::string blocks(int changed = -1, bool more = false) {
+    std::string text = std::string("top\n") + (more ? "more 1\nmore 2\nmore 3\n" : "");
+    for (int i = 0; i < 12; i++) text += i == changed ? "begin\n  y\nend\n" : "begin\n  x\nend\n";
+    return text;
+}
+
+/// A change among lines that are there several times goes where the run made it, or nowhere: never into another block.
+static void test_equal_places() {
+    const std::string block = "begin\n  x\nend\n", mine = "begin\n  x\nend\n";
+    Repository p;
+    for (const char* name : {"as-found.txt", "above.txt", "script.sh", "made-runnable.sh"}) p.write(name, blocks());
+    p.write("two.txt", block + block);
+    p.write("script.sh", "#!/bin/sh\n" + numbered(40));
+    p.write("made-runnable.sh", "#!/bin/sh\n" + numbered(40));
+    p.run("chmod 750 script.sh");
+    p.commit("start");
+    const BackgroundRun run(p, [&](const fs::path& copy) {
+        for (const char* name : {"as-found.txt", "above.txt"}) write_file_atomic(copy / name, blocks(8, true));
+        write_file_atomic(copy / "two.txt", block + "begin\n  y\nend\n");
+        for (const char* name : {"script.sh", "made-runnable.sh"}) {
+            write_file_atomic(copy / name, "#!/bin/sh\n" + numbered(40, {{35, "thirty-five"}}));
+            fs::permissions(copy / name, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add);
+        }
+    });
+    p.write("two.txt", mine + block + block);
+    p.write("above.txt", std::string("mine\nmine\nmine\n") + blocks());
+    for (const char* name : {"script.sh", "made-runnable.sh"}) p.write(name, "#!/bin/sh\n# mine\n" + numbered(40));
+    p.run("chmod 750 script.sh");
+    const background::Applied applied = run.apply();
+    const std::string since = " changed in the project since, so its changes do not fit and nothing was changed.";
+    expect(applied.left == std::vector<std::string>{"above.txt" + since, "two.txt" + since}, "a change that could be another block's is not made, and the file is named: " + applied.words());
+    expect(p.read("two.txt") == mine + block + block && p.read("above.txt") == "mine\nmine\nmine\n" + blocks(), "those files stay as you left them: " + p.read("two.txt"));
+    expect(p.read("as-found.txt") == blocks(8, true), "in a file that is as the run found it, the changes go where they were made: " + p.read("as-found.txt"));
+    // A script you changed in another place has both changes, and can still be run.
+    const std::string both = "#!/bin/sh\n# mine\n" + numbered(40, {{35, "thirty-five"}});
+    const auto mode = [&](const char* name) { return static_cast<unsigned>(fs::status(p.box.project / name).permissions()) & 0777U; };
+    expect(p.read("script.sh") == both && p.read("made-runnable.sh") == both && mode("script.sh") == 0750 && (mode("made-runnable.sh") & 0111U) == 0111U, "scripts can still be run");
+
+    // One change of an experiment at a time.
+    Repository q;
+    for (const char* name : {"a.txt", "b.txt"}) q.write(name, blocks());
+    q.commit("start");
+    const Experiment copy = experiments::capture(q.workspace, "try", "mason/try", (q.box.base / "copy").string());
+    for (const char* name : {"a.txt", "b.txt"}) write_file_atomic(fs::path(copy.path) / name, blocks(8, true));
+    expect(experiments::hunks(copy, "a.txt").size() == 2, "two changes");
+    experiments::apply(copy, "a.txt", experiments::hunks(copy, "a.txt")[1].id);
+    expect(q.read("a.txt") == blocks(8), "the second change alone goes into the block it was made in: " + q.read("a.txt"));
+    const std::string moved = "mine\nmine\nmine\nmine\nmine\nmine\n" + blocks();
+    q.write("b.txt", moved);
+    std::string why;
+    try { experiments::apply(copy, "b.txt", experiments::hunks(copy, "b.txt")[1].id); } catch (const Error& error) { why = error.what(); }
+    expect(why == "The hunk does not fit the project as it is now, so nothing was changed." && q.read("b.txt") == moved, "where the lines have moved it could be another block, so it is not made: " + why);
+    experiments::discard(copy);
+}
+
+/// Some of a file's changes, chosen in a draft pull request or taken from an experiment one at a time: the rest of the file
+/// stays byte for byte, whatever its encoding and line endings.
+static void test_chosen_parts() {
+    struct Kind {
+        std::string path, start, line;
+        std::function<std::string(int)> end;
+    };
+    const auto lf = [](int) { return "\n"; };
+    const std::vector<Kind> kinds = {
+        {"crlf.txt", "", "line ", [](int) { return "\r\n"; }},
+        {"feed.c", "", "a\fb\rc\u2028", lf},
+        {"latin.txt", "", "l\xEFne \xE9", lf},
+        {"mark.cs", "\xEF\xBB\xBF", "line ", [](int) { return "\r\n"; }},
+        {"mixed.txt", "", "line ", [](int line) { return line % 3 == 0 ? "\r\n" : "\n"; }},
+        {"open é.txt", "", "line ", [](int line) { return line == 40 ? "" : "\n"; }},
+        {"run.sh", "#!/bin/sh\n", "# ", lf},
+        {"~blocks.txt", "", "", nullptr},
+    };
+    const auto text = [&](const Kind& kind, bool first, bool second) {
+        if (!kind.end) return blocks(second ? 8 : -1, first);
+        std::string made = kind.start;
+        for (int i = 1; i <= 40; i++) {
+            if (i == 5 && first) made += kind.line + "five" + kind.end(i) + "and more" + kind.end(i);
+            else made += (i == 38 && second ? "thirty-eight" : kind.line + std::to_string(i)) + kind.end(i);
+        }
+        return made;
+    };
+    const auto put_all = [&](Repository& p, bool first, bool second) {
+        for (const Kind& kind : kinds) p.write(kind.path, text(kind, first, second));
+        p.run("chmod +x run.sh");
+    };
+    for (const int chosen : {1, 2, 3}) {
+        const std::string name = chosen == 1 ? "the first changes" : chosen == 2 ? "the second ones" : "both";
+        Repository p;
+        put_all(p, false, false);
+        p.commit("start");
+        put_all(p, true, true);
+        const DeliveryReview review = delivery::review(p.workspace, "main");
+        std::set<std::string> ids;
+        for (size_t i = 0; i < review.patches.size(); i++) {
+            if (chosen & (i % 2 == 0 ? 1 : 2)) ids.insert(review.patches[i].hunk.id);
+        }
+        expect(review.patches.size() == kinds.size() * 2, "two changes in each file");
+        const DeliveryDraft draft = delivery::draft(p.workspace, "main", review.revision, "Some of it", ids, p.box.home);
+        put_all(p, chosen & 1, chosen & 2);
+        p.run("git add -A");
+        const std::string differs = p.run("git -c core.quotepath=false --no-pager diff --cached --name-status " + draft.commit);
+        expect(draft.commit.size() == 40 && differs.empty(), "a draft of " + name + " holds them and nothing else: " + differs);
+    }
+    Repository p;
+    put_all(p, false, false);
+    p.commit("start");
+    const Experiment copy = experiments::capture(p.workspace, "try", "mason/try", (p.box.base / "copy").string());
+    for (const Kind& kind : kinds) write_file_atomic(fs::path(copy.path) / kind.path, text(kind, true, true));
+    fs::permissions(fs::path(copy.path) / "run.sh", fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add);
+    for (const Kind& kind : kinds) {
+        experiments::apply(copy, kind.path, experiments::hunks(copy, kind.path)[1].id);
+        expect(p.read(kind.path) == text(kind, false, true), kind.path + ": the second change alone");
+        experiments::apply(copy, kind.path, experiments::hunks(copy, kind.path)[0].id);
+        expect(p.read(kind.path) == text(kind, true, true), kind.path + ": and then the first");
+    }
+    expect(p.files().at("run.sh").rfind("#x ", 0) == 0, "a script can still be run");
+    experiments::discard(copy);
+}
+
 /// The user's own settings for diffs and patches change nothing: not in the list, not in what is applied, not in a draft.
 static void test_diff_settings_change_nothing() {
     const std::vector<std::pair<std::string, std::string>> settings = {

@@ -1,6 +1,7 @@
 #include "experiments.hpp"
 
 #include "git_state.hpp"
+#include "patch_places.hpp"
 #include "shell.hpp"
 #include "saved_file.hpp"
 #include "rx.hpp"
@@ -195,18 +196,11 @@ std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::strin
     const std::string diff = whole_diff(experiment, path, use);
     std::vector<ExperimentHunk> found;
     if (diff.empty()) return found;
-    // Where each hunk begins: a line starting with "@@ ".
-    std::vector<size_t> starts;
-    for (size_t at = 0; at < diff.size();) {
-        if (diff.compare(at, 3, "@@ ") == 0) starts.push_back(at);
-        const size_t next = diff.find('\n', at);
-        if (next == std::string::npos) break;
-        at = next + 1;
-    }
-    if (starts.empty() || diff.find("\nnew file mode ") != std::string::npos || diff.find("\ndeleted file mode ") != std::string::npos || diff.find("\nold mode ") != std::string::npos) {
+    if (patch_places::one_piece(diff)) {
         found.push_back({fingerprint(diff), "Whole file · " + path, diff});
         return found;
     }
+    const std::vector<size_t> starts = patch_places::starts(diff);
     const std::string header = diff.substr(0, starts[0]);
     for (size_t i = 0; i < starts.size(); i++) {
         const size_t end = i + 1 < starts.size() ? starts[i + 1] : diff.size();
@@ -217,68 +211,106 @@ std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::strin
     return found;
 }
 
+namespace {
+
+/// One file of the experiment and its place in the project.
+struct Place {
+    std::string path;
+    const Workspace &fork, &parent;
+    fs::path source, target;
+    std::string was;            ///< Git's name for what the file was when the experiment began; empty when it was none.
+    bool plain = false;         ///< A file on both sides, or none, and no link is or was in its place or on the way to it.
+    bool made = false;          ///< The experiment has the file.
+
+    Place(const Experiment& experiment, const Workspace& fork, const Workspace& parent, const std::string& path)
+        : path(path), fork(fork), parent(parent), source(fs::path(fork.root()) / path), target(fs::path(parent.root()) / path) {
+        std::error_code failure;
+        // Nothing is read or written by way of a link to a folder.
+        const auto no_link = [&](const fs::path& file) {
+            return (is(file, fs::file_type::regular) || is(file, fs::file_type::directory) || is(file, fs::file_type::not_found)) && fs::weakly_canonical(file.parent_path(), failure) == file.parent_path();
+        };
+        // What it was: "100644 blob ID<tab>path". A folder or a link was no file.
+        const std::string listed = git(fork, {"ls-tree", "-z", "--full-tree", experiment.revision, "--", path});
+        const std::vector<std::string> about = split(listed.substr(0, listed.find('\t')), ' ');
+        const bool link = about[0] == "120000";
+        if (about.size() == 3 && about[1] == "blob" && !link) was = about[2];
+        plain = !link && no_link(source) && no_link(target);
+        made = is(source, fs::file_type::regular);
+    }
+
+    static bool is(const fs::path& file, fs::file_type type) {
+        std::error_code failure;
+        return fs::symlink_status(file, failure).type() == type;
+    }
+    bool there() const { return is(target, fs::file_type::regular); }
+    /// Whether the project still has the file as the experiment found it, compared the way Git compares: other line endings
+    /// alone are no change.
+    bool as_found() const { return !was.empty() && trim(git(parent, {"hash-object", "--path=" + path, "--", path})) == was; }
+    void check_readable() const {
+        if ((made && !std::ifstream(source)) || (there() && !std::ifstream(target))) throw Error(path + " can't be read, so nothing was changed.");
+    }
+    /// The file keeps the project's mode, unless the experiment made it runnable or no longer so.
+    void take_mode(const std::string& diff) const {
+        const bool runs = diff.find("\nnew mode 100755\n") != std::string::npos;
+        if (!runs && diff.find("\nnew mode 100644\n") == std::string::npos) return;
+        std::error_code failure;
+        fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, runs ? fs::perm_options::add : fs::perm_options::remove, failure);
+        if (failure) throw Error(path + " could not be written.");
+    }
+    void write(const std::string& text) const {
+        std::error_code failure;
+        const fs::file_status was_there = fs::status(target, failure);
+        try {
+            write_file_atomic(target, text);
+        } catch (const std::exception&) {
+            throw Error(path + " could not be written.");
+        }
+        if (fs::exists(was_there)) fs::permissions(target, was_there.permissions(), failure);
+    }
+};
+
+/// Takes a plain file over byte for byte, whatever its encoding, when the project does not have it or still has it as the
+/// experiment found it. False when it changed in the project: then it depends on whether the changes fit.
+bool take_over(const Place& place, const std::string& diff) {
+    std::error_code failure;
+    if (Place::is(place.target, fs::file_type::directory)) {
+        // The file is gone already, or the folder that was here has to make room for it.
+        if (!place.made) return true;
+        if (!fs::is_empty(place.target, failure) || !fs::remove(place.target, failure)) throw Error(place.path + " · a folder with other files is in its place, so nothing was changed.");
+    }
+    place.check_readable();
+    const bool there = place.there();
+    const bool same = place.made == there && (!place.made || (fs::file_size(place.source) == fs::file_size(place.target) && read_file(place.source) == read_file(place.target)));
+    if (!same && there && !place.as_found()) return false;
+    if (!same && !place.made) {
+        if (!fs::remove(place.target, failure)) throw Error(place.path + " could not be deleted.");
+        // The folders it leaves empty go with it, as Git does it.
+        for (fs::path folder = place.target.parent_path(); folder != fs::path(place.parent.root()) && fs::is_empty(folder, failure) && fs::remove(folder, failure);) folder = folder.parent_path();
+    } else if (!same) {
+        fs::create_directories(place.target.parent_path(), failure);
+        if (!git_state::copy_into(place.source, place.target)) throw Error(place.path + " could not be written.");
+    }
+    place.take_mode(diff);
+    return true;
+}
+
+}  // namespace
+
 void apply(const Experiment& experiment, const std::string& path, const std::string& id) {
     std::optional<ExperimentHunk> chosen;
     for (const ExperimentHunk& hunk : hunks(experiment, path)) {
         if (hunk.id == id) chosen = hunk;
     }
     if (!chosen) throw Error("The experiment changed, or there is no hunk " + id + " in " + path + ". Read the diff again.");
-    const Workspace parent(experiment.parent);
-    try {
-        git(parent, {"apply", "--check", "--whitespace=nowarn", "-"}, {.input = chosen->patch});
-    } catch (const Error& error) {
-        throw Error(std::string("The hunk does not fit the project as it is now, so nothing was changed. ") + error.what());
-    }
-    git(parent, {"apply", "--whitespace=nowarn", "-"}, {.input = chosen->patch});
+    const Workspace fork(experiment.path), parent(experiment.parent);
+    const Place place(experiment, fork, parent, path);
+    if (!place.plain || patch_places::one_piece(chosen->patch)) return apply_file(experiment, path);
+    place.check_readable();
+    std::optional<std::string> text;
+    if (place.there()) text = patch_places::applied(chosen->patch, read_file(place.target), place.as_found());
+    if (!text) throw Error("The hunk does not fit the project as it is now, so nothing was changed.");
+    place.write(*text);
 }
-
-namespace {
-
-/// Takes one file of the experiment over byte for byte, whatever its encoding, when the project does not have it or still
-/// has it as the experiment found it. False when it changed in the project, or is no plain file: then the patch has to tell
-/// whether the changes fit.
-bool take_over(const Experiment& experiment, const Workspace& fork, const Workspace& parent, const std::string& path, const std::string& diff) {
-    const fs::path source = fs::path(fork.root()) / path, target = fs::path(parent.root()) / path;
-    std::error_code failure;
-    const auto is = [&](const fs::path& file, fs::file_type type) { return fs::symlink_status(file, failure).type() == type; };
-    // Nothing is read or written by way of a link to a folder.
-    const auto plain = [&](const fs::path& file) {
-        return (is(file, fs::file_type::regular) || is(file, fs::file_type::directory) || is(file, fs::file_type::not_found)) && fs::weakly_canonical(file.parent_path(), failure) == file.parent_path();
-    };
-    // What it was: "100644 blob ID<tab>path". A folder or a link was no file.
-    const std::string listed = git(fork, {"ls-tree", "-z", "--full-tree", experiment.revision, "--", path});
-    std::vector<std::string> was = split(listed.substr(0, listed.find('\t')), ' ');
-    if (was.size() != 3 || was[1] != "blob") was = {"", "", ""};
-    if (was[0] == "120000" || !plain(source) || !plain(target)) return false;
-    const bool made = is(source, fs::file_type::regular);
-    if (is(target, fs::file_type::directory)) {
-        // The file is gone already, or the folder that was here has to make room for it.
-        if (!made) return true;
-        if (!fs::is_empty(target, failure) || !fs::remove(target, failure)) throw Error(path + " · a folder with other files is in its place, so nothing was changed.");
-    }
-    const bool there = is(target, fs::file_type::regular);
-    if ((made && !std::ifstream(source)) || (there && !std::ifstream(target))) throw Error(path + " can't be read, so nothing was changed.");
-    const bool same = made == there && (!made || (fs::file_size(source) == fs::file_size(target) && read_file(source) == read_file(target)));
-    // Compared the way Git compares, so other line endings alone are no change.
-    if (!same && there && (was[2].empty() || trim(git(parent, {"hash-object", "--path=" + path, "--", path})) != was[2])) return false;
-    if (!same && !made) {
-        if (!fs::remove(target, failure)) throw Error(path + " could not be deleted.");
-        // The folders it leaves empty go with it, as Git does it.
-        for (fs::path folder = target.parent_path(); folder != fs::path(parent.root()) && fs::is_empty(folder, failure) && fs::remove(folder, failure);) folder = folder.parent_path();
-    } else if (!same) {
-        fs::create_directories(target.parent_path(), failure);
-        if (!git_state::copy_into(source, target)) throw Error(path + " could not be written.");
-    }
-    // The file keeps the project's mode, unless the experiment made it runnable or no longer so.
-    const bool runs = diff.find("\nnew mode 100755\n") != std::string::npos;
-    if (runs || diff.find("\nnew mode 100644\n") != std::string::npos) {
-        fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, runs ? fs::perm_options::add : fs::perm_options::remove, failure);
-        if (failure) throw Error(path + " could not be written.");
-    }
-    return true;
-}
-
-}  // namespace
 
 void apply_file(const Experiment& experiment, const std::string& path) {
     const Workspace fork(experiment.path), parent(experiment.parent);
@@ -294,15 +326,27 @@ void apply_file(const Experiment& experiment, const std::string& path) {
     }
     const std::string diff = whole_diff(experiment, path);
     if (diff.empty()) throw Error(path + " has no changes to apply.");
-    if (take_over(experiment, fork, parent, path, diff)) return;
-    try {
-        git(parent, {"apply", "--check", "--whitespace=nowarn", "-"}, {.input = diff});
-    } catch (const Error&) {
+    const Place place(experiment, fork, parent, path);
+    if (!place.plain) {
+        // A link or a submodule: Git puts it in place.
+        try {
+            git(parent, {"apply", "--check", "--whitespace=nowarn", "-"}, {.input = diff});
+        } catch (const Error&) {
+            throw differs;
+        }
+        git(parent, {"apply", "--whitespace=nowarn", "-"}, {.input = diff});
+        return;
+    }
+    if (take_over(place, diff)) return;
+    std::optional<std::string> text;
+    if (place.made && !place.was.empty()) text = patch_places::applied(diff, read_file(place.target), false);
+    if (!text) {
         // The folder's file is not what the repository holds then, whether or not it changed.
         if (git_state::filtered(parent.root(), path)) throw Error(path + " goes through a Git filter" + left);
         throw differs;
     }
-    git(parent, {"apply", "--whitespace=nowarn", "-"}, {.input = diff});
+    place.write(*text);
+    place.take_mode(diff);
 }
 
 std::string command(const std::string& rest, const Workspace& workspace, const fs::path& home) {

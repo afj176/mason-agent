@@ -53,8 +53,9 @@ Experiment fork(const Workspace& workspace, const std::string& name, const fs::p
 std::vector<std::string> changed(const Experiment& experiment, own_git::Use use = own_git::Use::Look);
 /// One file's changes, a hunk at a time. A file that was added, deleted or changed mode comes as one piece.
 std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::string& path, own_git::Use use = own_git::Use::Look);
-/// Applies one hunk to the project the experiment came from. Git checks the hunk's context first, and the user's
-/// index is left alone. The id is refused when the experiment has changed since the hunk was read.
+/// Applies one hunk to the project the experiment came from, where it was made. In a file that changed there since, its
+/// lines have to be there once only. The user's index is left alone. The id is refused when the experiment has changed
+/// since the hunk was read.
 void apply(const Experiment& experiment, const std::string& path, const std::string& id);
 /// Applies everything the experiment changed in one file, or nothing: the file is written only when every change in it
 /// fits (docs/design/review-fixes.md §24). One the project does not have, or still has as the experiment found it, is taken

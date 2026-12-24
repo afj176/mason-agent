@@ -1,5 +1,6 @@
 #include "delivery.hpp"
 
+#include "patch_places.hpp"
 #include "shell.hpp"
 #include "saved_file.hpp"
 #include "rx.hpp"
@@ -155,18 +156,23 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     if (patches.size() != selected.size()) throw Error("A chosen hunk changed. Review it again.");
     const Removed index{fs::temp_directory_path() / ("mason-delivery-" + new_id())};
     experiments::git(workspace, {"read-tree", pinned}, {.index = index.path.string()});
-    // Hunks of one file share its header, so the file's later hunks are added without theirs.
+    // Hunks of one file share its header, so it comes once.
     std::string combined;
+    long moved = 0;
     DeliveryDraft made;
     for (const ReviewedPatch& patch : patches) {
-        if (!made.paths.empty() && made.paths.back() == patch.path) {
-            const size_t at = patch.hunk.patch.find("\n@@ ");
-            if (at == std::string::npos) throw Error("A hunk of " + patch.path + " could not be combined with the others.");
-            combined += patch.hunk.patch.substr(at + 1);
-        } else {
-            combined += patch.hunk.patch;
+        const std::string& text = patch.hunk.patch;
+        const bool first = made.paths.empty() || made.paths.back() != patch.path;
+        if (first) {
             made.paths.push_back(patch.path);
+            moved = 0;
         }
+        if (patch_places::one_piece(text)) {
+            combined += text;
+            continue;
+        }
+        if (first) combined += text.substr(0, patch_places::starts(text)[0]);
+        combined += patch_places::placed(text, moved);
     }
     experiments::git(workspace, {"apply", "--cached", "--whitespace=nowarn", "-"}, {.input = combined, .index = index.path.string()});
     const std::string tree = trim(experiments::git(workspace, {"write-tree"}, {.index = index.path.string()}));
