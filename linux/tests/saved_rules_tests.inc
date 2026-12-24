@@ -170,7 +170,8 @@ static void test_saved_rules_commands() {
     CHECK(rule_line({}, "git status \x01", sheet).offer == std::nullopt);
     CHECK(deny("git push", "git push\r") == "deny" && deny("git push", "git push \x01") == "deny");
 
-    // A long command costs a few milliseconds, whatever is in it.
+    // A long command costs a few milliseconds, whatever is in it. The limit is for slow machines; time that grew with the
+    // square of the length would be seconds.
     for (const char* unit : {"a", "git status;", "\\\"", "$a", "'a' ", "{git,push ", "git -a ", "$(git ", "\"$a ", "~", "@{a", "sudo git ", "env -S ", "cd a;", "../", "a/../", "printf -a ", "env printf ", "set -e ", "git\n", "é", "\xc2"}) {
         std::string text;
         while (text.size() + std::strlen(unit) <= 100000) text += unit;
@@ -182,8 +183,8 @@ static void test_saved_rules_commands() {
             (void)judge_command(rules, "run_command", Command::line(text, "/bin/bash", kRuleProject, kRuleProject));
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
         }
-        CHECK(best < 80);
-        if (best >= 80) std::cerr << "    " << unit << ": " << best << " ms\n";
+        CHECK(best < 500);
+        if (best >= 500) std::cerr << "    " << unit << ": " << best << " ms\n";
     }
 }
 

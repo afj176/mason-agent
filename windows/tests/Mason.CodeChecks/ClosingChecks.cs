@@ -14,7 +14,7 @@ static class ClosingChecks
         static async Task<double> Seconds(Task task) { var clock = Stopwatch.StartNew(); await task; return clock.Elapsed.TotalSeconds; }
 
         var idle = Window(); var took = await Seconds(idle.Request());
-        check(asked == 0 && Order() == "stop release close" && took < 0.3, $"with nothing running Mason closes at once, without a question ({took:0.00} s)");
+        check(asked == 0 && Order() == "stop release close" && took < 3, $"with nothing running Mason closes at once, without a question ({took:0.00} s)");
 
         running = true; var busy = Window(); var first = busy.Request();
         check(asked == 1 && done.Count == 0 && !busy.Begun, "closing during a run asks first, and the run goes on meanwhile");

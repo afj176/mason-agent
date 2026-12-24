@@ -46,6 +46,8 @@ static class DiscoverSharingChecks
         async Task<int> Ask(CancellationToken ct) { int n = Interlocked.Increment(ref asked); try { await go.Task.WaitAsync(ct); } catch (OperationCanceledException) { ended.TrySetResult(); throw; } return n; }
         using CancellationTokenSource first = new(), second = new();
         Task<int> one = shared.Get("a", Ask, first.Token), two = shared.Get("a", Ask, second.Token), other = shared.Get("b", Ask, default);
+        // Both are under way before anybody leaves: one that nobody waits for any more isn't even begun.
+        while (Volatile.Read(ref asked) < 2) await Task.Delay(5);
         first.Cancel(); bool left = false; try { await one; } catch (OperationCanceledException) { left = true; }
         check(left && !two.IsCompleted && !ended.Task.IsCompleted, "one who stops waiting leaves the request to the other");
         second.Cancel(); try { await two; } catch (OperationCanceledException) { }

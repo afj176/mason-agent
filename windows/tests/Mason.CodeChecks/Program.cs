@@ -242,6 +242,7 @@ async Task GitSuites()
 }
 try
 {
+    if(args is ["--git-suites"]){await GitSuites();Console.WriteLine($"{passed} coding checks passed.");return;}
     EnvironmentChecks.Run(Check);
     await AccessToolsUpdateChecks.Run(root, Check);
     await UpdatesModelsChecks.Run(root, Check);
@@ -474,17 +475,7 @@ try
     await ComputerUseChecks.Focus(root,Check);
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
-    await OwnGitChecks.Run(root,Check);
-    await ApplyRunChecks.Run(root,Check);
-    await UndoCommitChecks.Run(root,Check);
-    await RewindForkChecks.Run(root,Check);
-    await UndoFileChecks.Run(root,Check);
-    await HookRewriteChecks.Run(root,Check);
-    await UndoPartChecks.Run(root,Check);
-    await SavedDuringARunChecks.Run(root,Check);
-    await RunCommitChecks.Run(root,Check);
-    await SnapshotKeepingChecks.Run(root,Check);
-    await FarCommitChecks.Run(root,Check);
+    if(args is not ["--other-suites"])await GitSuites();
     await EditQuestionChecks.Run(root,Check);
     await EditApplyChecks.Run(root,Check);
     await PartlyWrittenPatchChecks.Run(root,Check);

@@ -527,11 +527,12 @@ public enum ModelMemory {
             let counts = kvMap ?? Array(repeating: number("attention.head_count_kv", heads), count: n)
             let mask = pattern ?? Array(repeating: 0.0, count: n)
             let flags = recurrent ?? Array(repeating: 0.0, count: n)
+            func whole(_ value: Double) -> Bool { value.rounded() == value }
+            func size(_ value: Double) -> Bool { value > 0 && value <= 8192 && whole(value) }
             guard mask.count == n, counts.count == n, flags.count == n,
                   !loop || pattern != nil, begin >= 0, end > begin, end <= blockCount, repeats >= 1, repeats <= 64,
                   pattern == nil || (window >= 1 && window <= 1048576),
-                  [begin, end, repeats, window].allSatisfy({ $0.rounded() == $0 }),
-                  [key, value, localKey, localValue].allSatisfy({ $0 > 0 && $0 <= 8192 && $0.rounded() == $0 })
+                  [begin, end, repeats, window].allSatisfy(whole), [key, value, localKey, localValue].allSatisfy(size)
             else { return unavailable(unsupportedArchitecture) }
             var globalBytes = 0.0, windowBytes = 0.0, fixedLayers = 0.0
             for (i, headsHere) in counts.enumerated() {

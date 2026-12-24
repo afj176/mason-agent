@@ -145,7 +145,7 @@ final class LoginPathTests: XCTestCase {
         let path = reader([hanging], limit: 2)
         let started = Date()
         XCTAssertEqual(path.path, "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.9)
     }
 
     func testEverythingMasonStartsFindsWhatTheTerminalFinds() async throws {

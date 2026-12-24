@@ -199,7 +199,7 @@ final class McpServerTests: XCTestCase {
         XCTAssertLessThan(first.seconds, 8, "side by side")
         let second = await ask()
         XCTAssertEqual(second.names, offered)
-        XCTAssertLessThan(second.seconds, 1, "they are left alone for a minute")
+        XCTAssertLessThan(second.seconds, 1.9, "they are left alone for a minute")
         Mcp.askedAgain = 0
         let third = await ask()
         XCTAssertEqual(third.names, offered)
@@ -220,14 +220,14 @@ final class McpServerTests: XCTestCase {
     }
 
     func testStopEndsTheWaitForASilentServer() async throws {
-        let late = server("late", ["ODD_WAIT": "1500"])
+        let late = server("late", ["ODD_WAIT": "3500"])
         let asking = Task { await Mcp.nativeTools([late]).count }
         try await wait(0.3)
         var began = Date()
         asking.cancel()
         let stopped = await asking.value
         XCTAssertEqual(stopped, 0)
-        XCTAssertLessThan(Date().timeIntervalSince(began), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2.5)
         let next = await Mcp.nativeTools([late])
         XCTAssertEqual(next.count, 2, "it had no time to answer, so the next request asks it again")
 

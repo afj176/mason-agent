@@ -506,7 +506,7 @@ public enum DesignLinks {
 
     /// A relative link to a page or picture file, as a project path; nil for anything else.
     public static func resolve(_ href: String, folder: String) -> String? {
-        let bare = href.split(separator: "#").first.map(String.init)?.split(separator: "?").first.map(String.init) ?? ""
+        let bare = String(href.prefix { $0 != "?" && $0 != "#" })
         guard !bare.isEmpty, !bare.contains(":"), !bare.hasPrefix("//"), ["html", "htm", "svg"].contains((bare as NSString).pathExtension.lowercased()) else { return nil }
         let joined = bare.hasPrefix("/") ? String(bare.dropFirst()) : (folder.isEmpty ? bare : folder + "/" + bare)
         var parts: [String] = []

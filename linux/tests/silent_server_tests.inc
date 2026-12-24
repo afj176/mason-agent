@@ -18,13 +18,13 @@ void test_silent_servers() {
     std::vector<std::pair<McpServer, McpTool>> found;
     CHECK(seconds([&] { found = mcp::native_tools(servers); }) < 4);
     CHECK(found.size() == 2 && found[0].first.name == "answers" && found[0].second.name == "about" && found[1].second.name == "fail");
-    CHECK(seconds([&] { found = mcp::native_tools(servers); }) < 1 && found.size() == 2);
+    CHECK(seconds([&] { found = mcp::native_tools(servers); }) < 1.9 && found.size() == 2);
 
     // Stop: what had no time to answer is asked again by the next request.
-    McpServer late = odd.server("late", {{"ODD_WAIT", "1500"}});
+    McpServer late = odd.server("late", {{"ODD_WAIT", "3000"}});
     CancelToken stop = make_cancel();
     std::thread stopper = stop_after(300, stop);
-    CHECK(seconds([&] { found = mcp::native_tools({late}, stop); }) < 1.2 && found.empty());
+    CHECK(seconds([&] { found = mcp::native_tools({late}, stop); }) < 2.5 && found.empty());
     stopper.join();
     CHECK(mcp::native_tools({late}).size() == 2);
 

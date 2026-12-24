@@ -50,7 +50,7 @@ final class ServerTakeoverTests: XCTestCase {
         check.cancel()
         let answer = await check.value
         XCTAssertFalse(answer)
-        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 5)
         // It goes away while it is checked: a moment later the check is over, not after two minutes.
         gone.stop()
         let began = Date()

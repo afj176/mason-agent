@@ -82,7 +82,10 @@ shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() 
 rules_webkit = get_option('app') ? dependency('webkitgtk-6.0', required: false) : dependency('', required: false)
 rules_sources = rules_webkit.found() ? files('tests/page_rules_webkit.cpp') : []
 rules_args = rules_webkit.found() ? ['-DMASON_HAVE_WEBKIT'] : []
-tests = executable('mason-tests', files('tests/tests.cpp'), rules_sources, dependencies: [core_dep, rules_webkit], cpp_args: [shared_source_define] + rules_args)
+# The tests are one long file, which the compiler reads four times as fast when it doesn't optimize it. What they test is
+# the engine, built like the one that ships.
+tests = executable('mason-tests', files('tests/tests.cpp'), rules_sources, dependencies: [core_dep, rules_webkit], cpp_args: [shared_source_define] + rules_args,
+  override_options: ['optimization=0', 'b_lto=false'])
 # A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
 # tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.
 test('engine', tests, timeout: 900, env: ['MASON_BROWSER_SECONDS=120'])

@@ -585,7 +585,7 @@ public enum DesignExport {
 
     /// A reference to a file of the project, resolved from the frame's folder; nil for anything else.
     static func local(_ reference: String, from folder: String, workspace: Workspace) -> String? {
-        let clean = reference.split(separator: "?").first.map(String.init)?.split(separator: "#").first.map(String.init) ?? reference
+        let clean = String(reference.prefix { $0 != "?" && $0 != "#" })
         guard !clean.isEmpty, !clean.contains(":"), !clean.hasPrefix("//") else { return nil }
         let joined = clean.hasPrefix("/") ? String(clean.dropFirst()) : (folder.isEmpty ? clean : folder + "/" + clean)
         var parts: [String] = []

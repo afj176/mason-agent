@@ -1301,7 +1301,7 @@ public final class Agent {
                         if protocolled == nil { caught("recovered_call", "Read " + written.calls.map(\.name).joined(separator: ", ") + " written as text.", session: &session) }
                     } else if let protocolled, protocolled.calls.isEmpty, written.problem == nil {
                         reply.text = protocolled.message
-                    } else if let problem = written.problem ?? protocolled.map({ "Your reply calls " + $0.calls.map(\.0).joined(separator: ", ") + ", which is not one of the offered tools. Use one of: " + offeredNames.joined(separator: ", ") + "." }) {
+                    } else if let problem = written.problem ?? protocolled.map({ Agent.notOffered($0.calls.map(\.0), offered: offeredNames) }) {
                         unreadableCalls += 1
                         guard unreadableCalls <= Agent.unreadableRetries else {
                             throw MasonError("The model's tool call could not be read after \(Agent.unreadableRetries + 1) tries: " + problem)
@@ -1588,8 +1588,8 @@ public final class Agent {
                 if !stepImages.isEmpty {
                     // read_file's pictures by name; computer's screenshot last.
                     let files = stepImages.map(\.path).filter { $0 != Agent.screenshotImage }
-                    let words = (files.isEmpty ? "" : "The images read_file returned: " + files.joined(separator: ", ") + ".")
-                        + (files.count < stepImages.count ? (files.isEmpty ? "" : " ") + "The screenshot computer returned." : "")
+                    var words = files.isEmpty ? "" : "The images read_file returned: \(files.joined(separator: ", "))."
+                    if files.count < stepImages.count { words += (files.isEmpty ? "" : " ") + "The screenshot computer returned." }
                     var shown = ChatMessage(role: "user", content: words)
                     shown.images = stepImages.map(\.url)
                     session.messages.append(shown)
@@ -1703,8 +1703,14 @@ public final class Agent {
         // Computer use: the app asked for or read, or the actions in order.
         if call.name == "request_app_access" || call.name == "app_find", let app = text("app") { return app }
         if call.name == "computer", let list = arguments["actions"] as? [[String: Any]] { return list.compactMap { $0["action"] as? String }.prefix(6).joined(separator: ", ") }
-        let named = text("command") ?? text("path") ?? text("query") ?? text("pattern") ?? text("name") ?? text("id") ?? text("question") ?? text("reason")
+        var named: String?
+        for key in ["command", "path", "query", "pattern", "name", "id", "question", "reason"] where named == nil { named = text(key) }
         return call.name == "suggest_note" ? (text("text") ?? "") : named ?? [text("server"), text("tool") ?? text("uri")].compactMap { $0 }.joined(separator: "/")
+    }
+
+    /// What the model is told when it calls a tool that isn't offered.
+    static func notOffered(_ names: [String], offered: [String]) -> String {
+        "Your reply calls \(names.joined(separator: ", ")), which is not one of the offered tools. Use one of: \(offered.joined(separator: ", "))."
     }
 
     /// A call's tool and arguments compared as parsed JSON, so spacing and key order do not make two calls differ.

@@ -4,9 +4,9 @@ import XCTest
 /// docs/design/review-fixes.md §5: letters typed for the next message never answer a question, a pasted text is one
 /// message, and what was typed is still there afterwards. The bytes come from a text, not from a terminal.
 final class TypedAheadTests: XCTestCase {
-    private func presses(_ bytes: String) -> [KeyPress] {
-        var left = Array(bytes.utf8)[...], found: [KeyPress] = []
-        while let first = left.popFirst() { found.append(KeyPress.read(first) { left.popFirst() }) }
+    private func presses(_ bytes: String) -> [TypedKey] {
+        var left = Array(bytes.utf8)[...], found: [TypedKey] = []
+        while let first = left.popFirst() { found.append(TypedKey.read(first) { left.popFirst() }) }
         return found
     }
     private func typed(_ bytes: String) -> TypedText {
@@ -35,7 +35,7 @@ final class TypedAheadTests: XCTestCase {
         mutating func press(_ bytes: String, at time: TimeInterval) -> Character? {
             var left = Array(bytes.utf8)[...]
             let first = left.popFirst()!
-            return question.take(KeyPress.read(first) { left.popFirst() }, into: &text, now: time)
+            return question.take(TypedKey.read(first) { left.popFirst() }, into: &text, now: time)
         }
     }
 

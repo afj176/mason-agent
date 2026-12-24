@@ -4,34 +4,34 @@ import Foundation
 // next message until it is sent. A question takes none of it, and what is left goes back to the prompt.
 
 /// What arrived from the keyboard: a character, a whole pasted text, or a key.
-public struct KeyPress: Equatable {
+public struct TypedKey: Equatable {
     public enum Kind: Equatable { case text(String), enter, erase, escape, interrupt, other }
     public var kind: Kind
     /// The key's byte; nil for a pasted text and for keys that send more than one.
     public var key: UInt8?
 
     /// `first` is its first byte; `next` gives the bytes after it, or nil after a tenth of a second without one.
-    public static func read(_ first: UInt8, next: () -> UInt8?) -> KeyPress {
+    public static func read(_ first: UInt8, next: () -> UInt8?) -> TypedKey {
         switch first {
-        case 3: return KeyPress(kind: .interrupt, key: first)
-        case 13, 10: return KeyPress(kind: .enter, key: first)
-        case 127, 8: return KeyPress(kind: .erase, key: first)
+        case 3: return TypedKey(kind: .interrupt, key: first)
+        case 13, 10: return TypedKey(kind: .enter, key: first)
+        case 127, 8: return TypedKey(kind: .erase, key: first)
         case 27:
-            guard let second = next(), second != 27 else { return KeyPress(kind: .escape, key: first) }
-            guard second == UInt8(ascii: "[") || second == UInt8(ascii: "O") else { return KeyPress(kind: .other) }
+            guard let second = next(), second != 27 else { return TypedKey(kind: .escape, key: first) }
+            guard second == UInt8(ascii: "[") || second == UInt8(ascii: "O") else { return TypedKey(kind: .other) }
             // An arrow or a function key, or the mark in front of a pasted text.
             var parameters: [UInt8] = [], code = next()
             while let byte = code, (0x20...0x3F).contains(byte) { parameters.append(byte); code = next() }
-            guard code == UInt8(ascii: "~"), parameters == Array("200".utf8) else { return KeyPress(kind: .other) }
-            return KeyPress(kind: .text(pasted(next: next)))
+            guard code == UInt8(ascii: "~"), parameters == Array("200".utf8) else { return TypedKey(kind: .other) }
+            return TypedKey(kind: .text(pasted(next: next)))
         case 9, 32...:
             var bytes = [first]
             for _ in 0..<(first >= 0xF0 ? 3 : first >= 0xE0 ? 2 : first >= 0xC0 ? 1 : 0) {
                 guard let byte = next() else { break }
                 bytes.append(byte)
             }
-            return KeyPress(kind: .text(String(decoding: bytes, as: UTF8.self)), key: first)
-        default: return KeyPress(kind: .other, key: first)
+            return TypedKey(kind: .text(String(decoding: bytes, as: UTF8.self)), key: first)
+        default: return TypedKey(kind: .other, key: first)
         }
     }
 
@@ -62,7 +62,7 @@ public struct TypedText: Equatable {
     public mutating func clear() { text = "" }
 
     /// Enter is a line break, Backspace takes the last character back, and a key that writes nothing is left out.
-    public mutating func add(_ press: KeyPress) {
+    public mutating func add(_ press: TypedKey) {
         switch press.kind {
         case .text(let typed): text += typed
         case .enter: text += "\n"
@@ -119,7 +119,7 @@ public struct QuestionKeys {
     public func inView(_ now: TimeInterval) -> Bool { now - last >= QuestionKeys.moment }
 
     /// The answer this press gives, or nil when it was text. Ctrl+C answers as Esc does, at any time.
-    public mutating func take(_ press: KeyPress, into typed: inout TypedText, now: TimeInterval) -> Character? {
+    public mutating func take(_ press: TypedKey, into typed: inout TypedText, now: TimeInterval) -> Character? {
         let counts = inView(now)
         last = now
         if press.kind == .interrupt { return QuestionKeys.escape }

@@ -18,8 +18,8 @@ enum Typing {
     /// Keys one by one until `Term.raw(false)`. The terminal marks a pasted text, so its line breaks are told from Enter.
     static func listen() { Term.raw(true); Term.markPastes() }
     /// The next press while listening, or nil after a tenth of a second without one.
-    static func press() -> KeyPress? { Term.key().map { KeyPress.read($0, next: Term.key) } }
-    static func stops(_ press: KeyPress) -> Bool { press.kind == .escape || press.kind == .interrupt }
+    static func press() -> TypedKey? { Term.key().map { TypedKey.read($0, next: Term.key) } }
+    static func stops(_ press: TypedKey) -> Bool { press.kind == .escape || press.kind == .interrupt }
     /// Whether an Enter just read is a line break of a pasted text that has no marks: the next line is there at once.
     static func moreFollows(_ milliseconds: Int = 25) -> Bool {
         var input = fd_set()
