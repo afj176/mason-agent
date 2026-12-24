@@ -591,6 +591,11 @@ static void test_undo_of_old_records() {
     const keep::Outcome undone = keep::undo_run(project.session, project.box.home, project.session.turns.back().id);
     expect(project.read("local.db") == "my data" && undone.message == "Undid the run: put back 0 files. Could not be put back: local.db (it was there before the run).", "one that is older than the request is not, and is named: " + undone.message);
     saved("local.db", 3600);
+    design::record(project.session, "local.db", "my data", "my new data", false, "Changed text");
+    project.write("local.db", "my new data");
+    Agent::undo_latest(project.session, project.store);
+    expect(keep::undo_file(project.session, project.box.home, "local.db").ok() && project.read("local.db") == "my data", "nor after a change in the Design tab that goes back once the run is undone: " + project.read("local.db"));
+    saved("local.db", 3600);
     expect(!keep::undo_file(project.session, project.box.home, "local.db").ok() && keep::undo_all(project.session, project.box.home).done.empty() && project.read("local.db") == "my data", "nor by undoing the file itself, or all of them");
 
     // A list that was cut off at the file limit does not know what else was there.
@@ -1003,6 +1008,15 @@ static void test_undo_and_the_design_tab() {
                 design::edit_text(q.workspace, q.session, page, "Hello", "Welcome");
                 q.session = session_from_json(json::parse(to_json(q.session).dump()));
                 const std::string mine = q.read(page);
+                const auto listed = [&] {
+                    std::string found;
+                    for (const keep::File& file : keep::files(q.session, q.box.home)) found += file.path == page ? file.before.value_or("<none>") + " → " + file.after.value_or("<none>") : "";
+                    return found;
+                };
+                // As before the run, or as they had typed in it: that is what the Changes list says, and where Undo file goes.
+                const std::string first = typing ? before : made ? "<none>" : start;
+                const std::optional<keep::RewindPlan> plan = keep::rewind_plan(q.session, q.box.home, 0);
+                expect(plan && plan->files.size() == 1 && plan->files[0].path == "b.txt", what + ": a rewind says what it puts back");
                 std::vector<std::string> left;
                 std::string words;
                 if (way == "a rewind") {
@@ -1019,11 +1033,33 @@ static void test_undo_and_the_design_tab() {
                 expect(mine == replace_all(before, "Hello", "Welcome") && q.read(page) == mine && q.read("b.txt") == "bee\n" && left == std::vector<std::string>{page},
                        what + ": the page stays: " + q.read(page) + q.read("b.txt") + join(left, ", ") + words);
                 expect(words.empty() || words == (way == "a rewind" ? "Put back 1 file." : "Undid the run: put back 1 file.") + std::string(" page.html changed after Mason edited it, so it was left alone."), what + ": " + words);
-                // The Changes list still has what the user did.
+                for (const bool redo : {true, false}) {
+                    const std::optional<UndoResult> again = Agent::undo_latest(q.session, q.store, redo);
+                    expect(again && again->skipped == std::vector<std::string>{page} && q.read(page) == mine && q.read("b.txt") == (redo ? "boo\n" : "bee\n"), what + (redo ? ", and Redo" : ", and Undo again") + ": the page stays: " + q.read(page) + q.read("b.txt"));
+                    expect(listed() == first + " → " + mine, what + ": the Changes list has all of it: " + listed());
+                }
                 const keep::Outcome back = keep::undo_file(q.session, q.box.home, page);
-                expect(back.ok() && q.read(page) == before, what + ": and the user's own change can go back: " + back.message + " " + q.read(page));
+                expect(back.ok() && q.read(page) == first, what + ": Undo file leaves nothing of the run in it: " + back.message + " " + q.read(page));
             }
         }
+    }
+
+    // Nothing of the user's is left in a page they put back as the run had it, so it goes with the run again.
+    for (const std::string way : {"Undo file", "a second change", "a second change, typed in before"}) {
+        Repository q(false);
+        q.write(page, start);
+        q.ask({line("echo '<h1>Hello</h1>' > " + page)});
+        const std::string drawn = q.read(page), there = way == "a second change, typed in before" ? "Hey" : "Hello";
+        q.write(page, replace_all(drawn, "Hello", there));
+        design::edit_text(q.workspace, q.session, page, there, "Welcome");
+        if (way == "Undo file") expect(keep::undo_file(q.session, q.box.home, page).ok() && q.read(page) == start, way + ": " + q.read(page));
+        else design::edit_text(q.workspace, q.session, page, "Welcome", "Hello");
+        for (const bool redo : {false, true}) {
+            const std::optional<UndoResult> said = Agent::undo_latest(q.session, q.store, redo);
+            expect(said && said->skipped.empty() && q.read(page) == (redo ? drawn : start), way + (redo ? ", Undo run and Redo: " : ", then Undo run: ") + q.read(page));
+        }
+        const std::vector<keep::File> now = keep::files(q.session, q.box.home);
+        expect(now.size() == 1 && now[0].before == start && now[0].after == drawn, way + ": the Changes list has what the run did");
     }
 }
 

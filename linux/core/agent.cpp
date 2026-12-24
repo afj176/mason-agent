@@ -4035,6 +4035,7 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
     const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept), put_back::saved_words(moved.saved)};
     put_back::remember(session, moved);
     put_back::mark_undone(session, *found, !redo);
+    put_back::follow_design(session, workspace, *found, moved);
     put_back::tell(session, (redo ? std::string("The user reapplied the changes of an earlier request.") : "The user undid the file changes of the request \"" + utf8_prefix(found->request, 200) + "\".") +
                                 " Read affected files again before relying on what you saw earlier.");
     store.save(session);

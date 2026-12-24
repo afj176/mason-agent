@@ -201,6 +201,17 @@ static void test_run_commit_after_an_uncommitted_run() {
     undone.ask({add("three", {"a", "made"})});
     undone.check("after an undo", "Committed 2 files.", "a.txt made.txt", "");
 
+    // What you change in the Design tab between two requests is yours, also in a file that Mason changed before.
+    Committed tab;
+    tab.ask({add("more", {"a", "b"})}, {.stop = 2, .state = "Stopped"});
+    for (const auto& [name, text] : std::vector<std::pair<std::string, std::string>>{{"a.txt", "a\nmore\nmine\n"}, {"c.txt", "c\nmine\n"}, {"new.txt", "mine\n"}}) {
+        const std::string before = tab.read(name);
+        tab.write(name, text);
+        design::record(tab.session, name, before == "<none>" ? std::nullopt : std::optional(before), text, false, "Changed text");
+    }
+    tab.ask({add("again", {"a", "b", "c", "d", "new"})});
+    tab.check("changed in the Design tab", "Committed 2 files. a.txt, c.txt and new.txt stay out: they had other uncommitted changes.", "b.txt d.txt", "M a.txt, M c.txt, ?? new.txt");
+
     // Nobody noted what a request found while the switch was off, or in an earlier version.
     Committed off;
     off.session.commit_after_run = false;

@@ -228,8 +228,8 @@ struct Turn {
     /// Nothing when "Also commit after each run" was off, or when Git couldn't say.
     std::optional<OtherChanges> others = std::nullopt;
 
-    /// What the Changes list has of it, in order: its own changes, unless it is undone, and then the user's.
-    std::vector<const FileChange*> listed() const;
+    /// What the Changes list has of it, in order: its own changes, unless it is undone, and then (`tab`) the user's.
+    std::vector<const FileChange*> listed(bool tab = true) const;
     /// Whether an undo has something to put back or to name.
     bool touched_files() const { return !changes.empty() || !unread.empty(); }
     /// Adds what a step did to a file (add_change). The first version the file had in this request stays, so Undo goes

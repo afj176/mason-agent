@@ -71,9 +71,8 @@ std::vector<File> merge(const Session& session, const fs::path& home, const std:
     for (size_t at = first; at < session.turns.size(); at++) {
         const Turn& turn = session.turns[at];
         if (!only_turn.empty() && turn.id != only_turn) continue;
-        for (const FileChange* listed : turn.listed()) {
+        for (const FileChange* listed : turn.listed(design)) {
             const FileChange& change = *listed;
-            if (!design && change.yours) continue;
             bool readable = true;
             const std::optional<std::string> after = put_back::after(change, blobs, readable);
             auto existing = std::find_if(found.begin(), found.end(), [&](const File& item) { return item.path == change.path; });
@@ -476,6 +475,7 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     for (const std::string& path : moved.done) decide(session, path, "", "");
     for (const std::string& path : moved.same) decide(session, path, "", "");
     put_back::mark_undone(session, *turn, true);
+    put_back::follow_design(session, workspace, *turn, moved);
     std::vector<std::string> said = left_words(outcome);
     said.insert(said.begin(), "Undid the run: put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = join(said, " ");
@@ -823,8 +823,13 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
     plan.request = session.turns[turn].request;
     plan.quote = "“" + short_request(plan.request) + "” and everything after it.";
     plan.replies = static_cast<int>(session.turns.size() - turn);
-    // Each file goes from the latest version back to where the change begins, and not past an edit of the user's.
-    for (const File& file : merge(session, home, "", turn, false)) plan.files.push_back({file.path, file.added, file.removed, file.created, file.opaque});
+    // Each file goes from the latest version back to where the change begins, and not past an edit of the user's. One that
+    // the user left otherwise in the Design tab stays as it is.
+    const std::vector<File> now = merge(session, home, "", turn);
+    for (const File& file : merge(session, home, "", turn, false)) {
+        const auto listed = std::find_if(now.begin(), now.end(), [&](const File& item) { return item.path == file.path; });
+        if (listed->version == file.version) plan.files.push_back({file.path, file.added, file.removed, file.created, file.opaque});
+    }
     return plan;
 }
 

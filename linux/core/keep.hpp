@@ -150,7 +150,8 @@ struct RewindPlan {
     size_t turn = 0;
     std::string request;            ///< The request's text, which goes back in the box.
     std::string quote;              ///< `“Make the atmosphere slider bigger…” and everything after it.`
-    std::vector<RewindFile> files;  ///< The files this and later requests changed that are not undone.
+    /// The files this and later requests changed, without what is undone and what the user changed in the Design tab since.
+    std::vector<RewindFile> files;
     int replies = 0;                ///< The requests removed from the conversation (this one and every later one).
     /// "Undo 2 files and remove 2 replies", "Keep the conversation, put the files back", "Keep the files as they are now".
     std::string detail(Rewind what) const;

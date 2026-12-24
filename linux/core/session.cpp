@@ -274,12 +274,14 @@ void Turn::add(FileChange change) {
     known->executable = known->executable || change.executable;
 }
 
-std::vector<const FileChange*> Turn::listed() const {
+std::vector<const FileChange*> Turn::listed(bool tab) const {
     std::vector<const FileChange*> found;
     for (const FileChange& change : changes) {
         if (!undone) found.push_back(&change);
     }
-    for (const FileChange& change : design) found.push_back(&change);
+    for (const FileChange& change : design) {
+        if (tab) found.push_back(&change);
+    }
     return found;
 }
 
@@ -291,10 +293,17 @@ void add_change(Session& session, FileChange change) {
     // A turn that the Design tab made is the user's own, and so are all changes in it.
     if (change.yours && std::none_of(latest.changes.begin(), latest.changes.end(), [](const FileChange& item) { return item.yours; })) {
         const auto known = of(latest.design);
-        if (known == latest.design.end()) return latest.design.push_back(std::move(change));
-        // When the user typed in the file in between, the change begins there now.
-        if (known->left(change.before ? &*change.before : nullptr)) change.before = std::move(known->before);
-        *known = std::move(change);
+        if (known != latest.design.end()) {
+            // When the user typed in the file in between, the change begins there now.
+            if (known->left(change.before ? &*change.before : nullptr)) {
+                change.before = std::move(known->before);
+                change.before_blob = std::move(known->before_blob);
+                change.since = std::move(known->since);
+            }
+            latest.design.erase(known);
+        }
+        // Nothing is left of it when the file is again as it was.
+        if (!change.left(change.from() ? &*change.from() : nullptr, change.since ? change.since->blob : change.before_blob)) latest.design.push_back(std::move(change));
         return;
     }
     if (!change.yours && !change.since && !change.lost()) {

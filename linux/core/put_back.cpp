@@ -107,6 +107,25 @@ void mark_undone(Session& session, Turn& turn, bool undone) {
     turn.undone = undone;
 }
 
+void follow_design(Session& session, const Workspace& workspace, const Turn& turn, const Moved& moved) {
+    const auto among = [](const std::vector<std::string>& paths, const std::string& path) { return std::find(paths.begin(), paths.end(), path) != paths.end(); };
+    std::vector<std::string> seen;
+    for (size_t at = static_cast<size_t>(&turn - session.turns.data()); at < session.turns.size(); at++) {
+        std::vector<FileChange>& design = session.turns[at].design;
+        std::erase_if(design, [&](const FileChange& mine) { return among(moved.done, mine.path) || among(moved.same, mine.path); });
+        for (FileChange& mine : design) {
+            if (!turn.undone || among(seen, mine.path)) continue;
+            seen.push_back(mine.path);
+            const auto own = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == mine.path; });
+            // It begins later when the user typed in the file first, or when the request's own beginning is in doubt.
+            if (own == turn.changes.end() || !own->left(mine.before ? &*mine.before : nullptr, mine.before_blob) || (!own->since && !why_not(workspace, turn, *own).empty())) continue;
+            mine.before = own->before;
+            mine.before_blob = own->before_blob;
+            mine.since = own->since;
+        }
+    }
+}
+
 Turn* undone_last(Session& session) {
     Turn *latest = nullptr, *in_a_row = nullptr;
     bool after_undone = false;

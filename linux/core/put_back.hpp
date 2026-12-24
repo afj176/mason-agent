@@ -53,6 +53,10 @@ struct Moved {
 Moved move(const Workspace& workspace, const std::vector<Step>& steps);
 /// The session's records of files that went and could be run say so, for when they are brought back.
 void remember(Session& session, const Moved& moved);
+/// The user's changes in the Design tab after Undo or Redo of a request, `moved` being what became of its files. Nothing is
+/// left of the changes to a file that went along. A file that stayed because of one is the user's with all that is in it,
+/// so `Undo file` goes back to before the request.
+void follow_design(Session& session, const Workspace& workspace, const Turn& turn, const Moved& moved);
 /// Tells the model with the next request what became of its files. What waits for that request already stays before it:
 /// after /compact that is the summary of the whole conversation.
 void tell(Session& session, const std::string& sentence);
