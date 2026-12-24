@@ -9,13 +9,16 @@ struct SandboxGit: Equatable {
     private(set) var files: [String] = []
     /// The folders those are in, up to the repository's own .git: none can be moved away with them.
     private(set) var folders: [String] = []
+    /// Mason's data folder, where the copies of background runs are.
+    private let data: [String]
 
     /// In a repository's own folder: its settings, those of one worktree, where the part worktrees share is, and its hooks.
     static let names = ["config", "config.worktree", "commondir", "hooks"]
     /// How much of the project is looked through for repositories: the nearest folders, and the nearest repositories.
     static let mostFolders = 1000, mostRepositories = 100
 
-    init(project: String) {
+    init(project: String, data: String? = nil) {
+        self.data = data.map { [$0, realPath($0)] } ?? []
         // Without a repository a command can't start one: Git would take the project for it from then on.
         if !add(repository: project) { add(project + "/.git") }
         // What the project ignores is left out: a build's own downloads come and go.
@@ -67,12 +70,28 @@ struct SandboxGit: Equatable {
         let shared = SandboxGit.path(in: own + "/commondir", after: "", from: own) ?? own
         // The sandbox knows files by their real path.
         for place in [own, realPath(own), realPath(shared)] { add(SandboxGit.names, in: place) }
-        for worktree in SandboxGit.folders(in: realPath(shared) + "/worktrees") { add(["config.worktree", "commondir"], in: realPath(shared) + "/worktrees/" + worktree) }
+        for name in SandboxGit.folders(in: realPath(shared) + "/worktrees") {
+            let worktree = realPath(shared) + "/worktrees/" + name
+            add(["config.worktree", "commondir"], in: worktree)
+            guard let copy = SandboxGit.path(in: worktree + "/gitdir", after: "", from: worktree),
+                  data.contains(where: { SandboxPaths.within(copy, $0) || SandboxPaths.within(realPath(copy), $0) }) else { continue }
+            // One that was made before Mason locked them.
+            let files = FileManager.default
+            if files.fileExists(atPath: copy), !files.fileExists(atPath: worktree + "/locked") { SandboxGit.lock(worktree) }
+            add(["locked"], in: worktree)
+        }
         return true
     }
 
+    /// Locks a background run's copy, by its folder in the project's .git. A command in the sandbox can't see Mason's data
+    /// folder, so to its Git the copy is gone, and `git worktree prune` would delete what makes it a repository. Git passes over
+    /// a locked one. `git worktree add` takes a reason only since Git 2.33.
+    static func lock(_ worktree: String) {
+        try? "In use by a background run of Mason\n".write(toFile: worktree + "/locked", atomically: true, encoding: .utf8)
+    }
+
     /// The path a small file of Git's holds; a relative one starts at `folder`.
-    private static func path(in file: String, after label: String, from folder: String) -> String? {
+    static func path(in file: String, after label: String, from folder: String) -> String? {
         guard Imports.isFile(file), let data = try? Data(contentsOf: URL(fileURLWithPath: file)), data.count <= 8192 else { return nil }
         let text = String(decoding: data, as: UTF8.self)
         guard text.hasPrefix(label) else { return nil }

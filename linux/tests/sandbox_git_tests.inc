@@ -172,8 +172,8 @@ static void test_sandbox_git_commands() {
     for (const char* wait : {"0.2", "0.8"}) both.emplace_back([&, wait] { fine += here(std::string("sleep ") + wait + " && git status --short && ! echo x > .git/commondir && ! echo x > .git/config.worktree").exit_code == 0; });
     for (std::thread& each : both) each.join();
     CHECK(fine == 2 && !fs::exists(own + "/commondir") && !fs::exists(own + "/config.worktree"));
-    // One that a stopped Mason left there goes with the next command, and Git works while it is there.
-    std::ofstream(own + "/commondir") << ".";
+    // The user's own Git works while it is there.
+    std::ofstream(own + "/commondir") << "./";
     CHECK(GitArea::outside("git status --short && git worktree list && git stash list && git commit -q --allow-empty -m more", area.project).exit_code == 0);
-    CHECK(here("git status --short").exit_code == 0 && !fs::exists(own + "/commondir"));
+    fs::remove(own + "/commondir");
 }

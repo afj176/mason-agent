@@ -175,10 +175,7 @@ std::string what_part(const std::vector<std::string>& added, const std::vector<s
     return "Changed lines";
 }
 
-bool is_repository(const Session& session) {
-    std::error_code failure;
-    return fs::exists(fs::path(session.workspace) / ".git", failure);
-}
+bool is_repository(const Session& session) { return git_state::is_repository(session.workspace); }
 
 }  // namespace
 

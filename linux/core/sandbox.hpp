@@ -2,6 +2,7 @@
 // Mason installs itself just before the command starts, a filtered environment, and the project's own sandbox choices.
 #pragma once
 #include "sandbox_git.hpp"
+#include "stand_ins.hpp"
 #include "util.hpp"
 
 #include <set>
@@ -42,7 +43,7 @@ const std::vector<std::string>& protected_paths();
 /// §4 the credential folders and files in the home folder, relative to it.
 const std::vector<std::string>& secret_paths();
 /// §5 whether a variable is a secret: a name part (split on "_", any case) of KEY, APIKEY, SECRET, TOKEN, PASSWORD,
-/// PASSWD, PASS, CREDENTIAL(S), AUTH or SESSION, or an agent socket.
+/// PASSWD, PASS, CREDENTIAL(S), AUTH or SESSION, an agent socket, or a setting given to Git.
 bool secret_name(const std::string& name);
 /// The environment a sandboxed command gets: `variables` (NAME=value) without secrets, plus the project's pass-throughs.
 std::vector<std::pair<std::string, std::string>> environment(const std::vector<std::string>& variables, const std::vector<std::string>& pass);
@@ -60,6 +61,7 @@ struct Policy {
     long process_limit = 0;
     std::vector<std::pair<std::string, std::string>> env;
     GitFiles git;                        ///< the files that tell Git where to look and what to run
+    std::vector<std::string> stand_ins;  ///< §3 the protected folders that only stand in for missing ones in this run, by name
 };
 
 /// The policy for a folder now: the home and cache folders, Mason's data folder, and the saved choices of its project,
@@ -81,17 +83,8 @@ std::vector<std::string> refused_paths(const std::string& output, const Policy& 
 /// the user can write. Empty when there is none.
 std::string folder_to_allow(const std::string& path, const std::string& home);
 
-/// §3 placeholders for protected paths that do not exist, made just before a run and removed after it, so creating
-/// them fails inside without leaving anything in the project. Several runs may share them.
-class Placeholders {
-public:
-    explicit Placeholders(const std::string& workspace);
-    ~Placeholders();
-    Placeholders(const Placeholders&) = delete;
-    Placeholders& operator=(const Placeholders&) = delete;
-private:
-    std::vector<std::string> made_;
-};
+/// §3 what stands in for the protected paths that are missing, made just before a command and removed after it.
+std::vector<StandIn> stand_ins_for(const Policy& policy);
 
 /// §6 the seccomp program, as raw BPF instructions (struct sock_filter, 8 bytes each), for the build's architecture.
 std::vector<uint64_t> filter_program();

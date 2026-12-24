@@ -1,12 +1,5 @@
 #include "sandbox_worktree.hpp"
 
-#include <map>
-#include <mutex>
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 namespace mason::sandbox {
 
 namespace {
@@ -27,13 +20,6 @@ std::string real_place(const std::string& written, const fs::path& from) {
     std::error_code failure;
     const fs::path place = fs::canonical(from / written, failure);
     return failure ? "" : place.string();
-}
-
-std::mutex placeholder_lock;
-/// The placeholders in use, with how many runs share each.
-std::map<std::string, int>& placeholder_users() {
-    static std::map<std::string, int> all;
-    return all;
 }
 
 }  // namespace
@@ -73,34 +59,6 @@ std::vector<std::string> worktree_mounts(const std::string& workspace) {
     for (const char* name : {"commondir", "gitdir", "config.worktree"}) add("--ro-bind", tree->own + "/" + name, fs::file_type::regular);
     add("--ro-bind", workspace + "/.git", fs::file_type::regular);
     return mounts;
-}
-
-WorktreePlaceholder::WorktreePlaceholder(const std::string& workspace) {
-    const std::optional<Worktree> tree = worktree_of(workspace);
-    if (!tree) return;
-    const std::string target = tree->own + "/config.worktree";
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    if (const auto shared = placeholder_users().find(target); shared != placeholder_users().end()) {
-        shared->second++;
-        made_ = target;
-        return;
-    }
-    const int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    ::close(fd);
-    placeholder_users()[target] = 1;
-    made_ = target;
-}
-
-WorktreePlaceholder::~WorktreePlaceholder() {
-    if (made_.empty()) return;
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    const auto shared = placeholder_users().find(made_);
-    if (shared == placeholder_users().end() || --shared->second > 0) return;
-    placeholder_users().erase(shared);
-    // Settings written to it meanwhile, from outside the sandbox, stay.
-    struct stat info {};
-    if (::lstat(made_.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size == 0) ::unlink(made_.c_str());
 }
 
 }  // namespace mason::sandbox

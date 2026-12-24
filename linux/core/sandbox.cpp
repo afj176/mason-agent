@@ -49,6 +49,9 @@ constexpr const char* kOption = "sandbox_option";
 constexpr const char* kHideHome = "block_home_reads";
 constexpr const char* kLocalServers = "local_servers";
 
+/// Why a worktree is locked while a command runs.
+constexpr const char* kOutOfSight = "Commands in Mason's sandbox don't see this folder.\n";
+
 std::mutex home_lock;
 fs::path& home_slot() {
     static fs::path chosen;
@@ -316,6 +319,9 @@ bool secret_name(const std::string& name) {
     for (const char* socket : agent_sockets) {
         if (name == socket) return true;
     }
+    // Git reads COUNT pairs of KEY_n and VALUE_n. Without the keys, which go by name, every Git command fails, and the
+    // values may hold a secret.
+    if (name == "GIT_CONFIG_COUNT" || starts_with(name, "GIT_CONFIG_VALUE_")) return true;
     // By name part, split on "_": GITHUB_TOKEN and AWS_SECRET_ACCESS_KEY go, GIT_AUTHOR_NAME and KEYBOARD stay.
     static const std::set<std::string> words = {"KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASS", "CREDENTIAL", "CREDENTIALS", "AUTH", "SESSION"};
     for (std::string part : split(name, '_', false)) {
@@ -356,7 +362,11 @@ Policy policy_for(const std::string& workspace, const std::string& project) {
     std::vector<std::string> variables;
     for (char** entry = environ; entry && *entry; entry++) variables.emplace_back(*entry);
     policy.env = environment(variables, policy.project.env_pass);
-    policy.git = git_files(policy.workspace, policy.project.writable);
+    // What a command doesn't see outside the project, as the arguments below have it.
+    std::vector<std::string> unseen = {policy.data_folder, normal(settings_home().string()), "/tmp", "/var/tmp", "/run"};
+    if (policy.project.hide_home) unseen.push_back(policy.home);
+    for (const std::string& given : policy.project.deny_read) unseen.push_back(expand(given, policy.home, policy.copied_from.empty() ? policy.workspace : policy.copied_from));
+    policy.git = git_files(policy.workspace, policy.project.writable, unseen);
     return policy;
 }
 
@@ -449,10 +459,11 @@ std::vector<std::string> arguments(const Policy& policy) {
     }
     add(worktree_mounts(policy.workspace));
     add(git_mounts(policy.git, policy.workspace, true));
-    // §3 protected paths in the project are read-only (a missing one has a placeholder for the run).
+    // §3 protected paths in the project are read-only (something stands in for a missing one during the run). Git's own are
+    // among its files.
     for (const std::string& name : protected_paths()) {
         const std::string target = policy.workspace + "/" + name;
-        if (exists_plain(target)) args.insert(args.end(), {"--ro-bind", target, target});
+        if (!starts_with(name, ".git/") && exists_plain(target)) args.insert(args.end(), {"--ro-bind", target, target});
     }
     // §4 the project's own hidden paths, after the binds so they win inside the project too. A copy holds the same files,
     // so there they are hidden at both places.
@@ -474,6 +485,9 @@ std::vector<std::string> arguments(const Policy& policy) {
     if (!policy.shared_network) args.push_back("--unshare-net");
     args.insert(args.end(), {"--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"});
     for (const auto& [name, value] : policy.env) args.insert(args.end(), {"--setenv", name, value});
+    if (!policy.stand_ins.empty()) {
+        for (const auto& [name, value] : ignore_variables(policy.git, policy.env)) args.insert(args.end(), {"--setenv", name, value});
+    }
     args.insert(args.end(), {"--setenv", "TMPDIR", "/tmp"});
     // §7 every program reaches the internet through the relay; this computer's own servers are reached directly.
     if (!policy.relay_socket.empty()) {
@@ -490,6 +504,9 @@ std::vector<std::string> arguments(const Policy& policy) {
 std::vector<std::string> inner_command(const Policy& policy, const std::string& shell, const std::string& command) {
     std::vector<std::string> inner = {policy.executable, "sandbox-exec", "--nproc", std::to_string(policy.process_limit)};
     if (!policy.relay_socket.empty() && !policy.shared_network) inner.insert(inner.end(), {"--relay", policy.relay_socket, "3128"});
+    if (!policy.git.own.empty()) {
+        for (const std::string& folder : policy.stand_ins) inner.insert(inner.end(), {"--ignore", folder});
+    }
     inner.insert(inner.end(), {"--", shell, "-c", command});
     return inner;
 }
@@ -584,77 +601,25 @@ std::string folder_to_allow(const std::string& given, const std::string& home_gi
     return candidate;
 }
 
-// ---- §3 placeholders ----
+// ---- §3 what stands in for missing paths ----
 
-namespace {
-struct Placeholder {
-    int users = 0;
-    bool folder = false;
-    std::vector<std::string> made_folders;  ///< parents made for it, innermost last
-};
-std::mutex placeholder_lock;
-std::map<std::string, Placeholder>& placeholders() {
-    static std::map<std::string, Placeholder> all;
-    return all;
-}
-}  // namespace
-
-Placeholders::Placeholders(const std::string& workspace) {
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    std::error_code failure;
+std::vector<StandIn> stand_ins_for(const Policy& policy) {
+    std::vector<StandIn> wanted;
+    // Git's own files come with the repository they belong to. An empty .envrc would get into commits, and direnv runs
+    // none that the user has not allowed.
     for (const std::string& name : protected_paths()) {
-        const std::string target = normal(workspace + "/" + name);
-        auto existing = placeholders().find(target);
-        if (existing != placeholders().end()) {
-            existing->second.users++;
-            made_.push_back(target);
-            continue;
-        }
-        if (fs::exists(fs::symlink_status(target, failure))) continue;
-        Placeholder made;
-        made.folder = name != ".git/config" && name != ".envrc";
-        // Parents first (only .git can be missing), recorded so they go too.
-        std::vector<std::string> parents;
-        for (fs::path parent = fs::path(target).parent_path(); parent.string().size() > workspace.size() && !fs::exists(fs::symlink_status(parent, failure)); parent = parent.parent_path()) {
-            parents.insert(parents.begin(), parent.string());
-        }
-        bool ok = true;
-        for (const std::string& parent : parents) {
-            if (::mkdir(parent.c_str(), 0755) != 0) { ok = false; break; }
-            made.made_folders.push_back(parent);
-        }
-        if (ok && made.folder) ok = ::mkdir(target.c_str(), 0755) == 0;
-        else if (ok) {
-            const int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-            ok = fd >= 0;
-            if (fd >= 0) ::close(fd);
-        }
-        if (!ok) {
-            for (auto it = made.made_folders.rbegin(); it != made.made_folders.rend(); ++it) ::rmdir(it->c_str());
-            continue;
-        }
-        made.users = 1;
-        placeholders()[target] = made;
-        made_.push_back(target);
+        if (name != ".envrc" && !starts_with(name, ".git/")) wanted.push_back({policy.workspace + "/" + name});
     }
-}
-
-Placeholders::~Placeholders() {
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    // The last one first: the folder made for the first is empty again only when the others in it are gone.
-    for (auto each = made_.rbegin(); each != made_.rend(); ++each) {
-        const std::string& target = *each;
-        auto found = placeholders().find(target);
-        if (found == placeholders().end() || --found->second.users > 0) continue;
-        // Only an untouched placeholder goes: anything Mason itself put there meanwhile stays.
-        struct stat info {};
-        if (::lstat(target.c_str(), &info) == 0) {
-            if (found->second.folder && S_ISDIR(info.st_mode)) ::rmdir(target.c_str());
-            else if (!found->second.folder && S_ISREG(info.st_mode) && info.st_size == 0) ::unlink(target.c_str());
-        }
-        for (auto it = found->second.made_folders.rbegin(); it != found->second.made_folders.rend(); ++it) ::rmdir(it->c_str());
-        placeholders().erase(found);
+    // Git reads settings from there in a worktree when the project turns that on, and settings can start programs.
+    if (const std::optional<Worktree> tree = worktree_of(policy.workspace)) wanted.push_back({tree->own + "/config.worktree", false});
+    for (const std::string& file : policy.git.files) {
+        const std::string name = fs::path(file).filename().string();
+        // Git reads a commondir that is there, and "./" is the folder it is in: the place it would use without one. Not
+        // ".": libgit2, which cargo and other tools read a repository with, takes that for a name without a folder. What is
+        // in "locked" is the reason Git gives.
+        wanted.push_back({file, name == "hooks" || name == ".git", name == "commondir" ? "./" : name == "locked" ? kOutOfSight : ""});
     }
+    return wanted;
 }
 
 // ---- §6 the seccomp filter ----
@@ -1111,14 +1076,17 @@ std::optional<int> maybe_exec(int argc, char** argv) {
     int index = 2;
     std::string relay;
     int relay_port = 0;
+    std::vector<std::string> ignored_folders;
     while (index < argc && std::string(argv[index]) != "--") {
         const std::string flag = argv[index];
         if (flag == "--nproc" && index + 1 < argc) { limit = std::atol(argv[index + 1]); index += 2; }
         else if (flag == "--relay" && index + 2 < argc) { relay = argv[index + 1]; relay_port = std::atoi(argv[index + 2]); index += 3; }
+        else if (flag == "--ignore" && index + 1 < argc) { ignored_folders.push_back(argv[index + 1]); index += 2; }
         else { std::fprintf(stderr, "Mason: unknown sandbox option %s\n", argv[index]); return 126; }
     }
     if (index + 1 >= argc) return 126;
     if (!relay.empty() && !start_forwarder(relay, relay_port)) std::fprintf(stderr, "Mason: the network relay could not be reached from the sandbox.\n");
+    if (!ignored_folders.empty()) write_ignore_list(ignored_folders);
     // §8 the process count. Since Linux 5.14 it counts the sandbox's own processes; before that, all of the user's.
     if (limit > 0) {
         rlim_t room = static_cast<rlim_t>(limit);

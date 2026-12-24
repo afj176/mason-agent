@@ -36,8 +36,9 @@ public enum Experiments {
         return try await git.line(["write-tree"], index: index)
     }
 
-    /// Adds a worktree for a new branch at `destination`, which must be a new folder outside the project.
-    public static func createWorktree(_ project: Workspace, destination: String, branch: String, revision: String = "HEAD") async throws -> String {
+    /// Adds a worktree for a new branch at `destination`, which must be a new folder outside the project. `locked` is for one in
+    /// Mason's data folder (SandboxGit.lock).
+    public static func createWorktree(_ project: Workspace, destination: String, branch: String, revision: String = "HEAD", locked: Bool = false) async throws -> String {
         guard revision == "HEAD" || revision.range(of: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$", options: .regularExpression) != nil else { throw MasonError("Invalid base revision.") }
         guard branch.range(of: #"^\w[\w/-]{0,100}$"#, options: .regularExpression) != nil, !branch.contains(".."), !branch.contains("//"), !branch.hasSuffix("/") else { throw MasonError("Use a new Git branch name.") }
         let target = URL(fileURLWithPath: destination).standardizedFileURL
@@ -48,7 +49,8 @@ public enum Experiments {
         guard !FileManager.default.fileExists(atPath: real), real != root, !(real + "/").hasPrefix(root + "/"), !(root + "/").hasPrefix(real + "/") else {
             throw MasonError("Choose a new worktree path outside the project.")
         }
-        try await OwnGit(project.root).ask(["worktree", "add", "-b", branch, "--", real, revision])
+        try await OwnGit(project.root).ask(["worktree", "add"] + (locked ? ["--lock"] : []) + ["-b", branch, "--", real, revision])
+        if locked, let worktree = SandboxGit.path(in: real + "/.git", after: "gitdir:", from: real) { SandboxGit.lock(worktree) }
         // A Git LFS file that can't be filled in stays the pointer that the repository holds.
         try? await OwnGit(URL(fileURLWithPath: real)).fillPointers()
         return realPath(real)

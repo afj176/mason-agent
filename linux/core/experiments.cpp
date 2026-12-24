@@ -123,7 +123,7 @@ std::vector<Experiment> list(const Workspace& workspace, const fs::path& home) {
 
 Experiment capture(const Workspace& workspace, const std::string& name, const std::string& branch, const std::string& destination) {
     const std::string root = real(workspace.root());
-    if (!fs::exists(fs::path(root) / ".git")) throw Error("This project is not a Git repository.");
+    if (!git_state::is_repository(root)) throw Error("This project is not a Git repository.");
     const std::string head = trim(git(workspace, {"rev-parse", "HEAD"}));
     const std::string tree = snapshot(workspace);
     if (snapshot(workspace) != tree || trim(git(workspace, {"rev-parse", "HEAD"})) != head) throw Error("The project changed while it was being copied. Try again.");
@@ -141,7 +141,8 @@ void discard(const Experiment& experiment) {
     const Workspace parent(experiment.parent);
     if (!rx::regex_match(experiment.branch, rx::regex(R"(mason/[\w/-]{1,100})"))) throw Error("Only a branch Mason made (mason/...) is removed this way.");
     std::error_code ignored;
-    if (fs::exists(experiment.path, ignored)) git(parent, {"worktree", "remove", "--force", experiment.path});
+    // Twice: a command that runs in the project right now may have it locked (sandbox_git.cpp).
+    if (fs::exists(experiment.path, ignored)) git(parent, {"worktree", "remove", "--force", "--force", experiment.path});
     else git(parent, {"worktree", "prune"});
     git(parent, {"branch", "-D", experiment.branch});
 }
@@ -163,7 +164,7 @@ Experiment fork(const Workspace& workspace, const std::string& name, const fs::p
     for (const Experiment& item : all) {
         if (item.parent == root && to_lower(item.name) == to_lower(name)) throw Error("This project already has an experiment named " + name + ".");
     }
-    if (!fs::exists(fs::path(root) / ".git")) throw Error("Experiments need a Git repository, and this project is not one.");
+    if (!git_state::is_repository(root)) throw Error("Experiments need a Git repository, and this project is not one.");
     const Experiment experiment = capture(workspace, name, "mason/" + name, (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string());
     trust::accept_copy(root, experiment.path, home);
     all.push_back(experiment);

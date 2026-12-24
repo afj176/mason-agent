@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "background_command.hpp"
 #include "experiments.hpp"
+#include "git_state.hpp"
 #include "gpu_lock.hpp"
 #include "models.hpp"
 #include "rx.hpp"
@@ -184,10 +185,7 @@ std::string project_of(const std::string& folder, const fs::path& home) {
     return folder;
 }
 
-bool has_repository(const Workspace& workspace) {
-    std::error_code ignored;
-    return fs::exists(fs::path(workspace.root()) / ".git", ignored);
-}
+bool has_repository(const Workspace& workspace) { return git_state::is_repository(workspace.root()); }
 
 void initialise_repository(const Workspace& workspace) {
     if (has_repository(workspace)) return;

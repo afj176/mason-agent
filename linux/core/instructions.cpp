@@ -1,5 +1,6 @@
 #include "instructions.hpp"
 #include "design.hpp"
+#include "git_state.hpp"
 #include "rx.hpp"
 #include "trust.hpp"
 #include <algorithm>
@@ -41,9 +42,8 @@ std::vector<fs::path> chain(const fs::path& top, const fs::path& bottom) {
 
 /// The repository root above a project: the nearest folder with .git, or the project itself.
 fs::path repository_root(const fs::path& project) {
-    std::error_code failure;
     for (fs::path at = project; !at.empty(); at = at.parent_path()) {
-        if (fs::exists(at / ".git", failure)) return at;
+        if (git_state::is_repository(at.string())) return at;
         if (at.parent_path() == at) break;
     }
     return project;

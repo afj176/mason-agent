@@ -6,7 +6,9 @@
 
 namespace mason::git_state {
 
-/// True when the project folder holds .git (a folder, or the file a linked worktree has).
+/// True when the project folder holds .git: a repository's folder, or the file a linked worktree and a submodule have. A
+/// folder without a HEAD is none. An empty one stands there while a sandboxed command runs in a project without a
+/// repository, so that the command can't make one (docs/design/sandbox.md §3).
 bool is_repository(const std::string& root);
 /// The checkout's Git folder. A linked worktree's .git is a file that names it.
 fs::path folder(const std::string& root);

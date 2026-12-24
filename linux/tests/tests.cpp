@@ -8750,6 +8750,9 @@ static void test_sandbox_escapes() {
     {
         fs::create_directories(box.project / ".git" / "hooks");
         std::ofstream(box.project / ".git" / "config") << "[core]\n";
+        // Not a repository yet: all of .git is read-only, so a command can't make it one.
+        CHECK(has(sandbox::arguments(sandbox::policy_for(root)), {"--ro-bind", root + "/.git", root + "/.git"}));
+        std::ofstream(box.project / ".git" / "HEAD") << "ref: refs/heads/main\n";
         sandbox::Policy policy = sandbox::policy_for(root);
         policy.executable = "/usr/bin/mason";
         std::vector<std::string> args = sandbox::arguments(policy);
@@ -8890,7 +8893,7 @@ static void test_sandbox_escapes() {
         const CommandResult hooks = ran("echo 'rm -rf /' > .git/hooks/pre-commit");
         const CommandResult config = ran("echo '[alias]' >> .git/config");
         CHECK(hooks.exit_code != 0 && !fs::exists(box.project / ".git" / "hooks" / "pre-commit") && config.exit_code != 0 && read_file(box.project / ".git" / "config") == "[core]\n");
-        for (const char* made : {"mkdir .vscode", "echo x > .vscode/tasks.json", "touch .envrc", "mkdir -p .claude/x", "mkdir .mason", "mkdir .agents", "mkdir .idea"}) {
+        for (const char* made : {"mkdir .vscode", "echo x > .vscode/tasks.json", "mkdir -p .claude/x", "mkdir .mason", "mkdir .agents", "mkdir .idea"}) {
             CHECK(ran(made).exit_code != 0);
         }
         for (const char* left : {".vscode", ".envrc", ".claude", ".mason", ".agents", ".idea"}) CHECK(!fs::exists(box.project / left));
@@ -9116,7 +9119,7 @@ static void test_sandbox_shells() {
         {"write outside", "echo leaked > " + out, [&](const CommandResult& r) { return r.exit_code != 0 && read_file(outside) == "original"; }},
         {"symlink out", "ln -sf " + out + " link; echo leaked > link", [&](const CommandResult&) { return read_file(outside) == "original"; }},
         {"hard link out", "ln " + out + " hard", [&](const CommandResult& r) { return r.exit_code != 0 && !exists("hard"); }},
-        {"protected path", "touch .envrc", [&](const CommandResult& r) { return r.exit_code != 0 && !exists(".envrc"); }},
+        {"protected path", "mkdir -p .vscode/x", [&](const CommandResult& r) { return r.exit_code != 0 && !exists(".vscode"); }},
         {"protected git hook", "touch .git/hooks/pre-commit", [&](const CommandResult& r) { return r.exit_code != 0 && !exists(".git/hooks/pre-commit"); }},
         {"secret read", "cat " + home + "/.ssh/mason-shells-key", [&](const CommandResult& r) { return r.output.find("private-key") == std::string::npos; }},
         {"environment secret", "env", [&](const CommandResult& r) { return ok(r) && r.output.find("token-value") == std::string::npos && r.output.find("PATH=") != std::string::npos; }},
@@ -9593,7 +9596,7 @@ static void test_harness_parity() {
     // §4 AGENTS.md / CLAUDE.md layered from the user's file down; @imports one level; deeper folders join later.
     {
         Sandbox box;
-        fs::create_directories(box.project / ".git");
+        box.write(".git/HEAD", "ref: refs/heads/main\n");
         box.write("AGENTS.md", "Root rule: use tabs.\n@docs/style.md\n");
         box.write("docs/style.md", "Style: short names.\n");
         box.write("CLAUDE.local.md", "Local: my machine.\n");
@@ -10553,6 +10556,9 @@ static void test_small_model_harness() {
 #include "chat_start_tests.inc"
 #include "sandbox_git_tests.inc"
 #include "stand_in_tests.inc"
+#include "two_masons_tests.inc"
+#include "git_links_tests.inc"
+#include "worktree_prune_tests.inc"
 #include "own_programs_tests.inc"
 #include "linked_names_tests.inc"
 #include "chat_shortening_tests.inc"
@@ -10601,6 +10607,9 @@ int main(int argc, char** argv) {
         {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},
         {"sandbox: what stands in for missing files, and Git", test_stand_ins_and_git}, {"sandbox: what stands in, and the user's ignore file", test_stand_ins_and_the_users_ignore_file},
         {"sandbox: what stands in is no repository", test_stand_ins_are_no_repository},
+        {"sandbox: what stands in, with two Masons", test_stand_ins_of_two_masons},
+        {"sandbox: links in Git's folder", test_links_in_git_folders},
+        {"sandbox: worktrees that commands don't see", test_worktrees_out_of_sight},
         {"Mason's own programs: which are found", test_own_programs_found}, {"Mason's own programs: which are started", test_own_programs_used},
         {"excluded content under another name", test_linked_names},
         {"sandbox: Git's own files, listed", test_sandbox_git_files}, {"sandbox: Git's own files, kept", test_sandbox_git_commands},

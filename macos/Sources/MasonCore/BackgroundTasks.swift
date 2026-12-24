@@ -161,7 +161,7 @@ public enum BackgroundTasks {
         if isolation == .worktree {
             let branch = "mason/" + slug(prompt, id: id)
             let revision = try await Experiments.capture(workspace, message: "Mason background run starting state")
-            task.runIn = try await Experiments.createWorktree(workspace, destination: place.appendingPathComponent("worktree").path, branch: branch, revision: revision)
+            task.runIn = try await Experiments.createWorktree(workspace, destination: place.appendingPathComponent("worktree").path, branch: branch, revision: revision, locked: true)
             task.branch = branch
             task.revision = revision
         } else if permission != .readOnly {
@@ -518,8 +518,9 @@ public enum BackgroundTasks {
             throw MasonError("The worktree is not where Mason made it, so it was left alone.")
         }
         let git = try await OwnGit(Workspace(path: task.workspace).root)
-        if FileManager.default.fileExists(atPath: fork.path) { try await git.ask(["worktree", "remove", "--force", fork.path]) }
-        else { _ = try? await git.ask(["worktree", "prune"]) }
+        // A locked one takes both.
+        let remove = ["worktree", "remove", "--force", "--force", fork.path]
+        if FileManager.default.fileExists(atPath: fork.path) { try await git.ask(remove) } else { _ = try? await git.ask(remove) }
         _ = try? await git.ask(["branch", "-D", fork.branch])
         var outcome = outcome(task.id, home: home)
         outcome.discarded = true

@@ -3,7 +3,6 @@
 #include "network.hpp"
 #include "programs.hpp"
 #include "sandbox.hpp"
-#include "sandbox_worktree.hpp"
 
 #include <algorithm>
 #include <sched.h>
@@ -113,9 +112,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     if (command.empty() || command.size() > 8000 || command.find('\0') != std::string::npos) throw Error("Use a shell command of 1–8,000 characters.");
     std::vector<std::string> arguments;
     sandbox::Policy policy;
-    std::unique_ptr<sandbox::Placeholders> placeholders;
-    std::unique_ptr<sandbox::WorktreePlaceholder> worktree_settings;
-    std::unique_ptr<sandbox::GitPlaceholders> git_placeholders;
+    std::unique_ptr<sandbox::StandIns> stand_ins;
     struct NamespaceFiles {
         int user = -1, net = -1;
         ~NamespaceFiles() { if (user >= 0) ::close(user); if (net >= 0) ::close(net); }
@@ -161,9 +158,8 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
                 policy.overlay_work = (layer.base / "work").string();
             }
         }
-        placeholders = std::make_unique<sandbox::Placeholders>(workspace.root());
-        worktree_settings = std::make_unique<sandbox::WorktreePlaceholder>(workspace.root());
-        git_placeholders = std::make_unique<sandbox::GitPlaceholders>(policy.git);
+        stand_ins = std::make_unique<sandbox::StandIns>(sandbox::stand_ins_for(policy));
+        policy.stand_ins = stand_ins->folders(policy.workspace);
         arguments = sandbox::arguments(policy);
         arguments.insert(arguments.begin(), tool);
         const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
@@ -249,6 +245,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     }
     reaching.reset();
     close(pipe_ends[0]);
+    const std::string links = sandboxed ? sandbox::put_links_back(policy.git) : "";
     if (stopped_by_user) throw Cancelled();
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     result.truncated = kept.clipped();
@@ -260,6 +257,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
     }
     if (result.timed_out) result.output += "\n[Stopped: the command exceeded " + std::to_string(static_cast<int>(timeout_seconds)) + " seconds.]";
+    result.output += links;
     if (sandboxed) {
         // §2 what the sandbox refused: exactly, from the throwaway layer, else from the failure's own words.
         if (!policy.overlay_upper.empty()) {

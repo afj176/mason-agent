@@ -212,7 +212,7 @@ public enum SandboxProfile {
         if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
         lines += narrowed("file-write*", in: writableInside, hidden: hidden)
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
-        let git = SandboxGit(project: policy.workspace)
+        let git = SandboxGit(project: policy.workspace, data: policy.data)
         var protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
         protected += git.files.filter { !protected.contains($0) }
         // Most Mac disks open a file under any mix of capitals, so one that isn't there can't be made under another either.

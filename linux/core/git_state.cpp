@@ -178,8 +178,10 @@ fs::path folder(const std::string& root) {
 }
 
 bool is_repository(const std::string& root) {
+    const fs::path git = fs::path(root) / ".git";
     std::error_code failure;
-    return fs::exists(fs::path(root) / ".git", failure);
+    // HEAD can be a link to a branch that has no commit yet.
+    return fs::is_regular_file(git, failure) || fs::exists(fs::symlink_status(git / "HEAD", failure));
 }
 
 Status read_status(const std::string& root, const CancelToken& cancel) {

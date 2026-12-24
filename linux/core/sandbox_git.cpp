@@ -1,16 +1,14 @@
 #include "sandbox_git.hpp"
 
+#include "git_state.hpp"
 #include "ignore.hpp"
+#include "models.hpp"
 #include "rx.hpp"
 #include "trust.hpp"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <map>
-#include <mutex>
+#include <fstream>
+#include <string_view>
 
 namespace mason::sandbox {
 
@@ -18,6 +16,8 @@ namespace {
 
 /// How much of the project is looked through for repositories: the nearest folders, and the nearest repositories.
 constexpr size_t kMostFolders = 1000, kMostRepositories = 100;
+/// Where the ignore list is in the sandbox, whose /run is its own.
+const std::string kIgnoreFolder = "/run/mason";
 
 /// The folders in a folder, by name, links left out.
 std::vector<std::string> folders_in(const std::string& folder) {
@@ -43,13 +43,23 @@ std::string pointed(const std::string& file, const std::string& label, const std
 
 struct Finder {
     const std::string& project;
-    const std::vector<std::string>& writable;
+    const std::vector<std::string>&writable, &unseen;
     GitFiles found = {};
 
     /// A command can write it: below the project or below a folder outside it that the user allowed.
     bool open(const std::string& path) const {
         const auto below = [&](const std::string& folder) { return path != folder && trust::within(folder, path); };
         return below(project) || std::any_of(writable.begin(), writable.end(), below);
+    }
+    /// It is there, but not for a command: in a folder that is hidden, and not in one below it where commands work.
+    bool out_of_sight(const std::string& path) const {
+        std::error_code failure;
+        if (path.empty() || !fs::exists(path, failure)) return false;
+        return std::any_of(unseen.begin(), unseen.end(), [&](const std::string& given) {
+            const std::string hidden = trust::real(given);
+            const auto shown = [&](const std::string& folder) { return trust::within(hidden, folder) && trust::within(folder, path); };
+            return trust::within(hidden, path) && !shown(project) && std::none_of(writable.begin(), writable.end(), shown);
+        });
     }
     static void add(std::vector<std::string>& list, const std::string& path) {
         if (std::find(list.begin(), list.end(), path) == list.end()) list.push_back(path);
@@ -59,21 +69,33 @@ struct Finder {
     }
     /// Files in a folder of Git's own.
     void keep(const std::string& folder, const std::vector<std::string>& names) {
-        for (const std::string& name : names) keep(folder + "/" + name);
-        // Up to the repository's .git; Git data kept elsewhere is one folder.
+        // Nothing can be mounted over a link, and a command could put its own file in its place. So with one among them the
+        // whole folder is read-only, and so is what the link leads to.
+        bool linked = false;
+        for (const std::string& name : names) {
+            std::error_code failure;
+            if (!fs::is_symlink(folder + "/" + name, failure)) continue;
+            linked = true;
+            keep(trust::real(folder + "/" + name));
+        }
+        if (linked) keep(folder);
+        for (const std::string& name : names) {
+            if (!linked) keep(folder + "/" + name);
+        }
+        // Up to the repository's .git, or up to the project when Git's data is kept elsewhere.
         std::vector<std::string> above;
         for (fs::path at = folder; open(at.string()); at = at.parent_path()) {
             above.push_back(at.string());
             if (at.filename() == ".git") break;
         }
-        if (!above.empty() && fs::path(above.back()).filename() != ".git") above.resize(1);
         for (const std::string& each : above) add(found.folders, each);
     }
-    /// False when the folder is no repository's.
-    bool repository(const std::string& folder) {
+    /// False when the folder is no repository's. `own` becomes the folder of its Git data.
+    bool repository(const std::string& folder, std::string& own) {
         const std::string git = folder + "/.git";
         std::error_code failure;
-        std::string own = trust::real(git);
+        own = trust::real(git);
+        if (fs::is_symlink(git, failure) && open(git)) found.links.push_back({git, fs::read_symlink(git, failure).string()});
         if (fs::is_regular_file(git, failure)) {
             // A worktree's and a submodule's .git is a file that says where the folder is.
             keep(git);
@@ -83,58 +105,31 @@ struct Finder {
                 keep(own);
                 return true;
             }
-        } else if (!fs::exists(git + "/HEAD", failure)) {
+        } else if (!git_state::is_repository(folder)) {
             return false;
         }
         const std::string named = pointed(own + "/commondir", "", own), shared = named.empty() ? own : named;
         // The settings, those of one worktree, where the part worktrees share is, and the hooks.
         for (const std::string& place : {own, shared}) keep(place, {"config", "config.worktree", "commondir", "hooks"});
-        for (const std::string& worktree : folders_in(shared + "/worktrees")) keep(shared + "/worktrees/" + worktree, {"config.worktree", "commondir"});
+        for (const std::string& worktree : folders_in(shared + "/worktrees")) {
+            const std::string data = shared + "/worktrees/" + worktree;
+            keep(data, {"config.worktree", "commondir"});
+            // Git there takes a worktree it can't see for gone, and `git worktree prune` would delete this. A background run's
+            // copy is one, in Mason's own data. Git passes over a worktree that is locked, and does all else as before.
+            if (out_of_sight(pointed(data + "/gitdir", "", data))) keep(data + "/locked");
+        }
         return true;
     }
 };
 
-std::mutex placeholder_lock;
-/// The placeholders in use, with how many runs share each.
-std::map<std::string, int>& placeholder_users() {
-    static std::map<std::string, int> all;
-    return all;
-}
-
-/// What a placeholder holds. Git reads a commondir that is there, and "." is the folder it is in: the place it would use
-/// without one.
-std::string content_of(const std::string& file) { return fs::path(file).filename() == "commondir" ? "." : ""; }
-
-bool holds(const std::string& file, const std::string& content) {
-    struct stat info {};
-    if (::lstat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != static_cast<off_t>(content.size())) return false;
-    try {
-        return content.empty() || read_file(file) == content;
-    } catch (const std::exception&) {
-        return false;
-    }
-}
-
-/// Makes the placeholder; false when something is there already.
-bool make(const std::string& file) {
-    const std::string name = fs::path(file).filename().string(), content = content_of(file);
-    if (name == "hooks" || name == ".git") return ::mkdir(file.c_str(), 0755) == 0;
-    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    // One a stopped Mason left behind: Git itself writes no commondir like that.
-    if (fd < 0) return !content.empty() && holds(file, content);
-    const bool written = ::write(fd, content.data(), content.size()) == static_cast<ssize_t>(content.size());
-    ::close(fd);
-    // An empty commondir would stop Git.
-    if (!written) ::unlink(file.c_str());
-    return written;
-}
-
 }  // namespace
 
-GitFiles git_files(const std::string& project, const std::vector<std::string>& writable) {
-    Finder finder{project, writable};
+GitFiles git_files(const std::string& project, const std::vector<std::string>& writable, const std::vector<std::string>& unseen) {
+    Finder finder{project, writable, unseen};
     // Without a repository a command can't start one: Git would take the project for it from then on.
-    if (!finder.repository(project)) finder.keep(project + "/.git");
+    std::string own;
+    if (finder.repository(project, own)) finder.found.own = own;
+    else finder.keep(project + "/.git");
     // What the project ignores is left out: a build's own downloads come and go.
     const IgnoreRules ignore(project);
     std::vector<std::string> inside = {""};
@@ -144,7 +139,7 @@ GitFiles git_files(const std::string& project, const std::vector<std::string>& w
             const std::string path = inside[next].empty() ? name : inside[next] + "/" + name;
             if (name == ".git" || ignore.ignored_here(path, true)) continue;
             inside.push_back(path);
-            if (repositories < kMostRepositories && finder.repository(project + "/" + path)) repositories++;
+            if (repositories < kMostRepositories && finder.repository(project + "/" + path, own)) repositories++;
         }
     }
     std::sort(finder.found.folders.begin(), finder.found.folders.end());
@@ -164,6 +159,22 @@ std::vector<std::string> git_mounts(const GitFiles& git, const std::string& proj
     return mounts;
 }
 
+std::string put_links_back(const GitFiles& git) {
+    std::string said;
+    for (const auto& [link, leads] : git.links) {
+        std::error_code failure;
+        if (const fs::path now = fs::read_symlink(link, failure); !failure && now == leads) continue;
+        std::string aside;
+        if (fs::exists(fs::symlink_status(link, failure))) {
+            for (int number = 1; aside.empty() || fs::exists(fs::symlink_status(aside, failure)); number++) aside = link + ".replaced" + (number > 1 ? "-" + std::to_string(number) : "");
+            fs::rename(link, aside, failure);
+        }
+        fs::create_symlink(leads, link, failure);
+        said += "\n[Sandbox: " + link + " is a link that commands can't replace" + (failure ? ", but it could not be put back." : ", so it was put back." + (aside.empty() ? "" : " What the command made there is now " + aside + ".")) + "]";
+    }
+    return said;
+}
+
 bool git_refused(const std::string& line) {
     // A mount answers a write with the first and a removal or a rename with the second.
     if (!contains_ci(line, "Read-only file system") && !contains_ci(line, "Device or resource busy")) return false;
@@ -171,26 +182,39 @@ bool git_refused(const std::string& line) {
     return rx::regex_search(line, named);
 }
 
-GitPlaceholders::GitPlaceholders(const GitFiles& git) {
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    for (const std::string& file : git.files) {
-        if (const auto shared = placeholder_users().find(file); shared != placeholder_users().end()) shared->second++;
-        else if (make(file)) placeholder_users()[file] = 1;
-        else continue;
-        made_.push_back(file);
+std::vector<std::pair<std::string, std::string>> ignore_variables(const GitFiles& git, const std::vector<std::pair<std::string, std::string>>& given) {
+    if (git.own.empty() || git.own.find('\n') != std::string::npos) return {};
+    // Git takes the folder for a pattern, and its name may hold the characters that mean something in one.
+    std::string folder;
+    for (const char c : git.own) {
+        if (std::string_view("*?[\\").find(c) != std::string_view::npos) folder += '\\';
+        folder += c;
     }
+    size_t count = 0;
+    for (const auto& [name, value] : given) {
+        if (name == "GIT_CONFIG_COUNT" && !value.empty() && value.size() < 6 && value.find_first_not_of("0123456789") == std::string::npos) count = std::stoul(value);
+    }
+    const std::string at = std::to_string(count);
+    return {{"GIT_CONFIG_COUNT", std::to_string(count + 1)}, {"GIT_CONFIG_KEY_" + at, "includeIf.gitdir:" + folder + ".path"}, {"GIT_CONFIG_VALUE_" + at, kIgnoreFolder + "/git-config"}};
 }
 
-GitPlaceholders::~GitPlaceholders() {
-    std::lock_guard<std::mutex> guard(placeholder_lock);
-    for (const std::string& file : made_) {
-        const auto shared = placeholder_users().find(file);
-        if (shared == placeholder_users().end() || --shared->second > 0) continue;
-        placeholder_users().erase(shared);
-        // What was written to it meanwhile, from outside the sandbox, stays.
-        if (holds(file, content_of(file))) ::unlink(file.c_str());
-        else ::rmdir(file.c_str());
+void write_ignore_list(const std::vector<std::string>& folders) {
+    // Git reads one such file, so the user's own goes into it. It is looked up and read in here, where a command could.
+    std::string file = trim(program_output({"git", "config", "--type=path", "--get", "core.excludesFile"}, std::chrono::seconds(5))), lines;
+    if (file.empty()) {
+        const char* settings = std::getenv("XDG_CONFIG_HOME");
+        file = (settings && *settings ? std::string(settings) : home_dir() + "/.config") + "/git/ignore";
     }
+    std::error_code failure;
+    try {
+        if (fs::is_regular_file(file, failure) && fs::file_size(file, failure) < (1U << 20)) lines = read_file(file) + "\n";
+    } catch (const std::exception&) {
+        // Git can't read it either.
+    }
+    for (const std::string& folder : folders) lines += "/" + folder + "/\n";
+    fs::create_directories(kIgnoreFolder, failure);
+    std::ofstream(kIgnoreFolder + "/git-ignore", std::ios::binary) << lines;
+    std::ofstream(kIgnoreFolder + "/git-config") << "[core]\n\texcludesFile = " << kIgnoreFolder << "/git-ignore\n";
 }
 
 }  // namespace mason::sandbox

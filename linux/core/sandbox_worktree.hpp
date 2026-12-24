@@ -21,17 +21,4 @@ std::optional<Worktree> worktree_of(const std::string& workspace);
 /// The bubblewrap mounts that let Git work in a worktree. They go after the ones that hide folders.
 std::vector<std::string> worktree_mounts(const std::string& workspace);
 
-/// Git reads settings from config.worktree in a worktree's own data when the project turns that on, and settings can
-/// start programs. A missing one has an empty placeholder for the run, so a command can't add it. Several runs may
-/// share it.
-class WorktreePlaceholder {
-public:
-    explicit WorktreePlaceholder(const std::string& workspace);
-    ~WorktreePlaceholder();
-    WorktreePlaceholder(const WorktreePlaceholder&) = delete;
-    WorktreePlaceholder& operator=(const WorktreePlaceholder&) = delete;
-private:
-    std::string made_;
-};
-
 }  // namespace mason::sandbox
