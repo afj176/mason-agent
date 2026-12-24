@@ -25,7 +25,8 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
     /// <summary>An entry of the Hub as Discover needs it.</summary>
     sealed record Entry(string Id, string Task, string[] Tags, double Trending, long Downloads, bool Gated, Discover.Parent? Made, JsonElement Json);
     readonly SemaphoreSlim few = new(6);
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<Entry?>> entries = new(StringComparer.OrdinalIgnoreCase);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+    readonly SharedAsk<(Entry? Entry, Budget Used)> asking = new(StringComparer.OrdinalIgnoreCase);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, DiscoverModel> models = new(StringComparer.OrdinalIgnoreCase);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, DiscoverMaker> makers = new(StringComparer.OrdinalIgnoreCase);
 
@@ -46,23 +47,29 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
     static double Number(JsonElement e, string key) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
     static Entry? Read(JsonElement m)
     {
-        var id = Text(m, "id"); if (!Regex.IsMatch(id, @"^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$")) return null;
+        var id = Text(m, "id"); if (!HubFormat.IsRepo(id)) return null;
         Discover.Parent? made = null;
         if (m.TryGetProperty("baseModels", out var b) && b.ValueKind == JsonValueKind.Object && b.TryGetProperty("models", out var up) && up.ValueKind == JsonValueKind.Array)
-            made = new(Text(b, "relation"), up.EnumerateArray().Select(x => Text(x, "id")).Where(x => x.Contains('/')).ToArray());
+            made = new(Text(b, "relation"), up.EnumerateArray().Select(x => Text(x, "id")).Where(HubFormat.IsRepo).ToArray()); // it can be any text
         var tags = m.TryGetProperty("tags", out var t) && t.ValueKind == JsonValueKind.Array ? t.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
         bool gated = m.TryGetProperty("gated", out var g) && g.ValueKind is JsonValueKind.True or JsonValueKind.String;
         return new(id, Text(m, "pipeline_tag"), tags, Number(m, "trendingScore"), (long)Number(m, "downloads"), gated, made, m);
     }
     async Task<Entry[]> List(string query, Budget budget, CancellationToken ct) =>
         await Ask("models?direction=-1&" + query, budget, ct).ConfigureAwait(false) is { ValueKind: JsonValueKind.Array } found ? found.EnumerateArray().Select(Read).OfType<Entry>().ToArray() : [];
-    /// <summary>One repository, asked for once while Mason is open; one that couldn't be read is asked for again.</summary>
+    /// <summary>One repository, asked for once while Mason is open; one that couldn't be read is asked for again. The day's
+    /// list and a search that want it at the same time share the request, and stopping one of them leaves the other its answer.</summary>
     async Task<Entry?> One(string id, Budget budget, CancellationToken ct)
     {
-        var asked = entries.GetOrAdd(id, _ => Fetch());
-        try { var entry = await asked.ConfigureAwait(false); if (entry == null) entries.TryRemove(id, out _); return entry; }
-        catch { entries.TryRemove(id, out _); throw; }
-        async Task<Entry?> Fetch() => await Ask("models/" + HubFormat.Repo(id) + "?" + Whole, budget, ct).ConfigureAwait(false) is { ValueKind: JsonValueKind.Object } m ? Read(m) : null;
+        if (entries.TryGetValue(id, out var known)) return known;
+        var (entry, used) = await asking.Get(id, Fetch, ct).ConfigureAwait(false);
+        budget.Stopped |= used.Stopped; budget.Missed |= used.Missed;
+        return entry == null ? null : entries.GetOrAdd(id, entry);
+        async Task<(Entry?, Budget)> Fetch(CancellationToken all)
+        {
+            var one = new Budget(1); if (!budget.Take()) { one.Missed = true; return (null, one); }
+            return (await Ask("models/" + HubFormat.Repo(id) + "?" + Whole, one, all).ConfigureAwait(false) is { ValueKind: JsonValueKind.Object } m ? Read(m) : null, one);
+        }
     }
 
     // ---- models --------------------------------------------------------------------------------------------------

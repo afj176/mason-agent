@@ -50,8 +50,13 @@ public sealed partial class MainWindow
         {
             if (again || day == null || DateTimeOffset.UtcNow - day.At > DiscoverReader.Fresh) { ModelsChanged?.Invoke(); discoverDay = await Reader().Day(discoverClosing.Token); discoverProblem = ""; }
         }
-        catch (OperationCanceledException) { return; }
-        catch (Exception e) when (e is IOException or HttpRequestException or System.Text.Json.JsonException) { discoverProblem = e is HubBusyException ? e.Message : "Hugging Face didn’t answer."; }
+        catch (OperationCanceledException) when (discoverClosing.IsCancellationRequested) { return; }
+        // Whatever it was, the page says that there is no list and offers to try again.
+        catch (Exception e)
+        {
+            discoverProblem = e is HubBusyException ? e.Message : "Hugging Face didn’t answer.";
+            if (e is not (IOException or HttpRequestException or InvalidDataException or System.Text.Json.JsonException or OperationCanceledException)) App.Crashed(e);
+        }
         finally { discoverReading = false; ModelsChanged?.Invoke(); }
         if (discoverDay is { } list) await LearnShapes(list.Models.OrderByDescending(m => m.Trending), DiscoverReader.DayModels, discoverClosing.Token);
     }

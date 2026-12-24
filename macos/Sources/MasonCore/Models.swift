@@ -859,7 +859,7 @@ public enum LocalServers {
                     let url = "http://127.0.0.1:\(server.port)/"
                     // A closed port is skipped before any HTTP request.
                     guard PortCheck.listening(server.port) else { return [] }
-                    return (await OpenAIClient.models(at: url, timeout: 0.8) ?? []).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
+                    return (await OpenAIClient.models(at: url, timeout: 1) ?? []).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
                 }
             }
             var all: [(Int, String, ModelEndpoint)] = []

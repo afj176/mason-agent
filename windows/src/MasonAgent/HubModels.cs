@@ -46,9 +46,10 @@ public sealed record HubRepository(string Id, string Revision, string License, b
 public static class HubFormat
 {
     public static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.0} GiB" : bytes >= 1L << 20 ? $"{bytes / 1048576d:0.0} MiB" : $"{bytes:N0} B";
+    public static bool IsRepo(string value) => Regex.IsMatch(value, @"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$") && !value.Contains("..");
     public static string Repo(string value)
     {
-        if (!Regex.IsMatch(value, @"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$") || value.Contains("..")) throw new InvalidDataException("Enter an exact Hugging Face owner/model ID.");
+        if (!IsRepo(value)) throw new InvalidDataException("Enter an exact Hugging Face owner/model ID.");
         return value;
     }
     public static string Relative(string value)
