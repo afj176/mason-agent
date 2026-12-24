@@ -601,6 +601,10 @@ private:
     std::string pages_root_;  ///< The project the page server is for.
     std::string web_page_;    ///< The project page shown, or empty for a server's address.
     std::shared_ptr<preview::DevServer> dev_server_;
+    /// Starting one takes up to 45 seconds, on a thread of its own. The window waits for that thread when it closes and
+    /// owns what it started, so no server goes on running without Mason.
+    std::shared_ptr<preview::DevServer> server_started_;
+    StoppableThreads server_start_;
     /// The question for the command that starts the server (trust_question.cpp), while it is open.
     Gtk::Widget* web_question_ = nullptr;
     void close_web_question();

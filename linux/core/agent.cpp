@@ -3659,7 +3659,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
             }
-            const std::string in_place = in_folder.empty() ? *command : "cd " + shell::quote(in_folder) + " && " + *command;
+            // On a line of its own: behind && only the first command of "test & ./run.sh" would wait for the folder.
+            const std::string in_place = in_folder.empty() ? *command : "cd -- " + shell::quote(in_folder) + " || exit 1\n" + *command;
             emit_({AgentEvent::Kind::Status, sandboxed ? "Running sandboxed command" : "Running command", {}});
             // The project is read before and after, so whatever the command changed can be shown and undone.
             const snapshot::Map before = snapshot::capture(workspace, snapshot_);

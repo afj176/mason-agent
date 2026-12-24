@@ -2,7 +2,6 @@
 // (docs/design/review-fixes.md §4).
 #include <adwaita.h>
 #include <gtkmm.h>
-#include <thread>
 
 #include "project_command.hpp"
 #include "trust.hpp"
@@ -137,23 +136,26 @@ void MainWindow::start_server() {
 void MainWindow::run_server(const std::string& folder, const std::string& workflow, const std::string& command, int port) {
     web_server_.set_sensitive(false);
     web_note_.set_text("Starting " + workflow + " with your account, and waiting for port " + std::to_string(port) + "…");
-    std::thread([this, folder, workflow, command, port] {
-        std::shared_ptr<preview::DevServer> started;
+    server_start_.start([this, folder, workflow, command, port](const CancelToken& closing) {
         std::string problem;
         try {
-            started = std::make_shared<preview::DevServer>(Workspace(folder), workflow, command, port);
+            server_started_ = std::make_shared<preview::DevServer>(Workspace(folder), workflow, command, port, closing);
         } catch (const std::exception& error) {
             problem = error.what();
         }
-        Glib::signal_idle().connect_once([this, started, problem] {
+        if (is_cancelled(closing)) return;
+        Glib::signal_idle().connect_once([this, folder, problem] {
             web_server_.set_sensitive(true);
+            const std::shared_ptr<preview::DevServer> started = std::move(server_started_);
+            // Another project is shown by now: this one's server ends here.
+            if (folder != pages_root_) return;
             if (!started) { web_note_.set_text(problem); return; }
             dev_server_ = started;
             web_server_.set_label("Stop");
             web_address_.set_text(started->address());
             open_address(started->address());
         });
-    }).detach();
+    });
 }
 
 }  // namespace mason::app
