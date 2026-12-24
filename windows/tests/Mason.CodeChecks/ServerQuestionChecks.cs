@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Mason;
 using Mason.Code;
 
 /// <summary>docs/design/review-fixes.md §7: what Mason asks the model's server besides the reply is asked again after a drop,
@@ -21,8 +24,74 @@ static class ServerQuestionChecks
         public async Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken ct) { await Task.Yield(); return Answer("reply", new CodeAction("It says alpha.", null, default)); }
     }
 
+    /// <summary>A model server whose answers to the questions besides the reply go wrong as told. Null: answered as usual.</summary>
+    sealed class Wire(Func<string, int, HttpResponseMessage?> trouble) : HttpMessageHandler
+    {
+        readonly Dictionary<string, int> asked = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri!.AbsolutePath; int time; lock (asked) time = asked[path] = asked.GetValueOrDefault(path) + 1;
+            return Task.FromResult(trouble(path, time) ?? path switch
+            {
+                "/v1/models" => Json("{\"data\":[{\"id\":\"scripted\",\"meta\":{\"n_ctx\":32768}}]}"),
+                "/props" => Json("{\"build_info\":\"b1\",\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template\":\"x\"}"),
+                "/apply-template" => Json("{\"prompt\":\"hello\"}"),
+                "/tokenize" => Json("{\"tokens\":[1,2,3]}"),
+                _ => new(HttpStatusCode.OK) { Content = new StringContent("data: {\"model\":\"scripted\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"It says alpha.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", Encoding.UTF8, "text/event-stream") }
+            });
+        }
+    }
+    static HttpResponseMessage Json(string body, int status = 200, TimeSpan? wait = null)
+    {
+        var answer = new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        if (wait is { } after) answer.Headers.RetryAfter = new(after);
+        return answer;
+    }
+    /// <summary>What .NET says when the connection it had is reset.</summary>
+    static HttpRequestException Reset() => new("An error occurred while sending the request.", new IOException("Unable to read data from the transport connection.", new SocketException((int)SocketError.ConnectionReset)));
+    static readonly AiEndpointProfile Profile = new() { Name = "Scripted", Endpoint = "http://127.0.0.1:18941", Model = "scripted" };
+    static async Task<Exception?> Failure(Func<Task> work) { try { await work(); return null; } catch (Exception e) { return e; } }
+
+    /// <summary>What the client says about a question that got no answer, or an error for one.</summary>
+    static async Task Client(Action<bool, string> check)
+    {
+        async Task<Exception?> Asked(Func<string, int, HttpResponseMessage?> trouble) { using var client = new LocalAiClient(new Wire(trouble)); return await Failure(() => client.ChatServer(Profile, "", default)); }
+        var wait = LocalAiClient.LoadingWait; LocalAiClient.LoadingWait = TimeSpan.Zero;
+        try
+        {
+            var key = await Asked((path, _) => path == "/v1/models" ? Json("{\"error\":{\"code\":401,\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}", 401) : null);
+            check(key is HttpRequestException { Message: "The model server returned HTTP 401. Invalid API Key", StatusCode: HttpStatusCode.Unauthorized } && !CodeModelDrops.IsDrop(key), "an error is shown with the server's own words, and a wrong key isn't tried again: " + key?.Message);
+            var busy = await Asked((path, _) => path == "/props" ? Json("<html>busy</html>", 502, TimeSpan.FromSeconds(7)) : null);
+            check(busy is CodeModelHttpException { Message: "The model server returned HTTP 502.", RetryAfter.TotalSeconds: 7 } && CodeModelDrops.IsDrop(busy), "a busy server says how long to wait, for these questions too: " + busy?.Message);
+            var half = await Asked((path, _) => path == "/props" ? new(HttpStatusCode.OK) { Content = new StreamContent(new Broken()) } : null);
+            check(half is { Message: CodeModelNoAnswerException.Closed } && CodeModelDrops.IsDrop(half), "an answer that stops in the middle is asked for again: " + half?.Message);
+        }
+        finally { LocalAiClient.LoadingWait = wait; }
+
+        // The failures as Windows really gives them: a server that resets the connection, then one that isn't there.
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        var there = new AiEndpointProfile { Name = "Scripted", Endpoint = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port, Model = "scripted" };
+        var resets = Task.Run(async () => { while (true) { using var caller = await listener.AcceptSocketAsync(); await caller.ReceiveAsync(new byte[4096]); caller.LingerState = new(true, 0); } });
+        using (var client = new LocalAiClient())
+        {
+            var question = await Failure(() => client.ChatServer(there, "", default));
+            var reply = await Failure(() => client.StreamChat(there, "", [new("user", "hi")], 16, _ => { }, default));
+            check(question is { Message: CodeModelNoAnswerException.Closed } && CodeModelDrops.IsDrop(question) && reply is { Message: CodeModelNoAnswerException.Closed } && CodeModelDrops.IsDrop(reply),
+                "a connection that was reset is tried again: " + question?.Message + " / " + reply?.Message);
+            listener.Stop(); await Failure(() => resets);
+            var gone = await Failure(() => client.ChatServer(there, "", default));
+            check(gone is HttpRequestException && !CodeModelDrops.IsDrop(gone), "a server that isn't there is not: " + gone?.GetType().Name);
+        }
+    }
+    /// <summary>A body whose connection goes away.</summary>
+    sealed class Broken : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => throw new IOException("Unable to read data from the transport connection.", new SocketException((int)SocketError.ConnectionReset));
+    }
+
     public static async Task Run(string root, Action<bool, string> check)
     {
+        await Client(check);
         root = Path.Combine(root, "server-questions"); Directory.CreateDirectory(root);
         using var store = new CodeStore(Path.Combine(root, "profile"));
         int runs = 0;
@@ -43,7 +112,7 @@ static class ServerQuestionChecks
             var busy = watched = Fresh(); var twice = new Troubled((question, time) => question == "measure" && time <= 2 ? Busy() : null);
             await Engine(twice).Run(busy, "What does a.txt say?", default);
             check(busy is { State: "Completed" } && busy.Turns.Last().Text == "It says alpha." && string.Join(",", waits) == "1,2", "a prompt that can't be measured is measured again with backoff, and the run goes on: " + busy.State + " " + string.Join(",", waits));
-            check(said.Contains("The model server did not answer · asking again in 2s (2/5)"), "the run says what it waits for");
+            check(said.Contains("The model server dropped the request · asking again in 2s (2/5)"), "the run says what it waits for");
 
             waits.Clear(); var down = watched = Fresh();
             await Engine(new Troubled((question, _) => question == "measure" ? Busy() : null)).Run(down, "What does a.txt say?", default);
@@ -60,6 +129,11 @@ static class ServerQuestionChecks
             waits.Clear(); var refused = watched = Fresh();
             await Engine(new Troubled((_, _) => new HttpRequestException(HttpRequestError.ConnectionError, "No connection could be made."))).Run(refused, "What does a.txt say?", default);
             check(refused.State == "Failed" && refused.Ending?.Code == CodeRunEnding.ModelUnavailable && waits.Count == 0, "a server that isn't there ends the run at once, as before");
+
+            // The whole way: the coding model's own questions over a connection that is reset.
+            waits.Clear(); var tried = watched = Fresh(); var wire = new Wire((path, time) => path == "/props" && time == 1 || path == "/tokenize" && time == 1 ? throw Reset() : null);
+            await Engine(new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(wire))).Run(tried, "What does a.txt say?", default);
+            check(tried.State == "Completed" && tried.Turns.Last().Text == "It says alpha." && string.Join(",", waits) == "1,2", "a run goes on after the server reset the connection twice before the first reply: " + tried.State + " · " + tried.Detail);
 
             // A summary is a reply too. When none comes in the end, the run goes on without one.
             var system = new CodeMessage("system", CodeProtocol.Instructions);

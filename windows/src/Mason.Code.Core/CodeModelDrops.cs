@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 
 namespace Mason.Code;
 
@@ -16,6 +17,22 @@ public sealed class CodeToolsRejectedException(string message) : Exception(messa
 /// <summary>The model's reply stopped before it ended: the connection went away mid-stream or the stream was cut off.</summary>
 public sealed class CodeModelStreamCutException(string message, Exception? inner = null) : IOException(message, inner);
 
+/// <summary>The server is there, but its answer never came: it took too long, or the connection went away first.</summary>
+public sealed class CodeModelNoAnswerException(string message, Exception inner) : HttpRequestException(message, inner)
+{
+    public const string TooLong = "The model server took too long to answer.", Closed = "The model server closed the connection before it answered.";
+
+    /// <summary>Whether a connection that was open went away, as opposed to no server at all.</summary>
+    public static bool Lost(HttpRequestException error)
+    {
+        if (error.StatusCode != null || error.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError) return false;
+        if (error.HttpRequestError == HttpRequestError.ResponseEnded) return true;
+        for (var cause = error.InnerException; cause != null; cause = cause.InnerException)
+            if (cause is SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.ConnectionAborted }) return true;
+        return false;
+    }
+}
+
 /// <summary>The model server kept dropping one step after every retry (docs/design/harness-parity.md §2). The run pauses
 /// with Continue (<see cref="CodeRunEnding.ModelDropped"/>), never ends as failed.</summary>
 public sealed class CodeModelDroppedException(string message, Exception inner) : HttpRequestException(message, inner);
@@ -23,7 +40,8 @@ public sealed class CodeModelDroppedException(string message, Exception inner) :
 /// <summary>
 /// docs/design/harness-parity.md §2: a dropped connection, an incomplete stream, a 5xx or a 429 retries the same step with
 /// backoff (1, 2, 4, 8, 16 s; Retry-After wins), and the partial reply is thrown away. A server that is not there at all
-/// (connection refused) is not a drop: it ends as model unavailable, as on Linux and macOS.
+/// (connection refused) is not a drop: it ends as model unavailable, as on Linux and macOS. The questions besides the reply
+/// follow the same rule (docs/design/review-fixes.md §7), and one of those that takes too long counts as dropped.
 /// </summary>
 public static class CodeModelDrops
 {
@@ -38,9 +56,9 @@ public static class CodeModelDrops
     public static bool IsDrop(Exception error) => error switch
     {
         CodeModelDroppedException => false,
-        CodeModelStreamCutException => true,
+        CodeModelStreamCutException or CodeModelNoAnswerException => true,
         HttpRequestException http when http.StatusCode is { } status => (int)status == 429 || (int)status >= 500 && (int)status <= 599,
-        HttpRequestException http => http.HttpRequestError is HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse,
+        HttpRequestException http => http.HttpRequestError == HttpRequestError.InvalidResponse || CodeModelNoAnswerException.Lost(http),
         _ => false
     };
 

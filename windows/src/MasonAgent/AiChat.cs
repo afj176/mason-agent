@@ -255,8 +255,9 @@ public sealed partial class LocalAiClient
         var until = DateTime.UtcNow + LoadingWait;
         while (true)
         {
-            using var request = build();
-            var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var request = build(); HttpResponseMessage response;
+            try { response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false); }
+            catch (HttpRequestException e) when (Mason.Code.CodeModelNoAnswerException.Lost(e)) { throw new Mason.Code.CodeModelNoAnswerException(Mason.Code.CodeModelNoAnswerException.Closed, e); }
             if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || DateTime.UtcNow >= until) return response;
             response.Dispose(); loading?.Invoke();
             await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
@@ -272,7 +273,7 @@ public sealed partial class LocalAiClient
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(limit);
         try { return await ask(deadline.Token, () => deadline.CancelAfter(limit)).ConfigureAwait(false); }
-        catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new HttpRequestException("The model server took too long to answer.", e); }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new Mason.Code.CodeModelNoAnswerException(Mason.Code.CodeModelNoAnswerException.TooLong, e); }
     }
 
     async Task<JsonDocument?> ChatJson(AiEndpointProfile profile, string key, string path, object? body, CancellationToken ct, Action? loading = null)
@@ -288,10 +289,18 @@ public sealed partial class LocalAiClient
         }
         using var response = await SendWhileLoading(Request, ct, loading).ConfigureAwait(false);
         if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed or System.Net.HttpStatusCode.NotImplemented) return null;
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false); using var buffer = new MemoryStream(); var chunk = new byte[8192];
-        int read; while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
-        return JsonDocument.Parse(buffer.ToArray());
+        using var buffer = new MemoryStream(); var chunk = new byte[8192];
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            int read; while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
+        }
+        catch (IOException e) when (response.IsSuccessStatusCode) { throw new Mason.Code.CodeModelNoAnswerException(Mason.Code.CodeModelNoAnswerException.Closed, e); }
+        catch (IOException) { /* The status says what went wrong; the words with it are extra. */ }
+        if (response.IsSuccessStatusCode) return JsonDocument.Parse(buffer.ToArray());
+        // docs/design/review-fixes.md §7: with the server's own words, like an error in place of a reply.
+        throw new Mason.Code.CodeModelHttpException($"The model server returned HTTP {(int)response.StatusCode}. {ServerWords(Encoding.UTF8.GetString(buffer.ToArray()))}".TrimEnd(), response.StatusCode,
+            response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
     }
     public Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct) =>
         Within(ServerLimit, ct, (deadline, loading) => ReadServer(profile, key, loading, deadline));
@@ -468,7 +477,7 @@ public sealed partial class LocalAiClient
             if(answer!=null && result.ToolCalls.Count==0)
             {
                 var (recovered,problem,before)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? [],result.FinishReason=="length");
-                if(recovered.Count>0)result=result with{ToolCalls=options.ParallelToolCalls?recovered:recovered.Take(1).ToArray(),RecoveredToolCall=true,BeforeToolCall=before};
+                if(recovered.Count>0)result=result with{ToolCalls=recovered.Take(options.ParallelToolCalls?Mason.Code.CodeStreamedCalls.Most:1).ToArray(),RecoveredToolCall=true,BeforeToolCall=before};
                 else if(problem!=null)result=result with{UnreadableToolCall=problem};
             }
             return result with { TimeToFirstTokenSeconds = result.TimeToFirstTokenSeconds + headersSeconds, RequestSeconds = requestClock.Elapsed.TotalSeconds };
@@ -501,31 +510,23 @@ public sealed partial class LocalAiClient
     /// <param name="received">Told about everything the server sends, so the caller can count its silence.</param>
     public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null,Action? received=null)
     {
-        var decoder = new UTF8Encoding(false, true).GetDecoder();
+        // docs/design/review-fixes.md §7: what can be read is read. Bytes that are no text arrive as �.
+        var decoder = new UTF8Encoding(false).GetDecoder();
         var bytes = new byte[4096]; var chars = new char[8192];
         var pending = new StringBuilder(); var data = new StringBuilder();
         int retained = 0, output = 0, thinking = 0; int? promptTokens = null, completionTokens = null; string? finish = null, observedModel = null;
         bool ended = false;
-        // Tool calls by stream index: several calls in one response run in order (harness-speed §2).
-        var calls=new List<(string Id,string Name,StringBuilder Arguments)>();bool hasTool=false;
+        // Several calls in one response run in order (harness-speed §2).
+        var streamed = new Mason.Code.CodeStreamedCalls(); IReadOnlyList<(string Id, string Name, string Arguments, bool Last)> calls = [];
         var streamClock = System.Diagnostics.Stopwatch.StartNew(); double? firstSeconds = null, generationRate = null;
         void Event()
         {
             if (data.Length == 0) return;
             var payload = data.ToString(); data.Clear();
-            if (payload == "[DONE]")
-            {
-                // Some servers end a reply without saying why; others say tool_calls when none came through.
-                if(finish==null||finish=="tool_calls"&&!hasTool)finish=hasTool?"tool_calls":"stop";
-                // The length limit can fall inside a call before even its name arrived; there is nothing to answer then.
-                if(finish=="length"){calls.RemoveAll(c=>string.IsNullOrWhiteSpace(c.Name));hasTool=calls.Count>0;}
-                if(hasTool&&calls.Any(c=>string.IsNullOrWhiteSpace(c.Id)||c.Id.Length>128||string.IsNullOrWhiteSpace(c.Name)||c.Name.Length>64))throw new InvalidDataException("The streamed tool call was incomplete; no action is executable.");
-                if (finish == "stop" && output == 0 && thinking == 0&&!hasTool) throw new ChatEmptyReplyException();
-                // Other consumers also require an actual answer before accepting a natural stop as success.
-                if (finish == "stop" && output == 0&&!hasTool) throw new ChatNoFinalAnswerException();
-                ended = true; return;
-            }
-            using var json = JsonDocument.Parse(payload);
+            if (payload == "[DONE]") { End(); return; }
+            // A sign of life, not a part of the reply.
+            if (!payload.StartsWith('{')) return;
+            using var json = Read(payload);
             var root = json.RootElement;
             if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException("The model server reported: " + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
             if (root.TryGetProperty("timings", out var timings) && timings.ValueKind == JsonValueKind.Object &&
@@ -536,50 +537,33 @@ public sealed partial class LocalAiClient
                 if (usage.TryGetProperty("prompt_tokens", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var pn) && pn >= 0) promptTokens = pn;
                 if (usage.TryGetProperty("completion_tokens", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var cn) && cn >= 0) completionTokens = cn;
             }
-            if (root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String)
-            {
-                var current = model.GetString();
-                if (observedModel != null && current != observedModel) throw new InvalidDataException("The server changed model identity during the answer.");
-                observedModel = current;
-            }
+            if (observedModel == null && root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String) observedModel = model.GetString();
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
             {
                 if (ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException("The model server reported: " + words);
                 return;
             }
-            if (choices.GetArrayLength() == 0) return; // Optional usage-only event.
-            if (finish != null) throw new InvalidDataException("The stream supplied answer data after its completion result.");
-            if (choices.GetArrayLength() != 1 || choices[0].GetProperty("index").GetInt32() != 0) throw new InvalidDataException("Expected one streamed answer.");
-            var choice = choices[0];
-            if (choice.TryGetProperty("delta", out var delta))
+            if (choices.GetArrayLength() == 0 || choices[0] is not { ValueKind: JsonValueKind.Object } choice) return; // Optional usage-only event.
+            if (choice.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
             {
                 if (delta.TryGetProperty("reasoning_content", out var reasoning) || delta.TryGetProperty("reasoning", out reasoning))
                 {
                     if (reasoning.ValueKind == JsonValueKind.String) { var text = reasoning.GetString() ?? ""; if (text.Length > 0) firstSeconds ??= streamClock.Elapsed.TotalSeconds; thinking += text.Length; retained += text.Length; if (retained > ChatTextLimit) throw new InvalidDataException("Reasoning and answer exceeded the 4 Mi-character resource bound."); onReasoning?.Invoke(text); }
                 }
-                if (delta.TryGetProperty("tool_calls", out var tools) && tools.ValueKind != JsonValueKind.Null && tools.GetArrayLength() > 0)
+                if (delta.TryGetProperty("tool_calls", out var tools) && tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() > 0)
                 {
                     if(!allowToolCalls)throw new InvalidDataException("This chat does not execute model tool calls.");
+                    firstSeconds??=streamClock.Elapsed.TotalSeconds;
                     foreach(var tool in tools.EnumerateArray())
                     {
-                        int index=tool.TryGetProperty("index",out var at)&&at.ValueKind==JsonValueKind.Number?at.GetInt32():0;
-                        if(index<0||index>calls.Count||index>=32)throw new InvalidDataException("The server sent tool calls out of order.");
-                        if(index==calls.Count)calls.Add(("","",new StringBuilder()));
-                        var (toolId,toolName,toolArguments)=calls[index];hasTool=true;firstSeconds??=streamClock.Elapsed.TotalSeconds;
-                        if(tool.TryGetProperty("id",out var id)&&id.ValueKind==JsonValueKind.String){var value=id.GetString()??"";if(toolId.Length>0&&value.Length>0&&value!=toolId)throw new InvalidDataException("The streamed tool identity changed.");if(value.Length>0)toolId=value;}
-                        if(tool.TryGetProperty("type",out var type)&&type.ValueKind==JsonValueKind.String&&type.GetString()!="function")throw new InvalidDataException("Unsupported native tool type.");
-                        if(tool.TryGetProperty("function",out var function))
-                        {
-                            if(function.TryGetProperty("name",out var name)&&name.ValueKind==JsonValueKind.String){var value=name.GetString()??"";if(toolName.Length>0&&value.Length>0&&value!=toolName)throw new InvalidDataException("The streamed tool name changed.");bool first=toolName.Length==0&&value.Length>0;if(value.Length>0)toolName=value;if(first)onToolName?.Invoke(value);}
-                            if(function.TryGetProperty("arguments",out var arguments)&&arguments.ValueKind==JsonValueKind.String){var part=arguments.GetString()??"";toolArguments.Append(part);retained+=part.Length;if(part.Length>0)onToolArgumentsDelta?.Invoke(part);}
-                        }
-                        calls[index]=(toolId,toolName,toolArguments);
+                        var (name,part)=streamed.Add(tool);retained+=part.Length;
+                        if(name!=null)onToolName?.Invoke(name);
+                        if(part.Length>0)onToolArgumentsDelta?.Invoke(part);
                     }
-                    var toolArgumentsLength=calls.Sum(c=>c.Arguments.Length);
-                    if(calls.Any(c=>c.Arguments.Length>1_000_000)||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
-                    onToolArguments?.Invoke(toolArgumentsLength);
+                    if(retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
+                    onToolArguments?.Invoke(streamed.Arguments);
                 }
-                if (delta.TryGetProperty("content", out var content) && content.ValueKind != JsonValueKind.Null)
+                if (delta.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
                 {
                     var text = content.GetString() ?? "";
                     output += text.Length;
@@ -588,16 +572,32 @@ public sealed partial class LocalAiClient
                     if (text.Length > 0) { firstSeconds ??= streamClock.Elapsed.TotalSeconds; onText(text); }
                 }
             }
-            if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind != JsonValueKind.Null)
-            {
-                finish = reason.GetString();
-                if (finish is not ("stop" or "length")&&!(allowToolCalls&&finish=="tool_calls")) throw new InvalidDataException("The server did not finish a normal text answer.");
-            }
+            if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: > 0 } why) finish = why;
+        }
+        // Half a call must not pass for a whole one, so a part that can't be read counts as a reply that was cut off.
+        static JsonDocument Read(string part)
+        {
+            try { return JsonDocument.Parse(Mason.Code.CodeWrittenJson.Mended(part)); }
+            catch (JsonException e) { throw new Mason.Code.CodeModelStreamCutException("A part of the model server's reply could not be read.", e); }
+        }
+        void End()
+        {
+            calls = streamed.Read(); ended = true;
+            // Some servers end a reply without saying why, or in words of their own: the reply is complete. Only the length limit cuts it.
+            if (finish != "length") finish = calls.Count > 0 ? "tool_calls" : "stop";
+            if (finish == "stop" && output == 0 && thinking == 0) throw new ChatEmptyReplyException();
+            // Other consumers also require an actual answer before accepting a natural stop as success.
+            if (finish == "stop" && output == 0) throw new ChatNoFinalAnswerException();
         }
         while (!ended)
         {
             var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
-            if (read == 0) throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
+            if (read == 0)
+            {
+                // The reason it finished is as good as the closing marker.
+                if (finish != null) { End(); break; }
+                throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
+            }
             received?.Invoke();
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);
             for (int i = 0; i < decoded; i++)
@@ -617,10 +617,10 @@ public sealed partial class LocalAiClient
             }
         }
         return new(finish!, output, observedModel, thinking, promptTokens, completionTokens, generationRate, firstSeconds, streamClock.Elapsed.TotalSeconds)
-        { ToolCalls=calls.Select((c,i)=>Read(c.Id,c.Name,c.Arguments.ToString(),i==calls.Count-1)).ToArray() };
+        { ToolCalls=calls.Select(c=>Call(c.Id,c.Name,c.Arguments,c.Last)).ToArray() };
         // docs/design/review-fixes.md §6: a call the reply stopped inside of is marked, and holds only what was complete.
         // Arguments that are not JSON stay as they came; the caller sends them back to the model.
-        AiToolCall Read(string id,string name,string written,bool last)=>string.IsNullOrWhiteSpace(written)?new(id,name,"{}"){Cut=last&&finish=="length"}:
+        AiToolCall Call(string id,string name,string written,bool last)=>string.IsNullOrWhiteSpace(written)?new(id,name,"{}"){Cut=last&&finish=="length"}:
             Mason.Code.CodeWrittenJson.Arguments(written,finish=="length") is {} read?new(id,name,read.Json){Cut=read.Cut}:new(id,name,written);
     }
 }

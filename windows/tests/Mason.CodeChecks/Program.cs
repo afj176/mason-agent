@@ -78,6 +78,7 @@ if(args.Length==2 && args[0]=="--after-no-checks"){int count=0;await AfterNoChec
 if(args.Length==2 && args[0]=="--tool-failure-checks"){int count=0;await ToolFailureChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" tool failure checks passed.");return;}
 if(args.Length==2 && args[0]=="--model-reply-checks"){int count=0;await ModelReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--server-question-checks"){int count=0;await ServerQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" server question checks passed.");return;}
+if(args.Length==2 && args[0]=="--odd-reply-checks"){int count=0;await OddReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" odd reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--taskbar-checks"){int count=0;TaskbarChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" taskbar checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-history-checks"){int count=0;ChatHistoryChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat history checks passed.");return;}
 if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat text checks passed.");return;}
@@ -202,6 +203,7 @@ try
     await ToolFailureChecks.Run(root, Check);
     await ModelReplyChecks.Run(root, Check);
     await ServerQuestionChecks.Run(root, Check);
+    await OddReplyChecks.Run(root, Check);
     await McpServerChecks.Run(Path.Combine(root, "mcp-servers"), Check);
     await TrustChecks.Run(root, Check);
     await ModelTimeoutChecks.Run(Path.Combine(root, "model-timeouts"), Check);

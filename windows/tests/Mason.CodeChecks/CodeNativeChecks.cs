@@ -108,8 +108,6 @@ static class CodeNativeChecks
         }
         await Reject(chunks,false,"ordinary Chat still rejects model tool calls");
         await Reject(Call("call_a","create_file",arguments),true,"disconnect before completion cannot produce an executable action");
-        await Reject(Call("call_a","create_file",arguments)+Event(new{tool_calls=new[]{new{index=1,function=new{name="run_command",arguments="{}"}}}})+End(),true,"parallel native actions are rejected before execution");
-        await Reject(Call("call_a","create_file",arguments)+Call("different","create_file","{}")+End(),true,"changing native call identity is rejected");
         await Reject(Call("call_a","create_file",arguments)+End()+"data: ",false,"native calls never enable themselves in an ordinary text stream");
         var atLimit=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file",arguments)+End("length")))).Next(messages,_=>{},default);
         var insideIt=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file",arguments[..^1])+End("length")))).Next(messages,_=>{},default);

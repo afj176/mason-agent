@@ -803,7 +803,7 @@ public static class CodeProtocol
     public static CodeAction Parse(string text)
     {
         // A reply is never refused for its length (docs/design/harness-parity.md §5).
-        using var json = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 16 }); var root = json.RootElement;
+        using var json = JsonDocument.Parse(CodeWrittenJson.Mended(text), new JsonDocumentOptions { MaxDepth = 16 }); var root = json.RootElement;
         if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("version", out var version) && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var v) && v == 2)
             return ParseTwo(root);
         Exact(root, "version", "message", "tool");

@@ -17,7 +17,7 @@ sealed class CodeSteadyModel(ICodeContextModel model, Action<string>? progress =
         var answer = await CodeModelDrops.Retry(ask, (attempt, wait, _) =>
         {
             again = true;
-            progress?.Invoke($"The model server did not answer · asking again in {Math.Max(1, (int)Math.Round(wait.TotalSeconds))}s ({attempt}/{CodeModelDrops.Backoff.Count})");
+            progress?.Invoke($"The model server dropped the request · asking again in {Math.Max(1, (int)Math.Round(wait.TotalSeconds))}s ({attempt}/{CodeModelDrops.Backoff.Count})");
         }, cancellation);
         if (again) progress?.Invoke("Working · Preparing the next response");
         return answer;

@@ -32,8 +32,28 @@ public readonly record struct CodeWrittenJson(CodeWritten State, string Json, in
     /// call that needed any completion was cut there.</summary>
     public bool Runs(bool lengthLimit) => State == CodeWritten.Whole || State == CodeWritten.Closed && !lengthLimit;
 
+    /// <summary>The same JSON with every half of a character pair that stands alone (\ud83d without its \ude00) as �: such a
+    /// half can't be read as text (docs/design/review-fixes.md §7). Nothing else changes, and the length stays the same.</summary>
+    public static string Mended(string json)
+    {
+        if (!json.Contains("\\ud", StringComparison.OrdinalIgnoreCase)) return json;
+        var mended = json.ToCharArray();
+        for (int at = 0; at < json.Length; at++)
+        {
+            if (json[at] != '\\') continue;
+            if (Unit(at) is not { } unit || !char.IsSurrogate(unit)) at++; // What follows a backslash belongs to it.
+            else if (char.IsHighSurrogate(unit) && Unit(at + 6) is { } other && char.IsLowSurrogate(other)) at += 11;
+            else { "\\ufffd".CopyTo(0, mended, at, 6); at += 5; }
+        }
+        return new(mended);
+
+        char? Unit(int from) => from + 6 <= json.Length && json[from] == '\\' && json[from + 1] == 'u' &&
+            ushort.TryParse(json.AsSpan(from + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier, null, out var value) ? (char)value : null;
+    }
+
     public static CodeWrittenJson Read(string text, int start = 0)
     {
+        text = Mended(text);
         if (start >= text.Length || text[start] is not ('{' or '[')) return new(CodeWritten.Unreadable, "", start, 0);
         var written = new StringBuilder(); var open = new Stack<char>();
         // Where the text between quotes began, the comma nothing has followed yet, and the end of the last complete value.

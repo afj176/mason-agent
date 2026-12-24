@@ -197,7 +197,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var thought=thinking.Length==0?null:thinking.ToString();
         if(result==null)return CodeAction.Empty with { ReasoningContent=thought };
         InferenceCompleted?.Invoke(result);
-        if(result.ObservedModel!=profile.Model)throw new InvalidDataException("Native response model identity did not match the selected model; no action was accepted.");
+        // Servers may give the model another name in their replies. Whether this model is still there is asked before the next step.
+        if(result.ObservedModel is {Length:>0} named&&named!=profile.Model)lock(serverGate)this.server=null;
         // docs/design/review-fixes.md §6: the calls of a reply that stopped at its length limit are read like any other's.
         // The complete ones run; the one it stopped inside of is marked and goes back to the model.
         if(result.ToolCalls.Count==0&&result.UnreadableToolCall==null)
