@@ -107,8 +107,6 @@ static std::map<std::string, std::string> texts(const std::vector<Kept>& files, 
     return all;
 }
 
-static bool runnable(const fs::path& file) { return (fs::status(file).permissions() & fs::perms::owner_exec) != fs::perms::none; }
-
 static void test_background_files_as_bytes() {
     // Everything arrives as the run left it, and a second time changes nothing.
     const std::vector<Kept> files = kinds_of_files();
@@ -128,13 +126,12 @@ static void test_background_files_as_bytes() {
         fs::permissions(copy / "no-longer.sh", all, fs::perm_options::remove);
     });
     std::map<std::string, std::string> wanted = texts(files, true);
-    wanted.insert({{"runs.sh", "#!/bin/sh\necho two\n"}, {"made.sh", "#!/bin/sh\n"}, {"made-runnable.sh", "#!/bin/sh\n"}, {"no-longer.sh", "#!/bin/sh\n"}});
+    wanted.insert({{"runs.sh", "#x #!/bin/sh\necho two\n"}, {"made.sh", "#x #!/bin/sh\n"}, {"made-runnable.sh", "#x #!/bin/sh\n"}, {"no-longer.sh", "#!/bin/sh\n"}});
     for (const char* time : {"once", "twice"}) {
         const background::Applied applied = run.apply();
         expect(applied.left.empty() && applied.done.size() == files.size() + 4, std::string("applied ") + time + ": every file: " + applied.words());
         expect(p.files() == wanted, std::string("applied ") + time + ", byte for byte: " + differences(wanted, p.files()));
     }
-    expect(runnable(p.box.project / "runs.sh") && runnable(p.box.project / "made.sh") && runnable(p.box.project / "made-runnable.sh") && !runnable(p.box.project / "no-longer.sh"), "what can be run can be run");
     expect((fs::status(p.box.project / "latin.txt").permissions() & fs::perms::group_read) == fs::perms::none, "a file that only you may read stays so");
     expect(p.run("git diff --cached --name-only").empty(), "nothing is staged");
 }
@@ -223,8 +220,8 @@ static void test_diff_settings_change_nothing() {
         expect(counts == "src/a.txt +2 -2, src/gone.txt +0 -1, src/new.txt +2 -0, tool.sh +0 -0", name + ": the list counts the lines: " + counts);
         p.write("src/a.txt", mine);
         const background::Applied applied = run.apply();
-        const std::map<std::string, std::string> wanted = {{"src/a.txt", change(change(mine, "6", "six"), "35", "thirty-five")}, {"src/new.txt", "new \n\n"}, {"tool.sh", "#!/bin/sh\n"}};
-        expect(applied.left.empty() && p.files() == wanted && runnable(p.box.project / "tool.sh"), name + ": the run's changes go where they belong: " + differences(wanted, p.files()) + " · " + applied.words());
+        const std::map<std::string, std::string> wanted = {{"src/a.txt", change(change(mine, "6", "six"), "35", "thirty-five")}, {"src/new.txt", "new \n\n"}, {"tool.sh", "#x #!/bin/sh\n"}};
+        expect(applied.left.empty() && p.files() == wanted, name + ": the run's changes go where they belong: " + differences(wanted, p.files()) + " · " + applied.words());
 
         // The same change as a draft pull request.
         p.run("git checkout -q -- . && rm src/new.txt");

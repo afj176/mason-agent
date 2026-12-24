@@ -214,6 +214,8 @@ json change_json(const FileChange& change) {
     if (change.after_missing) item["afterMissing"] = true;
     if (change.by_command) item["byCommand"] = true;
     if (change.noted) item["noted"] = true;
+    if (change.yours) item["yours"] = true;
+    if (change.executable) item["executable"] = true;
     if (change.since) {
         item["since"] = json::object();
         if (change.since->text) item["since"]["text"] = *change.since->text;
@@ -230,6 +232,8 @@ FileChange change_from_json(const json& change) {
     entry.after_missing = change.value("afterMissing", false);
     entry.by_command = change.value("byCommand", false);
     entry.noted = change.value("noted", false);
+    entry.yours = change.value("yours", false);
+    entry.executable = change.value("executable", false);
     if (change.contains("since") && change["since"].is_object()) {
         const json& since = change["since"];
         entry.since = FileChange::Version{std::nullopt, since.value("blob", "")};
@@ -253,11 +257,29 @@ void Turn::add(FileChange change) {
         return;
     }
     if (change.since) known->since = std::move(change.since);
-    else if (!known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
+    else if ((known->yours && !change.yours) || !known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
     known->after = std::move(change.after);
     known->after_blob = std::move(change.after_blob);
     known->after_missing = change.after_missing;
     known->by_command = known->by_command || change.by_command;
+    known->yours = change.yours;
+    known->executable = known->executable || change.executable;
+}
+
+void add_change(Session& session, FileChange change) {
+    const auto of = [&](const Turn& turn) {
+        return std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+    };
+    Turn& latest = session.turns.back();
+    if (!change.yours && !change.since && !change.lost() && of(latest) == latest.changes.end()) {
+        for (auto turn = session.turns.rbegin() + 1; turn != session.turns.rend(); ++turn) {
+            const auto last = of(*turn);
+            if (turn->undone || last == turn->changes.end()) continue;
+            if (last->yours) change.since = FileChange::Version{change.before, change.before_blob};
+            break;
+        }
+    }
+    latest.add(std::move(change));
 }
 
 void Turn::add_unread(const FileChange& file) {

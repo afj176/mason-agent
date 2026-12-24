@@ -154,6 +154,19 @@ public struct Workspace {
         try? files.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 
+    static func isExecutable(_ attributes: [FileAttributeKey: Any]) -> Bool { ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o100 != 0 }
+    func isExecutable(_ relative: String?) -> Bool {
+        guard let relative, let url = try? resolve(relative), let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return Workspace.isExecutable(attributes)
+    }
+
+    /// Everyone who may read the file may run it then, or nobody.
+    static func setExecutable(_ url: URL, _ on: Bool) {
+        let files = FileManager.default
+        guard let mode = ((try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue else { return }
+        try? files.setAttributes([.posixPermissions: on ? mode | (mode & 0o444) >> 2 : mode & ~0o111], ofItemAtPath: url.path)
+    }
+
     /// A file's bytes, or nil when it does not exist. Used to compare and restore files of any kind.
     public func data(_ relative: String) throws -> Data? {
         let url = try resolve(relative)

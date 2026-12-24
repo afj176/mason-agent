@@ -27,6 +27,8 @@ public sealed record WorkspaceSnapshot(Guid Id, DateTimeOffset At, SnapshotFile[
     /// the size limit, links, nested repositories and files that could not be read. A folder ends in "/" and stands for
     /// all it holds. Null in a snapshot an earlier version took: it noted nothing.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? LeftOut { get; init; }
+    /// <summary>In the saved list only: where the store keeps <see cref="LeftOut"/> when it is long.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LeftOutIn { get; init; }
     /// <summary>The list was cut off at the file limit.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Stopped { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? Began { get; init; }
@@ -72,7 +74,6 @@ public static partial class CodeSnapshots
 {
     public const int MaxFiles = 20_000;
     public const long MaxFileBytes = 16L << 20;
-    const int KeepPerWorkspace = 200;
 
     static string Key(string workspace) => CodeProtocol.Hash(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)).ToLowerInvariant()))[..24];
     public static string Folder(string settingsRoot, string workspace) => Path.Combine(settingsRoot, "snapshots", Key(workspace));
@@ -88,8 +89,8 @@ public static partial class CodeSnapshots
 
     /// <summary>Records the workspace. In a Git repository only the files git status lists are read (agent-loop.md §9);
     /// otherwise the folder is walked. Unchanged files (same size and write time as the last capture, written well before
-    /// it) are not re-read.</summary>
-    public static WorkspaceSnapshot Capture(string settingsRoot, string workspace, CancellationToken ct = default)
+    /// it) are not re-read. Without <paramref name="keep"/> it is for this moment only: the contents are stored, the list is not.</summary>
+    public static WorkspaceSnapshot Capture(string settingsRoot, string workspace, CancellationToken ct = default, bool keep = true)
     {
         var began = DateTimeOffset.UtcNow;
         long started = began.UtcTicks;
@@ -98,8 +99,7 @@ public static partial class CodeSnapshots
         Directory.CreateDirectory(Path.Combine(folder, "manifests"));
         if (CodeSnapshotGit.Capture(root, folder, bytes => { var hash = CodeProtocol.Hash(bytes); Store(folder, hash, bytes); return hash; }, hash => Has(folder, hash), ct) is { } fromGit)
         {
-            WriteJson(Manifest(folder, fromGit.Id), fromGit);
-            Prune(folder);
+            if (keep) Keep(folder, fromGit);
             return fromGit;
         }
         var indexPath = Path.Combine(folder, "index.json");
@@ -140,10 +140,9 @@ public static partial class CodeSnapshots
             }
         }
         var snapshot = new WorkspaceSnapshot(Guid.NewGuid(), DateTimeOffset.UtcNow, Listed(files), truncated) { Began = began, LeftOut = leftOut.ToArray(), Stopped = stopped };
-        WriteJson(Manifest(folder, snapshot.Id), snapshot);
         // A file written within the settle window is marked so the next capture reads it again.
         WriteJson(indexPath, snapshot.Files.ToDictionary(f => f.Path, f => f.Written >= started - Settle ? f with { Written = -1 } : f, StringComparer.OrdinalIgnoreCase));
-        Prune(folder);
+        if (keep) Keep(folder, snapshot);
         return snapshot;
 
         void Leave(string path, bool isFolder) { if (path != root) leftOut.Add(Path.GetRelativePath(root, path).Replace('\\', '/') + (isFolder ? "/" : "")); }
@@ -163,8 +162,6 @@ public static partial class CodeSnapshots
         }
         return sorted.ToArray();
     }
-
-    public static WorkspaceSnapshot? Read(string settingsRoot, string workspace, Guid id) => ReadJson<WorkspaceSnapshot>(Manifest(Folder(settingsRoot, workspace), id));
 
     /// <summary>A file's content as a snapshot recorded it, by its hash.</summary>
     public static byte[] Content(string settingsRoot, string workspace, string hash) => Load(Folder(settingsRoot, workspace), hash);
@@ -235,7 +232,12 @@ public static partial class CodeSnapshots
     static void Store(string folder, string hash, byte[] bytes)
     {
         var path = Blob(folder, hash);
-        if (File.Exists(path)) return;
+        if (File.Exists(path))
+        {
+            // Needed again, so it is as good as new, also for a clean-up that is under way.
+            try { if (File.GetLastWriteTimeUtc(path) < DateTime.UtcNow - Young / 2) File.SetLastWriteTimeUtc(path, DateTime.UtcNow); return; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (File.Exists(path)) return; }
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         using (var output = File.Create(temp))
@@ -254,21 +256,6 @@ public static partial class CodeSnapshots
         var bytes = buffer.ToArray();
         if (CodeProtocol.Hash(bytes) != hash) throw new InvalidDataException("Snapshot content failed its hash check.");
         return bytes;
-    }
-
-    /// <summary>Keeps the newest manifests and removes content no remaining manifest refers to.</summary>
-    static void Prune(string folder)
-    {
-        var manifests = new DirectoryInfo(Path.Combine(folder, "manifests")).GetFiles("*.json").OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
-        if (manifests.Length <= KeepPerWorkspace) return;
-        foreach (var old in manifests.Skip(KeepPerWorkspace)) old.Delete();
-        var live = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var kept in manifests.Take(KeepPerWorkspace))
-            foreach (var file in ReadJson<WorkspaceSnapshot>(kept.FullName)?.Files ?? []) { live.Add(file.Hash); if (file.Base != null) live.Add(file.Base); }
-        var objects = Path.Combine(folder, "objects");
-        if (!Directory.Exists(objects)) return;
-        foreach (var blob in Directory.EnumerateFiles(objects, "*.gz", SearchOption.AllDirectories))
-            if (!live.Contains(Path.GetFileNameWithoutExtension(blob))) File.Delete(blob);
     }
 
     /// <summary>Removes every snapshot of a workspace that Mason itself removed (a discarded background run's worktree):

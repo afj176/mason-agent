@@ -349,9 +349,11 @@ Outcome put_files_back(Session& session, const std::vector<File>& chosen, std::v
             const auto first = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; });
             if (first != turn.changes.end() && !first->since) step.why = put_back::why_not(workspace, turn, *first);
         }
+        if (const FileChange* last = latest_change(session, file.path)) step.runs = last->executable;
         steps.push_back(std::move(step));
     }
     const put_back::Moved moved = put_back::move(workspace, steps);
+    put_back::remember(session, moved);
     for (const File& file : chosen) {
         for (const std::vector<std::string>* back : {&moved.done, &moved.same}) {
             if (std::find(back->begin(), back->end(), file.path) != back->end()) decide(session, file.path, "undone", file.version);
@@ -409,6 +411,8 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
     if (!file || file->opaque || !file->after) { outcome.message = "That part can't be undone on its own."; return outcome; }
     const std::vector<Hunk> parts = hunks(file->before, *file->after);
     if (index >= parts.size()) { outcome.message = "That part isn't in the change any more."; return outcome; }
+    // With the only part everything goes back, line endings and the end of the file too.
+    if (parts.size() == 1) return undo_file(session, home, path);
     const Workspace workspace(session.workspace);
     std::optional<std::string> current;
     try {
@@ -420,18 +424,24 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
         outcome.message = conflict_words(outcome.conflicts);
         return outcome;
     }
-    // Mason's version with this part as it was: its added lines dropped, its removed lines back.
+    // Mason's version with this part as it was: its added lines dropped, its removed lines back. Every other line keeps its
+    // own ending; one that comes back takes the only one the file has now, or its own when the file has both.
     const std::vector<DiffLine> rows = diff_lines(file->before, *file->after);
+    const FileLines now = file_lines(*file->after), was = file_lines(file->before.value_or(""));
+    const auto has = [&](const char* ending) { return std::find(now.ends.begin(), now.ends.end(), ending) != now.ends.end(); };
+    const std::string only = has("\r\n") == has("\n") ? "" : has("\n") ? "\n" : "\r\n";
     const Hunk& part = parts[index];
-    std::vector<std::string> lines;
+    std::vector<std::pair<std::string, std::string>> lines;
     for (size_t i = 0; i < rows.size(); i++) {
+        const size_t line = static_cast<size_t>(rows[i].number) - 1;
         const bool inside = i >= part.first && i <= part.last;
-        if (rows[i].kind == ' ' || (rows[i].kind == '+' && !inside) || (rows[i].kind == '-' && inside)) lines.push_back(rows[i].text);
+        if (rows[i].kind == ' ' || (rows[i].kind == '+' && !inside)) lines.push_back({rows[i].text, now.ends[line]});
+        if (rows[i].kind == '-' && inside) lines.push_back({rows[i].text, only.empty() ? was.ends[line] : only});
     }
-    const std::string ending = file->after->find("\r\n") != std::string::npos ? "\r\n" : "\n";
-    std::string text = join(lines, ending);
-    const bool trailing = !file->after->empty() ? (file->after->back() == '\n') : (file->before && !file->before->empty() && file->before->back() == '\n');
-    if (!text.empty() && trailing) text += ending;
+    const std::string usual = only.empty() ? now.usual() : only;
+    const bool trailing = !file->after->empty() && file->after->back() == '\n';
+    std::string text;
+    for (size_t i = 0; i < lines.size(); i++) text += lines[i].first + (i + 1 == lines.size() && !trailing ? "" : lines[i].second.empty() ? usual : lines[i].second);
     if (file->before && text == *file->before) return undo_file(session, home, path);
     workspace.write_data(path, text);
     // The record follows: Mason's version is now the file without that part, so the rest can still be kept or undone.
@@ -454,6 +464,7 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     if (turn->undone) { outcome.message = "That run is already undone."; return outcome; }
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *turn, BlobStore(home)));
+    put_back::remember(session, moved);
     outcome = {moved.done, moved.conflicts, "", moved.kept};
     for (const std::string& path : moved.done) decide(session, path, "", "");
     for (const std::string& path : moved.same) decide(session, path, "", "");
@@ -903,7 +914,7 @@ const char* const kHelp =
     "/changes review|keep         review changes when done, or keep them automatically (every run can still be undone)\n"
     "/changes commit on|off       also commit after each run\n"
     "/changes keep <file>|all     keep a file's change, or every file not yet decided\n"
-    "/changes undo <file>         put a file back as it was before this session\n"
+    "/changes undo <file>         put a file back as you last had it\n"
     "/changes undo <file> <part>  undo one part of a file's change (parts are numbered from 1)\n"
     "/changes undo all            put back every file not yet kept\n"
     "/changes undo run            undo the latest run that changed files";

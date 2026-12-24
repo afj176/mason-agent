@@ -67,19 +67,23 @@ std::vector<Change> changes(const Map& before, const Map& after, const Workspace
     for (const auto& item : moved) paths.insert(item.first);
 
     std::vector<Change> found;
-    // `unread`: something is there, and Mason can't read what.
-    const auto add = [&](const std::string& path, const Data& then, const Data& now, bool unread) {
+    // `unread`: something is there, and Mason can't read what. `ran`: the earlier version could be run.
+    const auto add = [&](const std::string& path, const Data& then, const Data& now, bool unread, bool ran = false) {
         if (!then && !now) return;
         // The same shared data (taken over from the previous capture) is the same text: no comparison needed.
         if (then && now && (then == now || *then == *now)) return;
-        found.push_back({path, then, now, false, unread});
+        found.push_back({path, then, now, false, unread, ran && !now && !unread});
     };
     // Without a list to look in, a file that nothing touched since is what it was.
     const auto lost = [&](const std::string& path, const Data& now, bool unread) {
         if (!now || !untouched_since(fs::path(workspace->root()) / path, before.began)) found.push_back({path, nullptr, now, true, unread});
     };
     std::vector<std::pair<std::string, std::string>> asked;
-    std::vector<std::pair<Data, bool>> asked_now;
+    struct Now {
+        Data data;
+        bool unread, ran;
+    };
+    std::vector<Now> asked_now;
     uintmax_t read = 0;
     for (const std::string& path : paths) {
         const Entry *earlier = find(before, path), *later = find(after, path);
@@ -112,7 +116,7 @@ std::vector<Change> changes(const Map& before, const Map& after, const Workspace
         }
         if (unread && !known) continue;
         if (earlier) {
-            add(path, earlier->missing ? nullptr : earlier->data, now, unread);
+            add(path, earlier->missing ? nullptr : earlier->data, now, unread, earlier->runs);
             continue;
         }
         // Not listed before, so as the earlier commit has it. Without Git nobody can say what that was.
@@ -129,7 +133,7 @@ std::vector<Change> changes(const Map& before, const Map& after, const Workspace
             lost(path, now, unread);
         } else if (!id.empty()) {
             asked.push_back({id, path});
-            asked_now.push_back({now, unread});
+            asked_now.push_back({now, unread, row != moved.end() ? row->second.ran() : later && later->runs});
         } else {
             add(path, nullptr, now, unread);
         }
@@ -137,16 +141,16 @@ std::vector<Change> changes(const Map& before, const Map& after, const Workspace
     if (!asked.empty()) {
         std::vector<git_state::Version> versions;
         try {
-            versions = git_state::versions(workspace->root(), asked, kMaxFileBytes, kMaxTotalBytes, [&](size_t at) { return asked_now[at].first; });
+            versions = git_state::versions(workspace->root(), asked, kMaxFileBytes, kMaxTotalBytes, [&](size_t at) { return asked_now[at].data; });
         } catch (const Error&) {
         }
         versions.resize(asked.size());
         for (size_t i = 0; i < asked.size(); i++) {
             const git_state::Version& version = versions[i];
-            const auto& [now, unread] = asked_now[i];
+            const auto& [now, unread, ran] = asked_now[i];
             // A Git LFS file whose original is not on this computer: its pointer still says whether this is it.
             if (!version.data && git_state::is_original(now, version)) continue;
-            if (version.data) add(asked[i].second, version.data, now, unread);
+            if (version.data) add(asked[i].second, version.data, now, unread, ran);
             else if (!version.too_large) lost(asked[i].second, now, unread);
             if (unread && version.data && looked_at) {
                 const Entry* later = find(after, asked[i].second);

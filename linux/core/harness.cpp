@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sys/stat.h>
 
 namespace mason {
 
@@ -50,8 +51,10 @@ bool read_entry(const fs::path& file, const Entry* known, uintmax_t& total, Entr
     // A file written this close to being read is read again next time instead of trusted by size and time.
     const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     std::error_code failure;
-    entry.size = fs::file_size(file, failure);
-    if (failure) return false;
+    struct stat info {};
+    if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    entry.size = static_cast<uintmax_t>(info.st_size);
+    entry.runs = (info.st_mode & S_IXUSR) != 0;
     entry.modified = fs::last_write_time(file, failure);
     if (failure) return false;
     if (known && known->data && !known->unread && known->settled && known->size == entry.size && known->modified == entry.modified) {
@@ -128,6 +131,7 @@ std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, 
             entry->unread = true;
         }
         entry->base = dirty.base;
+        if (entry->missing) entry->runs = dirty.runs;
         entries[dirty.path] = std::move(*entry);
     }
     look_again(workspace, last, entries, total);

@@ -72,6 +72,7 @@ std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const Blob
         Step step{change.path};
         step.from = before(change, blobs, step.readable);
         step.to = after(change, blobs, step.readable);
+        step.runs = change.executable;
         if (!redo) std::swap(step.from, step.to);
         if (!redo || change.lost()) step.why = why_not(workspace, turn, change);
         found.push_back(std::move(step));
@@ -124,6 +125,7 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
     std::vector<std::string> why(steps.size());
     std::vector<bool> there(steps.size());
     std::vector<size_t> removals, writes;
+    Moved moved;
     const auto act = [&](size_t at, const std::function<void(const fs::path&)>& change) {
         try {
             change(workspace.resolve(steps[at].path));
@@ -138,7 +140,9 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
         act(at, [&](const fs::path& file) {
             std::error_code ignored;
             if (fs::is_directory(file, ignored) && !clear_empty(file)) throw Error("not empty");
+            const bool comes_back = !fs::exists(file, ignored);
             workspace.write_data(steps[at].path, *steps[at].to);
+            if (comes_back && steps[at].runs) Workspace::let_run(file);
         });
     };
     // Every file is looked at before the first one goes: one may be read through a link to another.
@@ -164,7 +168,13 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
             (step.to ? writes : removals).push_back(i);
         }
     }
-    for (const size_t i : removals) act(i, [](const fs::path& file) { fs::remove(file); });
+    for (const size_t i : removals) {
+        act(i, [&](const fs::path& file) {
+            const bool ran = Workspace::can_run(file);
+            fs::remove(file);
+            if (ran) moved.ran.push_back(steps[i].path);
+        });
+    }
     for (const size_t i : writes) write(i);
     // A run may move a file and leave a link to it. What went or was written just now is then what the first path leads
     // to, so that one is looked at again: when its content went with it, it gets it back.
@@ -179,12 +189,19 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
             ends[i] = End::Conflict;
         }
     }
-    Moved moved;
     for (size_t i = 0; i < steps.size(); i++) {
         if (ends[i] == End::Kept) moved.kept.push_back({steps[i].path, why[i]});
         else (ends[i] == End::Done ? moved.done : ends[i] == End::Same ? moved.same : moved.conflicts).push_back(steps[i].path);
     }
     return moved;
+}
+
+void remember(Session& session, const Moved& moved) {
+    for (Turn& turn : session.turns) {
+        for (FileChange& change : turn.changes) {
+            if (std::find(moved.ran.begin(), moved.ran.end(), change.path) != moved.ran.end()) change.executable = true;
+        }
+    }
 }
 
 std::string words(const Reasons& kept) {

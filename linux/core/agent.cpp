@@ -2754,7 +2754,7 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
         const Outcome& outcome = outcomes[i];
         if (!outcome.copy.turns.empty()) {
             for (const FileChange& change : outcome.copy.turns.back().changes) {
-                mine.add(change);
+                add_change(session, change);
                 seen_.erase(seen_key(workspace, change.path));
             }
             for (const FileChange& file : outcome.copy.turns.back().unread) mine.add_unread(file);
@@ -2896,7 +2896,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     if (!child.turns.empty()) {
         ::mason::Turn& mine = session.turns.back();
         for (const FileChange& change : child.turns.back().changes) {
-            mine.add(change);
+            add_change(session, change);
             // What this conversation last saw of a file the helper changed is now what the helper left.
             const std::string key = seen_key(workspace, change.path);
             if (seen_.count(key)) {
@@ -3369,7 +3369,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             before_edit(workspace, *path);
             workspace.write(*path, after);
-            session.turns.back().add({workspace.name_of(*path), before, after});
+            add_change(session, {workspace.name_of(*path), before, after});
             seen_[seen_key(workspace, *path)] = after;
             return finish("completed", edits::result("Edited", *path, before, after, loose, " with " + std::to_string(changes) + (changes == 1 ? " change" : " changes")));
         }
@@ -3433,7 +3433,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             before_edit(workspace, *path);
             workspace.write(*path, after);
-            session.turns.back().add({workspace.name_of(*path), before, after});
+            add_change(session, {workspace.name_of(*path), before, after});
             seen_[key] = after;
             const std::string said = edits::result(before ? "Edited" : "Created", *path, before, after, loose);
             // small-model-harness.md §2: a write answers with one line, "Created path (+24 −0)."; no file text comes
@@ -3479,6 +3479,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             struct Planned {
                 std::string path;
                 std::optional<std::string> before, after;  // as it is on disk, and as the sections so far leave it; empty: no such file
+                bool runs = false;                         // it can be run: a script stays one where it moves to
             };
             // Each section works on what the ones before it left (docs/design/review-fixes.md §24), so a file may have
             // several. A list keeps its items in place while more are added.
@@ -3491,7 +3492,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 std::optional<std::string> before;
                 if (workspace.exists(path)) before = workspace.read(path);
-                planned.push_back({path, before, before});
+                planned.push_back({path, before, before, before && Workspace::can_run(workspace.resolve(path))});
                 return planned.back();
             };
             for (const patch::FileOp& op : ops) {
@@ -3519,6 +3520,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (moved.after) throw Error(op.move_to + " already exists, so " + op.path + " was not moved there.");
                 file.after.reset();
                 moved.after = after;
+                if (!moved.before) moved.runs = file.runs;
             }
             planned.remove_if([](const Planned& file) { return file.before == file.after; });
             if (planned.empty()) throw Error("The patch changes nothing.");
@@ -3549,6 +3551,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 try {
                     if (item->after) workspace.write(item->path, *item->after);
                     else workspace.remove(item->path);
+                    if (item->after && !item->before && item->runs) Workspace::let_run(workspace.resolve(item->path));
                 } catch (const std::exception& failure) {
                     // The files before it are written already, and the model has to know which (docs/design/review-fixes.md §24).
                     if (report.empty()) throw Error(std::string(failure.what()) + "\nNothing was changed.");
@@ -3558,7 +3561,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 FileChange change{item->path, item->before, item->after.value_or("")};
                 change.after_missing = !item->after;
-                session.turns.back().add(std::move(change));
+                change.executable = !item->after && item->runs;
+                add_change(session, std::move(change));
                 if (item->after) seen_[seen_key(workspace, item->path)] = *item->after;
                 else seen_.erase(seen_key(workspace, item->path));
                 if (!item->after) report += "Deleted " + item->path + "\n";
@@ -3781,7 +3785,7 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
         const Side now = side(change.after);
         if (!now.saved) continue;
         auto existing = record_in(turn.changes);
-        if (existing != turn.changes.end() && !change.unread && !change.lost && !existing->left(change.before.get())) {
+        if (existing != turn.changes.end() && !change.unread && !change.lost && (existing->yours || !existing->left(change.before.get()))) {
             // Someone else wrote it after the request's last step on it.
             if (const Side found = side(change.before); found.saved) existing->since = FileChange::Version{found.text, found.blob};
         }
@@ -3800,9 +3804,11 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             turn.changes.erase(existing);
         } else if (existing != turn.changes.end()) {
             existing->by_command = true;
+            existing->yours = false;
             existing->after = now.text.value_or("");
             existing->after_blob = now.blob;
             existing->after_missing = !change.after;
+            existing->executable = existing->executable || change.ran;
         } else {
             const Side old = side(change.before);
             if (!old.saved) continue;
@@ -3812,8 +3818,9 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             entry.after_missing = !change.after && !change.unread;
             entry.by_command = true;
             entry.noted = true;
+            entry.executable = change.ran;
             if (change.unread) turn.add_unread(entry);
-            else turn.changes.push_back(std::move(entry));
+            else add_change(session, std::move(entry));
         }
         // The model's own command changed it, so what it last saw of the file is now what the command left.
         const std::string key = seen_key(workspace, change.path);
@@ -3838,6 +3845,7 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *found, BlobStore(store.home()), redo));
     const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept)};
+    put_back::remember(session, moved);
     put_back::mark_undone(session, *found, !redo);
     session.pending_note = (redo ? std::string("The user reapplied the changes of an earlier request.")
                                  : "The user undid the file changes of the request \"" + utf8_prefix(found->request, 200) + "\".") +

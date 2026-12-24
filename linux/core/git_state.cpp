@@ -173,6 +173,7 @@ std::string printed(const std::string& path) {
 }
 
 const char* const kLink = "120000";
+const char* const kRuns = "100755";
 const char* const kModule = "160000";
 
 }  // namespace
@@ -204,7 +205,7 @@ Status read_status(const std::string& root, const CancelToken& cancel) {
         const std::vector<std::string> parts = leading(record, kind == '1' ? 8 : 10);
         if (parts.empty() || starts_with(parts[2], "S")) continue;
         const std::string &id = parts[kind == '1' ? 6 : 8], &mode = parts[kind == '1' ? 3 : 4];
-        found.files.push_back({parts.back(), object(id) ? id : "", mode == kLink});
+        found.files.push_back({parts.back(), object(id) ? id : "", mode == kLink, mode == kRuns});
     }
     return found;
 }
@@ -317,6 +318,8 @@ std::vector<Version> versions(const std::string& root, const std::vector<std::pa
 bool Difference::other_kind() const {
     return mode_before == kLink || mode_before == kModule || mode_after == kLink || mode_after == kModule;
 }
+
+bool Difference::ran() const { return mode_before == kRuns; }
 
 std::optional<std::vector<Difference>> differences(const std::string& root, const std::string& before, const std::string& after) {
     std::vector<Difference> found;

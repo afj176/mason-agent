@@ -246,7 +246,8 @@ std::vector<std::string> next_variants(const Workspace& workspace, const std::st
 /// The task one variant helper gets.
 std::string variant_task(const std::string& original, const std::string& file, const std::string& direction);
 /// Records a host change to a file in the session's latest request, merged per file like the model's writes, so
-/// Changes, Undo run and rewind cover it. A session with no request gets a turn of its own named by `action`.
+/// Changes, Undo run and rewind cover it. A session with no request gets a turn of its own named by `action`, which is
+/// what the user did; it is empty for a change Mason made itself.
 void record(Session& session, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool deleted = false,
             const std::string& action = "");
 /// What the model reads, once, with the next request after the user changed the design files in the tab.

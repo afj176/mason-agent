@@ -682,14 +682,7 @@ public enum DesignRecord {
                 turn.firstMessage = session.messages.count
                 session.turns.append(turn)
             }
-            let last = session.turns.count - 1
-            if let index = session.turns[last].changes.firstIndex(where: { $0.path == path }) {
-                session.turns[last].changes[index].after = new ?? ""
-                session.turns[last].changes[index].afterBlob = nil
-                session.turns[last].changes[index].afterMissing = new == nil ? true : nil
-            } else {
-                session.turns[last].changes.append(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil))
-            }
+            session.turns[session.turns.count - 1].add(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil))
             changed.append(path)
             // A user change of a frame is a version of it, and the frame is not checked until Mason looks again
             // (design-live.md §1, §5).

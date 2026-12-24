@@ -142,16 +142,16 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Which of the changed files are as Mason's own work left them, in the current request.</summary>
     CodeOwnVersions? ownVersions;
     CodeOwnVersions OwnVersions(CodeSession session, CodeWorkspace scope) => ownVersions is { } own && own.For(session) ? own : ownVersions = new(session, scope);
-    WorkspaceSnapshot? CommandSnapshot(CodeSession session)
+    WorkspaceSnapshot? CommandSnapshot(CodeSession session, CancellationToken ct)
     {
-        try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace); }
+        try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace, ct, keep: false); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return null; }
     }
     /// <summary>What the command that just ended changed, its own commits included (docs/design/review-fixes.md §3).</summary>
-    SnapshotChange[] CommandChanges(CodeSession session, WorkspaceSnapshot before)
+    SnapshotChange[] CommandChanges(CodeSession session, WorkspaceSnapshot before, CancellationToken ct)
     {
-        if (CommandSnapshot(session) is not { } after) return [];
-        try { return CodeSnapshots.Compare(store.SettingsRoot, session.Workspace, before, CodeSnapshots.LookedUp(store.SettingsRoot, session.Workspace, before, after), fresh: true); }
+        if (CommandSnapshot(session, ct) is not { } after) return [];
+        try { return CodeSnapshots.Compare(store.SettingsRoot, session.Workspace, before, CodeSnapshots.LookedUp(store.SettingsRoot, session.Workspace, before, after), fresh: true, ct); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return []; }
     }
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
@@ -237,6 +237,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // The undo snapshot copies the workspace: it is taken off the UI thread (live-runs.md: no UI-thread IO).
                 var before=session.EditScope==null?await Task.Run(()=>Snapshot(session)):null;
                 requestStart=before;
+                if(before is {} undoPoint)CodeSnapshots.Hold(undoPoint);
                 try{
                     try{await RunTurn(session,next?.Text??input,turn.Token,next,next?.Review ?? review);}
                     catch(OperationCanceledException) when(turn.IsCancellationRequested && !cancellation.IsCancellationRequested){session.State="Stopped";store.Save(session);}
@@ -246,6 +247,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         started.SnapshotBefore=before;started.SnapshotAfter=await Task.Run(()=>Snapshot(session,before));
                         try{store.Save(session);}catch(IOException){}
                     }
+                    if(before is {} done)CodeSnapshots.LetGo(store.SettingsRoot,session.Workspace,done);
                 }
                 activeTurn=null;
                 if(cancellation.IsCancellationRequested)return;
@@ -693,9 +695,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if (verificationRequired && Assists && session.Permission != CodePermission.ReadOnly && verificationDirty)
                     {
                         verificationDirty = false;
-                        var beforeCheck = await Task.Run(() => CommandSnapshot(session), cancellation);
+                        var beforeCheck = await Task.Run(() => CommandSnapshot(session, cancellation), cancellation);
                         var (ran, gate) = await TryHooks("beforeVerify");
-                        verifiedSnapshot = await Task.Run(() => CommandSnapshot(session), cancellation);
+                        verifiedSnapshot = await Task.Run(() => CommandSnapshot(session, cancellation), cancellation);
                         verified = ran && gate == null && SameRevision(beforeCheck);
                         session.Verification = verified ? "Project verification passed" : gate != null ? "Project verification failed" :
                             ran ? "Project verification stale or incomplete" : "Project verification not run";
@@ -726,13 +728,15 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         session.Messages.Add(new("user", HandBack(findings))); session.Detail = "Continuing · Mason's checks found something"; Save(); continue;
                     }
                     // The worktree the check saw must also match the versions Mason would commit.
-                    if (verified && !await Task.Run(() => SameRevision(CommandSnapshot(session)) &&
+                    if (verified && !await Task.Run(() => SameRevision(CommandSnapshot(session, cancellation)) &&
                         CodeChangeDecisions.MatchesRun(scope, session, user, commandFiles, commandLast), cancellation))
                     {
                         verified = false;
                         session.Verification = "Project verification stale";
                     }
                     user.VerifiedSnapshot = verified ? verifiedSnapshot?.Id : null;
+                    if (verified && verifiedSnapshot is { } passed)
+                        try { CodeSnapshots.Keep(store.SettingsRoot, session.Workspace, passed); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { diagnostic?.Invoke(e); }
                     if (verificationRequired && !verified && (changedFiles.Count > 0 || commandFiles.Count > 0) &&
                         CodeChangesSettings.CommitOf(session, store.SettingsRoot))
                         session.Verification += " · automatic commit skipped";
@@ -815,7 +819,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     using var ownWork = action.Tool is "run_command" or "run_shell" or "run_workflow" || hookRun.Any && action.Tool != "delegate_task" ? OwnVersions(session, scope).Work() : null;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
-                    var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session)) : null;
+                    var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session, cancellation)) : null;
                     if (ChangesFiles(action.Tool) || action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "poll_job")
                     {
                         verificationDirty = true;
@@ -824,7 +828,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     result = await Execute(scope, session, action, activity, services, cancellation);
                     if (scope.ImportsLeftOut) LeftOut(session);
                     if (commandBefore != null)
-                        foreach (var made in await Task.Run(() => CommandChanges(session, commandBefore)))
+                        foreach (var made in await Task.Run(() => CommandChanges(session, commandBefore, cancellation)))
                         {
                             if (!user.Edits.Any(e => StringComparer.OrdinalIgnoreCase.Equals(e.Path, made.Path)))
                                 commandFirst.Add(made.Path);

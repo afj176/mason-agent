@@ -161,6 +161,19 @@ void Workspace::write_data(const std::string& relative, const std::string& bytes
     if (existed) fs::permissions(path, previous, failure);
 }
 
+bool Workspace::can_run(const fs::path& file) {
+    std::error_code failure;
+    const fs::file_status there = fs::status(file, failure);
+    return fs::is_regular_file(there) && (there.permissions() & fs::perms::owner_exec) != fs::perms::none;
+}
+
+void Workspace::let_run(const fs::path& file) {
+    std::error_code failure;
+    const fs::perms readers = fs::status(file, failure).permissions() & (fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
+    // The right to run is two bits below the right to read.
+    if (!failure) fs::permissions(file, static_cast<fs::perms>(static_cast<unsigned>(readers) >> 2), fs::perm_options::add, failure);
+}
+
 void Workspace::remove(const std::string& relative) const {
     const fs::path path = resolve(relative);
     put(relative, "deleted", [&] { fs::remove(path); });

@@ -117,10 +117,15 @@ public static class CodeTurnRewind
         return steps;
     }
 
-    public static RewindPlan Plan(CodeStore store, CodeSession session, Guid turnId)
+    static int Index(CodeSession session, Guid turnId)
     {
         int index = session.Turns.FindIndex(t => t.Id == turnId);
-        if (index < 0 || session.Turns[index].Role != "user") throw new InvalidOperationException("That message is no longer in this session.");
+        return index >= 0 && session.Turns[index].Role == "user" ? index : throw new InvalidOperationException("That message is no longer in this session.");
+    }
+
+    public static RewindPlan Plan(CodeStore store, CodeSession session, Guid turnId)
+    {
+        int index = Index(session, turnId);
         var turn = session.Turns[index];
         int number = session.Turns.Take(index + 1).Count(t => t.Role == "user");
         int replies = session.Turns.Skip(index).Count(t => t.Role == "assistant" && t.Text.Trim().Length > 0);
@@ -165,16 +170,17 @@ public static class CodeTurnRewind
     public static RewindDone Apply(CodeStore store, CodeSession session, Guid turnId, RewindScope scope)
     {
         Idle(session);
-        var plan = Plan(store, session, turnId);
-        int index = session.Turns.FindIndex(t => t.Id == turnId);
-        var turn = plan.Turn;
+        int index = Index(session, turnId);
+        var turn = session.Turns[index];
         bool files = scope is RewindScope.Both or RewindScope.Files, conversation = scope is RewindScope.Both or RewindScope.Conversation;
-        if (files && !plan.CanFiles) throw new InvalidOperationException("The files can't be put back for this message: it was sent before Mason kept undo points.");
-        if (conversation && !plan.CanConversation) throw new InvalidOperationException("The conversation can't be rewound to this message: it was sent before rewinding was available.");
+        var noUndoPoint = new InvalidOperationException("The files can't be put back: Mason kept no undo point for this message.");
+        if (files && turn.SnapshotBefore == null) throw noUndoPoint;
+        if (conversation && turn.MessageIndex == null) throw new InvalidOperationException("The conversation can't be rewound to this message: it was sent before rewinding was available.");
         SnapshotRestore? restored = null;
         if (files)
         {
-            restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Back(session, index));
+            try { restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Back(session, index)); }
+            catch (FileNotFoundException) { throw noUndoPoint; }
             Follow(session, restored);
             CodeRewind.MarkUndone(session, session.Turns.Skip(index).Where(t => t.Role == "user" && (t.SnapshotBefore != null || t.Edits.Count > 0)));
         }

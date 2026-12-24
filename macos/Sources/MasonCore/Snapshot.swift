@@ -6,9 +6,9 @@ import Foundation
 public enum Snapshot {
     /// `settled` is false when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
-    public struct Entry { let size: Int; let modified: Date; let data: Data; var settled = true; var born: Date? }
+    public struct Entry { let size: Int; let modified: Date; let data: Data; var settled = true; var born: Date?; var executable = false }
     /// `made` is false for a file that is new here but may have been somewhere else before.
-    public struct Change { public let path: String; public let before: Data?; public let after: Data?; var made = true }
+    public struct Change { public let path: String; public let before: Data?; public let after: Data?; var made = true; var executable = false }
 
     public static let maxFileBytes = 8 * 1024 * 1024
     public static let maxTotalBytes = 256 * 1024 * 1024
@@ -41,10 +41,11 @@ public enum Snapshot {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
               let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date,
               size <= maxFileBytes, total + size <= maxTotalBytes else { return nil }
-        if let known, known.settled, known.size == size, known.modified == modified { total += size; return known }
+        let executable = Workspace.isExecutable(attributes)
+        if var known, known.settled, known.size == size, known.modified == modified { total += size; known.executable = executable; return known }
         guard let data = try? Data(contentsOf: file) else { return nil }
         total += data.count
-        return Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle), born: born(file.path))
+        return Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle), born: born(file.path), executable: executable)
     }
 }
 

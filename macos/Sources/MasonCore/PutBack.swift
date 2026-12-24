@@ -42,6 +42,8 @@ enum PutBack {
         /// Changed since, so left alone.
         var changed: [String] = []
         var left: [NotPutBack] = []
+        /// Of `done`, the files that are now as you saved them while the request worked.
+        var saved: [String] = []
     }
     private enum End { case done, changed, left(String) }
 
@@ -58,7 +60,9 @@ enum PutBack {
         var result = Result()
         for (item, end) in zip(changes, ends) {
             switch end {
-            case .done: result.done.append(item.change.path)
+            case .done:
+                result.done.append(item.change.path)
+                if !redo, item.change.startsOver == true, !item.change.created { result.saved.append(item.change.path) }
             case .changed: result.changed.append(item.change.path)
             case .left(let why): result.left.append(NotPutBack(path: item.change.path, why: why))
             }
@@ -85,7 +89,9 @@ enum PutBack {
             return (try? FileManager.default.removeItem(at: url)) == nil ? .left(NotPutBack.notRemoved) : .done
         }
         if isFolder.boolValue, !makeWay(url) { return .left(NotPutBack.folderInPlace) }
-        return (try? workspace.write(change.path, data: to)) == nil ? .left(NotPutBack.notWritten) : .done
+        guard (try? workspace.write(change.path, data: to)) != nil else { return .left(NotPutBack.notWritten) }
+        if !isFile, change.executable == true { Workspace.setExecutable(url, true) }
+        return .done
     }
 
     /// Which of these files are not as they were before the run. Nobody knows what the run did to them, so they stay.
@@ -120,6 +126,13 @@ enum PutBack {
 }
 
 extension FileChange {
+    /// Whether this change left the file with these bytes; nil stands for no file.
+    func left(_ data: Data?) -> Bool {
+        guard let data, !deleted else { return data == nil && deleted }
+        guard let afterBlob else { return data == Data(after.utf8) }
+        return afterBlob == StoredSnapshots.hash(data)
+    }
+
     /// Whether this change found the file as the earlier one left it.
     func follows(_ earlier: FileChange) -> Bool {
         if created || earlier.deleted { return created && earlier.deleted }
@@ -128,24 +141,28 @@ extension FileChange {
         return found == earlier.afterBlob ?? StoredSnapshots.hash(Data(earlier.after.utf8))
     }
 
-    /// This change and a later one of the same file as one: how the file was at first, and how it is now.
+    /// This change and a later one of the same file as one: how the file was at first, and how it is now. When the later one
+    /// did not find it as this one left it, you saved it in between, and the change begins at your version.
     func then(_ later: FileChange) -> FileChange {
-        if later.startsOver == true { return later }
+        guard later.startsOver != true, later.follows(self) else { var yours = later; yours.startsOver = true; return yours }
         var all = self
         all.after = later.after; all.afterBlob = later.afterBlob; all.afterMissing = later.afterMissing
         if later.byCommand == true { all.byCommand = true }
+        if later.created || later.deleted { all.executable = later.executable }
         if later.created { all.made = later.made }
-        // Gone, and there again before the later change: someone else made that file, so Undo goes back to it.
-        else if deleted { all.before = later.before; all.beforeBlob = later.beforeBlob }
         return all
     }
 }
 
 extension Turn {
     /// Adds what one step did to a file. The first "before" of each file stays, so undo returns to the state the request
-    /// started from.
+    /// started from, or to the version you saved while it worked.
     mutating func add(_ change: FileChange) {
         if let index = changes.firstIndex(where: { $0.path == change.path }) { changes[index] = changes[index].then(change) } else { changes.append(change) }
+    }
+
+    mutating func note(executable path: String) {
+        if let index = changes.firstIndex(where: { $0.path == path }) { changes[index].executable = true }
     }
 
     /// Keeps which files can't be read any more after a step, and what was in them. One that this request had changed before

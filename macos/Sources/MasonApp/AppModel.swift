@@ -1220,6 +1220,7 @@ final class AppModel: ObservableObject {
             restoredAt = Date()
             let count = result.restored.count, verb = redo ? "reapplied" : "put back"
             var said = "\(count) \(count == 1 ? "file" : "files") \(verb)."
+            if !result.saved.isEmpty { said += " " + Keeping.savedWords(result.saved) }
             if !result.skipped.isEmpty { said += " Changed since and left alone: \(result.skipped.joined(separator: ", "))." }
             if !result.left.isEmpty { said += " " + NotPutBack.words(result.left) }
             notice = said

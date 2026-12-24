@@ -10,10 +10,11 @@ namespace mason::git_state {
 bool is_repository(const std::string& root);
 
 /// One file that differs from HEAD, relative to the project. `base` is Git's name for HEAD's version of it, empty when
-/// HEAD does not have the file. `link`: what HEAD has there is a link, so that version is no file's content.
+/// HEAD does not have the file. `link`: what HEAD has there is a link, so that version is no file's content. `runs`: HEAD's
+/// version can be run.
 struct Dirty {
     std::string path, base;
-    bool link = false;
+    bool link = false, runs = false;
 };
 struct Status {
     std::string head;  ///< HEAD's commit id; empty in a repository with no commit yet.
@@ -53,6 +54,8 @@ struct Difference {
     std::string path, mode_before, before, mode_after, after;
     /// A link or a submodule on either side: not a file Mason keeps versions of.
     bool other_kind() const;
+    /// The earlier version can be run.
+    bool ran() const;
 };
 /// The files that differ between two commits; every file when there is only one (the other name is empty). Nothing when
 /// Git can't tell: a commit is gone.

@@ -2,7 +2,7 @@ import Foundation
 
 // Keeping and undoing (docs/design/thread-first.md §4–5): what happens to the files a session changed. A change is
 // kept or undone a file at a time, a part of a file at a time, or a whole run at a time. Nothing on disk changes when a
-// file is kept; undoing puts the file back as it was before this session. A file edited by someone else after Mason
+// file is kept; undoing puts the file back as you last had it. A file edited by someone else after Mason
 // changed it is a conflict: it is left alone, and the result says so in plain words.
 
 /// What happens to changed files when a run is done: the access menu's "Review changes when done" switch (on is review,
@@ -207,6 +207,8 @@ public enum Keeping {
         public var done: [String] = []
         public var conflicts: [String] = []
         public var message: String = ""
+        /// Of `done`, the files that are now as you saved them while a request worked. The message names them.
+        public var saved: [String] = []
     }
 
     public static let notFinal = "Nothing is final until you commit."
@@ -215,6 +217,13 @@ public enum Keeping {
         let named = paths.prefix(3).joined(separator: ", ") + (paths.count > 3 ? " and \(paths.count - 3) more" : "")
         return paths.count == 1 ? named + " changed after Mason edited it, so it was left as it is."
             : named + " changed after Mason edited them, so they were left as they are."
+    }
+
+    /// For files that went back to a version of yours, not to how they were before the request (docs/design/review-fixes.md §2).
+    public static func savedWords(_ paths: [String]) -> String {
+        guard paths.count > 1 else { return paths.first.map { $0 + " went back to the version you saved during the run." } ?? "" }
+        let named = Array(paths.prefix(3)) + (paths.count > 3 ? ["\(paths.count - 3) more"] : [])
+        return named.dropLast().joined(separator: ", ") + " and " + named[named.count - 1] + " went back to the versions you saved during the run."
     }
 
     // MARK: reading
@@ -391,12 +400,12 @@ public enum Keeping {
         var moved = try putBack(&session, where: chosen, store: store)
         var named = Set(moved.changed + moved.left.map(\.path))
         moved.left += PutBack.changed(unread.filter { named.insert($0.path).inserted }, in: session.workspace)
-        let count = moved.done.count, words = [conflictWords(moved.changed), NotPutBack.words(moved.left)].filter { !$0.isEmpty }
+        let count = moved.done.count, words = [savedWords(moved.saved), conflictWords(moved.changed), NotPutBack.words(moved.left)].filter { !$0.isEmpty }
         return Outcome(done: moved.done, conflicts: moved.changed + moved.left.map(\.path),
-                       message: ([count == 0 && words.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files")."] + words).joined(separator: " "))
+                       message: ([count == 0 && words.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files")."] + words).joined(separator: " "), saved: moved.saved)
     }
 
-    /// Puts the chosen files that are not undone yet back as they were before this session, and keeps what came of it.
+    /// Puts the chosen files that are not undone yet back as you last had them, and keeps what came of it.
     private static func putBack(_ session: inout Session, where chosen: (String) -> Bool, store: SessionStore) throws -> PutBack.Result {
         let workspace = try Workspace(path: session.workspace)
         let entries = merged(session).filter { chosen($0.change.path) && decision(session, path: $0.change.path, turn: $0.turn) != .undone }
@@ -411,12 +420,15 @@ public enum Keeping {
     }
 
     /// UndoPart(file, hunk): one part of the file's current diff goes back as it was. `hunk` is the part as the panel
-    /// showed it; when the file no longer has that part there, nothing changes.
+    /// showed it; when the file no longer has that part there, nothing changes. A file that changed after Mason's last edit
+    /// is left alone, as Undo file leaves it: what is written here counts as Mason's from then on.
     public static func undoPart(_ session: inout Session, path: String, hunk: Hunk, store: SessionStore) throws -> Outcome {
         let workspace = try Workspace(path: session.workspace)
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         guard !entry.change.isOpaque else { throw MasonError("\(path) is binary or too large to undo a part of. Use Undo file.") }
-        guard let data = try workspace.data(path), let current = String(data: data, encoding: .utf8) else {
+        let data = try? workspace.data(path)
+        guard entry.change.left(data) else { return Outcome(conflicts: [path], message: conflictWords([path])) }
+        guard let data, let current = String(data: data, encoding: .utf8) else {
             return Outcome(conflicts: [path], message: "\(path) is not there any more, so there is no part to put back.")
         }
         let parts = hunks(before: entry.change.before, current: current)

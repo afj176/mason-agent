@@ -1,5 +1,6 @@
 // docs/design/review-fixes.md §2 and §3: Undo, Redo and Rewind around ignored files, commits the run made, other commits
 // and branches, and "Also commit after each run". Every run goes through the real agent with real Git.
+#include "design.hpp"
 #include "put_back.hpp"
 #include "sanitized.hpp"
 
@@ -32,13 +33,13 @@ struct Repository {
     std::string read(const std::string& path) const { return fs::exists(box.project / path) ? box.read(path) : "<none>"; }
     void commit(const std::string& message) const { run("git add -A && git commit -q -m '" + message + "'"); }
     std::string commits() const { return replace_all(run("git log --format=%s"), "\n", " | "); }
-    /// Every file outside .git, with what is in it.
+    /// Every file outside .git, with what is in it. "#x " is in front when the file can be run.
     std::map<std::string, std::string> files() const {
         std::map<std::string, std::string> all;
         for (fs::recursive_directory_iterator it(box.project), end; it != end; ++it) {
             const std::string name = it->path().string().substr(box.project.string().size() + 1);
             if (name == ".git") it.disable_recursion_pending();
-            else if (fs::is_regular_file(it->symlink_status())) all[name] = read_file(it->path());
+            else if (fs::is_regular_file(it->symlink_status())) all[name] = (Workspace::can_run(it->path()) ? "#x " : "") + read_file(it->path());
         }
         return all;
     }
@@ -704,4 +705,93 @@ static void test_work_between_requests() {
         expect(listed.size() == 2 && listed[0].before == mine && listed[0].added == 1, name + ": the list shows the change from the user's version on");
         expect(keep::undo_file(p.session, p.box.home, "a.txt").ok() && p.read("a.txt") == mine, name + ": and Undo file goes back to it: " + p.read("a.txt"));
     }
+}
+
+/// A change in the Design tab is the user's own, made through Mason: it can be undone, and what Mason does next begins
+/// after it.
+static void test_undo_and_the_design_tab() {
+    const std::string page = "design/page.html", start = "<h1>Hello</h1>\n<p>text</p>\n", mine = "<h1>Hello there</h1>\n<p>text</p>\n";
+    Repository p(false);
+    const auto in_tab = [&](const std::string& from, const std::string& to) {
+        expect(design::edit_text(p.workspace, p.session, page, from, to).written, "the text is changed in the tab: " + to);
+        p.session = session_from_json(json::parse(to_json(p.session).dump()));
+    };
+    const auto goes_to = [&](const std::string& version, const std::string& what) {
+        const std::vector<keep::File> listed = keep::files(p.session, p.box.home);
+        expect(listed.size() == 1 && listed[0].before == version && !listed[0].created, what + ": the list shows the change from that version on");
+        const keep::Outcome said = keep::undo_file(p.session, p.box.home, page);
+        expect(said.ok() && p.read(page) == version, what + ": " + said.message + " " + p.read(page));
+    };
+    p.write(page, start);
+    p.ask({call("read_file", {{"path", page}})});
+    in_tab("Hello", "Hello there");
+    // Mason asks the model to look at the page it changed, so there is one more answer.
+    p.ask({call("read_file", {{"path", page}}), call("edit_file", {{"path", page}, {"old_text", "text"}, {"new_text", "text by Mason"}}), say("The page is ready.")});
+    goes_to(mine, "an edit of Mason's after it goes back to the user's version");
+    in_tab("text", "more text");
+    in_tab("Hello there", "Hi there");
+    goes_to(mine, "two changes in the tab go back together");
+    in_tab("text", "more text");
+    const std::string outside = p.read(page) + "<footer>mine</footer>\n";
+    p.write(page, outside);
+    in_tab("Hello there", "Hi there");
+    goes_to(outside, "one after an edit outside Mason goes back to that edit");
+    in_tab("Hello there", "Hi there");
+    const std::string hi = p.read(page);
+    p.ask({line("sed -i 's/mine/by a command/' " + page)});
+    in_tab("by a command", "by a command and me");
+    goes_to(hi, "a command of Mason's begins after it too, and what the user does then goes with it");
+}
+
+/// A script that comes back can be run again, whatever took it away and whatever brings it.
+static void test_undo_and_scripts() {
+    const auto scripts = [](Repository& p) {
+        for (const std::string name : {"gone.sh", "old/moved.sh", "plain.txt"}) p.write(name, "echo " + name + "\n");
+        p.run("chmod 755 gone.sh old/moved.sh");
+    };
+    const std::vector<std::string> all = {"gone.sh", "made.sh", "moved.sh", "old/moved.sh", "plain.txt"};
+    const ModelReply by_command = line("rm gone.sh plain.txt && mv old/moved.sh moved.sh && echo new > made.sh && chmod +x made.sh");
+    Repository folder(false), tracked, untracked, committed, patched(false), later(false);
+    scripts(folder);
+    there_and_back("scripts in a folder", folder, all, {by_command});
+    scripts(tracked);
+    tracked.commit("start");
+    there_and_back("scripts in a repository", tracked, all, {by_command});
+    untracked.run("git commit -q --allow-empty -m start");
+    scripts(untracked);
+    there_and_back("scripts Git does not have", untracked, all, {by_command});
+    scripts(committed);
+    committed.commit("start");
+    there_and_back("scripts in a commit of the run", committed, {"gone.sh", "moved.sh", "old/moved.sh"}, {line("git rm -q gone.sh && git mv old/moved.sh moved.sh && git commit -q -m moved")});
+    scripts(patched);
+    there_and_back("scripts in a patch", patched, {"gone.sh", "moved.sh", "old/moved.sh", "plain.txt"},
+                   {call("apply_patch", {{"input", "*** Begin Patch\n*** Delete File: gone.sh\n*** Delete File: plain.txt\n*** Update File: old/moved.sh\n*** Move to: moved.sh\n@@\n-echo old/moved.sh\n+echo moved\n*** End Patch"}})});
+    for (const bool redo : {false, true}) Agent::undo_latest(patched.session, patched.store, redo);
+    expect(patched.files() == std::map<std::string, std::string>{{"moved.sh", "#x echo moved\n"}}, "a script a patch moves stays one");
+    there_and_back("a script made runnable after it was written", later, {"new.sh"}, {call("write_file", {{"path", "new.sh"}, {"content", "echo new\n"}}), line("chmod +x new.sh")});
+}
+
+/// Undoing one part of a change leaves the rest of the file as it is, line endings and all.
+static void test_undo_of_one_part() {
+    const auto undone = [](const std::string& before, const std::string& after, size_t part) {
+        Repository p(false);
+        p.write("a.txt", before);
+        p.ask({line("printf '%b' '" + replace_all(replace_all(after, "\r", "\\r"), "\n", "\\n") + "' > a.txt")});
+        expect(p.read("a.txt") == after, "the change is made: " + json(p.read("a.txt")).dump());
+        const keep::Outcome said = keep::undo_part(p.session, p.box.home, "a.txt", part);
+        const std::vector<keep::File> left = keep::files(p.session, p.box.home);
+        expect(said.done == std::vector<std::string>{"a.txt"} && (left.empty() || left[0].state == "undone" || left[0].after == p.read("a.txt")), "and the record follows: " + said.message);
+        return p.read("a.txt");
+    };
+    const auto same = [](const std::string& found, const std::string& wanted, const std::string& what) { expect(found == wanted, what + ": " + json(found).dump()); };
+    // Three unchanged lines between two changes make them parts of their own.
+    const std::string before = "one\r\n2\n3\r\n4\nfive\r\nsix\n", after = "ONE\r\n2\n3\r\n4\nFIVE\nsix\n";
+    same(undone(before, after, 0), "one\r\n2\n3\r\n4\nFIVE\nsix\n", "a file with both kinds of line ending");
+    same(undone(before, after, 1), "ONE\r\n2\n3\r\n4\nfive\r\nsix\n", "the line that comes back has its own ending");
+    same(undone("one\n2\n3\n4\nfive\n", "ONE\r\n2\r\n3\r\n4\r\nFIVE\r\n", 0), "one\r\n2\r\n3\r\n4\r\nFIVE\r\n", "in a file that has only one kind now, it takes that");
+    same(undone("one\n2\n3\n4\nfive", "ONE\n2\n3\n4\nFIVE\nmore", 1), "ONE\n2\n3\n4\nfive", "a last line without an ending");
+    same(undone("one\n2\n3\n4\nfive", "ONE\n2\n3\n4\nFIVE\nmore", 0), "one\n2\n3\n4\nFIVE\nmore", "and one before it");
+    same(undone("a\n2\n3\n4\nb\nc\n", "A\n2\n3\n4\n", 1), "A\n2\n3\n4\nb\nc\n", "lines that were deleted at the end");
+    same(undone("a\r\r\nb\n3\n4\n5\nc\n", "a\r\r\nB\n3\n4\n5\nC\n", 0), "a\r\r\nb\n3\n4\n5\nC\n", "a CR that stands alone");
+    same(undone("one\ntwo\n", "ONE\r\ntwo\r\n", 0), "one\ntwo\n", "with the only part the whole file goes back");
 }

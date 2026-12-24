@@ -33,6 +33,8 @@ struct Entry {
     /// What is there now can't be read: it is too large, a link, or Mason has no access. `data` is what the file was when
     /// the run could last read it, or null when only HEAD's version is known.
     bool unread = false;
+    /// The file can be run; for a missing one, HEAD's version of it.
+    bool runs = false;
 };
 
 /// Paths, where one that ends in "/" is a folder and stands for all it holds.
@@ -65,6 +67,8 @@ struct Change {
     bool lost = false;
     /// What the file is now can't be read; `after` is null.
     bool unread = false;
+    /// The file is gone, and it could be run.
+    bool ran = false;
 };
 
 constexpr uintmax_t kMaxFileBytes = 8 * 1024 * 1024;

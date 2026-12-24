@@ -38,14 +38,7 @@ private struct Place {
         try checkFolder()
         if kind == .typeDirectory { rmdir(url.path) }
         try Workspace.put(content, at: url)
-        if let executable { setExecutable(executable) }
-    }
-
-    /// Everyone who may read the file may run it then, or nobody.
-    func setExecutable(_ on: Bool) {
-        let files = FileManager.default
-        guard let mode = ((try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue else { return }
-        try? files.setAttributes([.posixPermissions: on ? mode | (mode & 0o444) >> 2 : mode & ~0o111], ofItemAtPath: url.path)
+        if let executable { Workspace.setExecutable(url, executable) }
     }
 
     /// Its folder goes with it when it was the last file there, unless the experiment kept the folder. rmdir never takes one
@@ -73,7 +66,7 @@ extension Experiments {
         // The project may have these changes already.
         if file.ended == nil, !place.isThere || (file.isPlain && place.kind == .typeDirectory) { return }
         if file.ended != nil, place.isLike(copy) {
-            if let executable { place.setExecutable(executable) }
+            if let executable { Workspace.setExecutable(place.url, executable) }
             return
         }
         guard file.isPlain else {

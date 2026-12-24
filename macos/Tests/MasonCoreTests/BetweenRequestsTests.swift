@@ -40,6 +40,21 @@ final class BetweenRequestsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: project.at("plain.bin")), Data([0xff, 1]))
     }
 
+    /// A change you make in the Design tab joins the last request's. What you had typed in the file before that is still yours.
+    func testWhatYouTypedBeforeAChangeInTheDesignTabStays() throws {
+        for before in [nil, "<h1>Hi</h1>\n"] as [String?] {
+            let project = try project(), page = "design/page.html", mine = "<h1>Hello</h1>\n<p>mine</p>\n"
+            var drawn = Turn(request: "Draw it")
+            drawn.changes = [FileChange(path: page, before: before, after: "<h1>Hello</h1>\n")]
+            project.session.turns = [drawn]
+            try project.write(page, mine)
+            _ = try DesignRecord.textEdit(&project.session, workspace: try Workspace(path: project.root.path), frame: page, old: "Hello", new: "Welcome", selector: "h1", description: "heading")
+            assertSame(project.read(page), "<h1>Welcome</h1>\n<p>mine</p>\n", "after your change in the tab")
+            XCTAssertEqual(try Agent.undoLatest(&project.session, store: project.store)?.restored, [page])
+            assertSame(project.read(page), mine, before == nil ? "a page the run made" : "a page that was there before")
+        }
+    }
+
     /// Undoing a request between two others, or one file, is Mason's own doing: the change goes on from there.
     func testWhatWasUndoneInBetweenIsNotYours() async throws {
         let project = try project()

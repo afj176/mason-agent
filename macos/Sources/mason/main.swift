@@ -1070,6 +1070,7 @@ final class CLI: ModelSelection {
             var said = Term.paint(Term.green, "  ✓ \(count) \(count == 1 ? "file" : "files") \(verb)")
             if !result.skipped.isEmpty { said += Term.paint(Term.yellow, "  ·  changed since, left alone: " + result.skipped.joined(separator: ", ")) }
             if !result.left.isEmpty { said += Term.paint(Term.yellow, "  ·  could not be put back: " + NotPutBack.list(result.left)) }
+            if !result.saved.isEmpty { said += "  ·  " + Keeping.savedWords(result.saved) }
             Term.line(said)
         case "/rules":
             try rules(rest)
@@ -1360,7 +1361,7 @@ final class CLI: ModelSelection {
             ("/changes review|keep", "Review changes when done (on), or keep them automatically (off)"),
             ("/changes commit on|off", "Also commit after each run"),
             ("/keep FILE|all", "Keep a changed file, or every file still to decide. Nothing is final until you commit"),
-            ("/undo FILE [PART] · /undo all", "Put one file back as it was before this session, one part of it (numbered by /diff), or every file"),
+            ("/undo FILE [PART] · /undo all", "Put one file back as you last had it, one part of it (numbered by /diff), or every file"),
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),

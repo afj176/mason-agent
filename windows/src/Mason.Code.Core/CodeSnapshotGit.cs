@@ -11,6 +11,9 @@ static class CodeSnapshotGit
 {
     sealed record Index(string? Head, Dictionary<string, SnapshotFile> Files);
 
+    /// <summary>What the last snapshot of this store read.</summary>
+    internal static IEnumerable<SnapshotFile>? Remembered(string folder) => CodeSnapshots.ReadJsonFile<Index>(Path.Combine(folder, "git-index.json"))?.Files.Values;
+
     internal static bool Failed(Exception e) => e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or TimeoutException;
 
     /// <summary>The snapshot, or null when the folder is not the top of a Git checkout or Git could not answer (the caller then walks the folder).</summary>
@@ -163,6 +166,9 @@ static class CodeSnapshotGit
             var sides = new[] { new Side(earlier), new Side(later) };
             var wanted = new List<(int Side, string Id, string Path)>();
             rows.RemoveAll(row => Protected(row.Path));
+            // Reading hundreds of files a checkout just wrote takes many times as long as asking Git for them, which has the same.
+            bool many = rows.Count > KeepCopies;
+            var plain = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // Links and submodules are not files a snapshot keeps, so whatever is at that path is left alone. So is what is
             // past the limit.
             foreach (var row in rows.Where((row, i) => i >= CodeSnapshots.MaxFiles || row.ModeA is Link or Module || row.ModeB is Link or Module))
@@ -173,6 +179,12 @@ static class CodeSnapshotGit
             foreach (var row in rows)
             {
                 ct.ThrowIfCancellationRequested();
+                // A clean file that is not in the folder was never checked out (a sparse checkout). One that another program
+                // holds open is there, and Git says what is in it.
+                if (fresh && sides[1].Snapshot.Head != null && row.IdB != null && sides[1].Find(row.Path) == null && !sides[1].LeftOut(row.Path) && !File.Exists(Path.Combine(root, row.Path)))
+                {
+                    sides[0].Leave(row.Path); sides[1].Leave(row.Path); continue;
+                }
                 byte[]? now = null; bool looked = false;
                 for (int s = 0; s < 2; s++)
                 {
@@ -181,32 +193,43 @@ static class CodeSnapshotGit
                     if ((s == 0 ? row.IdA : row.IdB) is not { } id) { sides[s].Add(new(row.Path, -1, -1, "") { Missing = true }); continue; }
                     // The earlier side read this file and nothing has written to it since: the later side has the same content.
                     if (s == 1 && sides[0].Find(row.Path) is { Missing: false } same && Untouched(root, same, earlier)) { sides[1].Add(same with { Base = same.Hash, BaseLost = false }); continue; }
-                    if (!looked) { now = OnDisk(root, row.Path); looked = true; }
-                    // A clean file that is not in the folder was never checked out (a sparse checkout).
-                    if (s == 1 && fresh && now == null) { sides[0].Leave(row.Path); sides[1].Leave(row.Path); continue; }
+                    if (!looked) { now = many ? null : OnDisk(root, row.Path); looked = true; }
                     // The folder has this version now (Git stores text with LF where the folder may have CRLF).
-                    if (now != null && (s == 1 && fresh || CodeOwnGit.ObjectId(now, id) == id || CodeOwnGit.ObjectId(CodeOwnGit.WithoutCr(now), id) == id)) Take(s, row.Path, id, now);
+                    if (now != null && (s == 1 && fresh || CodeOwnGit.ObjectId(now, id) == id || CodeOwnGit.ObjectId(CodeOwnGit.WithoutCr(now), id) == id)) Take(s, row.Path, null, now);
                     else wanted.Add((s, id, row.Path));
                 }
             }
-            CodeOwnGit.Versions(root, programs, wanted.Select(w => (w.Id, w.Path)).ToArray(), CodeSnapshots.MaxFileBytes, i => OnDisk(root, wanted[i].Path), (i, version) =>
+            // The later versions first: the line endings of a file there are those it had before.
+            if (many) wanted = wanted.OrderByDescending(w => w.Side).ToList();
+            CodeOwnGit.Versions(root, programs, wanted.Select(w => (w.Id, w.Path)).ToArray(), CodeSnapshots.MaxFileBytes, i => many && sides[1].Find(wanted[i].Path) == null ? null : OnDisk(root, wanted[i].Path), (i, version) =>
             {
                 var (s, id, path) = wanted[i];
                 if (version.TooLarge) sides[s].Leave(path);
                 else if (version.Hash == null) sides[s].Lose(path);
                 else if (version.Size > CodeSnapshots.MaxFileBytes) sides[s].Leave(path);
                 else if (version.Bytes == null) sides[s].Add(new(path, version.Size, -1, version.Hash) { Base = version.Hash });
-                else Take(s, path, id, version.Bytes);
+                else if (many) { var there = AsInFolder(s, path, version.Bytes); Take(s, path, there.FromGit ? id : null, there.Bytes); }
+                else Take(s, path, null, version.Bytes);
             }, ct);
             return (sides[0].Completed(later), sides[1].Completed(earlier));
 
-            void Take(int s, string path, string id, byte[] bytes)
+            // A few versions are kept like any other. When a run moved to a very different commit, only their names are (<paramref
+            // name="inGit"/>): writing hundreds of copies would hold up the end of the run, and Git has them.
+            void Take(int s, string path, string? inGit, byte[] bytes)
             {
-                // A few versions are kept like any other. When a run moved to a very different commit, only their names are:
-                // writing thousands of copies would hold up the end of the run, and Git has them.
-                bool keep = rows.Count <= KeepCopies;
-                var hash = keep ? store(bytes) : CodeProtocol.Hash(bytes);
-                sides[s].Add(new(path, bytes.Length, -1, hash) { Base = hash, Blob = keep ? null : id });
+                var hash = inGit == null ? store(bytes) : CodeProtocol.Hash(bytes);
+                sides[s].Add(new(path, bytes.Length, -1, hash) { Base = hash, Blob = inGit });
+            }
+            // A version of Git's as the folder has it. The size of the file tells whether its line endings are the ones Git writes
+            // here, or LF only, as tools leave them. Only a file with another size is read.
+            (byte[] Bytes, bool FromGit) AsInFolder(int s, string path, byte[] version)
+            {
+                if (s == 0) return (plain.Contains(path) ? CodeOwnGit.WithoutCr(version) : version, true);
+                var file = new FileInfo(Path.Combine(root, path)); long size = file.Exists ? file.Length : version.Length;
+                if (size == version.Length) return (version, true);
+                var lf = CodeOwnGit.WithoutCr(version);
+                if (size == lf.Length) { plain.Add(path); return (lf, true); }
+                return fresh && OnDisk(root, path) is { } now ? (now, false) : (version, true);
             }
         }
         catch (Exception e) when (Failed(e)) { return null; }

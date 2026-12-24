@@ -86,10 +86,15 @@ public enum Hooks {
         return names.contains { parts.contains($0) }
     }
 
+    /// The commands for `event` whose matcher covers `subject` (the tool, for tool events).
+    static func chosen(_ commands: [HookCommand], event: String, subject: String) -> [HookCommand] {
+        commands.filter { $0.event == event && (!["PreToolUse", "PostToolUse"].contains(event) || matches($0.matcher, tool: subject)) }
+    }
+
     /// Runs the commands for `event` whose matcher covers `subject` (the tool, for tool events) in `project`, with
     /// `input` on stdin (hook_event_name, cwd and session_id are added).
     public static func run(_ commands: [HookCommand], event: String, subject: String = "", input: [String: Any], project: URL, sessionId: String) async -> HookOutcome {
-        let chosen = commands.filter { $0.event == event && (!["PreToolUse", "PostToolUse"].contains(event) || matches($0.matcher, tool: subject)) }
+        let chosen = Hooks.chosen(commands, event: event, subject: subject)
         guard !chosen.isEmpty else { return HookOutcome() }
         var body = input
         body["hook_event_name"] = event; body["cwd"] = project.path; body["session_id"] = sessionId

@@ -37,7 +37,7 @@ final class EditsWhileAskedTests: XCTestCase {
             XCTAssertTrue(model.seen[2].last?.content.contains(words) == true, name + ": the model is told")
             // Nothing else is written, and the next edit works on that text.
             XCTAssertEqual(project.read("a.txt"), "one\ntwo\nmine too\n", name); XCTAssertEqual(project.read("b.txt"), "bee\n", name); XCTAssertEqual(project.listed, ["a.txt"], name)
-            _ = try Agent.undoLatest(&project.session, store: project.store)
+            XCTAssertEqual(try Agent.undoLatest(&project.session, store: project.store)?.saved, ["a.txt"], name)
             XCTAssertEqual(project.read("a.txt"), "one\ntwo\nmine\n", name + ": Undo brings back your version, not the older text")
         }
     }
@@ -85,7 +85,7 @@ final class EditsWhileAskedTests: XCTestCase {
             XCTAssertEqual(project.read("a.txt"), "ONE\ntwo\nmine\n")
             _ = try Agent.undoLatest(&project.session, store: project.store, redo: true)
             project.session = undone
-            _ = try Keeping.undoAll(&project.session, store: project.store)
+            XCTAssertEqual(try Keeping.undoAll(&project.session, store: project.store).message, "Put back 1 file. a.txt went back to the version you saved during the run.")
             XCTAssertEqual(project.read("a.txt"), "ONE\ntwo\nmine\n", "Undo all goes there too")
         }
     }

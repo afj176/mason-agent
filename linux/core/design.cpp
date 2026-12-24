@@ -982,7 +982,8 @@ void record(Session& session, const std::string& path, const std::optional<std::
     change.before = before;
     change.after = deleted ? "" : after;
     change.after_missing = deleted;
-    session.turns.back().add(std::move(change));
+    change.yours = !action.empty();
+    add_change(session, std::move(change));
 }
 
 namespace {

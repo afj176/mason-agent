@@ -73,7 +73,9 @@ public enum Rewind {
         var earliest: [String: FileChange] = [:], latest: [String: FileChange] = [:], order: [String] = []
         for turn in session.turns[index...] where !turn.undone {
             for change in turn.changes {
-                if earliest[change.path] == nil { earliest[change.path] = change; order.append(change.path) }
+                if latest[change.path] == nil { order.append(change.path) }
+                // Going back ends where you changed the file yourself.
+                if latest[change.path].map(change.follows) != true { earliest[change.path] = change }
                 latest[change.path] = change
             }
         }
@@ -101,6 +103,8 @@ public enum Rewind {
         public var skipped: [String] = []
         /// Files that could not go back, or that may be the user's own.
         public var left: [NotPutBack] = []
+        /// Of `restored`, the files that are now as the user saved them while a request worked.
+        public var saved: [String] = []
         public var removedReplies = 0
     }
 
@@ -125,6 +129,8 @@ public enum Rewind {
             while let latest = session.nextToUndo(), latest >= index {
                 guard let undone = try Agent.undoRun(&session, turn: session.turns[latest].id, store: store) else { break }
                 for path in undone.restored where !result.restored.contains(path) { result.restored.append(path) }
+                // An earlier request may take a file further back than the version saved in a later one.
+                result.saved = result.saved.filter { !undone.restored.contains($0) } + undone.saved
                 for file in undone.left where !result.left.contains(where: { $0.path == file.path }) { result.left.append(file) }
                 for path in undone.skipped where !result.skipped.contains(path) && !result.left.contains(where: { $0.path == path }) { result.skipped.append(path) }
             }
@@ -145,7 +151,8 @@ public enum Rewind {
             if choice == .conversation, !(session.turns.isEmpty && turn.changes.isEmpty) {
                 session.pendingNote = "The user rewound the conversation to before an earlier request but kept the files as they are now. Read files again before relying on what you saw earlier."
             } else if choice == .both {
-                let changed = result.skipped.isEmpty ? "" : " These files were changed outside Mason and left as they are: " + result.skipped.joined(separator: ", ") + "."
+                let yours = result.saved + result.skipped.filter { !result.saved.contains($0) }
+                let changed = yours.isEmpty ? "" : " These files were changed outside Mason and left as they are: " + yours.joined(separator: ", ") + "."
                 let left = result.left.isEmpty ? "" : " " + NotPutBack.words(result.left)
                 session.pendingNote = (changed + left).isEmpty ? nil : "The user rewound to before an earlier request." + changed + left
             }
@@ -164,6 +171,7 @@ public enum Rewind {
         }
         if choice != .files { parts.append("removed \(result.removedReplies) \(result.removedReplies == 1 ? "reply" : "replies")") }
         var text = Steps.sentence(parts.joined(separator: " and ")) + "."
+        if !result.saved.isEmpty { text += " " + Keeping.savedWords(result.saved) }
         if !result.skipped.isEmpty { text += " " + Keeping.conflictWords(result.skipped) }
         if !result.left.isEmpty { text += " " + NotPutBack.words(result.left) }
         return text

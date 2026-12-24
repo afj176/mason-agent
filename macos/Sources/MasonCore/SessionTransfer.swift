@@ -36,11 +36,12 @@ public enum SessionTransfer {
         case .unknown: throw MasonError("That request \(TurnPlaces.unknownWhy) Fork from another one.")
         }
         let turn = source.turns[index]
-        var restored: [String] = [], skipped: [String] = [], left: [NotPutBack] = []
+        var restored: [String] = [], skipped: [String] = [], left: [NotPutBack] = [], saved: [String] = []
         if restoreFiles {
             while let latest = source.nextToUndo(), latest >= index {
                 guard let result = try Agent.undoLatest(&source, store: store) else { break }
                 restored += result.restored; skipped += result.skipped; left += result.left
+                saved = saved.filter { !result.restored.contains($0) } + result.saved
             }
         }
         var fork = try store.create(workspace: source.workspace, permission: source.permission.allowsAuto ? .reviewEdits : source.permission)
@@ -60,6 +61,7 @@ public enum SessionTransfer {
         if restoreFiles {
             fork.detail += " Files put back: \(restored.count)"
             fork.detail += skipped.isEmpty ? "." : "; changed since and left alone: \(skipped.joined(separator: ", "))."
+            if !saved.isEmpty { fork.detail += " " + Keeping.savedWords(saved) }
             if !left.isEmpty { fork.detail += " " + NotPutBack.words(left) }
         }
         try store.save(fork)

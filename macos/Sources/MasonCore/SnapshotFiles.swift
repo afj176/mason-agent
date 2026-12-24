@@ -89,7 +89,7 @@ extension Snapshot {
         var found: [Change] = []
         for (path, old) in before.entries where !after.unread.contains(path) {
             let now = after.entries[path]?.data
-            if now != old.data { found.append(Change(path: path, before: old.data, after: now)) }
+            if now != old.data { found.append(Change(path: path, before: old.data, after: now, executable: old.executable)) }
         }
         // Contents that are still there or that Undo brings back: such a file under a new name is no loss when Undo takes
         // the new name away.
@@ -100,7 +100,7 @@ extension Snapshot {
             if !looked { guard let born = new.born, let began = before.began, born >= began else { continue } }
             // A file that is older than the command came from elsewhere, perhaps from where no capture looks.
             let made = looked && (before.began.map { new.isSince($0) } ?? true || new.data.isEmpty || known[new.data.count]?.contains(new.data) == true)
-            found.append(Change(path: path, before: nil, after: new.data, made: made))
+            found.append(Change(path: path, before: nil, after: new.data, made: made, executable: new.executable))
         }
         return found.sorted { $0.path < $1.path }
     }

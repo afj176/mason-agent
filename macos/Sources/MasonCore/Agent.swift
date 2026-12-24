@@ -530,8 +530,9 @@ public final class Agent {
         let marked = found.workflows.filter { $0.value.events.contains(event) }.sorted { $0.key < $1.key }
         guard trusted || marked.isEmpty else { sayLeftOut(&session); return (nil, false) }
         var failures: [String] = [], ran = false, skipped = false
+        let changed: Snapshot.Files = marked.isEmpty ? [:] : asLeft(workspace, session)
         // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
-        defer { if ran { forgetRewrittenSeen(workspace) } }
+        defer { if ran { forgetRewrittenSeen(workspace); noteRewrites(of: changed, workspace: workspace, session: &session) } }
         for (name, workflow) in marked {
             do { try policy?.check("run_workflow", workflow: name) } catch {
                 skipped = true
@@ -1322,8 +1323,7 @@ public final class Agent {
                     answered = reply.text
                     // A Stop hook may send the model back to work, with its reason (at most three times a request).
                     if !hooks.isEmpty, stopBlocks < 3 {
-                        let stop = await Hooks.run(hooks, event: "Stop", input: ["stop_hook_active": stopBlocks > 0, "last_assistant_message": reply.text],
-                                                   project: workspace.root, sessionId: session.id.uuidString)
+                        let stop = await askHooks("Stop", input: ["stop_hook_active": stopBlocks > 0, "last_assistant_message": reply.text], workspace: workspace, session: &session)
                         if stop.deny {
                             stopBlocks += 1
                             caught("hook", "A Stop hook asked the model to keep going.", session: &session)
@@ -1495,8 +1495,7 @@ public final class Agent {
                     if !hookContext.isEmpty { result += "\n[From the PreToolUse hook:] " + hookContext }
                     if !hooks.isEmpty, !hookDenied {
                         let given = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
-                        let after = await Hooks.run(hooks, event: "PostToolUse", subject: call.name, input: ["tool_name": call.name, "tool_input": given, "tool_response": String(result.prefix(32000))],
-                                                    project: workspace.root, sessionId: session.id.uuidString)
+                        let after = await askHooks("PostToolUse", call.name, input: ["tool_name": call.name, "tool_input": given, "tool_response": String(result.prefix(32000))], workspace: workspace, session: &session)
                         if after.deny { result += "\n[A PostToolUse hook flagged this: " + after.reason + "]" }
                         if !after.context.isEmpty { result += "\n[From the PostToolUse hook:] " + after.context }
                     }
@@ -1828,8 +1827,7 @@ public final class Agent {
             // PreToolUse hooks may refuse the call, allow it without asking, or add context (harness-parity §12).
             hookAllows = false; hookDenied = false; hookContext = ""
             if !hooks.isEmpty {
-                let before = await Hooks.run(hooks, event: "PreToolUse", subject: given.name, input: ["tool_name": given.name, "tool_input": arguments],
-                                             project: workspace.root, sessionId: session.id.uuidString)
+                let before = await askHooks("PreToolUse", given.name, input: ["tool_name": given.name, "tool_input": arguments], workspace: workspace, session: &session)
                 if before.deny {
                     hookDenied = true
                     return finish(.denied, "A PreToolUse hook refused this call" + (before.reason.isEmpty ? "." : ": " + before.reason))
@@ -2232,11 +2230,21 @@ public final class Agent {
         return Snapshot.capture(workspace, previous: snapshot)
     }
 
-    /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an
-    /// edit; anything binary or over the text limit goes to the blob store.
+    /// Records what a command created, changed or deleted, and returns the paths.
     func recordCommandChanges(since before: Snapshot.Files, in workspace: Workspace, session: inout Session) -> [String] {
         let after = Snapshot.capture(workspace, previous: before)
         snapshot = after.entries
+        let paths = record(Snapshot.changes(from: before, to: after.entries), byCommand: true, session: &session)
+        session.turns[session.turns.count - 1].note(unread: snapshot)
+        // What the model saw of a file a command changed is no longer its text; the result names the file instead.
+        for path in paths { seen[path] = nil }
+        if !paths.isEmpty { searchFiles = nil; searchResume = nil }
+        return paths
+    }
+
+    /// Adds these changes to the request's, and returns the paths. Text is kept in the session like an edit; anything binary
+    /// or over the text limit goes to the blob store.
+    func record(_ changes: [Snapshot.Change], byCommand: Bool?, session: inout Session) -> [String] {
         let blobs = BlobStore(home: home)
         func split(_ data: Data?) -> (text: String?, blob: String?) {
             guard let data else { return (nil, nil) }
@@ -2245,27 +2253,26 @@ public final class Agent {
         }
         let turn = session.turns.count - 1
         var paths: [String] = []
-        for change in Snapshot.changes(from: before, to: after.entries) {
+        for change in changes {
             let new = split(change.after)
             if change.after != nil, new.text == nil, new.blob == nil { continue }   // could not be saved, so it cannot be undone
-            // Of a file this request already changed, the first "before" stays, so this one need not be kept.
+            // What the request itself left is kept already. Anything else is a version you saved since.
             let known = session.turns[turn].changes.first { $0.path == change.path }, over = session.startsOver(change.path)
-            let old = change.before != nil && known?.deleted == false && over == nil ? (text: "", blob: nil) : split(change.before)
+            let old: (text: String?, blob: String?)
+            if change.before != nil, let known, known.left(change.before) { old = (known.after, known.afterBlob) } else { old = split(change.before) }
             if change.before != nil, old.text == nil, old.blob == nil { continue }
             session.turns[turn].add(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
-                                               afterMissing: change.after == nil ? true : nil, byCommand: true, made: change.before == nil ? change.made : nil, startsOver: over))
+                                               afterMissing: change.after == nil ? true : nil, byCommand: byCommand, made: change.before == nil ? change.made : nil, startsOver: over,
+                                               executable: change.executable && (change.before == nil || change.after == nil) ? true : nil))
             paths.append(change.path)
             if let text = new.text, change.after != nil { designWrote(change.path, text: text, session: &session) }
         }
-        session.turns[turn].note(unread: snapshot)
-        // What the model saw of a file a command changed is no longer its text; the result names the file instead.
-        for path in paths { seen[path] = nil }
-        if !paths.isEmpty { searchFiles = nil; searchResume = nil }
         return paths
     }
 
-    /// `skipped` were changed again since; `left` could not go back, or may be the user's own.
-    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = []; public var left: [NotPutBack] = [] }
+    /// `skipped` were changed again since; `left` could not go back, or may be the user's own. Of `restored`, `saved` are now
+    /// as the user saved them while the request worked.
+    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = []; public var left: [NotPutBack] = []; public var saved: [String] = [] }
 
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it.
     /// A file changed again since is left alone and reported.
@@ -2286,7 +2293,7 @@ public final class Agent {
                                  blobs: Keeping.blobs(store), in: try Workspace(path: session.workspace))
         let back = undoneAlone.union(moved.done)
         let named = Set(moved.changed + moved.left.map(\.path)), more = PutBack.changed(unread, in: session.workspace).filter { !named.contains($0.path) }
-        let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more)
+        let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more, saved: moved.saved)
         session.turns[index].undone = !redo
         session.turns[index].undoNumber = redo ? nil : (session.turns.compactMap(\.undoNumber).max() ?? 0) + 1
         // Reapplied files are to decide again; undone ones need no decision.

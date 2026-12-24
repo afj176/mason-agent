@@ -230,9 +230,11 @@ public struct FileChange: Codable, Equatable {
     /// For a file that was not there before: true when Mason knows that the request made it, so Undo may delete it; false
     /// when it may have been somewhere else. nil in the sessions of earlier versions (docs/design/review-fixes.md §2).
     public var made: Bool? = nil
-    /// True when you had saved the file while a card about it was open: `before` is your version, and undoing goes back to
-    /// that, not past it (§13).
+    /// True when you saved the file while the request worked: `before` is your version, and undoing goes back to that, not
+    /// past it (§2 and §13).
     public var startsOver: Bool? = nil
+    /// True for a file that could be run when it went away, or when the request made it: bringing it back makes it so again.
+    public var executable: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;

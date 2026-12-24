@@ -80,7 +80,7 @@ struct Outcome {
 /// Marks a file's change decided; nothing on disk changes.
 Outcome keep_file(Session& session, const fs::path& home, const std::string& path);
 Outcome keep_all(Session& session, const fs::path& home);
-/// Puts the file back as it was before this session (deletes a file Mason created). A file Mason can't put back stays as
+/// Puts the file back as the user last had it (deletes a file Mason created). A file Mason can't put back stays as
 /// it is and is named with the reason (docs/design/review-fixes.md §2 and §3).
 Outcome undo_file(Session& session, const fs::path& home, const std::string& path);
 /// Every file not yet kept, put back.

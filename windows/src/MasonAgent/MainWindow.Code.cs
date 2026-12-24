@@ -1055,8 +1055,10 @@ public sealed partial class MainWindow
             var owner=session;
             if(codeOperation!=null||owner.State is "Running" or "Awaiting review"){state.Text="Stop the run first.";return;}
             RewindPlan plan;
-            try{plan=CodeTurnRewind.Plan(store,owner,turn.Id);}
+            // Over many requests in a large folder this takes a moment, which the window doesn't wait for.
+            try{plan=await Task.Run(()=>CodeTurnRewind.Plan(store,owner,turn.Id));}
             catch(InvalidOperationException error){state.Text=error.Message;return;}
+            if(owner!=session||dialogOpen||codeOperation!=null)return;
             var content=new StackPanel{Spacing=12,Width=424};
             content.Children.Add(new TextBlock{Text="“"+CodeTurnRewind.Clip(turn.Text,40)+"” and everything after it.",Style=Token("MasonBodySecondary"),TextWrapping=TextWrapping.Wrap});
             var chosen=plan.CanFiles&&plan.CanConversation?RewindScope.Both:plan.CanFiles?RewindScope.Files:RewindScope.Conversation;

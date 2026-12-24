@@ -5,14 +5,15 @@ import MasonCore
 // Keep, KeepAll, Undo, UndoPart and UndoRun, the mode for changes, and the for-you-to-try answers.
 
 extension AppModel {
-    /// Runs one keeping operation on the session in view, saves it, and says what happened when there is a conflict.
+    /// Runs one keeping operation on the session in view, saves it, and says what happened when there is a conflict or a
+    /// file went back to a version of yours.
     private func keeping(_ work: (inout Session, SessionStore) throws -> Keeping.Outcome) {
         guard var current = editable(), let store, !running else { return }
         do {
             let outcome = try work(&current, store)
             replace(current)
             reviewRevision += 1
-            if !outcome.conflicts.isEmpty { notice = outcome.message }
+            if !outcome.conflicts.isEmpty || !outcome.saved.isEmpty { notice = outcome.message }
             if !outcome.done.isEmpty, outcome.message.hasPrefix("Put") || outcome.message.hasPrefix("Removed") || outcome.message.hasPrefix("Undid") { restoredAt = Date() }
         } catch { notice = describe(error) }
     }
@@ -49,7 +50,7 @@ extension AppModel {
             replace(current)
             reviewRevision += 1
             restoredAt = Date()
-            let words = [Keeping.conflictWords(result.skipped), NotPutBack.words(result.left)].filter { !$0.isEmpty }
+            let words = [Keeping.savedWords(result.saved), Keeping.conflictWords(result.skipped), NotPutBack.words(result.left)].filter { !$0.isEmpty }
             if !words.isEmpty { notice = words.joined(separator: " ") }
         } catch { notice = describe(error) }
     }

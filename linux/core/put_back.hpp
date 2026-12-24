@@ -24,6 +24,7 @@ struct Step {
     std::optional<std::string> from, to;
     std::string why = "";  ///< Set for a file that stays as it is, in words.
     bool readable = true;  ///< False when Mason's own copy of one of the two is gone.
+    bool runs = false;     ///< The file can be run when it comes back.
 };
 /// The steps that undo a request's changes, or make them again.
 std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const BlobStore& blobs, bool redo = false);
@@ -43,10 +44,13 @@ struct Moved {
     std::vector<std::string> same;       ///< Files that already are as they should be.
     std::vector<std::string> conflicts;  ///< Files that changed since, left alone.
     Reasons kept;                        ///< Files that could not be put back.
+    std::vector<std::string> ran;        ///< Of the files that were removed, those that could be run.
 };
 /// Files that go come first, so a folder can take the place of a file and a file that of a folder. One file that can't
 /// be written does not leave the others half way.
 Moved move(const Workspace& workspace, const std::vector<Step>& steps);
+/// The session's records of files that went and could be run say so, for when they are brought back.
+void remember(Session& session, const Moved& moved);
 
 /// "a.txt (its version can't be read from Git), b.txt (it could not be written) and 3 more"
 std::string words(const Reasons& kept);

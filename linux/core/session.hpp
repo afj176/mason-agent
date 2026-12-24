@@ -133,6 +133,10 @@ struct FileChange {
         std::string blob = "";
     };
     std::optional<Version> since = std::nullopt;
+    /// The last step was the user's own, in the Design tab: what Mason does to the file after it is a change of its own.
+    bool yours = false;
+    /// The file could be run when it was last taken away, by the request or by an undo: brought back, it can be again.
+    bool executable = false;
 
     /// before_blob of a file whose earlier version could not be read from Git. No blob has this name.
     static constexpr const char* kLost = "lost";
@@ -203,7 +207,8 @@ struct Turn {
 
     /// Whether an undo has something to put back or to name.
     bool touched_files() const { return !changes.empty() || !unread.empty(); }
-    /// Adds what a step did to a file. The first version the file had in this request stays, so Undo goes back to that.
+    /// Adds what a step did to a file (add_change). The first version the file had in this request stays, so Undo goes
+    /// back to that.
     void add(FileChange change);
     /// Adds a file to `unread`. The first version it had in this request stays.
     void add_unread(const FileChange& file);
@@ -371,6 +376,9 @@ json message_json(const ChatMessage& message);
 ChatMessage message_from_json(const json& item);
 json to_json(const Session& session);
 Session session_from_json(const json& value);
+
+/// Adds what a step did to a file to the session's latest request.
+void add_change(Session& session, FileChange change);
 
 /// What the user changed in a session, to be made in another copy of it (session_changes.hpp).
 using SessionChange = std::vector<std::function<void(Session&)>>;

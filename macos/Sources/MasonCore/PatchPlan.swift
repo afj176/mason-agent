@@ -9,6 +9,8 @@ struct PatchPlan {
         let path: String
         let before: String?
         var after: String?
+        /// Where the file comes from, when it moves here.
+        var movedFrom: String?
 
         /// What the question calls it: "Edit src/a.txt".
         var title: String {
@@ -69,7 +71,7 @@ struct PatchPlan {
             // The place may be one that an earlier section left empty.
             guard files.first(where: { $0.key == key }).map({ $0.after == nil }) ?? !workspace.exists(to) else { throw MasonError("\(to) already exists. Nothing was changed.") }
             let moved = try open(to, workspace: workspace, seen: &seen)
-            files[at].after = nil; files[moved].after = after
+            files[at].after = nil; files[moved].after = after; files[moved].movedFrom = files[at].movedFrom ?? op.path
         }
     }
 }
@@ -79,6 +81,8 @@ extension Agent {
     /// are there already, and the model has to know which (docs/design/review-fixes.md §24).
     func writePatch(_ planned: [PatchPlan.Planned], workspace: Workspace, session: inout Session) throws -> [String] {
         var said: [String] = []
+        // A script stays one where it moves to, and when Undo brings it back.
+        let executable = planned.map { workspace.isExecutable($0.after == nil ? $0.path : $0.movedFrom) }
         for (index, file) in planned.enumerated() {
             do {
                 if let after = file.after { try workspace.write(file.path, after) } else { try workspace.delete(file.path) }
@@ -88,12 +92,14 @@ extension Agent {
             }
             seen[file.key] = file.after
             if let after = file.after {
+                if executable[index], let moved = try? workspace.resolve(file.path) { Workspace.setExecutable(moved, true) }
                 record(path: file.key, before: file.before, after: after, session: &session)
                 said.append(Agent.changeResult(file.before == nil ? "Created" : "Edited", path: file.path, before: file.before, after: after, loose: false))
             } else {
                 recordDeleted(path: file.key, before: file.before, session: &session)
                 said.append("Deleted \(file.path).")
             }
+            if executable[index] { session.turns[session.turns.count - 1].note(executable: file.key) }
         }
         return said
     }

@@ -161,9 +161,9 @@ public static partial class CodeSnapshots
     /// <summary>What differs between two snapshots of a workspace. Taken at different commits, each list is first
     /// completed from its own commit, and what was read is kept with the snapshots, so the next comparison only reads
     /// their lists (docs/design/review-fixes.md §3).</summary>
-    public static SnapshotChange[] Compare(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false)
+    public static SnapshotChange[] Compare(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false, CancellationToken ct = default)
     {
-        (a, b) = Completed(settingsRoot, workspace, a, b, fresh);
+        (a, b) = Completed(settingsRoot, workspace, a, b, fresh, ct);
         return Diff(a, b, Made(workspace));
     }
 
@@ -173,13 +173,13 @@ public static partial class CodeSnapshots
         return path => { var full = Path.Combine(root, path); return File.Exists(full) ? File.GetCreationTimeUtc(full) : null; };
     }
 
-    static (WorkspaceSnapshot A, WorkspaceSnapshot B) Completed(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false)
+    static (WorkspaceSnapshot A, WorkspaceSnapshot B) Completed(string settingsRoot, string workspace, WorkspaceSnapshot a, WorkspaceSnapshot b, bool fresh = false, CancellationToken ct = default)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (!SnapshotView.Comparable(a, b) && !gone.ContainsKey((a.Id, b.Id)))
         {
             var folder = Folder(settingsRoot, root); bool inOrder = a.At <= b.At;
-            if (CodeSnapshotGit.Complete(root, inOrder ? a : b, inOrder ? b : a, fresh, bytes => { var hash = CodeProtocol.Hash(bytes); Store(folder, hash, bytes); return hash; }, CancellationToken.None) is var (earlier, later))
+            if (CodeSnapshotGit.Complete(root, inOrder ? a : b, inOrder ? b : a, fresh, bytes => { var hash = CodeProtocol.Hash(bytes); Store(folder, hash, bytes); return hash; }, ct) is var (earlier, later))
             {
                 Rewrite(folder, earlier); Rewrite(folder, later);
                 (a, b) = inOrder ? (earlier, later) : (later, earlier);
@@ -269,7 +269,7 @@ public static partial class CodeSnapshots
         var path = Manifest(folder, snapshot.Id);
         if (!File.Exists(path)) return;
         var written = File.GetLastWriteTimeUtc(path);
-        WriteJson(path, snapshot);
+        WriteManifest(folder, snapshot);
         File.SetLastWriteTimeUtc(path, written);
     }
 
