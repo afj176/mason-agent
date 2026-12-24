@@ -388,7 +388,8 @@ public static class CodeNativeProtocol
         if(root.ValueKind!=JsonValueKind.Object||!root.TryGetProperty("result",out var result))return Fields(content);
         var text=result.ValueKind==JsonValueKind.String?result.GetString()!:result.GetRawText();
         var state=root.TryGetProperty("state",out var s)&&s.ValueKind==JsonValueKind.String?s.GetString():null;
-        if(state is not (null or "Completed"))text=state+": "+text;
+        // Some results begin with how it ended themselves.
+        if(state is not (null or "Completed")&&!text.StartsWith(state+":",StringComparison.OrdinalIgnoreCase))text=state+": "+text;
         if(root.TryGetProperty("mason_note",out var note)&&note.ValueKind==JsonValueKind.String&&note.GetString() is {Length:>0} said)text+="\n"+said;
         return text;
     }

@@ -56,7 +56,10 @@ public sealed partial class CodeEngine
             if (moved.Now != null) throw new InvalidDataException(op.MoveTo + " already exists, so " + path + " was not moved there.");
             file.Now = null; moved.Now = after;
         }
-        var planned = files.Where(f => f.Now != f.Before?.Content).Select(f => (f.Path, f.Before, After: f.Now)).ToList();
+        // A file that moves is written at its new place before it goes from the old one, so it is never nowhere. Only what
+        // stands where a folder has to be goes first.
+        int Turn(PatchedFile file) => file.Now != null ? 1 : files.Any(f => f.Now != null && f.Path.StartsWith(file.Path + "/", StringComparison.OrdinalIgnoreCase)) ? 0 : 2;
+        var planned = files.Where(f => f.Now != f.Before?.Content).OrderBy(Turn).Select(f => (f.Path, f.Before, After: f.Now)).ToList();
         if (planned.Count == 0) throw new InvalidDataException("The patch changes nothing.");
         // Sizes and text are checked before the first file is written.
         foreach (var item in planned) if (item.After != null) _ = CodeWorkspace.Bytes(item.After, item.Before?.Bom == true);
@@ -98,7 +101,17 @@ public sealed partial class CodeEngine
                     : scope.Create(path, after, () => Journal(null, after));
                 edit.Written(edited);
             }
-            catch { edit.TakeBack(); throw; }
+            catch (Exception error)
+            {
+                edit.TakeBack();
+                // The files before it are written already, and the model has to know which (docs/design/review-fixes.md §24).
+                if (!CodeToolFailure.Known(error)) try { diagnostic?.Invoke(error); } catch { /* Diagnostics cannot suppress the failure receipt. */ }
+                var why = CodeToolFailure.Unwritten(path, Path.Combine(scope.Root, path), after == null, error);
+                if (report.Count == 0) throw error is CodeStaleEditException ? error : new IOException(why + "\nNothing was changed.", error);
+                int written = report.Count;
+                return new(why + "\nNot changed: " + string.Join(", ", planned.Skip(written).Select(p => p.Path)) + ".\nChanged before that:\n" + string.Join("\n", report), "changes", "", Failed: true)
+                    { ChangedFile = firstWritten, Created = firstCreated, HelperChanged = planned.Take(written).Select(p => p.Path).ToArray() };
+            }
             if (CodeDesign.InDesign(edited.Path)) { DesignWritten(session, scope, edited.Path, edited.Content); CodeDesign.Raise(scope.Root, [CodeDesign.Normalize(edited.Path)]); }
             session.Seen[edited.Path] = edited.Content;
             firstWritten ??= edited.Path; if (firstWritten == edited.Path) firstCreated = before == null;

@@ -67,18 +67,23 @@ internal static class CodeIsolatedBrowser
     /// <summary>What a visit says when the page went to another site: only the project's own pages are read.</summary>
     internal const string Left = "The page navigated away from the project.";
 
-    internal static Task<IBrowser> Launch(IPlaywright driver)
+    /// <summary>Checks put another program in Edge's place.</summary>
+    internal static string? Program { get; set; }
+    internal static async Task<IBrowser> Launch(IPlaywright driver)
     {
-        var edge = new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles }
+        var edge = Program ?? new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles }
             .Select(folder => Path.Combine(Environment.GetFolderPath(folder), "Microsoft", "Edge", "Application", "msedge.exe")).FirstOrDefault(File.Exists)
             ?? throw new FileNotFoundException("Microsoft Edge is required to open a page in the isolated browser.");
-        return driver.Chromium.LaunchAsync(new() { ExecutablePath = edge, Headless = true, ChromiumSandbox = true, Timeout = 15000,
+        var options = new BrowserTypeLaunchOptions { ExecutablePath = edge, Headless = true, ChromiumSandbox = true, Timeout = 15000,
             Args = ["--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-quic", "--disable-features=ExternalProtocolDialogShowAlwaysOpenCheckbox",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--proxy-server=http://discard.invalid:9", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND",
                 // WebGL draws in software, the same on every computer. Without a GPU (a VM, a CI runner) Edge otherwise
                 // falls back to Windows' WARP renderer, which leaves a WebGL canvas one colour, so a page that draws
                 // would be reported as blank. Only the project's own pages are opened here, offline.
-                "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+                "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] };
+        try { return await driver.Chromium.LaunchAsync(options); }
+        // Its own words are about a closed page, with the whole command line under them.
+        catch (Exception e) when (e is PlaywrightException or TimeoutException) { throw new IOException("Microsoft Edge could not be started, so the page was not opened.", e); }
     }
 
     /// <summary>One visit of a page in a fresh offline context at the given width.</summary>

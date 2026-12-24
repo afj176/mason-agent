@@ -152,6 +152,8 @@ static class AgentLoopChecks
         check(!ctxModel.Systems[0].Contains("LPAC") && !ctxModel.Systems[0].Contains("browser acceptance checks"), "§5 sandbox and browser-check text are not in the system message");
         check(CodeNativeProtocol.Receipt(CodeProtocol.ToolReceipt("run_command", Guid.NewGuid(), "Completed", "exit 0\nok")) == "exit 0\nok" &&
             CodeNativeProtocol.Receipt(CodeProtocol.ToolReceipt("read_file", Guid.NewGuid(), "Denied", "No.")) == "Denied: No.", "§5 a tool result is the plain result, with the exit code for commands");
+        check(CodeNativeProtocol.Receipt(CodeProtocol.ToolReceipt("write_file", Guid.NewGuid(), "Not run", CodeEngine.DependsOnFailure)) == CodeEngine.DependsOnFailure &&
+            CodeNativeProtocol.Receipt(CodeProtocol.ToolReceipt("browse_page", Guid.NewGuid(), "Failed", "FAILED: page.html")) == "FAILED: page.html", "a result that begins with how it ended says so once");
         var native = CodeNativeProtocol.Options(new ChatServerInfo(true, true, 4096, 4096, false, "") { NativeTools = true }, "default");
         var json = CodeNativeProtocol.Options(new ChatServerInfo(true, true, 4096, 4096, false, ""), "default");
         check(native.ToolDefinitions.HasValue && native.Temperature == null && native.TopP == null && native.TopK == null && json.Temperature == null,

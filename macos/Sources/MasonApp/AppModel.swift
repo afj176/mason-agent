@@ -1163,7 +1163,7 @@ final class AppModel: ObservableObject {
                     replace(working)
                     notice = "The conversation was replaced by a summary, which goes with your next request. The original messages are kept."
                 } else { notice = "There is nothing to compact yet." }
-            } catch { notice = describe(error) }
+            } catch { notice = Compaction.stopped(error) ?? describe(error) }
             _ = store.runEnded(current)
             live.end()
             running = false

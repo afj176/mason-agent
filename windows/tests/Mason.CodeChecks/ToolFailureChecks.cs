@@ -42,7 +42,7 @@ static class ToolFailureChecks
         var slow = await Work(Fresh(), Call("run_command", new { command = "echo started& ping -n 30 127.0.0.1 >nul", timeout_seconds = 1 }));
         var stopped = Last(slow, "run_command");
         check(stopped.State == "Failed" && stopped.Result.Contains("started") && slow.Messages.Any(m => m.Content.Contains("[Stopped: the command exceeded 1 seconds.]") && m.Content.Contains("started")), "a command over its time limit is a failed step with what it printed until then");
-        check(CodeScenes.Command(stopped).ExitCode == null && stopped.ExitCode == null, "it shows no exit code: Mason stopped it");
+        check(CodeScenes.Command(stopped).ExitCode == null && stopped.ExitCode == null && !slow.Messages.Any(m => m.Content.Contains("exit -1")), "it shows no exit code, and the model reads none: Mason stopped it");
         WentOn(slow, "a command over its limit");
 
         var flow = Fresh(); File.WriteAllText(Path.Combine(flow.Workspace, "mason.workflows.json"), Json(new { version = 1, workflows = new { wait = new { executable = "cmd", arguments = new[] { "/c", "echo building& ping -n 30 127.0.0.1 >nul" } } } }));
@@ -78,6 +78,27 @@ static class ToolFailureChecks
             var (ends, clipped) = await CodeCommand.ReadHeadAndTail(read, default);
             check(goesOn && size < 24L << 20 && clipped && ends.StartsWith("the start\n", StringComparison.Ordinal) && ends.EndsWith("the end\n", StringComparison.Ordinal), $"a program that never stops printing does not fill the disk: {size >> 20} MiB for 64 MiB");
         }
+
+        // ── tools that wait in their group, and jobs ─────────────────────────────────────────
+        var early = await Work(Fresh(), Call("poll_job", new { id = "x", wait_ms = 1 }), Call("start_terminal", new { executable = "cmd", arguments = new[] { "/c", "exit" }, directory = "." }), Call("run_workflow", new { name = "wait" }), Call("mcp_call", new { server = "x", tool = "y", arguments_json = "{}" }), Call("web_search", new { query = "x" }));
+        foreach (var (tool, group) in new[] { ("poll_job", "jobs"), ("start_terminal", "jobs"), ("run_workflow", "workflows"), ("mcp_call", "mcp"), ("web_search", "web") })
+            check(Last(early, tool) is { State: "Failed" } wait && wait.Result == $"Load the {group} tools first with enable_tools group {group}.", $"{tool} before its group is loaded says which group: " + Last(early, tool).Result);
+        WentOn(early, "tools that wait in their group");
+        var low = await Work(Fresh(CodePermission.WorkspaceEdits), Call("poll_job", new { id = "x", wait_ms = 1 }));
+        check(Last(low, "poll_job") is { State: "Denied" } denied && denied.Result.Contains("needs the Auto access level"), "with a lower level it is still the level that is missing");
+
+        var job = Fresh(); var asking = new ScriptedModelServer((body, turn) =>
+        {
+            var id = turn < 2 ? "" : body.GetProperty("messages").EnumerateArray().Select(m => System.Text.RegularExpressions.Regex.Match(m.GetProperty("content").ToString(), "\"id\":\"([0-9a-f]{32})\"")).Last(m => m.Success).Groups[1].Value;
+            return turn switch
+            {
+                0 => Calls("tool_calls", Call("enable_tools", new { group = "jobs" })), 1 => Calls("tool_calls", Call("start_job", new { executable = "ping", arguments = new[] { "-n", "30", "127.0.0.1" }, directory = "." })),
+                2 => Calls("tool_calls", Call("stop_job", new { id })), 3 => Calls("tool_calls", Call("poll_job", new { id, wait_ms = 100 })), _ => Words("Done.")
+            };
+        });
+        await Engine(asking.Coder()).Run(job, "Do it.", default);
+        check(Last(job, "stop_job") is { State: "Completed" } ended && ended.Result.Contains("\"state\":\"Stopped\"") && Last(job, "poll_job") is { State: "Completed" } polled && polled.Result.Contains("\"state\":\"Stopped\""),
+            "a job the model stopped is a stopped job when it is read again: " + Last(job, "poll_job").Result);
 
         // ── servers ──────────────────────────────────────────────────────────────────────────
         using var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); int port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
@@ -126,6 +147,12 @@ static class ToolFailureChecks
         clock.Restart(); var start = await Visit("start.html", new { action = "look" });
         check(start.Contains(CodePageWatch.Stopped) && start.Contains("1. look: ok (shows: Here)") && clock.Elapsed.TotalSeconds < 15, $"so is one that does it while it loads ({clock.Elapsed.TotalSeconds:0} s): " + start.ReplaceLineEndings(" "));
         CodePageWatch.Patience = TimeSpan.FromSeconds(10);
+
+        // An installed browser that doesn't start, as where a policy blocks it.
+        CodeIsolatedBrowser.Program = Path.Combine(Environment.SystemDirectory, "where.exe");
+        try { await Work(site, Call("browse_page", new { url = "index.html", steps = Array.Empty<object>() })); } finally { CodeIsolatedBrowser.Program = null; }
+        check(Last(site, "browse_page") is { State: "Failed", Result: "Microsoft Edge could not be started, so the page was not opened." }, "Edge that doesn't start is said as that: " + Last(site, "browse_page").Result.ReplaceLineEndings(" "));
+        WentOn(site, "Edge that doesn't start");
 
         // ── the web ──────────────────────────────────────────────────────────────────────────
         async Task<bool> Later(string host, CancellationToken ct) { await Task.Delay(700, ct); return true; }

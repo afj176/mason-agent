@@ -63,7 +63,7 @@ static class UndoFileChecks
             string mine = p.Read("a.txt") + "mine\n"; p.Write("a.txt", mine);
             await Do(p, "Request two", second);
             bool moves = name.EndsWith(" moves it");
-            check(Rows(p.Session) == (moves ? "a.txt, b.txt" : "a.txt"), name + ": one open row for the file: " + Rows(p.Session));
+            check(Rows(p.Session) == (moves ? "b.txt, a.txt" : "a.txt"), name + ": one open row for the file: " + Rows(p.Session));
             string said = Undo(p, "a.txt");
             check(p.Read("a.txt") == mine, name + ": Undo file goes back to the user's version: " + said + " · " + p.Read("a.txt").ReplaceLineEndings("|"));
             check(Rows(p.Session) == (moves ? "b.txt, a.txt undone" : "a.txt undone") && Undo(p, "a.txt").Contains("no open change"), name + ": and there is nothing before it to undo: " + Rows(p.Session));

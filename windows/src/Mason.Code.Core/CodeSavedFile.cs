@@ -51,9 +51,13 @@ public static class CodeSavedFile
     {
         for (int attempt = 0; ; attempt++)
             try { File.Move(written, path, true); return; }
-            // One that is marked read-only stays refused, however long it is tried.
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException && (e.HResult & 0xffff) is 5 or 32 or 33 && attempt < 44 && new FileInfo(path) is not { Exists: true, IsReadOnly: true })
-            { Thread.Sleep(Math.Min(50, 10 * (attempt + 1))); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && (e.HResult & 0xffff) is 5 or 32 or 33)
+            {
+                // One that is marked read-only stays refused, however long it is tried.
+                if (new FileInfo(path) is { Exists: true, IsReadOnly: true }) throw new UnauthorizedAccessException(path + " is marked read-only.", e);
+                if (attempt == 44) throw new IOException("Another program has " + path + " open, or it may not be changed.", e);
+                Thread.Sleep(Math.Min(50, 10 * (attempt + 1)));
+            }
     }
 
     /// <summary>For what Mason remembers for itself: what the file holds. One that can't be understood is put aside, and

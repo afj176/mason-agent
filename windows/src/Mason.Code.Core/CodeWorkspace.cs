@@ -265,6 +265,8 @@ public sealed class CodeWorkspace
         using var current = new MemoryStream(); stream.CopyTo(current);
         if (CodeProtocol.Hash(current.ToArray()) != file.Sha256) throw new CodeStaleEditException(CodeEdits.ChangedWhileWaiting(file.Path, null, null));
         onCommit?.Invoke(file,content);
+        // The room for a longer text is taken first, so on a full disk the file stays as it was.
+        if (bytes.Length > stream.Length) stream.SetLength(bytes.Length);
         stream.Position = 0; stream.Write(bytes); stream.SetLength(bytes.Length); stream.Flush(true);
         return new(file.Path, content, CodeProtocol.Hash(bytes), file.Bom);
     }

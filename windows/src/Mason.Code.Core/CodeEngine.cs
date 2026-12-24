@@ -1153,6 +1153,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     static bool SameOperation(CodeAction left, CodeAction right) =>
         left.Tool == right.Tool && JsonElement.DeepEquals(left.Arguments, right.Arguments);
 
+    /// <summary>What a tool says while its group isn't loaded.</summary>
+    static string LoadFirst(string group) => "Load the " + group + " tools first with enable_tools group " + group + ".";
     static string? Text(JsonElement a, string key) => a.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     static int? Number(JsonElement a, string key) => a.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
     static bool Flag(JsonElement a, string key) => a.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.True;
@@ -1226,7 +1228,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         {
             case "start_terminal": case "terminal_status": case "terminal_input": case "terminal_stop":
             {
-                if(session.Mode!="build" || session.Permission < CodePermission.Auto || !services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Terminals need the Auto access level and the jobs tools. If they are needed, ask the user to pick Auto from the access chip.");
+                if(session.Mode!="build" || session.Permission < CodePermission.Auto)throw new UnauthorizedAccessException("Terminals need the Auto access level and the jobs tools. If they are needed, ask the user to pick Auto from the access chip.");
+                if(!services.Enabled.Contains(tool))throw new InvalidOperationException(LoadFirst("jobs"));
                 var tasks=new LocalTasks(store.SettingsRoot);
                 if(tool=="start_terminal"){
                     CodeProtocol.Exact(a,"executable","arguments","directory");
@@ -1275,7 +1278,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 return new(services.Skill(S(a,"name")));
             case "web_fetch": case "web_search":
             {
-                if(!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Load the web tools first with enable_tools group web.");
+                if(!services.Enabled.Contains(tool))throw new InvalidOperationException(LoadFirst("web"));
                 if(!CodeNetworkSettings.WebOffered(session))throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask.");
                 bool refused=false;
                 var web=new CodeWeb(async (host,token)=>{
@@ -1333,7 +1336,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "browse_page" when !(a.ValueKind==JsonValueKind.Object && a.TryGetProperty("task",out _)):
                 return await BrowsePage();
             case "browse_page": case "start_job": case "poll_job": case "stop_job": case "run_workflow": case "mcp_tools": case "mcp_call": case "mcp_resources": case "mcp_read":
-                if(session.Mode!="build"||session.Permission < CodePermission.Auto||tool!="browse_page"&&!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.");
+                if(session.Mode!="build"||session.Permission < CodePermission.Auto)throw new UnauthorizedAccessException("This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.");
+                if(tool!="browse_page"&&!services.Enabled.Contains(tool))throw new InvalidOperationException(LoadFirst(tool=="run_workflow"?"workflows":tool.StartsWith("mcp_",StringComparison.Ordinal)?"mcp":"jobs"));
                 if(tool=="browse_page"){
                     // The older {path, task} form: the connected model drives the page itself.
                     CodeProtocol.Exact(a,"path","task");
@@ -1538,7 +1542,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // normal result (harness-speed §6): the model reads "exit N" first, the activity keeps the exit code for the
                 // UI's "Exit N" label, and the run keeps the command outstanding until it passes.
                 var said = JsonSerializer.Serialize(command);
-                var text = new System.Text.StringBuilder("exit " + command.ExitCode + "\n" + command.Output);
+                // One that Mason stopped at its time limit has no exit code; its output ends with why.
+                var text = new System.Text.StringBuilder(command.TimedOut ? command.Output.TrimStart('\n') : "exit " + command.ExitCode + "\n" + command.Output);
                 if (command.Truncated) text.Append("\n[Output clipped.]");
                 // A command Mason stopped at its time limit did not finish: a failed step, with what it printed so far.
                 return new(said, Failed: command.TimedOut) { ModelContent = text.ToString(), ExitCode = command.TimedOut ? null : command.ExitCode };

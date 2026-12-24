@@ -327,9 +327,9 @@ static class SavedFileChecks
         }
         var before = File.ReadAllText(file);
         using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
-            check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is IOException or UnauthorizedAccessException, "one that a program keeps open is not replaced in the end");
+            check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is IOException { Message: var why } && why == "Another program has " + file + " open, or it may not be changed.", "one that a program keeps open is not replaced in the end, and it is named");
         File.SetAttributes(file, FileAttributes.ReadOnly); var clock = System.Diagnostics.Stopwatch.StartNew();
-        try { check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is UnauthorizedAccessException && clock.Elapsed < TimeSpan.FromSeconds(2), "one that is marked read-only isn't either, and that is said at once"); }
+        try { check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is UnauthorizedAccessException { Message: var why } && why == file + " is marked read-only." && clock.Elapsed < TimeSpan.FromSeconds(2), "one that is marked read-only isn't either, and that is said at once"); }
         finally { File.SetAttributes(file, FileAttributes.Normal); }
         check(File.ReadAllText(file) == before && Directory.GetFiles(folder).Length == 1, "it still holds what it held, and nothing is left beside it");
     }

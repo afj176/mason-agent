@@ -185,6 +185,11 @@ public enum Compaction {
         return "\(request.prefix(256)) … \(request.suffix(256))"
     }
 
+    /// What the window says when you stopped it; nil when something else ended it.
+    public static func stopped(_ error: Error) -> String? {
+        error is CancellationError || Task.isCancelled ? "Compaction was stopped. The conversation is unchanged." : nil
+    }
+
     /// `begin` hears that a summary is being written, before the first request for it. It is not called when there is nothing
     /// to summarize.
     public static func compact(_ session: inout Session, model: ChatModel, keep: Int, window: Int? = nil, tokens: Int = Compaction.summaryTokens, tools: [ToolSpec] = [],
