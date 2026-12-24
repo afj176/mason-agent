@@ -545,6 +545,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             // Tools paused for the current step, with the refusal a call to one of them gets.
             var paused=new Dictionary<string,string>(StringComparer.Ordinal);
+            // What the server said, while a prompt it turned down as longer than its context is shortened and asked again.
+            Exception? turnedDown = null;
             // A response is one step: the calls it holds all run (or get a Not run result), even on the last step.
             for (int step = 0; stepLimit == null || step < stepLimit || pendingCalls.Count > 0; step++)
             {
@@ -600,31 +602,44 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (CodeStepLimit.LimitsLine(step + 1, stepLimit, WorkedSince(runStarted), TimeLimit) is { } limits) notes.Add(limits);
                 // agent-loop.md §7: what the user sent while the model worked goes in before this call.
                 TakeSteering(session);
-                var checkpointBefore = session.Checkpoints.LastOrDefault();
-                var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation);
+                var shortenedBefore = (session.Checkpoints.LastOrDefault(), session.ClearedResultsBefore, session.CutResult);
+                CodeMessage[] messages;
+                try { messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation); }
+                catch (InvalidOperationException) when (turnedDown != null && session.AutomaticCompaction)
+                {
+                    // Nothing is left to shorten. What the server turned down would be turned down again.
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(turnedDown); throw;
+                }
                 // run-fixes.md §2: a message sent while the context was compacted goes with this call, not the one after it.
                 int beforeLate = session.Messages.Count;
                 if (TakeSteering(session)) { messages = [.. messages, .. session.Messages.Skip(beforeLate)]; Save(); }
                 if (notes.Count > 0) messages = [.. messages, new CodeMessage("user", CodeProtocol.StepNotePrefix + string.Join("\n", notes))];
-                // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
+                // Shortening drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
                 // It shows as its own line in the thread (CodeCompactionLine), not in the "Mason caught" ledger.
-                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore)) unchangedReads.Clear();
+                if (shortenedBefore != (session.Checkpoints.LastOrDefault(), session.ClearedResultsBefore, session.CutResult)) { unchangedReads.Clear(); previousFileRead = null; previousReadResult = null; }
                 if (step == 0 && session.Mode == "build")
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };
+                int liveMark = 0;
                 try
                 {
                     session.Live?.ModelCallStarted("step");
                     // harness-parity §2: a dropped connection, a cut-off stream, a 5xx or a 429 asks for the same step again with
                     // backoff; the partial reply is thrown away.
-                    int liveMark = session.Live?.Mark ?? 0;
+                    liveMark = session.Live?.Mark ?? 0;
                     try { action = await CodeModelDrops.Retry(() => model.Next(messages, text => session.LiveMessage = text, cancellation), (attempt, wait, _) =>
                         { session.LiveMessage = ""; session.Live?.Discard(liveMark); session.Detail = $"The model server dropped the reply · asking again in {Math.Max(1, (int)Math.Round(wait.TotalSeconds))}s ({attempt}/{CodeModelDrops.Backoff.Count})"; Changed(); }, cancellation); }
                     finally { session.Live?.ModelCallEnded("step"); }
                     cancellation.ThrowIfCancellationRequested();
                     // §3: an older name runs as the offered tool, and is recorded and shown under the offered name.
                     action = CodeToolAliases.Offered(action) with { More = action.More.Select(CodeToolAliases.Offered).ToArray() };
-                    ask = CodeAsks.Of(action);
+                    ask = CodeAsks.Of(action); turnedDown = null;
+                }
+                catch (Exception error) when (turnedDown == null && CodePromptRefusal.Of(error) != null)
+                {
+                    // docs/design/review-fixes.md §9: the server counts this prompt as longer than its context. The conversation is
+                    // shortened and asked once more; the model did not see this step.
+                    turnedDown = error; step--; session.LiveMessage = ""; session.Live?.Discard(liveMark); continue;
                 }
                 catch (CodeModelDroppedException error)
                 {

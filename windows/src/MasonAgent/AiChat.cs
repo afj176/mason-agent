@@ -460,9 +460,11 @@ public sealed partial class LocalAiClient
                 int status = (int)response.StatusCode;
                 string said; try { said = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false); } catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException) { said = ""; }
                 // agent-loop.md §4: a server that rejects tools[] says so in its error; the coding agent then uses its JSON format.
-                if (options.ToolDefinitions.HasValue && status is 400 or 422 or 500 or 501 && said.Contains("tool", StringComparison.OrdinalIgnoreCase)) throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {status}).");
-                throw new Mason.Code.CodeModelHttpException(ServerWords(said) is { Length: > 0 } words ? $"The model server returned HTTP {status}. {words}" : $"Local chat returned HTTP {status}; " + (status is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
-                    response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
+                var failure = new Mason.Code.CodeModelHttpException(ServerWords(said) is { Length: > 0 } words ? $"The model server returned HTTP {status}. {words}" : $"Local chat returned HTTP {status}; " + (status is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
+                    response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null) { Answer = said };
+                if (options.ToolDefinitions.HasValue && status is 400 or 422 or 500 or 501 && said.Contains("tool", StringComparison.OrdinalIgnoreCase) && Mason.Code.CodePromptRefusal.Of(failure) == null)
+                    throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {status}).");
+                throw failure;
             }
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                 throw new InvalidDataException("The endpoint did not return an event stream.");
@@ -528,7 +530,7 @@ public sealed partial class LocalAiClient
             if (!payload.StartsWith('{')) return;
             using var json = Read(payload);
             var root = json.RootElement;
-            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException("The model server reported: " + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
+            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
             if (root.TryGetProperty("timings", out var timings) && timings.ValueKind == JsonValueKind.Object &&
                 timings.TryGetProperty("predicted_per_second", out var rate) && rate.ValueKind == JsonValueKind.Number && rate.TryGetDouble(out double perSecond) && double.IsFinite(perSecond) && perSecond > 0)
                 generationRate = perSecond;
@@ -540,7 +542,7 @@ public sealed partial class LocalAiClient
             if (observedModel == null && root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String) observedModel = model.GetString();
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
             {
-                if (ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException("The model server reported: " + words);
+                if (ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + words);
                 return;
             }
             if (choices.GetArrayLength() == 0 || choices[0] is not { ValueKind: JsonValueKind.Object } choice) return; // Optional usage-only event.
@@ -612,7 +614,7 @@ public sealed partial class LocalAiClient
                     data.Append(value);
                 }
                 // Older llama.cpp servers send an error as a field of its own.
-                else if (line.StartsWith("error:", StringComparison.Ordinal)) throw new InvalidDataException("The model server reported: " + ServerWords(line[6..]));
+                else if (line.StartsWith("error:", StringComparison.Ordinal)) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + ServerWords(line[6..]));
                 if (ended) break;
             }
         }

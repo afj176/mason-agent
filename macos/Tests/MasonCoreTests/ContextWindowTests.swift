@@ -24,6 +24,9 @@ final class ContextWindowTests: XCTestCase {
         var strict = false
         /// Whether it writes the summary it is asked for.
         var writes = true
+        /// Whether its replies say how many tokens the prompt took, whether it says how large its context is, and whether it
+        /// names the sizes when a prompt does not fit.
+        var counts = true, says = true, names = true
         private(set) var refused = 0
         private(set) var prompts: [Int] = [], summaries: [Int] = [], seen: [[ChatMessage]] = []
         private let answer: (Int) -> ModelReply
@@ -40,11 +43,12 @@ final class ContextWindowTests: XCTestCase {
             }
             return (letters + ContextWindowTests.letters(tools)) * 10 / tenTokens
         }
-        func contextWindow() async -> Int? { window }
+        func contextWindow() async -> Int? { says ? window : nil }
         func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
             let prompt = count(messages, tools)
             if strict, let window, prompt + fixed > window {
                 refused += 1
+                if !names { throw MasonError.http(400, "The model server returned HTTP 400. Prompt is too long for the context") }
                 throw MasonError.http(400, "The model server returned HTTP 400. the request (\(prompt + fixed) tokens) exceeds the available context size (\(window) tokens), try increasing it")
             }
             if messages.first?.content.contains("You condense a coding session") == true {
@@ -53,7 +57,7 @@ final class ContextWindowTests: XCTestCase {
             }
             prompts.append(prompt + fixed); seen.append(messages)
             var reply = answer(prompts.count)
-            reply.promptTokens = prompt + fixed
+            if counts { reply.promptTokens = prompt + fixed }
             return reply
         }
     }
@@ -404,7 +408,7 @@ final class ContextWindowTests: XCTestCase {
         XCTAssertEqual(results(model.seen.first ?? []), [result], how)
     }
 
-    /// Messages sent while a step runs go in after its result. This server finds the prompt with them too long.
+    /// Messages sent while a step runs go in after its result, and are part of the next prompt.
     func testAResultTheModelHasNotSeenStaysBeforeMessagesSentMeanwhile() async throws {
         var (store, session) = try grown(7, 7_400)
         try Self.text(29_000, 3).write(toFile: session.workspace + "/long.txt", atomically: true, encoding: .utf8)
@@ -419,7 +423,7 @@ final class ContextWindowTests: XCTestCase {
         await agent?.run(&session, request: "Read long.txt.")
         let how = "\(model.prompts) of \(model.window ?? 0), \(model.summaries.count) summaries"
         XCTAssertEqual(session.state, "Completed", how + ": " + session.detail)
-        XCTAssertEqual(model.refused, 1, how)
+        XCTAssertEqual(model.refused, 0, how)
         guard model.seen.count == 2 else { return XCTFail(how) }
         let seen = results(model.seen[1])
         XCTAssertEqual(seen.count, 1, how)
@@ -484,6 +488,119 @@ final class ContextWindowTests: XCTestCase {
         XCTAssertEqual(begins([user, user, answer], request: TurnPlaces.gone), 3)
         XCTAssertEqual(begins([user], request: nil), 0)
         XCTAssertEqual(Compaction.unanswered(Session(workspace: "/tmp")), 0)
+    }
+
+    // MARK: a server that does not count
+
+    /// One or two parts of a long file at each of fifty steps.
+    private func parts(_ step: Int) -> ModelReply {
+        guard step <= 50 else { return ModelReply(text: "Done.") }
+        return ModelReply(toolCalls: (0...(step % 2)).map { part in
+            let offset = step * 100 + part * 50 + 1, limit = 60 + step * 37 % 90
+            return ToolCall(id: "p\(step)-\(part)", name: "read_file", arguments: "{\"path\":\"long.txt\",\"offset\":\(offset),\"limit\":\(limit)}")
+        })
+    }
+    /// A project with that file, in a session whose last server counted.
+    private func counted(_ window: Int) async throws -> (store: SessionStore, session: Session) {
+        var (store, session) = try project()
+        try Self.text(150_000, 1).write(toFile: session.workspace + "/long.txt", atomically: true, encoding: .utf8)
+        await run(&session, store, CountingModel(window: window), "Hello.")
+        XCTAssertNotNil(session.promptTokens)
+        return (store, session)
+    }
+
+    /// Mason has only its own reckoning of all it sends then, and the count of an earlier server says nothing.
+    func testALongRunWithAServerThatNeverCounts() async throws {
+        for window in [16_384, 32_768] {
+            for letters in [40, 26] {
+                var (store, session) = try await counted(window)
+                let model = CountingModel(window: window, parts)
+                model.tenTokens = letters
+                model.strict = true
+                model.counts = false
+                await run(&session, store, model, "Read it all.")
+                let how = "\(window) tokens, \(letters) characters for ten: \(model.prompts.count) prompts, the longest \(model.prompts.max() ?? 0), \(model.refused) refused, \(model.summaries.count) summaries"
+                XCTAssertEqual(session.state, "Completed", how + ": " + session.detail)
+                XCTAssertEqual(session.turns.last?.answer, "Done.", how)
+                XCTAssertEqual(session.activities.filter { $0.tool == "read_file" && $0.state == .completed }.count, 75, how)
+                XCTAssertEqual(model.refused, 0, how)
+                XCTAssertTrue(shortened(session), how)
+                XCTAssertNil(session.promptTokens, how)
+            }
+        }
+    }
+
+    /// It turns down what is too long without a number. The conversation is shortened and asked once more.
+    func testAServerThatNamesNoNumbersAtAll() async throws {
+        // It says how large its context is, and puts more into the prompt than Mason can know of.
+        var (store, session) = try grown(6, 3_800)
+        let small = CountingModel(window: 16_384)
+        small.strict = true
+        small.counts = false
+        small.names = false
+        small.fixed = 7_500
+        await run(&session, store, small)
+        XCTAssertEqual(session.state, "Completed", session.detail)
+        XCTAssertEqual(small.refused, 1)
+        XCTAssertEqual(small.prompts.count, 1)
+        XCTAssertTrue(shortened(session))
+        // Nobody knows how large its context is. After the first refusal the conversation is shortened in time.
+        (store, session) = try await counted(16_384)
+        let unknown = CountingModel(window: 16_384, parts)
+        unknown.strict = true
+        unknown.counts = false
+        unknown.names = false
+        unknown.says = false
+        await run(&session, store, unknown, "Read it all.")
+        XCTAssertEqual(session.state, "Completed", session.detail)
+        XCTAssertEqual(session.activities.filter { $0.tool == "read_file" && $0.state == .completed }.count, 75)
+        XCTAssertEqual(unknown.refused, 1, "\(unknown.prompts.count) prompts, \(unknown.summaries.count) summaries")
+    }
+
+    /// The sizes are reckoned alike before and after, so the line in the thread can name them.
+    func testAShorteningWithoutACountNamesItsSizes() async throws {
+        var (store, session) = try grown(0, 0)
+        for number in 0..<12 {
+            session.messages.append(ChatMessage(role: "user", content: Self.text(4_000, number)))
+            session.messages.append(ChatMessage(role: "assistant", content: "Read."))
+        }
+        let model = CountingModel(window: 16_384)
+        model.strict = true
+        model.counts = false
+        await run(&session, store, model)
+        XCTAssertEqual(session.state, "Completed", session.detail)
+        XCTAssertEqual(model.refused, 0)
+        let mark = try XCTUnwrap(session.turns.last?.compacted?.first), sent = try XCTUnwrap(model.prompts.first)
+        XCTAssertGreaterThan(mark.before ?? 0, 16_384 * 3 / 4)
+        XCTAssertGreaterThanOrEqual(mark.after ?? 0, sent, "what is left, with the tools")
+        XCTAssertLessThan(mark.after ?? 0, sent * 3 / 2)
+    }
+
+    func testAZeroIsNoCount() throws {
+        var stream = StreamAssembler()
+        _ = try stream.deltas(line: #"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}"#)
+        XCTAssertNil(stream.reply.promptTokens)
+        _ = try stream.deltas(line: #"data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":1}}"#)
+        XCTAssertEqual(stream.reply.promptTokens, 120)
+    }
+
+    /// Rules and tools fill most of this context, so nothing can be shortened at first. The thread does not say it was.
+    func testTheThreadNamesAShorteningOnlyWhenASummaryIsWritten() async throws {
+        for counts in [true, false] {
+            var (store, session) = try project()
+            let model = CountingModel(window: try await beside() * 5 / 4) { $0 <= 12 ? Self.reads(["a.txt"], $0) : ModelReply(text: "Done.") }
+            model.counts = counts
+            var rows = 0, calls = 0
+            await Agent(store: store, model: model, approve: { _ in true }, emit: { event in
+                if case .check(LiveWords.compacting) = event { rows += 1 }
+                if case .modelCallStarted("compaction") = event { calls += 1 }
+            }).run(&session, request: "Read a.txt.")
+            let how = "\(model.prompts) of \(model.window ?? 0), \(model.summaries.count) summaries"
+            XCTAssertEqual(session.state, "Completed", how + ": " + session.detail)
+            XCTAssertGreaterThan(model.summaries.count, 0, how)
+            XCTAssertEqual(rows, session.turns.last?.compacted?.count, how)
+            XCTAssertEqual(calls, rows, how)
+        }
     }
 
     // MARK: a server that turns a prompt down

@@ -9,7 +9,9 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
 {
     public const string Model = "scripted";
     public static readonly AiEndpointProfile Profile = new() { Model = Model, Endpoint = "http://127.0.0.1:18199" };
-    public int Context { get; init; } = 32768;
+    public int Context { get; set; } = 32768;
+    /// <summary>Tokens every prompt of a run holds beside its messages and tools, as with long rules.</summary>
+    public int Others { get; init; }
     public bool NativeTools { get; init; } = true;
     public string Template { get; init; } = "plain";
     /// <summary>False: a server that is not llama.cpp, so it says nothing about its context and counts nothing.</summary>
@@ -34,13 +36,16 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
                 return reply(body, Chats.Count - 1);
             case "/v1/models": answer = new { data = new[] { new { id = Model } } }; break;
             case "/props" when Props: answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools }, default_generation_settings = new { n_ctx = Context } }; break;
-            case "/apply-template": answer = new { prompt = string.Join("\n", body.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText())) + (body.TryGetProperty("tools", out var tools) ? tools.GetRawText() : "") }; break;
+            case "/apply-template": answer = new { prompt = Rendered(body) + (Others > 0 && body.TryGetProperty("tools", out _) ? new string(' ', Others * 4) : "") }; break;
             case "/tokenize": answer = new { tokens = new int[body.GetProperty("content").GetString()!.Length / 4] }; break;
             default: return new(HttpStatusCode.NotFound);
         }
         return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(answer), Encoding.UTF8, "application/json") };
     }
 
+    static string Rendered(JsonElement chat) => string.Join("\n", chat.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText())) + (chat.TryGetProperty("tools", out var tools) ? tools.GetRawText() : "");
+    /// <summary>The tokens this server counts for a request.</summary>
+    public static int Prompt(JsonElement chat) => Rendered(chat).Length / 4;
     public static string Event(object delta, string? finish = null) => "data: " + JsonSerializer.Serialize(new { model = Model, choices = new[] { new { index = 0, delta, finish_reason = finish } } }) + "\n\n";
     public static HttpResponseMessage Stream(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "text/event-stream") };
     static HttpResponseMessage Ended(string body, string? finish) => Stream(body + (finish == null ? "" : Event(new { }, finish)) + "data: [DONE]\n\n");

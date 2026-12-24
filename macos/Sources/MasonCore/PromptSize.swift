@@ -2,7 +2,7 @@ import Foundation
 
 /// How large the next prompt will be, so that shortening starts when it reaches three quarters of the loaded context
 /// (docs/design/review-fixes.md §9). The server counted the last prompt, with its tool definitions and pictures; what came
-/// after it is estimated from its length.
+/// after it is estimated from its length. When a server does not count, all of it is.
 enum PromptSize {
     /// About how many characters a token stands for, in prose and code.
     static let perToken = 4
@@ -21,16 +21,27 @@ enum PromptSize {
         return sum
     }
 
-    /// The next prompt of a session, or nil while the server has not counted one: before the first answer, and after a summary.
-    static func next(_ session: Session) -> Int? {
-        guard let counted = session.promptTokens else { return nil }
+    /// About what the next prompt of a session takes: the server's last count and what came after it. Without a count, as
+    /// after a summary, everything that is sent is estimated, the tools too. How far the last count reached stays known then.
+    /// When it is not, no server counts here and puts the estimate right, so it is taken at three characters a token.
+    static func next(_ session: Session, tools: [ToolSpec] = []) -> Int {
         let count = session.messages.count
-        var from = count
-        if let known = session.countedMessages { from = known }
-        // A session an earlier version saved does not say how far the count reached: it was made before the last answer.
-        else if let answer = session.messages.lastIndex(where: { $0.role == "assistant" }) { from = answer }
-        guard from <= count else { return nil }
-        return counted + tokens(session.messages[from...])
+        if let counted = session.promptTokens {
+            var from = count
+            if let known = session.countedMessages { from = known }
+            // A session an earlier version saved does not say how far the count reached: it was made before the last answer.
+            else if let answer = session.messages.lastIndex(where: { $0.role == "assistant" }) { from = answer }
+            if from <= count { return counted + tokens(session.messages[from...]) }
+        }
+        let all = tokens(session.messages) + toolTokens(tools)
+        let counts = session.promptTokens != nil || session.countedMessages != nil
+        return counts ? all : all * 4 / 3
+    }
+
+    /// Takes in what the server counted for the prompt it just answered. When it did not count, an older count says nothing.
+    static func count(_ tokens: Int?, _ session: inout Session) {
+        session.promptTokens = tokens
+        session.countedMessages = tokens == nil ? nil : session.messages.count
     }
 
     /// About what the tool definitions take.
@@ -49,10 +60,14 @@ enum PromptSize {
         private let rate: Double, tools: Int, since: Int
 
         init(_ session: Session, tools: [ToolSpec]) {
-            let count = session.messages.count, counted = min(session.countedMessages ?? count, count)
+            let count = session.messages.count
+            var counted = count, takes = 0
+            if let tokens = session.promptTokens { counted = min(session.countedMessages ?? count, count); takes = tokens }
+            // Without a count all of it is what `next` takes it for.
+            else { takes = PromptSize.next(session, tools: tools) }
             self.tools = PromptSize.toolTokens(tools)
             let guess = max(1, PromptSize.tokens(session.messages[..<counted]) + self.tools)
-            rate = Double(session.promptTokens ?? guess) / Double(guess)
+            rate = Double(takes) / Double(guess)
             since = count - counted
         }
 
@@ -112,9 +127,8 @@ enum PromptSize {
 
     /// Takes in what a refusal says: the size of the context and of the prompt that did not fit it. Without the server's
     /// numbers the context is taken to hold what it last took, or half of what it refused.
-    static func learn(_ refusal: Refusal, _ session: inout Session, window: Int?) -> Int {
-        var asked = tokens(session.messages)
-        if let counted = refusal.prompt ?? next(session) { asked = counted }
+    static func learn(_ refusal: Refusal, _ session: inout Session, window: Int?, tools: [ToolSpec] = []) -> Int {
+        let asked = refusal.prompt ?? next(session, tools: tools)
         var known = max(1, asked / 2)
         if let named = refusal.window ?? window { known = named }
         else if let took = session.promptTokens { known = max(known, took) }

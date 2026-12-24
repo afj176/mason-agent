@@ -806,6 +806,23 @@ public final class Agent {
             return steering
         }
     }
+    /// Puts them into the conversation (agent-loop.md §7). Returns whether there were any.
+    private func takeSteering(into session: inout Session) -> Bool {
+        let steering = takeSteering()
+        if steering.isEmpty { return false }
+        for message in steering {
+            // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
+            let said = Agent.steerLead + message.text
+            if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
+            else { session.messages.append(ChatMessage(role: "user", content: said)) }
+            // The thread shows it under the request with "Steered while working".
+            if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
+            emit(.steered(message.text))
+        }
+        forgetRefusals()
+        persist(session)
+        return true
+    }
 
     /// Sends a session's thinking level with its requests (docs/design/models-page.md, "Thinking"). Each run gets its
     /// own client, so this never reaches another session's requests. The choice is made once per run: Auto plans with
@@ -1170,27 +1187,32 @@ public final class Agent {
                     window = await model.contextWindow()
                     session.contextWindow = window
                 }
-                let promptSize = PromptSize.next(session)
+                // Messages the user sent while the model worked go in before this call, and count for its size.
+                if takeSteering(into: &session) { failures = [] }
+                let promptSize = PromptSize.next(session, tools: runOffered)
                 if !session.compactsAutomatically {
-                    // Off: never summarized by itself; a full context stops the run, with the originals kept.
-                    if Compaction.full(promptTokens: promptSize, window: window) { throw MasonError(Compaction.fullMessage) }
-                } else if Compaction.needed(promptTokens: promptSize, window: window), promptSize ?? 0 >= summaryAgainAt || !Compaction.hasRoom(promptTokens: promptSize, window: window) {
-                    emit(.check(LiveWords.compacting))
-                    emit(.modelCallStarted("compaction"))
+                    // Off: never summarized by itself; a full context stops the run, with the originals kept. That it is full
+                    // only a count can say.
+                    if session.promptTokens != nil, Compaction.full(promptTokens: promptSize, window: window) { throw MasonError(Compaction.fullMessage) }
+                } else if Compaction.needed(promptTokens: promptSize, window: window), promptSize >= summaryAgainAt || !Compaction.hasRoom(promptTokens: promptSize, window: window) {
                     let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
                     // Old tool results are cleared first; a summary is written only when that is not enough (run-fixes.md §3).
-                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window, tools: runOffered) { emit(.status($0)) }
+                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window, tools: runOffered, begin: {
+                        emit(.check(LiveWords.compacting))
+                        emit(.modelCallStarted("compaction"))
+                    }, tell: { emit(.status($0)) })
                     if done == "kept" {
                         // The conversation still fits as it is; it is tried again once it has grown.
-                        summaryAgainAt = (promptSize ?? 0) + (window ?? 0) / 20
+                        summaryAgainAt = promptSize + (window ?? 0) / 20
                     } else if !done.isEmpty {
                         summaryAgainAt = 0
                         // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
-                        let mark = Compacted(at: session.activities.count, before: promptBefore,
-                                             after: Compacted.estimate(before: promptSize, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
-                                             cleared: done == "cleared")
+                        var after = Compacted.estimate(before: promptSize, textBefore: textBefore, textAfter: Compaction.textSize(session.messages))
+                        // Without a count both sizes are what the whole prompt is taken for, and no better one may come.
+                        if promptBefore == nil { after = PromptSize.next(session, tools: runOffered) }
+                        let mark = Compacted(at: session.activities.count, before: promptBefore ?? promptSize, after: after, cleared: done == "cleared")
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
                         measuring = mark.id
                         emit(.compacted(mark))
@@ -1198,26 +1220,10 @@ public final class Agent {
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
                     }
-                    else {
-                        // Nothing older is left to shorten. What the server refused would be refused again.
-                        if let tooLong { throw tooLong }
-                        session.promptTokens = nil
-                    }
-                }
-                // Messages the user sent while the model worked go in before this call (agent-loop.md §7).
-                let steering = takeSteering()
-                if !steering.isEmpty {
-                    for message in steering {
-                        // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
-                        let said = Agent.steerLead + message.text
-                        if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
-                        else { session.messages.append(ChatMessage(role: "user", content: said)) }
-                        // The thread shows it under the request with "Steered while working".
-                        if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
-                        emit(.steered(message.text))
-                    }
-                    forgetRefusals(); failures = []
-                    persist(session)
+                    // Nothing older is left to shorten. What the server refused would be refused again.
+                    else if let tooLong { throw tooLong }
+                    // One sent while the conversation was shortened goes with this call too.
+                    if takeSteering(into: &session) { failures = [] }
                 }
                 // The same tools, byte for byte, on every step (agent-loop.md §15).
                 let offered = runOffered
@@ -1250,7 +1256,7 @@ public final class Agent {
                     guard tooLong == nil, let refusal = PromptSize.refusal(error) else { throw error }
                     if !session.compactsAutomatically { throw MasonError(Compaction.fullMessage) }
                     tooLong = error
-                    window = PromptSize.learn(refusal, &session, window: window)
+                    window = PromptSize.learn(refusal, &session, window: window, tools: runOffered)
                     step -= 1 // The model did not see it.
                     continue
                 }
@@ -1291,10 +1297,14 @@ public final class Agent {
                         continue
                     }
                 }
-                if let tokens = reply.promptTokens {
-                    session.promptTokens = tokens; session.countedMessages = session.messages.count; peakPrompt = max(peakPrompt, tokens)
+                PromptSize.count(reply.promptTokens, &session)
+                if measuring != nil {
                     // Still over three quarters right after a summary: the next one waits until the conversation has grown.
-                    if measuring != nil, Compaction.needed(promptTokens: tokens, window: window) { summaryAgainAt = tokens + (window ?? 0) / 20 }
+                    let took = PromptSize.next(session, tools: runOffered)
+                    if Compaction.needed(promptTokens: took, window: window) { summaryAgainAt = took + (window ?? 0) / 20 }
+                }
+                if let tokens = reply.promptTokens {
+                    peakPrompt = max(peakPrompt, tokens)
                     // The first prompt after a compaction is its real "after".
                     if let id = measuring, !session.turns.isEmpty, let index = session.turns[session.turns.count - 1].compacted?.firstIndex(where: { $0.id == id }) {
                         session.turns[session.turns.count - 1].compacted?[index].after = tokens

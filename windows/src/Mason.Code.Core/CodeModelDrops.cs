@@ -3,11 +3,13 @@ using System.Net.Sockets;
 
 namespace Mason.Code;
 
-/// <summary>The model server answered with an HTTP error. <see cref="RetryAfter"/> is the wait its Retry-After header asked for.</summary>
+/// <summary>The model server answered with an HTTP error. <see cref="RetryAfter"/> is the wait its Retry-After header asked for,
+/// <see cref="Answer"/> what it wrote.</summary>
 public class CodeModelHttpException(string message, HttpStatusCode status, TimeSpan? retryAfter = null, Exception? inner = null)
     : HttpRequestException(message, inner, status)
 {
     public TimeSpan? RetryAfter { get; } = retryAfter;
+    public string Answer { get; init; } = "";
 }
 
 /// <summary>The server refused a request because of its tools[] (docs/design/agent-loop.md §4): the coding agent asks again in
@@ -57,6 +59,7 @@ public static class CodeModelDrops
     {
         CodeModelDroppedException => false,
         CodeModelStreamCutException or CodeModelNoAnswerException => true,
+        _ when CodePromptRefusal.Of(error) != null => false, // the same prompt would be too long again
         HttpRequestException http when http.StatusCode is { } status => (int)status == 429 || (int)status >= 500 && (int)status <= 599,
         HttpRequestException http => http.HttpRequestError == HttpRequestError.InvalidResponse || CodeModelNoAnswerException.Lost(http),
         _ => false

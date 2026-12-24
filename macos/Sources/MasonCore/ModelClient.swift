@@ -162,7 +162,8 @@ public struct StreamAssembler {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         if let error = ServerWords.error(in: object) { throw error }
         if let usage = object["usage"] as? [String: Any] {
-            if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
+            // Some servers fill in a zero for what they do not count.
+            if let prompt = usage["prompt_tokens"] as? Int, prompt > 0 { reply.promptTokens = prompt }
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
         }
         if let timings = object["timings"] as? [String: Any], let rate = timings["predicted_per_second"] as? Double, rate.isFinite, rate > 0 {

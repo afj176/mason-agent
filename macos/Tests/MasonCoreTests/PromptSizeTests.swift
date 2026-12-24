@@ -61,13 +61,34 @@ final class PromptSizeTests: XCTestCase {
         var session = Session(workspace: "/tmp")
         session.messages = [ChatMessage(role: "system", content: "Rules."), ChatMessage(role: "user", content: String(repeating: "x", count: 4_000)),
                             ChatMessage(role: "assistant", content: String(repeating: "y", count: 400)), ChatMessage(role: "user", content: String(repeating: "z", count: 800))]
-        XCTAssertNil(PromptSize.next(session))
         session.promptTokens = 5_000
         XCTAssertEqual(PromptSize.next(session), 5_300)
         session.countedMessages = 3
         XCTAssertEqual(PromptSize.next(session), 5_200)
         session.countedMessages = 9
-        XCTAssertNil(PromptSize.next(session), "a count of messages that are gone says nothing")
+        XCTAssertEqual(PromptSize.next(session), 1_301, "a count of messages that are gone says nothing")
+    }
+
+    func testWithoutACountAllThatIsSentIsReckoned() {
+        var session = Session(workspace: "/tmp")
+        session.messages = [ChatMessage(role: "system", content: String(repeating: "r", count: 2_000)), ChatMessage(role: "user", content: String(repeating: "x", count: 4_000))]
+        let tool = ToolSpec(name: "look", description: String(repeating: "about ", count: 1_000), parameters: [:])
+        // 12,000 characters with the tool, three a token as long as no server has counted.
+        XCTAssertEqual(Double(PromptSize.next(session, tools: [tool])), 4_000, accuracy: 10)
+        PromptSize.count(2_500, &session)
+        XCTAssertEqual(PromptSize.next(session, tools: [tool]), 2_500)
+        session.promptTokens = nil
+        XCTAssertEqual(Double(PromptSize.next(session, tools: [tool])), 3_000, accuracy: 10, "after a summary, with a server that counts")
+        PromptSize.count(2_500, &session)
+        PromptSize.count(nil, &session)
+        XCTAssertNil(session.promptTokens, "a reply without a count takes the old one away")
+        XCTAssertEqual(Double(PromptSize.next(session, tools: [tool])), 4_000, accuracy: 10)
+        // While it is shortened it is measured alike.
+        let measure = PromptSize.Measure(session, tools: [tool])
+        XCTAssertEqual(Double(measure.next(session.messages)), 4_000, accuracy: 10)
+        XCTAssertEqual(Double(measure.usual(session.messages)), 4_000, accuracy: 10)
+        session.messages[1].content = ""
+        XCTAssertEqual(Double(measure.next(session.messages)), 2_667, accuracy: 10)
     }
 
     // MARK: the line under a chat

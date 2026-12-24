@@ -339,8 +339,11 @@ public sealed class CodeSession : IJsonOnDeserialized
     [JsonIgnore] public CodeSession? HelperParent { get; set; }
     [JsonIgnore] public CodeHelperRun? HelperRun { get; set; }
     [JsonIgnore] public string LiveMessage { get; set; } = "";
-    /// <summary>After a summary the model did not give: the prompt size from which it is asked for one again.</summary>
+    /// <summary>The prompt size below which no summary is asked for: after one the model did not give, or one that freed little.</summary>
     [JsonIgnore] public int SummaryAgainAt { get; set; }
+    /// <summary>A tool result too long for the context by itself, and how many characters of it are sent (docs/design/review-fixes.md
+    /// §9). Found again after a restart; the session keeps the whole result.</summary>
+    [JsonIgnore] internal (CodeMessage Message, int Characters)? CutResult { get; set; }
     /// <summary>The run in progress, as live rows (live-runs.md). Not saved: a finished turn renders from messages and activities.</summary>
     [JsonIgnore] public CodeLiveTurn? Live { get; set; }
     /// <summary>harness-speed §3: each file's text as the model last saw it in the current request (read, write or edit

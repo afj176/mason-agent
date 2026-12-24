@@ -36,8 +36,31 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var server = await Server(client, cancellation); Verify(server);
         var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(server,reasoning),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
         var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages):CodeJsonProtocol.Project(messages);
-        var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
+        var count = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable."), request);
         return new(count.Prompt, count.Context, count.Available, profile.Model);
+    }
+    /// <summary>What a prompt the server turned down taught (docs/design/review-fixes.md §9): how much more it counts than Mason
+    /// measured, or how much a picture takes, which stands in no text that is counted, and how large its context is when that is
+    /// less than it said.</summary>
+    sealed record Taught(double Scale, int Picture, int Window);
+    Taught? learned;
+    /// <summary>A count, put right with what the server taught.</summary>
+    ChatTokenBudget Known(ChatTokenBudget count, IReadOnlyList<AiMessage> request) => learned is not { } taught ? count : count with
+    {
+        Prompt = (int)Math.Min(int.MaxValue / 2, count.Prompt * taught.Scale + request.Sum(m => (double)(m.Images?.Count ?? 0)) * taught.Picture),
+        Context = Math.Min(count.Context, taught.Window)
+    };
+    async Task Learn(CodePromptRefusal refused, IReadOnlyList<CodeMessage> messages, CancellationToken cancellation)
+    {
+        learned = null;
+        lock (serverGate) server = null; // it may have started again with another context
+        CodeContextUsage counted;
+        try { counted = await Measure(messages, false, cancellation); }
+        catch (Exception e) when (e is HttpRequestException or InvalidOperationException or InvalidDataException or JsonException) { return; }
+        int window = Math.Min(counted.Context, refused.Window ?? counted.Context), pictures = messages.Sum(m => m.Images?.Count ?? 0);
+        // It did not fit, whatever was counted.
+        double missing = Math.Max(0, Math.Max(refused.Prompt ?? 0, window + 1d) - counted.Prompt);
+        learned = pictures == 0 ? new(1 + missing / Math.Max(1, counted.Prompt), 0, window) : new(1, (int)Math.Ceiling(missing / pictures), window);
     }
     public async Task<CodeDigest> Summarize(IReadOnlyList<CodeMessage> messages, CancellationToken cancellation)
     {
@@ -48,7 +71,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         string rejectedHash = "";
         for (int attempt = 1; attempt <= 2; attempt++)
         {
-            var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding digest measurement is unavailable.");
+            var measured = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding digest measurement is unavailable."), request);
             int output = Math.Min(CodeContext.DigestOutput(measured.Context), measured.Available);
             if (output < 256) throw new InvalidOperationException("The digest retry cannot fit its measured context. No checkpoint was committed.");
             var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
@@ -68,6 +91,15 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         throw new InvalidOperationException("Coding digest retry bound exhausted.");
     }
     public async Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
+    {
+        try { return await Step(messages, onMessage, cancellation); }
+        catch (Exception error) when (CodePromptRefusal.Of(error) != null)
+        {
+            // The run shortens the conversation and asks once more, with a count that agrees with the server's.
+            await Learn(CodePromptRefusal.Of(error)!, messages, cancellation); throw;
+        }
+    }
+    async Task<CodeAction> Step(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation);
@@ -97,12 +129,12 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), compactNewFile: repairing);
         }
         var request = CodeJsonProtocol.Project(messages);
-        var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
+        var measured = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable."), request);
         // A per-action output cap bounds structured tool arguments; it is explicit rather than an automatic history truncation.
         int output = Math.Min(8192, measured.Available);
         if (output < 128) throw new InvalidOperationException("Less than 128 action tokens remain after context preparation. Compact manually or load a larger context; history is retained.");
         var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
-        budget($"{plan.Prompt:N0} / {plan.Context:N0} context · action output ≤ {output:N0}");
+        budget($"{measured.Prompt:N0} / {measured.Context:N0} context · action output ≤ {output:N0}");
         var buffer = new StringBuilder(); string shown = "", toolLabel = ""; int lastDisplay = -1;
         bool headerRead = false;
         var generation = Stopwatch.StartNew();
@@ -168,11 +200,11 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(server,reasoning),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
-        var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
+        var measured=Known(await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable."),request);
         // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).
         int output=measured.Available;if(output<128)throw new InvalidOperationException("Native coding context is full. Compact or load a larger context; nothing was removed.");
         var plan=await client.PlanChat(profile,key,request,output,options,server,ct);
-        budget($"{plan.Prompt:N0} / {plan.Context:N0} context · native tools · output ≤ {output:N0}");
+        budget($"{measured.Prompt:N0} / {measured.Context:N0} context · native tools · output ≤ {output:N0}");
         var text=new StringBuilder();var thinking=new StringBuilder();var clock=Stopwatch.StartNew();int last=-1;
         progress?.Invoke("Waiting for local model · native tool response");
         void Status(string phase)
