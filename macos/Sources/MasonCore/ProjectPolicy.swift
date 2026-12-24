@@ -43,7 +43,7 @@ public enum Policies {
     public static func read(home: URL = DataHome.url, workspace: String, includeExpired: Bool = false) throws -> ProjectPolicy? {
         try current(saved(home, workspace).read(), workspace, includeExpired)
     }
-    private static func current(_ policy: ProjectPolicy?, _ workspace: String, _ includeExpired: Bool) -> ProjectPolicy? {
+    static func current(_ policy: ProjectPolicy?, _ workspace: String, _ includeExpired: Bool) -> ProjectPolicy? {
         guard let policy, policy.workspace == realPath(workspace) else { return nil }
         if !includeExpired, let expires = policy.expires, expires <= Date() { return nil }
         return policy
@@ -56,9 +56,9 @@ public enum Policies {
     public static func problem(home: URL = DataHome.url, workspace: String) -> String? { saved(home, workspace).problem }
     /// The saved policy before a change to it, or a new one.
     static func toChange(_ home: URL, _ workspace: Workspace) throws -> ProjectPolicy {
-        let root = workspace.root.path
+        let root = workspace.project
         return try current(saved(home, root).toChange(), root, true)
-            ?? ProjectPolicy(name: "for " + workspace.root.lastPathComponent, workspace: realPath(root), disabledTools: [], workflows: nil, expires: nil, hooks: false)
+            ?? ProjectPolicy(name: "for " + URL(fileURLWithPath: root).lastPathComponent, workspace: realPath(root), disabledTools: [], workflows: nil, expires: nil, hooks: false)
     }
 
     public static func set(_ policy: ProjectPolicy?, home: URL = DataHome.url, workspace: String) throws {
@@ -76,7 +76,7 @@ public enum Policies {
     public static func update(home: URL = DataHome.url, workspace: Workspace, _ edit: (inout ProjectPolicy) throws -> Void) throws {
         var policy = try toChange(home, workspace)
         try edit(&policy)
-        try set(policy, home: home, workspace: workspace.root.path)
+        try set(policy, home: home, workspace: workspace.project)
     }
 
     public static let usage = """
@@ -105,7 +105,7 @@ public enum Policies {
     /// The /policy command, shared by the command line and the app. Only the user can run it; the model has no tool for it.
     public static func command(_ rest: String, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         let words = rest.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-        let root = workspace.root.path
+        let root = workspace.project
         guard let verb = words.first?.lowercased() else {
             return try read(home: home, workspace: root, includeExpired: true).map(described) ?? "This project has no policy: every tool is available, any workflow may run, and hooks are off.\n" + usage
         }

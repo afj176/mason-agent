@@ -177,10 +177,11 @@ public enum SandboxPaths {
     /// The home folder as the sandbox sees it, with links resolved.
     public static var home: String { realPath(NSHomeDirectory()) }
 
-    /// A path as the user typed it, made absolute: ~ is the home folder.
-    public static func absolute(_ path: String) -> String {
+    /// A path as the user typed it, made absolute: ~ is the home folder, and any other one counts from the project it is for.
+    public static func absolute(_ path: String, in project: String? = nil) -> String {
         var expanded = path.trimmingCharacters(in: .whitespaces)
         if expanded == "~" { expanded = NSHomeDirectory() } else if expanded.hasPrefix("~/") { expanded = NSHomeDirectory() + String(expanded.dropFirst()) }
+        else if let project, !expanded.hasPrefix("/") { expanded = project + "/" + expanded }
         let standard = URL(fileURLWithPath: expanded).standardizedFileURL.path
         if FileManager.default.fileExists(atPath: standard) { return realPath(standard) }
         // Not there yet: the nearest folder that is, resolved, so /var/x is still named as /private/var/x.
@@ -191,6 +192,12 @@ public enum SandboxPaths {
         }
         guard parent != "/" else { return standard }
         return ([realPath(parent)] + rest).joined(separator: "/")
+    }
+
+    /// Where a path of a project lies in a copy of it; nil for one outside the project.
+    static func copied(_ path: String, of project: String, to copy: String) -> String? {
+        let project = absolute(project), path = absolute(path, in: project)
+        return Trust.within(project, path) ? absolute(copy) + path.dropFirst(project.count) : nil
     }
 
     /// A path for people: the home folder as ~.

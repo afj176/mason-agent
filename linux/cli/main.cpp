@@ -716,6 +716,8 @@ private:
     /// The daily update checks started with the prompt. Stopped and joined on the way out, also when an error
     /// leaves the loop, so none is still inside libcurl when the process exits.
     StoppableThreads checks_;
+    /// The folder, with the project it is a copy of when the session is a background run's.
+    Workspace project() const { return Workspace(workspace_.root(), session_.project); }
     SessionStore& store_;
     Workspace workspace_;
     Session session_;
@@ -1799,7 +1801,7 @@ private:
             return true;
         }
         if (name == "/policy") {
-            for (const std::string& line : split(policies::command(rest, workspace_, store_.home()), '\n')) term::line("  " + line);
+            for (const std::string& line : split(policies::command(rest, project(), store_.home()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/network") {
@@ -1808,7 +1810,7 @@ private:
             return true;
         }
         if (name == "/sandbox") {
-            for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
+            for (const std::string& line : split(sandbox::command(rest, store_.home(), project().project()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/search") {
@@ -1850,8 +1852,8 @@ private:
         if (name == "/milestone" || name == "/milestones") {
             // A check can run a workflow, so it shows progress and can be stopped.
             const std::string said = starts_with(to_lower(rest), "check")
-                ? busy<std::string>("Checking the milestone", [&](const std::function<void(const std::string&)>&, const CancelToken& cancel) { return milestones::command(rest, workspace_, session_, store_.home(), cancel); })
-                : milestones::command(rest, workspace_, session_, store_.home());
+                ? busy<std::string>("Checking the milestone", [&](const std::function<void(const std::string&)>&, const CancelToken& cancel) { return milestones::command(rest, project(), session_, store_.home(), cancel); })
+                : milestones::command(rest, project(), session_, store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             if (ours_) store_.save(session_);
             return true;
@@ -2450,7 +2452,7 @@ private:
             open_in_editor(made);
             return;
         }
-        const std::string said = skills::command(rest, workspace_, store_.home());
+        const std::string said = skills::command(rest, project(), store_.home());
         const bool listing = words.empty() || to_lower(words[0]) == "list";
         for (const std::string& line : split(said, '\n')) {
             if (listing && line.find("  hidden  ") != std::string::npos) term::line("  " + paint(term::dim, line));

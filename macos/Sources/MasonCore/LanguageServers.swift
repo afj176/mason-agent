@@ -478,15 +478,16 @@ final class LanguageSession: @unchecked Sendable {
 
     var hasEnded: Bool { locked { ended } }
 
-    /// Starts the server in the project folder and greets it. Throws when it does not answer.
-    func start(workspace: Workspace, sandboxed: Bool) async throws {
+    /// Starts the server in the project folder and greets it. Throws when it does not answer. `home` and `journal` are as in
+    /// `Shell.run`.
+    func start(workspace: Workspace, sandboxed: Bool, home: URL? = nil, journal: URL? = nil) async throws {
         let pipe = Pipe()
         BrokenPipe.handle()
         locked { input = pipe.fileHandleForWriting }
         let command = server.command.map(ProjectWorkflows.quoted).joined(separator: " ") + " 2>/dev/null"
         let reading = pipe.fileHandleForReading
         task = Task { [self] in
-            _ = try? await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: 60 * 60, input: reading) { [self] data in receive(data) }
+            _ = try? await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: 60 * 60, input: reading, home: home, journal: journal) { [self] data in receive(data) }
             locked { ended = true }
         }
         let root = workspace.root
@@ -642,6 +643,10 @@ final class LanguageSessions: @unchecked Sendable {
     private var sessions: [String: LanguageSession] = [:]
     private var failed: [String: String] = [:]
     private var startingHere: [String: Task<LanguageSession, Error>] = [:]
+    private var homes: (settings: URL?, journal: URL?) = (nil, nil)
+
+    /// Where the project's sandbox choices and this session are kept.
+    func use(home: URL, journal: URL) { locked { homes = (home, journal) } }
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -720,10 +725,11 @@ final class LanguageSessions: @unchecked Sendable {
         Self.sweep()
         if let problem = locked({ failed[key] }) { throw MasonError(problem) }
         if sandboxed {
+            let homes = locked { self.homes }
             do {
                 return try await Self.keptOrStarted(poolKey) {
                     let session = LanguageSession(server: server)
-                    try await session.start(workspace: workspace, sandboxed: true)
+                    try await session.start(workspace: workspace, sandboxed: true, home: homes.settings, journal: homes.journal)
                     return session
                 }
             } catch {

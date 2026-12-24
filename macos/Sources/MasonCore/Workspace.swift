@@ -53,6 +53,9 @@ public struct SearchMatch: Equatable {
 /// refuses links that lead out of it, and never addresses credentials or dependency folders.
 public struct Workspace {
     public let root: URL
+    /// The project this folder belongs to: itself, or the one a background run has its copy of. What the user chose or wrote
+    /// down for a project is looked up under it, so it holds in the copy too.
+    public let project: String
 
     /// The only names refused by name are secrets: git's internals, private keys and .env files (harness-parity §1).
     /// What a listing or search leaves out comes from the project's ignore files (IgnoreRules), never from a list.
@@ -60,14 +63,18 @@ public struct Workspace {
     static let secretSuffixes = [".pem", ".key", ".pfx", ".p12", ".kdbx", ".keychain", ".keychain-db", ".mobileprovision"]
     public static let maxFileBytes = 2 * 1024 * 1024
 
-    public init(path: String) throws {
-        let url = URL(fileURLWithPath: realPath(URL(fileURLWithPath: path).standardizedFileURL.path))
+    public init(path: String, project: String? = nil) throws {
+        let url = URL(fileURLWithPath: Workspace.real(path))
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw MasonError("Open an existing project folder.")
         }
         root = url
+        self.project = project.map(Workspace.real) ?? url.path
     }
+    /// The folder a session works in, and the project that one belongs to.
+    public init(_ session: Session) throws { try self.init(path: session.workspace, project: session.project) }
+    private static func real(_ path: String) -> String { realPath(URL(fileURLWithPath: path).standardizedFileURL.path) }
 
     static func forbidden(_ name: String) -> Bool {
         let lower = name.lowercased()

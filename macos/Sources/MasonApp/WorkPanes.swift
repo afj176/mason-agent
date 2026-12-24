@@ -24,7 +24,7 @@ extension AppModel {
         case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace(path: $0.workspace) }, home: home), nil)
         default: break
         }
-        guard let session, let workspace = try? Workspace(path: session.workspace) else { throw MasonError("Open a project first.") }
+        guard let session, let workspace = try? Workspace(session) else { throw MasonError("Open a project first.") }
         switch name {
         case "/policy": return (try Policies.command(rest, workspace: workspace, home: home), nil)
         case "/sandbox": return (try SandboxSettings.command(rest, workspace: session.listedProject, home: home), nil)
@@ -166,9 +166,9 @@ struct ProjectPane: View {
     }
 
     func load() {
-        guard let session = model.session, let workspace = try? Workspace(path: session.workspace) else { return }
-        policy = Policies.load(home: home, workspace: session.workspace, includeExpired: true)
-        unread = Policies.problem(home: home, workspace: session.workspace)
+        guard let session = model.session, let workspace = try? Workspace(session) else { return }
+        policy = Policies.load(home: home, workspace: workspace.project, includeExpired: true)
+        unread = Policies.problem(home: home, workspace: workspace.project)
         experiments = Experiments.list(workspace, home: home)
         unreadExperiments = Experiments.problem(home: home)
         draft = Delivery.current(workspace, home: home)

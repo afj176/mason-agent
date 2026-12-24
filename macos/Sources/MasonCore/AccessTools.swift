@@ -378,7 +378,7 @@ public enum ToolRows {
     /// Why a section can't show what is saved: this project's policy or the list of MCP servers can't be read.
     public static func problems(_ workspace: Workspace, home: URL = DataHome.url) -> [Kind: String] {
         var found: [Kind: String] = [:]
-        if let policy = Policies.problem(home: home, workspace: workspace.root.path) { found[.builtIn] = policy; found[.skill] = policy }
+        if let policy = Policies.problem(home: home, workspace: workspace.project) { found[.builtIn] = policy; found[.skill] = policy }
         if let servers = Mcp.problem(home: home) { found[.connector] = servers }
         return found
     }

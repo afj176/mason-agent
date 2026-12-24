@@ -129,7 +129,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     } layer;
     if (sandboxed) {
         if (!sandbox_available()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
-        policy = sandbox::policy_for(workspace.root());
+        policy = sandbox::policy_for(workspace.root(), workspace.project());
         if (policy.executable.empty()) throw Error("The sandbox could not find Mason's own program to start the command with. No unrestricted fallback was run.");
         if (network) {
             policy.relay_folder = network->folder().string();

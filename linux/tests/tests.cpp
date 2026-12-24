@@ -10534,6 +10534,7 @@ static void test_small_model_harness() {
 #include "chat_shortening_tests.inc"
 #include "saved_file_tests.inc"
 #include "exec_settings_tests.inc"
+#include "copy_choices_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10625,6 +10626,7 @@ int main(int argc, char** argv) {
         {"a file saved while its card is open", test_saved_while_waiting}, {"apply_patch: places, endings and sections", test_patches}, {"apply_patch: a file that can't be written", test_partly_written_patch}, {"edits keep line endings", test_edits_keep_line_endings}, {"the question for a long edit", test_long_edit_questions}, {"applying a background run file by file", test_background_files_whole},
         {"applying a background run byte for byte", test_background_files_as_bytes}, {"applying a background run after you went on working", test_background_files_meanwhile}, {"applying a background run: your Git settings for diffs", test_diff_settings_change_nothing},
         {"mason exec: your settings", test_settings_in_exec},
+        {"a background run's copy: the project's choices", test_choices_in_a_copy},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

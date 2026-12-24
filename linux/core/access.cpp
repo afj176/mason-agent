@@ -252,7 +252,7 @@ std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
     const std::string workspace = session.workspace;
     std::vector<std::string> off;
     try {
-        if (!workspace.empty() && !home.empty()) off = policies::disabled_tools(home, workspace);
+        if (!workspace.empty() && !home.empty()) off = policies::disabled_tools(home, session.listed_under());
     } catch (const std::exception&) {
         // `unreadable` says that nobody knows what is switched off.
     }
@@ -288,7 +288,7 @@ std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
     }
     if (!workspace.empty()) {
         try {
-            for (const Skill& skill : skills::all(Workspace(workspace), home)) {
+            for (const Skill& skill : skills::all(Workspace(workspace, session.project), home)) {
                 if (skill.shadowed()) continue;
                 ToolRow row;
                 row.kind = ToolRow::Kind::Skill;
@@ -326,7 +326,7 @@ std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
 std::string unreadable(ToolRow::Kind section, const Session& session, const fs::path& home) {
     if (home.empty()) return "";
     if (section == ToolRow::Kind::Connector) return mcp::problem(home);
-    return session.workspace.empty() ? "" : policies::problem(home, session.workspace);
+    return session.workspace.empty() ? "" : policies::problem(home, session.listed_under());
 }
 
 int tools_on(const std::vector<ToolRow>& rows) {
@@ -409,7 +409,7 @@ ToolsSaid tools_command(const std::string& rest, const Session& session, const f
         const bool on = verb == "on";
         if (const ToolRow* row = find_row(rows, name)) {
             if (row->always_on) throw Error(row->name + " is always on: Mason cannot work without it.");
-            set_row(*row, on, session.workspace, home);
+            set_row(*row, on, session.listed_under(), home);
             said.text = row->name + " is " + verb + " in this project.";
             if (on && row->locked) said.text += " " + row->detail + ".";
             return said;
@@ -418,7 +418,7 @@ ToolsSaid tools_command(const std::string& rest, const Session& session, const f
         if (const CatalogueTool* tool = tool_catalogue::find(to_lower(name))) {
             if (tool->always_on) throw Error(tool->name + " is always on: Mason cannot work without it.");
             if (session.workspace.empty()) throw Error("Open a project first: tools are switched for each project.");
-            policies::set_tool(tool->name, on, session.workspace, home);
+            policies::set_tool(tool->name, on, session.listed_under(), home);
             said.text = tool->name + " is " + verb + " in this project.";
             return said;
         }

@@ -253,15 +253,16 @@ public enum Milestones {
     }
 
     /// Checks one milestone and returns its receipt: the workflow must pass, or (with no workflow) the user records
-    /// what they saw. `runWorkflow` says whether Mason may run the workflow, and whether sandboxed.
-    public static func check(_ workspace: Workspace, item: Milestone, plan: [Milestone], runWorkflow: (allowed: Bool, sandboxed: Bool), observation: String) async throws -> MilestoneReceipt {
+    /// what they saw. `runWorkflow` says whether Mason may run the workflow, and whether sandboxed; `home` is Mason's data
+    /// folder, with the project's sandbox choices.
+    public static func check(_ workspace: Workspace, item: Milestone, plan: [Milestone], runWorkflow: (allowed: Bool, sandboxed: Bool), observation: String, home: URL = DataHome.url) async throws -> MilestoneReceipt {
         func blocked() -> Bool { inspect(workspace, plan: plan).first { $0.item.id == item.id }?.state == .blocked }
         guard !blocked() else { throw MasonError("Complete the prerequisites first.") }
         let before = try revision(workspace, item, plan: plan)
         var detail = observation.trimmingCharacters(in: .whitespacesAndNewlines)
         if !item.workflow.isEmpty {
             guard runWorkflow.allowed else { throw MasonError("Mason runs a milestone's workflow in Auto, or when you have chosen Always Allow for the workflow \(item.workflow).") }
-            let result = try await Shell.run(ProjectWorkflows.commandLine(try workflow(workspace, item.workflow)), in: workspace, sandboxed: runWorkflow.sandboxed)
+            let result = try await Shell.run(ProjectWorkflows.commandLine(try workflow(workspace, item.workflow)), in: workspace, sandboxed: runWorkflow.sandboxed, home: home)
             guard result.exitCode == 0, !result.timedOut else { throw MasonError("The workflow \(item.workflow) exited \(result.exitCode). \(result.output.suffix(1800))") }
             detail = "\(item.workflow) · exit 0\n" + result.output.suffix(2000)
         } else if detail.isEmpty || detail.count > 2000 {

@@ -435,7 +435,7 @@ void MainWindow::fill_tools() {
     tool_row_widgets_.clear();
     if (!session) return;
     const fs::path home = controller_.home();
-    const std::string workspace = session->workspace;
+    const std::string project = session->listed_under();
     const std::vector<access_tools::ToolRow> rows = access_tools::tool_rows(*session, home);
     const access_tools::ToolRow::Kind kinds[] = {access_tools::ToolRow::Kind::BuiltIn, access_tools::ToolRow::Kind::Skill, access_tools::ToolRow::Kind::Connector};
     for (int section = 0; section < 3; section++) {
@@ -470,9 +470,9 @@ void MainWindow::fill_tools() {
                 const std::string label = row.kind == access_tools::ToolRow::Kind::Skill ? "Use " + row.name + " in this project"
                                           : row.kind == access_tools::ToolRow::Kind::Connector ? "Enable " + row.name : "Use " + row.name;
                 gtk_accessible_update_property(GTK_ACCESSIBLE(toggle->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, label.c_str(), -1);
-                toggle->property_active().signal_changed().connect([this, toggle, row, workspace, home] {
+                toggle->property_active().signal_changed().connect([this, toggle, row, project, home] {
                     try {
-                        access_tools::set_row(row, toggle->get_active(), workspace, home);
+                        access_tools::set_row(row, toggle->get_active(), project, home);
                     } catch (const std::exception& error) {
                         controller_.notice.emit(error.what());
                     }

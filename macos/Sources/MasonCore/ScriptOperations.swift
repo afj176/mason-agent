@@ -232,7 +232,10 @@ public enum ScriptOperations {
                 return page["error"] == nil ? 0 : 2
 
             case "worktree":
-                let made = try await Experiments.createWorktree(workspace, destination: try get("destination"), branch: try get("branch"))
+                let destination = try get("destination"), branch = try get("branch")
+                let choices = try ProjectChoices(of: workspace.project, for: destination, home: home)
+                let made = try await Experiments.createWorktree(workspace, destination: destination, branch: branch)
+                try choices.save(for: made, home: home)
                 Trust.trustCopy(of: workspace.root.path, made, home: home)
                 event("worktree.created", ["path": made])
                 return 0

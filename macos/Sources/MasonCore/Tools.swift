@@ -93,7 +93,7 @@ public enum Skills {
 
     /// Every skill, hidden ones included, in precedence order.
     public static func all(_ workspace: Workspace, home: URL = DataHome.url) -> [SkillEntry] {
-        let disabled = Set((Policies.load(home: home, workspace: workspace.root.path)?.disabledSkills ?? []).map { $0.lowercased() })
+        let disabled = Set((Policies.load(home: home, workspace: workspace.project)?.disabledSkills ?? []).map { $0.lowercased() })
         var found: [SkillEntry] = []
         var winners: [String: String] = [:]
         func add(name: String, text: String, origin: String, source: String, file: URL) {
@@ -184,7 +184,7 @@ public enum Skills {
         let everything = all(workspace, home: home)
         guard !everything.isEmpty else { return "No skills yet. /skills new NAME makes one in .mason/skills." }
         let width = min(28, max(12, everything.map(\.name.count).max() ?? 12))
-        let problem = Policies.problem(home: home, workspace: workspace.root.path).map { $0 + "\n" } ?? ""
+        let problem = Policies.problem(home: home, workspace: workspace.project).map { $0 + "\n" } ?? ""
         return problem + everything.map { skill in
             skill.name.padding(toLength: width, withPad: " ", startingAt: 0) + "  " + skill.state.padding(toLength: 6, withPad: " ", startingAt: 0) + "  "
                 + skill.origin.padding(toLength: 14, withPad: " ", startingAt: 0) + "  " + (skill.hiddenBy ?? skill.description)
@@ -299,8 +299,8 @@ final class Jobs: @unchecked Sendable {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
-    /// `interactive` gives the program a standard input that `send` writes lines to.
-    func start(_ command: String, workspace: Workspace, sandboxed: Bool, interactive: Bool = false) throws -> String {
+    /// `interactive` gives the program a standard input that `send` writes lines to. `home` and `journal` are as in `Shell.run`.
+    func start(_ command: String, workspace: Workspace, sandboxed: Bool, interactive: Bool = false, home: URL? = nil, journal: URL? = nil) throws -> String {
         let id = String(UUID().uuidString.prefix(8)).lowercased()
         let job = Job(command: command, interactive: interactive)
         var reading: FileHandle?
@@ -324,7 +324,7 @@ final class Jobs: @unchecked Sendable {
         if let problem { try? reading?.close(); try? job.input?.close(); throw MasonError(problem) }
         job.task = Task { [self] in
             do {
-                let result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: Jobs.timeout, input: standardInput) { job.output.append($0) }
+                let result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: Jobs.timeout, input: standardInput, home: home, journal: journal) { job.output.append($0) }
                 locked { job.result = result; try? job.input?.close(); job.input = nil }
                 return result
             } catch {
@@ -515,7 +515,7 @@ extension Agent {
         case "suggest_note":
             guard !noteSuggested else { throw MasonError("Only one note can be suggested per request.") }
             let suggested = (text("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.root.path, home: settingsHome) { throw MasonError(problem) }
+            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.project, home: settingsHome) { throw MasonError(problem) }
             noteSuggested = true
             session.suggestedNote = NoteSuggestion(text: suggested, turn: session.turns.last?.id)
             return (.completed, "Shown to the user, who decides whether to keep it. Continue with the request.")
@@ -739,7 +739,7 @@ extension Agent {
                 }
             }
             if background {
-                let id = try jobs.start(command, workspace: workspace, sandboxed: confined, interactive: call.name == "start_terminal")
+                let id = try jobs.start(command, workspace: workspace, sandboxed: confined, interactive: call.name == "start_terminal", home: settingsHome, journal: home)
                 return (.completed, call.name == "start_terminal" ? "Started terminal \(id). Send lines with terminal_input and read it with terminal_status; it stops when this request ends."
                                                                   : "Started job \(id). Read it with poll_job; it stops when this request ends.")
             }

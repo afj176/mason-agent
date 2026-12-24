@@ -186,7 +186,7 @@ struct ToolsPane: View {
     @State private var blockHomeReads = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
     /// The project the sandbox choices belong to: a worktree session's project, not the worktree.
     var project: String? { model.session?.listedProject }
 
@@ -325,7 +325,7 @@ struct ToolsPane: View {
         chatHosts = NetworkSettings.chatHosts(home: home)
         sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
-        unreadPolicy = workspace.flatMap { Policies.problem(home: home, workspace: $0.root.path) }
+        unreadPolicy = workspace.flatMap { Policies.problem(home: home, workspace: $0.project) }
         unreadSites = NetworkSettings.chatHostsProblem(home: home)
         unreadSandbox = SandboxSettings.problem(home: home)
     }
@@ -381,7 +381,7 @@ struct SkillsSection: View {
     @State private var creating = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Section {
@@ -442,7 +442,7 @@ struct SkillsSection: View {
 
     func load() {
         skills = workspace.map { Skills.all($0, home: home) } ?? []
-        unread = workspace.flatMap { Policies.problem(home: home, workspace: $0.root.path) }
+        unread = workspace.flatMap { Policies.problem(home: home, workspace: $0.project) }
     }
 
     func show(_ skill: SkillEntry) {

@@ -79,13 +79,13 @@ extension AppModel {
     /// Runs the milestone's workflow, or records what the user saw.
     func checkMilestone(_ id: UUID, observation: String) {
         guard milestoneBusy == nil, let current = editable(), let plan = current.milestones, let item = plan.first(where: { $0.id == id }),
-              let workspace = try? Workspace(path: current.workspace) else { return }
+              let workspace = try? Workspace(current) else { return }
         let allowed: Bool
         do { allowed = try ProjectCommand.mayCheck(item.workflow, in: workspace, session: current) } catch { notice = describe(error); return }
         milestoneBusy = id
         Task {
             do {
-                let receipt = try await Milestones.check(workspace, item: item, plan: plan, runWorkflow: (allowed, current.permission == .auto), observation: observation)
+                let receipt = try await Milestones.check(workspace, item: item, plan: plan, runWorkflow: (allowed, current.permission == .auto), observation: observation, home: dataHome)
                 // The session may have moved on while the workflow ran; only the receipt is added.
                 if claim(current.id), var latest = sessions.first(where: { $0.id == current.id }), let index = latest.milestones?.firstIndex(where: { $0.id == id }) {
                     latest.milestones?[index].receipt = receipt

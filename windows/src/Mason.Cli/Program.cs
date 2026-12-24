@@ -62,8 +62,9 @@ try{
     if(args[0]=="exec"&&!values.ContainsKey("workspace"))values["workspace"]=Environment.CurrentDirectory; // exec works in the current folder (§14)
     var scope=new CodeWorkspace(Get("workspace"));var ct=stop.Token;
     if(args[0]=="worktree"){
+        var settings=CodeCopySettings.Of(Path.GetFullPath(Interactive.DataHome()),scope.Root);
         var path=await CodeWorktree.Create(scope.Root,Get("destination"),Get("branch"),ct);
-        CodeTrust.TrustCopy(Path.GetFullPath(Interactive.DataHome()),scope.Root,path);Event("worktree.created",new{path});return 0;
+        settings(path);Event("worktree.created",new{path});return 0;
     }
     if(args[0]=="map"){ Event("map.result",await new CodeRepositoryMap(scope).Query(Get("query"),32,ct)); return 0; }
     if(args[0]=="git-status"){Event("git.status",await CodeGit.FullStatus(scope.Root,ct));return 0;}

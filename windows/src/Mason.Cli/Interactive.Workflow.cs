@@ -345,8 +345,9 @@ internal sealed partial class Interactive
             if (!System.Text.RegularExpressions.Regex.IsMatch(slug, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z")) throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
             if (mine.Any(s => s.Title.Equals(slug, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An experiment named " + slug + " already exists.");
             var destination = scope.Root.TrimEnd('\\') + "-" + slug;
+            var settings = CodeCopySettings.Of(host, CodeApprovalRules.Home(session));
             var origin = await Busy("Copying the project into a worktree", token => CodeExperiment.Fork(session, destination, "mason/" + slug, token));
-            CodeTrust.TrustCopy(host, session.Workspace, destination);
+            settings(destination);
             CodeExperiment.Continue(store, session, destination, origin, slug);
             Lines("Created " + destination + " on branch mason/" + slug + ".\nWork in it with mason --workspace \"" + destination + "\"; /experiment diff " + slug + " shows what it changed.");
             return;

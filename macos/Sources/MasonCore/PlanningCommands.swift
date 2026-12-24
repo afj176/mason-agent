@@ -99,7 +99,7 @@ extension Milestones {
             let index = try numbered(parts.first)
             let item = plan[index]
             let allowed = try ProjectCommand.mayCheck(item.workflow, in: workspace, session: session, home: home)
-            plan[index].receipt = try await check(workspace, item: item, plan: plan, runWorkflow: (allowed, session.permission == .auto), observation: parts.count > 1 ? parts[1] : "")
+            plan[index].receipt = try await check(workspace, item: item, plan: plan, runWorkflow: (allowed, session.permission == .auto), observation: parts.count > 1 ? parts[1] : "", home: home)
             session.milestones = plan
             let state = inspect(workspace, plan: plan)[index].state.rawValue
             return "\(item.title): \(state)."

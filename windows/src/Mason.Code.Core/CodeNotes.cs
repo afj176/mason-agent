@@ -24,8 +24,9 @@ public static class CodeNotes
         foreach (var b in Encoding.UTF8.GetBytes(folder)) { hash ^= b; hash *= 0x100000001b3; }
         return hash.ToString("x");
     }
-    static string NotesFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(workspace) + ".json");
-    static string DismissedFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(workspace) + "-dismissed.json");
+    /// <summary>A background run works in a copy of the project, and what you noted about the project holds there too.</summary>
+    static string NotesFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(CodeTrust.ProjectOf(home, workspace)) + ".json");
+    static string DismissedFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(CodeTrust.ProjectOf(home, workspace)) + "-dismissed.json");
 
     const string What = "The saved notes";
     static ProjectNote[] Read(string path)
@@ -39,6 +40,24 @@ public static class CodeNotes
     {
         CodeSavedFile.ToChange<ProjectNote[]>(NotesFile(home, workspace), What, Json);
         return Load(home, workspace);
+    }
+    /// <summary>Reads the notes and what was dismissed; what is returned gives them to a copy of the project.</summary>
+    internal static Action<string> ForCopy(string home, string workspace)
+    {
+        lock (Gate)
+        {
+            var notes = ToChange(home, workspace); string[] dismissed;
+            try { dismissed = CodeSavedFile.Read<string[]>(DismissedFile(home, workspace), What, Json) ?? []; }
+            catch (IOException) { dismissed = []; }
+            return copy =>
+            {
+                lock (Gate)
+                {
+                    if (notes.Length > 0 || File.Exists(NotesFile(home, copy))) Write(NotesFile(home, copy), notes);
+                    if (dismissed.Length > 0 || File.Exists(DismissedFile(home, copy))) Write(DismissedFile(home, copy), dismissed);
+                }
+            };
+        }
     }
     static void Write<T>(string path, T[] items) => ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(items, Json));
 

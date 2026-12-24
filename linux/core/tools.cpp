@@ -166,7 +166,7 @@ std::vector<Skill> all(const Workspace& workspace, const fs::path& home) {
     }
     outside(found, home, false);
     shadow(found);
-    const std::vector<std::string> off = policies::disabled_skills(home, workspace.root());
+    const std::vector<std::string> off = policies::disabled_skills(home, workspace.project());
     for (Skill& skill : found) {
         skill.enabled = std::none_of(off.begin(), off.end(), [&](const std::string& name) { return to_lower(name) == to_lower(skill.name); });
     }
@@ -277,7 +277,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     if (verb == "on" || verb == "off") {
         if (words.size() < 2) throw Error("Use /skills " + verb + " NAME.");
         const Skill& skill = find(words[1]);
-        policies::set_skill(skill.name, verb == "on", workspace.root(), home);
+        policies::set_skill(skill.name, verb == "on", workspace.project(), home);
         return "The skill " + skill.name + " is " + verb + " for this project.";
     }
     return kUsage;

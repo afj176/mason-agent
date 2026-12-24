@@ -330,7 +330,7 @@ struct ToolsChip: View {
     }
 
     func load() {
-        guard let workspace = try? Workspace(path: session.workspace) else { rows = []; return }
+        guard let workspace = try? Workspace(session) else { rows = []; return }
         rows = ToolRows.rows(model.session ?? session, workspace: workspace, home: model.dataHome)
     }
 }
@@ -348,7 +348,7 @@ struct ToolsPopover: View {
     @State private var adviseImages = false
 
     var current: Session { model.session ?? fallback }
-    var workspace: Workspace? { try? Workspace(path: current.workspace) }
+    var workspace: Workspace? { try? Workspace(current) }
     var shown: [ToolRows.Row] {
         let wanted = filter.trimmingCharacters(in: .whitespaces).lowercased()
         return wanted.isEmpty ? rows : rows.filter { $0.name.lowercased().contains(wanted) || $0.id.lowercased().contains(wanted) }

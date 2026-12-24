@@ -624,17 +624,17 @@ void SettingsPage::refresh() {
     const std::vector<Definition> commands = workspace.empty() ? std::vector<Definition>{} : customization::commands(home, workspace);
 
     // A list that can't be read says so in its place (docs/design/review-fixes.md §26).
-    const std::string unread_policy = workspace.empty() ? "" : policies::problem(home, workspace);
+    const std::string unread_policy = workspace.empty() ? "" : policies::problem(home, rules_of);
     const std::string unread_computer = computer::Settings::problem(home), unread_hosts = network_settings::chat_hosts_problem(home), unread_projects = network_settings::projects_problem(home), unread_remote = remote_servers_problem(home), unread_generation = generation::problem(home);
     std::string unread_trials, unread_draft;
-    const std::optional<ProjectPolicy> policy = workspace.empty() || !unread_policy.empty() ? std::nullopt : policies::load(home, workspace, true);
+    const std::optional<ProjectPolicy> policy = workspace.empty() || !unread_policy.empty() ? std::nullopt : policies::load(home, rules_of, true);
     const std::string network_mode = network_settings::mode(home);
     const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, rules_of);
     const std::set<std::string> chat_hosts = network_settings::chat_hosts(home);
     std::vector<Skill> skill_list;
     if (!workspace.empty()) {
         try {
-            skill_list = skills::all(Workspace(workspace), home);
+            skill_list = skills::all(Workspace(workspace, rules_of), home);
         } catch (const std::exception&) {
         }
     }
@@ -818,7 +818,7 @@ void SettingsPage::refresh() {
             hidden->set_valign(Gtk::Align::CENTER);
             adw_action_row_add_suffix(line, GTK_WIDGET(hidden->gobj()));
         } else {
-            toggle(line, skill.enabled, "Use the skill " + name, [report, home, workspace, name](bool on) { report([&] { policies::set_skill(name, on, workspace, home); }); });
+            toggle(line, skill.enabled, "Use the skill " + name, [report, home, rules_of, name](bool on) { report([&] { policies::set_skill(name, on, rules_of, home); }); });
         }
     }
     if (!workspace.empty()) {
@@ -869,7 +869,7 @@ void SettingsPage::refresh() {
             } else {
                 const std::string name = tool.name;
                 const bool active = std::find(tools_off.begin(), tools_off.end(), tool.name) == tools_off.end();
-                Gtk::Switch* control = toggle(ADW_ACTION_ROW(tool_row), active, "Offer " + name, [report, home, workspace, name](bool enabled) { report([&] { policies::set_tool(name, enabled, workspace, home); }); });
+                Gtk::Switch* control = toggle(ADW_ACTION_ROW(tool_row), active, "Offer " + name, [report, home, rules_of, name](bool enabled) { report([&] { policies::set_tool(name, enabled, rules_of, home); }); });
                 control->set_sensitive(!workspace.empty());
             }
             adw_expander_row_add_row(ADW_EXPANDER_ROW(expander), tool_row);
@@ -984,32 +984,32 @@ void SettingsPage::refresh() {
 
     // ---- sandbox (docs/design/sandbox.md) ----
     if (!workspace.empty()) {
-        const sandbox::ProjectSettings box = sandbox::load(home, workspace);
+        const sandbox::ProjectSettings box = sandbox::load(home, rules_of);
         AdwPreferencesGroup* sandbox_group = group(content_, "Sandbox", "Commands in Auto write " + project + ", your cache folder and a private /tmp. Credential folders and Mason's data are hidden. When something is blocked, Mason asks and keeps your answer here.");
         if (!box.problem.empty()) row(sandbox_group, box.problem, ApprovalRules::folder(home).string());
         for (const std::string& folder : box.writable) {
             AdwActionRow* line = row(sandbox_group, folder, "Commands may write here in " + project);
-            button(line, "Remove", [report, home, workspace, folder] { report([&] { sandbox::forget_write(home, workspace, folder); }); });
+            button(line, "Remove", [report, home, rules_of, folder] { report([&] { sandbox::forget_write(home, rules_of, folder); }); });
         }
         for (const std::string& path : box.deny_read) {
             AdwActionRow* line = row(sandbox_group, path, "Hidden from commands in " + project);
-            button(line, "Remove", [report, home, workspace, path] { report([&] { sandbox::forget_deny_read(home, workspace, path); }); });
+            button(line, "Remove", [report, home, rules_of, path] { report([&] { sandbox::forget_deny_read(home, rules_of, path); }); });
         }
         for (const std::string& name : box.env_pass) {
             AdwActionRow* line = row(sandbox_group, name, "Passed through to commands although its name looks secret");
-            button(line, "Remove", [report, home, workspace, name] { report([&] { sandbox::forget_env(home, workspace, name); }); });
+            button(line, "Remove", [report, home, rules_of, name] { report([&] { sandbox::forget_env(home, rules_of, name); }); });
         }
         AdwActionRow* reads = row(sandbox_group, "Block reading outside the project", "Hides your whole home folder from commands, except the folders they may write.");
-        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, workspace](bool on) { report([&] { sandbox::set_hide_home(home, workspace, on); }); });
+        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, rules_of](bool on) { report([&] { sandbox::set_hide_home(home, rules_of, on); }); });
         std::string servers_detail = "A server one command starts can be reached by later commands and by your browser at the same localhost port.";
         if (box.local_servers) {
             for (int port : sandbox::forwarded_ports(workspace)) servers_detail += "\nhttp://127.0.0.1:" + std::to_string(port);
         }
         AdwActionRow* servers = row(sandbox_group, "Local servers", servers_detail);
-        toggle(servers, box.local_servers, "Local servers", [report, home, workspace](bool on) { report([&] { sandbox::set_local_servers(home, workspace, on); }); });
-        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, workspace](const std::string& text) { report([&] { sandbox::allow_write(home, workspace, text); }); });
-        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, workspace](const std::string& text) { report([&] { sandbox::deny_read(home, workspace, text); }); });
-        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, workspace](const std::string& text) { report([&] { sandbox::pass_env(home, workspace, text); }); });
+        toggle(servers, box.local_servers, "Local servers", [report, home, rules_of](bool on) { report([&] { sandbox::set_local_servers(home, rules_of, on); }); });
+        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, rules_of](const std::string& text) { report([&] { sandbox::allow_write(home, rules_of, text); }); });
+        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, rules_of](const std::string& text) { report([&] { sandbox::deny_read(home, rules_of, text); }); });
+        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, rules_of](const std::string& text) { report([&] { sandbox::pass_env(home, rules_of, text); }); });
     }
 
     // ---- schedules ----

@@ -30,8 +30,11 @@ class Workspace {
 public:
     static constexpr size_t kMaxFileBytes = 2 * 1024 * 1024;
 
-    explicit Workspace(const std::string& path);
+    /// `project` is the project this folder is a copy of, when it is one.
+    explicit Workspace(const std::string& path, const std::string& project = "");
     const std::string& root() const { return root_; }
+    /// The project whose choices hold here (its tools, skills and sandbox): this folder, or the one it is a copy of.
+    const std::string& project() const { return project_.empty() ? root_ : project_; }
 
     static bool forbidden(const std::string& name);
     /// Whether a project-relative path has such a name anywhere in it.
@@ -84,7 +87,7 @@ public:
 
 private:
     std::map<std::string, std::set<int>> ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const;
-    std::string root_;
+    std::string root_, project_;
     /// The folder as it was given, when that differs from the real one (a link to it).
     std::string given_;
 };

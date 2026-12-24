@@ -72,18 +72,22 @@ public static class CodeTrust
         });
     }
 
+    /// <summary>Copies whose project is known. Where a copy came from never changes, and this is asked for with every step of a run.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<(string DataHome, string Copy), string> copies = new();
+
     /// <summary>The project a folder in Mason's own data folder was made for (a background run's copy), else the folder itself:
     /// the folder to ask about.</summary>
     public static string ProjectOf(string dataHome, string folder)
     {
         var real = Real(folder);
         if (!CodePaths.Within(Real(dataHome), real)) return folder;
+        if (copies.TryGetValue((dataHome, real), out var known)) return known;
         // Mason's own record says where the copy came from; what is inside the copy could have been changed by a run.
         var tasks = new LocalTasks(dataHome);
         foreach (var id in tasks.Everything())
             try
             {
-                if (tasks.Spec(id) is { Project: { Length: > 0 } project } spec && CodePaths.Within(Real(spec.Workspace), real)) return project;
+                if (tasks.Spec(id) is { Project: { Length: > 0 } project } spec && CodePaths.Within(Real(spec.Workspace), real)) return copies[(dataHome, real)] = project;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { }
         return folder;

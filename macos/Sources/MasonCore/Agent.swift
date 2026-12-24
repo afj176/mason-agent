@@ -124,6 +124,8 @@ public struct ApprovalRules {
         try persist()
     }
     public mutating func remove(at index: Int) throws { rules.remove(at: index); try persist() }
+    /// Another project's rules in place of these.
+    mutating func replace(with other: ApprovalRules) throws { rules = other.rules; try persist() }
     func persist() throws {
         try mayChange()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -551,7 +553,8 @@ public final class Agent {
             emit(.status("Running the \(name) hook"))
             ran = true
             // At Full access commands run outside the sandbox, the project's workflows too.
-            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox && session.permission == .auto) else { failures.append("The hook \(name) could not run."); continue }
+            let sandboxed = hooksNeedSandbox && session.permission == .auto
+            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, home: settingsHome, journal: home) else { failures.append("The hook \(name) could not run."); continue }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
         return (failures.isEmpty ? nil : failures.joined(separator: "\n"), ran && !skipped)
@@ -962,15 +965,16 @@ public final class Agent {
             session.ending = RunEnding(code: code, kept: session.turns.count > turnsBefore ? Agent.keptFiles(session.turns[session.turns.count - 1]) : 0)
             if session.turns.count > turnsBefore { session.turns[session.turns.count - 1].finished = Date() }
         }
-        guard let workspace = try? Workspace(path: session.workspace) else {
+        guard let workspace = try? Workspace(session) else {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
         }
         // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
         // begins (docs/design/review-fixes.md §26).
         do {
-            policy = try Policies.read(home: settingsHome, workspace: workspace.root.path)
-            _ = try ProjectNotes.saved(home: settingsHome, workspace: workspace.root.path).read()
+            policy = try Policies.read(home: settingsHome, workspace: workspace.project)
+            _ = try ProjectNotes.saved(home: settingsHome, workspace: workspace.project).read()
         } catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
+        languages.use(home: settingsHome, journal: home)
         // Pin the required checks before the first tool runs. Removing or changing a gate cannot waive it.
         func gates() -> [String: ProjectWorkflows.Workflow]? {
             try? ProjectWorkflows.load(workspace).workflows.filter { $0.value.events.contains("beforeVerify") }

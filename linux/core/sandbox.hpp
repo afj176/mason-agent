@@ -50,6 +50,7 @@ std::vector<std::pair<std::string, std::string>> environment(const std::vector<s
 /// Everything one sandboxed run needs to know.
 struct Policy {
     std::string workspace, home, cache, data_folder;
+    std::string copied_from = "";        ///< the project the workspace is a copy of, when it is one
     ProjectSettings project;
     std::string relay_folder;            ///< the network relay's socket folder, visible inside when set
     std::string relay_socket;            ///< the relay socket; the in-sandbox forwarder carries 127.0.0.1:3128 to it
@@ -61,8 +62,9 @@ struct Policy {
     GitFiles git;                        ///< the files that tell Git where to look and what to run
 };
 
-/// The policy for a project now: its saved choices, the home and cache folders, Mason's data folder.
-Policy policy_for(const std::string& workspace);
+/// The policy for a folder now: the home and cache folders, Mason's data folder, and the saved choices of its project,
+/// which is `project` for a copy.
+Policy policy_for(const std::string& workspace, const std::string& project = "");
 /// The bubblewrap arguments for a policy, up to (not including) the program it starts. Pure: tests read it.
 std::vector<std::string> arguments(const Policy& policy);
 /// The program bubblewrap starts: this program as `sandbox-exec`, which applies the process limit and the seccomp

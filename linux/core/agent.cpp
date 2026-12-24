@@ -1410,7 +1410,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     session.ask.reset();
     std::optional<Workspace> workspace;
     try {
-        workspace.emplace(session.workspace);
+        workspace.emplace(session.workspace, session.project);
     } catch (const Error&) {
         session.state = "Failed";
         session.detail = "The project folder " + session.workspace + " is no longer available.";
@@ -1420,7 +1420,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
     // begins (docs/design/review-fixes.md §26).
     try {
-        policy_ = policies::load(rules_home_, workspace->root());
+        policy_ = policies::load(rules_home_, workspace->project());
         if (const std::string unread = project_notes::problem(rules_home_, workspace->root()); !unread.empty()) throw Error(unread);
     } catch (const std::exception& error) {
         session.state = "Failed";
@@ -3030,7 +3030,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
         // Allow writing: the folder joins the project's writable folders (listed in Settings and /sandbox), and the
         // command runs again in the sandbox.
         try {
-            sandbox::allow_write(rules_home_, workspace.root(), found->folder);
+            sandbox::allow_write(rules_home_, workspace.project(), found->folder);
         } catch (const std::exception& error) {
             return Outcome{"failed", output + "\n" + error.what()};
         }

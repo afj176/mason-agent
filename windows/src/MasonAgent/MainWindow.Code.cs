@@ -1941,8 +1941,9 @@ public sealed partial class MainWindow
                 var slug=name.Text.Trim();
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
                 var dest=owner.Workspace+"-"+slug;
+                var settings=CodeCopySettings.Of(Store.Root,CodeApprovalRules.Home(owner));
                 var origin=await CodeExperiment.Fork(owner,dest,"mason/"+slug,CancellationToken.None);
-                CodeTrust.TrustCopy(Store.Root,owner.Workspace,dest);
+                settings(dest);
                 Select(CodeExperiment.Continue(store,owner,dest,origin,slug),store.ProjectForWorkspace(dest));
             });
         }

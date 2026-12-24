@@ -883,11 +883,11 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
     plan_cancel_ = make_cancel();
     changed.emit();
     const auto alive = alive_;
-    plan_thread_ = std::thread([this, alive, item = *found, plan = current->milestones, folder = current->workspace, session_id = current->id, allowed, automatic, observation, cancel = plan_cancel_] {
+    plan_thread_ = std::thread([this, alive, item = *found, plan = current->milestones, folder = current->workspace, project = current->project, session_id = current->id, allowed, automatic, observation, cancel = plan_cancel_] {
         std::optional<MilestoneReceipt> receipt;
         std::string problem;
         try {
-            receipt = milestones::check(Workspace(folder), item, plan, allowed, automatic, observation, cancel);
+            receipt = milestones::check(Workspace(folder, project), item, plan, allowed, automatic, observation, cancel);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
@@ -1102,7 +1102,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     if (name == "/sandbox") {
         try {
-            notice.emit(sandbox::command(rest, home, folder));
+            notice.emit(sandbox::command(rest, home, current->listed_under()));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
@@ -1145,7 +1145,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         // /skills new opens an editor on the command line; here it is the New skill… flow of the Add tools dialog.
         if (verb == "new") { add_tools_requested.emit("skills"); return; }
         try {
-            notice.emit(skills::command(rest, Workspace(folder), home));
+            notice.emit(skills::command(rest, Workspace(folder, current->project), home));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
@@ -1154,10 +1154,10 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const std::string model_path = loaded_.in_use() ? loaded_.in_use()->model.path : "";
-    std::thread([this, alive, name, rest, folder, home, target, automatic, permission, model_path, from = box()] {
+    std::thread([this, alive, name, rest, folder, project = current->project, home, target, automatic, permission, model_path, from = box()] {
         std::string said, request;
         try {
-            const Workspace workspace(folder);
+            const Workspace workspace(folder, project);
             if (name == "/experiment" || name == "/experiments") said = experiments::command(rest, workspace, home);
             else if (name == "/deliver") {
                 const delivery::Said answer = delivery::command(rest, workspace, home);

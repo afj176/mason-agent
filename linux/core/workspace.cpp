@@ -38,7 +38,7 @@ void put(const std::string& relative, const char* what, const std::function<void
 }
 }  // namespace
 
-Workspace::Workspace(const std::string& path) {
+Workspace::Workspace(const std::string& path, const std::string& project) : project_(project) {
     std::error_code failure;
     fs::path real = fs::canonical(path, failure);
     if (failure || !fs::is_directory(real)) throw Error("Open an existing project folder.");

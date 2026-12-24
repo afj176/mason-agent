@@ -47,10 +47,13 @@ public struct SandboxPolicy {
     }
 
     /// Takes over what the user chose for the project and for this computer. The folder with those choices is hidden from
-    /// the run, and so is the one its session is kept in: `mason exec` has one of its own.
-    mutating func take(_ choices: ProjectSandbox, home: URL, journal: URL? = nil) {
-        writable = choices.writable.map(SandboxPaths.absolute)
-        unreadable = choices.unreadable.map(SandboxPaths.absolute)
+    /// the run, and so is the one its session is kept in: `mason exec` has one of its own. A background run works in a copy
+    /// of `project`, which holds the same files, so what is hidden in the project is hidden in the copy too.
+    mutating func take(_ choices: ProjectSandbox, of project: String? = nil, home: URL, journal: URL? = nil) {
+        let project = project ?? workspace
+        writable = choices.writable.map { SandboxPaths.absolute($0, in: project) }
+        unreadable = choices.unreadable.map { SandboxPaths.absolute($0, in: project) }
+        if realPath(project) != workspace { unreadable += unreadable.compactMap { SandboxPaths.copied($0, of: project, to: workspace) } }
         localServers = choices.localServers
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
         data = realPath(home.path)
@@ -69,7 +72,8 @@ public struct SandboxPolicy {
 /// The macOS sandbox profile for Auto. Rules are read in order and the last one that matches wins, so each denial
 /// follows the allowance it narrows. Every deny carries the run's tag, so its refusals can be found in the log.
 public enum SandboxProfile {
-    public static let tool = "/usr/bin/sandbox-exec"
+    /// The program that applies it. Tests put another one here, which only shows what it was given.
+    public internal(set) static var tool = "/usr/bin/sandbox-exec"
 
     static func quoted(_ path: String) -> String {
         "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
@@ -139,6 +143,17 @@ public enum SandboxProfile {
         let home = policy.home
         func subpaths(_ paths: [String]) -> String { paths.map { "(subpath \(quoted($0)))" }.joined(separator: " ") }
         let roots = policy.roots
+        /// Folders can lie in one another several times: a hidden one in a background run's copy, which lies in Mason's
+        /// hidden data. The innermost decides, so what lies in the folders just opened is hidden again, and so on.
+        func narrowed(_ operation: String, in opened: [String], hidden: [String]) -> [String] {
+            var last = opened, hides = true, rules: [String] = []
+            while true {
+                last = (hides ? hidden : roots).filter { path in last.contains { path != $0 && SandboxPaths.within(path, $0) } }
+                if last.isEmpty { return rules }
+                rules.append(hides ? "(deny \(operation) \(subpaths(last))\(tag))" : "(allow \(operation) \(subpaths(last)))")
+                hides.toggle()
+            }
+        }
         var lines = [
             "(version 1)",
             "(deny default\(tag))",
@@ -188,12 +203,14 @@ public enum SandboxProfile {
         var inside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
         if let data = policy.data { inside += [data, realPath(data)].map { $0 + "/language-servers" } }
         if !inside.isEmpty { lines.append("(allow file-read* " + subpaths(inside) + ")") }
+        lines += narrowed("file-read*", in: inside, hidden: hidden)
         // Writes: the roots and the standard devices (§1), never a hidden folder inside a root except a root itself,
         // then the protected paths inside the project (§3).
         lines.append("(allow file-write* " + subpaths(roots) + ")")
         lines.append("(deny file-write* " + subpaths(hidden) + tag + ")")
         let writableInside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
         if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
+        lines += narrowed("file-write*", in: writableInside, hidden: hidden)
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
         let git = SandboxGit(project: policy.workspace)
         var protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
@@ -245,13 +262,7 @@ public enum Shell {
         return "/bin/sh"
     }
 
-    public static var sandboxAvailable: Bool {
-        #if os(macOS)
-        return FileManager.default.isExecutableFile(atPath: SandboxProfile.tool)
-        #else
-        return false
-        #endif
-    }
+    public static var sandboxAvailable: Bool { FileManager.default.isExecutableFile(atPath: SandboxProfile.tool) }
 
     /// The command runs in its own process group under a small wrapper. Removing the run file makes the wrapper stop
     /// the whole group with SIGKILL, so a stop also ends programs the command started, and it cannot be blocked by an
@@ -305,11 +316,11 @@ public enum Shell {
             let dataHome = home ?? DataHome.url
             // Without them Mason doesn't know what is hidden from this project's commands, so none of them runs.
             if let problem = SandboxSettings.problem(home: dataHome) { throw MasonError(problem) }
-            let choices = SandboxSettings.project(home: dataHome, workspace: project ?? workspace.root.path)
+            let project = project ?? workspace.project, choices = SandboxSettings.project(home: dataHome, workspace: project)
             let tag = "mason-" + UUID().uuidString.prefix(12).lowercased()
             var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,
                                        caches: SandboxProfile.userCaches, relay: network?.port, tag: tag)
-            policy.take(choices, home: dataHome, journal: journal)
+            policy.take(choices, of: project, home: dataHome, journal: journal)
             process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
             process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
             process.environment = environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)

@@ -132,9 +132,30 @@ static class TrustChecks
         check(!CodeTrust.Trusted(data, copy), "copies: a background run's copy of an untrusted project isn't trusted");
         CodeTrust.Trust(data, copy);
         check(CodeTrust.Trusted(data, project) && CodeTrust.Trusted(data, copy) && !CodeTrust.Trusted(data, stray), "copies: it is trusted with its project; another folder in Mason's data folder isn't");
+        CodeProjectPolicy.SwitchTool(data, project, "web_search", false); File.WriteAllText(Path.Combine(copy, "app.txt"), "one"); File.WriteAllText(Path.Combine(project, "app.txt"), "one");
+        CodeSkills.Create(project, "tidy", "Tidies"); CodeSkills.Create(copy, "tidy", "Tidies"); CodeSkills.Switch(data, project, "tidy", false);
+        CodeNotes.Add(data, new CodeWorkspace(project), "We use pnpm"); CodeNotes.Add(data, new CodeWorkspace(project), "The app starts here", "app.txt");
+        check(CodeProjectPolicy.Load(data, copy)?.Disables("web_search") == true && CodeSkills.List(data, copy).Single(s => s.Name == "tidy" && !s.Hidden).Enabled == false && CodeProjectPolicy.Load(data, stray) == null,
+            "copies: tools and skills switched off for the project are off in its background runs");
+        CodeProjectPolicy.SwitchTool(data, copy, "web_search", true); CodeProjectPolicy.SwitchTool(data, copy, "web_fetch", false);
+        check(CodeProjectPolicy.Load(data, project) is { } now && !now.Disables("web_search") && now.Disables("web_fetch") && now.Workspace == project && Directory.GetFiles(Path.Combine(data, "project-policies"), "*.json").Length == 1,
+            "copies: a switch in a background run's session is the project's own");
+        check(CodeNotes.Context(data, new CodeWorkspace(copy)).Split('\n').Length == 2 && CodeNotes.Load(data, stray).Length == 0, "copies: what you noted about the project is read in its background runs");
+        File.WriteAllText(Path.Combine(copy, "app.txt"), "two");
+        check(CodeNotes.Context(data, new CodeWorkspace(copy)).Contains("pnpm") && !CodeNotes.Context(data, new CodeWorkspace(copy)).Contains("starts here") && CodeNotes.Context(data, new CodeWorkspace(project)).Contains("starts here"), "copies: a note about a file goes by the file in the copy");
         string fork = Folder(area, "fork"), other = Folder(area, "other"), otherFork = Folder(area, "other-fork");
-        CodeTrust.TrustCopy(data, project, fork); CodeTrust.TrustCopy(data, other, otherFork);
+        CodeApprovalRules.Add(data, project, new("run_command", "git push", false, DateTimeOffset.UtcNow)); CodeNotes.Dismiss(data, project, "Tests are slow");
+        CodeApprovalRules.Add(data, otherFork, new("run_command", "dotnet", true, DateTimeOffset.UtcNow)); CodeNotes.Add(data, new CodeWorkspace(otherFork), "Of a folder that had this name before");
+        CodeCopySettings.Of(data, project)(fork); CodeCopySettings.Of(data, other)(otherFork);
         check(CodeTrust.Trusted(data, fork) && !CodeTrust.Trusted(data, otherFork) && !CodeTrust.Trusted(data, other), "copies: a fork Mason makes beside a project is trusted when the project is");
+        check(CodeApprovalRules.Load(data, fork) is [{ Subject: "git push", Allow: false }] && CodeProjectPolicy.Load(data, fork)?.Disables("web_fetch") == true && CodeNotes.Load(data, fork).Length == 2 && CodeNotes.Dismissed(data, fork, "tests are slow"),
+            "copies: a fork begins with the project's saved rules, switched-off tools and notes");
+        check(CodeApprovalRules.Load(data, otherFork).Count == 0 && CodeNotes.Load(data, otherFork).Length == 0, "copies: and with none of what a folder of that name left behind");
+        CodeApprovalRules.Add(data, fork, new("run_command", "npm", true, DateTimeOffset.UtcNow)); CodeProjectPolicy.SwitchTool(data, fork, "web_fetch", true);
+        check(CodeApprovalRules.Load(data, project).Count == 1 && CodeProjectPolicy.Load(data, project)!.Disables("web_fetch"), "copies: what changes in a fork later stays there");
+        var rulesFile = Directory.GetFiles(CodeApprovalRules.Folder(data)).Single(f => File.ReadAllText(f).Contains("git push") && !File.ReadAllText(f).Contains("npm")); File.WriteAllText(rulesFile, "{broken");
+        string refused = ""; try { CodeCopySettings.Of(data, project); } catch (IOException e) { refused = e.Message; }
+        check(refused == "This project's saved rules could not be read, so nothing was changed. Repair or remove this file first: " + rulesFile, "copies: no fork is made while the project's rules can't be read: " + refused);
     }
 
     // ── @path in AGENTS.md and CLAUDE.md ─────────────────────────────────────────────────────────────────

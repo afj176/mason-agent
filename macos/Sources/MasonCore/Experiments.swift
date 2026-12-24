@@ -85,10 +85,12 @@ public enum Experiments {
         let listed = try saved(home).toChange() ?? []
         guard !listed.contains(where: { $0.parent == root && $0.name.lowercased() == name.lowercased() }) else { throw MasonError("This project already has an experiment named \(name).") }
         guard FileManager.default.fileExists(atPath: root + "/.git") else { throw MasonError("Experiments need a Git repository, and this project is not one.") }
-        let revision = try await capture(workspace)
         let destination = URL(fileURLWithPath: root).deletingLastPathComponent().appendingPathComponent(URL(fileURLWithPath: root).lastPathComponent + "-" + name).path
+        let choices = try ProjectChoices(of: workspace.project, for: destination, home: home)
+        let revision = try await capture(workspace)
         let path = try await createWorktree(workspace, destination: destination, branch: "mason/" + name, revision: revision)
         let experiment = Experiment(name: name, parent: root, path: path, branch: "mason/" + name, revision: revision, created: Date())
+        try choices.save(for: path, home: home)
         try save(load(home: home) + [experiment], home: home)
         Trust.trustCopy(of: root, path, home: home)
         return experiment

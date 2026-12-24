@@ -350,13 +350,14 @@ std::vector<std::pair<std::string, std::string>> environment(const std::vector<s
 
 // ---- the policy and its arguments ----
 
-Policy policy_for(const std::string& workspace) {
+Policy policy_for(const std::string& workspace, const std::string& project) {
     Policy policy;
     policy.workspace = normal(workspace);
+    if (!project.empty() && normal(project) != policy.workspace) policy.copied_from = normal(project);
     policy.home = normal(home_dir());
     policy.cache = cache_root(policy.home);
     policy.data_folder = normal(data_home().string());
-    policy.project = load(choices_home(), workspace);
+    policy.project = load(choices_home(), project.empty() ? workspace : project);
     std::error_code ignored;
     policy.executable = fs::read_symlink("/proc/self/exe", ignored).string();
     policy.process_limit = process_limit;
@@ -461,8 +462,14 @@ std::vector<std::string> arguments(const Policy& policy) {
         const std::string target = policy.workspace + "/" + name;
         if (exists_plain(target)) args.insert(args.end(), {"--ro-bind", target, target});
     }
-    // §4 the project's own hidden paths, after the binds so they win inside the project too.
-    for (const std::string& given : policy.project.deny_read) mask(expand(given, home, policy.workspace));
+    // §4 the project's own hidden paths, after the binds so they win inside the project too. A copy holds the same files,
+    // so there they are hidden at both places.
+    for (const std::string& given : policy.project.deny_read) {
+        const std::string& project = policy.copied_from.empty() ? policy.workspace : policy.copied_from;
+        const std::string path = expand(given, home, project);
+        mask(path);
+        if (project != policy.workspace && inside(path, project)) mask(policy.workspace + path.substr(project.size()));
+    }
     // The relay's folder comes after the private /tmp, so it shows through when it lives there.
     if (!policy.relay_folder.empty()) args.insert(args.end(), {"--ro-bind", policy.relay_folder, policy.relay_folder});
     // This program starts the command inside; it stays visible when the home folder is hidden.

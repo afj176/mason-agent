@@ -178,7 +178,7 @@ void set(const std::optional<ProjectPolicy>& policy, const fs::path& home, const
 
 std::string command(const std::string& rest, const Workspace& workspace, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
-    const std::string root = workspace.root();
+    const std::string root = workspace.project();
     const std::string verb = words.empty() ? "" : to_lower(words[0]);
     if (verb == "clear") {
         set(std::nullopt, home, root);

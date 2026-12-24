@@ -15,7 +15,7 @@ struct NotesUndo: Equatable {
 
 extension AppModel {
     var notesHome: URL { store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var notesWorkspace: Workspace? { session.flatMap { try? Workspace(path: $0.workspace) } }
+    var notesWorkspace: Workspace? { session.flatMap { try? Workspace($0) } }
     /// How many notes Mason reads: the current ones, up to 12.
     var notesSentCount: Int { min(ProjectNotes.sent, projectNotes.filter { !staleNotes.contains($0.id) }.count) }
     var notesFull: Bool { projectNotes.count >= ProjectNotes.limit }
@@ -23,8 +23,8 @@ extension AppModel {
     /// Reads the notes of the project in view again, and which of them are out of date.
     func reloadNotes() {
         guard let workspace = notesWorkspace else { projectNotes = []; staleNotes = []; unreadNotes = nil; return }
-        unreadNotes = ProjectNotes.problem(home: notesHome, workspace: workspace.root.path)
-        let all = ProjectNotes.newest(home: notesHome, workspace: workspace.root.path)
+        unreadNotes = ProjectNotes.problem(home: notesHome, workspace: workspace.project)
+        let all = ProjectNotes.newest(home: notesHome, workspace: workspace.project)
         projectNotes = all
         staleNotes = Set(all.filter { !ProjectNotes.current($0, in: workspace) }.map(\.id))
     }
@@ -76,7 +76,7 @@ extension AppModel {
     func removeNote(_ note: ProjectNote) {
         guard let workspace = notesWorkspace else { return }
         do {
-            try ProjectNotes.remove(note.id, workspace: workspace.root.path, home: notesHome)
+            try ProjectNotes.remove(note.id, workspace: workspace.project, home: notesHome)
             notesUndo = NotesUndo(label: "Note removed", notes: [note])
         } catch { notice = describe(error) }
         reloadNotes()
@@ -86,7 +86,7 @@ extension AppModel {
         notesConfirmClear = false
         guard let workspace = notesWorkspace else { return }
         do {
-            let previous = try ProjectNotes.clear(workspace: workspace.root.path, home: notesHome)
+            let previous = try ProjectNotes.clear(workspace: workspace.project, home: notesHome)
             if !previous.isEmpty { notesUndo = NotesUndo(label: "\(previous.count) notes cleared", notes: previous) }
         } catch { notice = describe(error) }
         reloadNotes()
@@ -95,7 +95,7 @@ extension AppModel {
     func undoNotes() {
         guard let undo = notesUndo, let workspace = notesWorkspace else { return }
         notesUndo = nil
-        do { try ProjectNotes.restore(undo.notes, workspace: workspace.root.path, home: notesHome) } catch { notice = describe(error) }
+        do { try ProjectNotes.restore(undo.notes, workspace: workspace.project, home: notesHome) } catch { notice = describe(error) }
         reloadNotes()
     }
 
@@ -113,7 +113,7 @@ extension AppModel {
 
     func dismissSuggestion() {
         guard var current = editable(), let suggestion = current.suggestedNote else { return }
-        do { try ProjectNotes.dismiss(suggestion.text, workspace: notesWorkspace?.root.path ?? current.workspace, home: notesHome) } catch { notice = describe(error) }
+        do { try ProjectNotes.dismiss(suggestion.text, workspace: notesWorkspace?.project ?? current.listedProject, home: notesHome) } catch { notice = describe(error) }
         current.suggestedNote = nil
         save(current)
     }

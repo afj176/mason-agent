@@ -6,10 +6,14 @@ namespace Mason.Code;
 public sealed record CodeProjectPolicy(string Name,string Workspace,string[] DisabledTools,string[]? Workflows,DateTimeOffset? Expires,
     bool EnableHooks=false,string[]? DisabledSkills=null)
 {
+    /// <summary>The project whose policy holds in a folder: a background run works in a copy of the project, and what is switched
+    /// off for the project is off there too (docs/design/review-fixes.md §4).</summary>
+    static string Project(string host,string workspace)=>Path.TrimEndingDirectorySeparator(Path.GetFullPath(CodeTrust.ProjectOf(host,workspace)));
     static string Key(string workspace)=>CodeProtocol.Hash(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)).ToLowerInvariant()));
     static string Location(string host,string workspace)=>Path.Combine(host,"project-policies",Key(workspace)+".json");
     public static CodeProjectPolicy? Load(string host,string workspace,bool includeExpired=false)
     {
+        workspace=Project(host,workspace);
         string path=Location(host,workspace);
         if(File.Exists(path)&&new FileInfo(path).Length>32768)throw new InvalidDataException("Project policy is too large.");
         CodeProjectPolicy? p;
@@ -30,15 +34,17 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
     }
     public static void Set(string host,string workspace,CodeProjectPolicy? policy)
     {
+        if(policy!=null)Validate(policy,workspace);
+        workspace=Project(host,workspace);
         string path=Location(host,workspace);
         if(CodePaths.Contains(workspace,path))throw new InvalidOperationException("Store policies outside the project.");
         if(policy==null){if(File.Exists(path))File.Delete(path);return;}
-        Validate(policy,workspace);ModelRecords.WriteAtomic(path,JsonSerializer.Serialize(policy));
+        ModelRecords.WriteAtomic(path,JsonSerializer.Serialize(policy with{Workspace=workspace}));
     }
     /// <summary>Changes this project's policy, starting one named after the folder when there is none, and saves it.</summary>
     public static CodeProjectPolicy Edit(string host,string workspace,Func<CodeProjectPolicy,CodeProjectPolicy> change)
     {
-        var root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        var root=Project(host,workspace);
         var current=Load(host,root,true)??new CodeProjectPolicy("for "+Path.GetFileName(root),root,[],null,null);
         var changed=change(current);
         Set(host,root,changed);
