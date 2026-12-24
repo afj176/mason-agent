@@ -29,6 +29,12 @@ std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const Blob
 /// was needs no word, and any other counts as changed since.
 std::vector<Step> unread(const Turn& turn, const BlobStore& blobs);
 
+/// Marks a request undone, as the last one so far, or made again. One that is undone already keeps its place.
+void mark_undone(Session& session, Turn& turn, bool undone);
+/// The request Redo makes again: the one undone last. Requests an older version undid have no order, so when only those
+/// are left it is the earliest of the last ones undone in a row. Null when there is none.
+Turn* undone_last(Session& session);
+
 using Reasons = std::vector<std::pair<std::string, std::string>>;  ///< A path, and why in words.
 struct Moved {
     std::vector<std::string> done;       ///< Files that were written or removed.

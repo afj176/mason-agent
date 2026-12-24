@@ -10565,7 +10565,7 @@ int main(int argc, char** argv) {
         {"changes during a run", test_changes_during_a_run},
         {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
-        {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: what the run itself hides", test_undo_of_newly_ignored_files}, {"undo: what can't be read any more", test_undo_of_unreadable_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records},
+        {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: what the run itself hides", test_undo_of_newly_ignored_files}, {"undo: what can't be read any more", test_undo_of_unreadable_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records}, {"undo: Redo goes forward in the same order", test_redo_order},
         {"message boxes", test_message_boxes},
         {"session list marks", test_session_list_marks},
         {"Mason's own Git calls: programs", test_own_git_programs}, {"Mason's own Git calls: the commit", test_own_git_commit}, {"Mason's own Git calls: Git LFS", test_own_git_lfs},

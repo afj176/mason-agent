@@ -448,7 +448,7 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     outcome = {moved.done, moved.conflicts, "", moved.kept};
     for (const std::string& path : moved.done) decide(session, path, "", "");
     for (const std::string& path : moved.same) decide(session, path, "", "");
-    turn->undone = true;
+    put_back::mark_undone(session, *turn, true);
     std::vector<std::string> said = left_words(outcome);
     said.insert(said.begin(), "Undid the run: put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = join(said, " ");

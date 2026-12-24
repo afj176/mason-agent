@@ -166,6 +166,9 @@ struct Turn {
     /// (docs/design/review-fixes.md §2).
     std::vector<FileChange> unread = {};
     bool undone = false;
+    /// The place of this request's undo among all undos in the session, counted up; nothing when it is not undone, or when
+    /// a version undid it that kept no order (docs/design/review-fixes.md §2).
+    std::optional<int> undo_number = std::nullopt;
     size_t first_activity = 0;
     /// Where this request's messages begin in the conversation (turn_places.hpp); nothing in sessions saved before it was
     /// kept.

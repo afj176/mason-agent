@@ -3866,12 +3866,18 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
 }
 
 std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& store, bool redo) {
-    auto found = std::find_if(session.turns.rbegin(), session.turns.rend(), [&](const Turn& turn) { return (redo ? !turn.changes.empty() : turn.touched_files()) && turn.undone == redo; });
-    if (found == session.turns.rend()) return std::nullopt;
+    Turn* found = nullptr;
+    if (redo) {
+        found = put_back::undone_last(session);
+    } else {
+        const auto latest = std::find_if(session.turns.rbegin(), session.turns.rend(), [](const Turn& turn) { return turn.touched_files() && !turn.undone; });
+        if (latest != session.turns.rend()) found = &*latest;
+    }
+    if (!found) return std::nullopt;
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *found, BlobStore(store.home()), redo));
     const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept)};
-    found->undone = !redo;
+    put_back::mark_undone(session, *found, !redo);
     session.pending_note = (redo ? std::string("The user reapplied the changes of an earlier request.")
                                  : "The user undid the file changes of the request \"" + utf8_prefix(found->request, 200) + "\".") +
                            " Read affected files again before relying on what you saw earlier.";

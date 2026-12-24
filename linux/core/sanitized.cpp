@@ -151,6 +151,7 @@ private:
             made.changes.push_back(std::move(kept));
         }
         made.undone = from.undone;
+        made.undo_number = from.undo_number;
         made.first_activity = from.first_activity;
         made.first_message = from.first_message;
         for (const Caught& entry : from.caught) made.caught.push_back(caught(entry));

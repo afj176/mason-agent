@@ -1,6 +1,7 @@
 // docs/design/review-fixes.md §2 and §3: Undo, Redo and Rewind around ignored files, commits the run made, other commits
 // and branches, and "Also commit after each run". Every run goes through the real agent with real Git.
 #include "put_back.hpp"
+#include "sanitized.hpp"
 
 static void expect(bool ok, const std::string& what) {
     if (ok) return;
@@ -459,5 +460,84 @@ static void test_undo_of_old_records() {
         expect(many.changed() == std::vector<std::string>{"n/10001", "n/10002", "z-new.txt"}, name + ": only a file made after the snapshot began counts as created: " + join(many.changed(), ", "));
         Agent::undo_latest(many.session, many.store);
         expect(many.files() == before, name + ": Undo keeps what was there: " + differences(before, many.files()));
+    }
+}
+
+/// Redo goes forward the way the files came back, whichever way they did and whichever version undid them.
+static void test_redo_order() {
+    const auto go = [](Repository& p, bool redo, const std::vector<std::string>& texts, const std::string& how) {
+        for (const std::string& text : texts) {
+            const std::optional<UndoResult> said = Agent::undo_latest(p.session, p.store, redo);
+            expect(said && said->skipped.empty() && said->kept.empty() && p.read("a.txt") == text + "\n",
+                   how + ": " + (redo ? "Redo" : "Undo") + " brings \"" + text + "\", not \"" + trim(p.read("a.txt")) + "\"" + (said ? "" : ": nothing happened"));
+            // As the next start of Mason finds it.
+            p.session = session_from_json(json::parse(to_json(p.session).dump()));
+        }
+    };
+    const auto numbers = [](const Repository& p) {
+        const json whole = to_json(p.session);
+        std::string text;
+        for (const json& turn : whole["turns"]) text += (text.empty() ? "" : " ") + (turn.contains("undoNumber") ? turn["undoNumber"].dump() : std::string("-"));
+        return text;
+    };
+    // Three requests on one file, with one between them that changes nothing.
+    Repository p(false);
+    p.write("a.txt", "zero\n");
+    for (const char* text : {"one", "two", "", "three"}) p.ask({line(*text ? std::string("echo ") + text + " > a.txt" : "true")});
+    go(p, false, {"two", "one", "zero"}, "three requests undone");
+    expect(numbers(p) == "3 2 - 1", "each undo has its number: " + numbers(p));
+    const Session shared = sanitized::copy(p.session), other = transfer::import_session(transfer::export_session(p.session, false), p.store, p.workspace.root());
+    expect(shared.turns[0].undone && to_json(shared)["turns"][0].value("undoNumber", 0) == 3 && !other.turns[0].undone && !to_json(other)["turns"][0].contains("undoNumber"),
+           "a sanitized copy says what was undone in which order, and an imported session starts anew");
+    go(p, true, {"one", "two", "three"}, "three requests undone and made again");
+    expect(numbers(p) == "- - - -" && !Agent::undo_latest(p.session, p.store, true), "then nothing is left to redo: " + numbers(p));
+    // Halfway back and forward again.
+    go(p, false, {"two", "one"}, "two requests undone");
+    go(p, true, {"two"}, "one of them made again");
+    go(p, false, {"one", "zero"}, "and all undone");
+    go(p, true, {"one", "two", "three"}, "after going back and forth");
+
+    const keep::Outcome rewound = keep::rewind(p.session, p.box.home, 0, keep::Rewind::Files);
+    expect(rewound.ok() && p.read("a.txt") == "zero\n", "Rewind puts the first text back: " + rewound.message);
+    go(p, true, {"one", "two", "three"}, "after Rewind");
+
+    // An older version undid them, so nothing says in which order.
+    go(p, false, {"two", "one", "zero"}, "three requests undone");
+    json saved = to_json(p.session);
+    for (json& turn : saved["turns"]) turn.erase("undoNumber");
+    p.session = session_from_json(saved);
+    go(p, true, {"one", "two", "three"}, "undone by an older version");
+
+    // A request made after an undo is the one Redo brings back once it is undone. The one before it no longer fits.
+    Repository q(false);
+    q.write("a.txt", "zero\n");
+    q.ask({line("echo one > a.txt")});
+    go(q, false, {"zero"}, "one request undone");
+    q.ask({line("echo new > a.txt")});
+    go(q, false, {"zero"}, "a new request undone");
+    go(q, true, {"new"}, "a new request after an undo");
+    const std::optional<UndoResult> last = Agent::undo_latest(q.session, q.store, true);
+    expect(last && last->restored.empty() && last->skipped == std::vector<std::string>{"a.txt"} && q.read("a.txt") == "new\n", "the earlier one leaves the newer text alone");
+
+    // Which of several comes first. u2: undone, with that number; u: undone by an older version; -: not undone; .: changed no files.
+    for (const auto& [marks, first] : std::vector<std::pair<std::string, std::string>>{
+             {"u1 u3 u2", "2"}, {"u2 u2 u1", "1"}, {"u u1 u", "2"}, {"u - u . u", "3"}, {"- u u", "2"}, {"u u -", "1"}, {". u", "2"}, {"- .", ""}}) {
+        Repository r(false);
+        const std::vector<std::string> each = split(marks, ' ');
+        for (size_t i = 0; i < each.size(); i++) {
+            Turn turn;
+            if (each[i] != ".") turn.changes.push_back(FileChange{std::to_string(i + 1), std::nullopt, "text\n"});
+            turn.undone = each[i][0] == 'u';
+            r.session.turns.push_back(std::move(turn));
+        }
+        saved = to_json(r.session);
+        for (size_t i = 0; i < each.size(); i++) {
+            if (each[i].size() > 1) saved["turns"][i]["undoNumber"] = std::stoi(each[i].substr(1));
+        }
+        r.session = session_from_json(saved);
+        Agent::undo_latest(r.session, r.store, true);
+        std::string made;
+        for (const auto& [path, text] : r.files()) made += path;
+        expect(made == first, "of \"" + marks + "\" Redo takes number " + first + ", not " + made);
     }
 }

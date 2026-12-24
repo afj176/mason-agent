@@ -250,6 +250,7 @@ json to_json(const Session& session) {
         for (const FileChange& file : turn.unread) unread.push_back(change_json(file));
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
         if (!unread.empty()) saved["unread"] = std::move(unread);
+        if (turn.undo_number) saved["undoNumber"] = *turn.undo_number;
         if (turn.first_message) saved["firstMessage"] = *turn.first_message;
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
@@ -436,6 +437,7 @@ Session session_from_json(const json& value) {
         turn.request = item.value("request", "");
         turn.answer = item.value("answer", "");
         turn.undone = item.value("undone", false);
+        if (item.contains("undoNumber") && item["undoNumber"].is_number_integer()) turn.undo_number = item["undoNumber"].get<int>();
         turn.first_activity = item.value("firstActivity", size_t{0});
         if (item.contains("firstMessage") && item["firstMessage"].is_number_integer()) turn.first_message = item["firstMessage"].get<std::ptrdiff_t>();
         if (item.contains("steering") && item["steering"].is_array()) {

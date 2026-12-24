@@ -82,6 +82,7 @@ Session import_session(const std::string& data, SessionStore& store, const std::
         turn.changes.clear();
         turn.unread.clear();
         turn.undone = false;
+        turn.undo_number.reset();
     }
     target.ask_only = source.ask_only;
     target.agent = source.agent;

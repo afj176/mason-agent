@@ -90,6 +90,30 @@ std::vector<Step> unread(const Turn& turn, const BlobStore& blobs) {
     return found;
 }
 
+void mark_undone(Session& session, Turn& turn, bool undone) {
+    if (!undone) {
+        turn.undo_number.reset();
+    } else if (!turn.undone) {
+        int last = 0;
+        for (const Turn& one : session.turns) last = std::max(last, one.undo_number.value_or(0));
+        turn.undo_number = last + 1;
+    }
+    turn.undone = undone;
+}
+
+Turn* undone_last(Session& session) {
+    Turn *latest = nullptr, *in_a_row = nullptr;
+    bool after_undone = false;
+    for (Turn& turn : session.turns) {
+        if (turn.changes.empty()) continue;
+        if (turn.undone && !after_undone) in_a_row = &turn;
+        // Of two with the same number the earlier one comes first: the later one was made on top of it.
+        if (turn.undone && turn.undo_number && (!latest || *turn.undo_number > *latest->undo_number)) latest = &turn;
+        after_undone = turn.undone;
+    }
+    return latest ? latest : in_a_row;
+}
+
 Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
     enum class End { Same, Done, Conflict, Kept };
     std::vector<End> ends(steps.size(), End::Same);
