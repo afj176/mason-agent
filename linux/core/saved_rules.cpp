@@ -1,5 +1,6 @@
 #include "saved_rules.hpp"
 #include "policy.hpp"
+#include "web.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -194,7 +195,8 @@ struct Part {
 /// Reads a line as bash, zsh and sh do. One pass, and nothing calls itself, so a very long line costs nothing worth noticing.
 class Reader {
 public:
-    explicit Reader(const std::string& text) : text_(text) {}
+    /// `sh` is for a shell where &> can start a command of its own: dash reads "a &>f b" as "a &" and ">f b".
+    explicit Reader(const std::string& text, bool sh = false) : text_(text), sh_(sh) {}
 
     /// The commands of the line, or nothing when it is not plain.
     std::optional<std::vector<Part>> read() {
@@ -221,7 +223,7 @@ public:
                 fine = end(false, '&');
             } else if (c == '&' || c == '<' || c == '>') {
                 if (c == '&') at_++;
-                fine = redirection();
+                fine = !(c == '&' && sh_) && redirection();
             } else {
                 std::optional<Word> word = next(words_.empty());
                 if (!word) return std::nullopt;
@@ -363,6 +365,7 @@ private:
     }
 
     const std::string& text_;
+    const bool sh_;
     std::vector<Part> parts_;
     Words words_;
     char before_ = ';';
@@ -404,9 +407,14 @@ public:
         }
 
         std::optional<std::vector<Part>> parts;
-        if (command_.shell == Reads::Posix) parts = Reader(command_.text).read();
+        if (command_.shell == Reads::Posix || command_.shell == Reads::Sh) parts = Reader(command_.text, command_.shell == Reads::Sh).read();
         else if (command_.shell == Reads::None && !command_.words.empty() && certain(command_.words, Reads::None)) parts = {Part{command_.words}};
         if (!parts) {
+            // What reads it may still be a shell like bash, so a rule that refuses is looked for that way too.
+            const std::optional<std::vector<Part>> as_shell = command_.shell == Reads::Unknown || command_.shell == Reads::Sh ? Reader(command_.text).read() : std::nullopt;
+            for (const Part& part : as_shell.value_or(std::vector<Part>{})) {
+                if (const Rule* rule = refused(denied, part.words)) return {Answer::Deny, *rule, false};
+            }
             if (const Rule* rule = in_text(denied)) return {Answer::Deny, *rule, false};
             return {Answer::Ask, std::nullopt, false};
         }
@@ -535,13 +543,11 @@ private:
     /// Whether this word runs the rule's program: the same file, or the built-in of that name.
     bool same_program(const std::string& ruled, const std::string& given, const std::optional<std::string>& folder) {
         if (name_of(ruled) != name_of(given)) return false;
-        if (is_path(given)) {
-            const std::optional<std::string> file = full(given, folder);
-            return file && (is_path(ruled) ? full(ruled, project_) : runs(ruled, project_)) == file;
-        }
-        const std::optional<std::string> file = runs(given, folder);
+        const std::optional<std::string> file = is_path(given) ? full(given, folder) : runs(given, folder);
+        if (is_path(given) && is_path(ruled)) return file && full(ruled, project_) == file;
         // A file in the project that stands in for a program found elsewhere is not what a rule means.
-        if (file && within(project_, *file) && find(given, folder.value_or(""), true)) return false;
+        if (file && within(project_, *file) && find(is_path(given) ? ruled : given, folder.value_or(""), true)) return false;
+        if (is_path(given)) return file && runs(ruled, project_) == file;
         if (is_path(ruled)) return file && full(ruled, project_) == file;
         const std::optional<std::string> meant = runs(ruled, project_);
         return meant || file ? meant == file : ruled == given;
@@ -581,13 +587,13 @@ private:
         return nullptr;
     }
 
-    /// The rule whose words stand here. In zsh =git is the git it finds, and x='git push' in a text may run later as $x.
+    /// The rule whose words stand here. In zsh =git is the git it finds. In a text x='git push' may run later as $x, and
+    /// many programs give what follows ! to a shell: !git push.
     static const Rule* named(const ByProgram& rules, const Words& words, size_t at, bool text = false) {
         const std::string& word = words[at];
-        const size_t equals = word.find('=');
-        for (const bool after : {false, true}) {
-            if (after && (equals == std::string::npos || (equals > 0 && !text))) break;
-            const auto found = rules.find(name_of(after ? word.substr(equals + 1) : word));
+        const size_t equals = word.find('='), sign = text ? word.find_last_of("!=") : std::string::npos;
+        for (const size_t before : {std::string::npos, text || equals == 0 ? equals : std::string::npos, sign}) {
+            const auto found = rules.find(name_of(before == std::string::npos ? word : word.substr(before + 1)));
             if (found == rules.end()) continue;
             for (const Ruled& ruled : found->second) {
                 if (follows(ruled.words, words, at)) return ruled.rule;
@@ -797,9 +803,21 @@ bool is_edit(const std::string& tool) {
 
 bool Rule::idle() const { return allow && trim(prefix).empty() && (is_command(tool) || is_edit(tool)); }
 
+bool Rule::names(const std::string& subject) const {
+    if (prefix.empty()) return false;
+    if (!allow) return starts_with(to_lower(subject), to_lower(prefix));
+    // Upper and lower case are one in the name of a host.
+    if (tool == kHosts) return to_lower(subject) == to_lower(prefix);
+    if (subject == prefix) return true;
+    if (prefix.back() != '/' || !starts_with(subject, prefix)) return false;
+    // A name that leads out again, like site/../private.html, is not below it.
+    const std::vector<std::string> below = split(replace_all(web::percent_decode(subject.substr(prefix.size())), "\\", "/"), '/');
+    return std::find(below.begin(), below.end(), "..") == below.end();
+}
+
 std::string Rule::covers() const {
     if (prefix.empty()) return idle() ? "Any, no longer used" : "Any";
-    return is_edit(tool) || tool == kHosts ? prefix : "Starts with " + prefix;
+    return is_edit(tool) || (allow && !is_command(tool)) ? prefix : "Starts with " + prefix;
 }
 
 std::string Rule::label() const {
@@ -808,7 +826,8 @@ std::string Rule::label() const {
 
 Reads reads(const std::string& shell) {
     const std::string name = name_of(shell);
-    return name == "bash" || name == "sh" || name == "zsh" || name == "dash" || name == "ksh" || name == "ash" ? Reads::Posix : Reads::Unknown;
+    if (name == "bash" || name == "zsh") return Reads::Posix;
+    return name == "sh" || name == "dash" || name == "ksh" || name == "ash" ? Reads::Sh : Reads::Unknown;
 }
 
 Command Command::line(const std::string& text, const std::string& shell, const std::string& project, const std::string& folder) { return {text, reads(shell), folder, project}; }
@@ -837,7 +856,11 @@ Verdict judge_edit(const std::vector<Rule>& rules, const std::string& tool, cons
             const std::string names = in_project(one.prefix);
             return !names.empty() && holds(names, path) && holds(names, leads);
         });
-        if (rule == rules.end()) return {Answer::Ask, std::nullopt, true, offer_edit(path)};
+        if (rule == rules.end()) {
+            // Behind a link a rule for the path alone would never answer.
+            const std::optional<std::string> offer = offer_edit(path);
+            return {Answer::Ask, std::nullopt, true, offer && holds(in_project(*offer), leads) ? offer : std::nullopt};
+        }
         if (!first) first = &*rule;
     }
     return first ? Verdict{Answer::Allow, *first} : Verdict{};
@@ -886,11 +909,6 @@ std::string problem(const std::string& rule) {
     return words[0].find_first_of("*?[$%=") != std::string::npos ? "Start the rule with a program's name, such as git." : "";
 }
 
-bool starts_shell(const std::string& command) {
-    const std::vector<std::string> words = words_of(command);
-    return std::any_of(words.begin(), words.end(), [](const std::string& word) { return kShells.count(name_of(word)) > 0; });
-}
-
 Rule make(const std::string& tool, bool allow, const std::string& typed, const std::string& project) {
     if (is_edit(tool)) return {kEdits, edit_path(typed, project), allow};
     const std::string text = trim(typed);
@@ -903,7 +921,7 @@ std::string denied(const Rule& rule) { return "Denied by project rule · " + (ru
 
 std::string refusal(const Rule& rule) {
     const bool any = trim(rule.prefix).empty();
-    const std::string never = is_edit(rule.tool) ? "change " + (any ? "any file" : rule.prefix) : "run " + (any ? "any command" : "\"" + rule.prefix + "\"");
+    const std::string never = is_edit(rule.tool) ? "change " + (any ? "any file" : rule.prefix) : rule.tool == kHosts ? "read " + (any ? "any site" : rule.prefix) : "run " + (any ? "any command" : "\"" + rule.prefix + "\"");
     return "A saved rule for this project says never to " + never + ". Don't try it another way. If the request needs it, ask the user.";
 }
 

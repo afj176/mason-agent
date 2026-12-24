@@ -31,7 +31,8 @@ public static class CodeEditRules
         for (int i = 0; i < paths.Count; i++)
         {
             var rule = allowed.FirstOrDefault(r => Holds(r.Names, paths[i]) && Holds(r.Names, real[i])).Rule;
-            if (rule == null) return new(CodeRuleAnswer.Ask, Offer: Offer(paths[i]));
+            // Behind a link a rule for the path alone would never answer.
+            if (rule == null) return new(CodeRuleAnswer.Ask, Offer: Offer(paths[i]) is { } offer && Holds(Clean(offer), real[i]) ? offer : null);
             first ??= rule;
         }
         return first == null ? new(CodeRuleAnswer.Ask) : new(CodeRuleAnswer.Allow, first);

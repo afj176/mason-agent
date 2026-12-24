@@ -305,7 +305,8 @@ final class SavedRulesTests: XCTestCase {
         }
         // Only a shell takes the quotes as one word, and only the plain text shows what another program runs.
         XCTAssertEqual(said(deny("node \"my script.js\""), "node 'my script.js'"), .deny)
-        XCTAssertEqual(said(deny("git push"), "!'git push'"), .deny)
+        for line in ["!'git push'", "\\! git push", "alias.p=!git push", "a=git push", "a=b=git push"] { XCTAssertEqual(said(deny("git push"), line), .deny, line) }
+        XCTAssertEqual(said(deny("git push"), "a=git=b push"), .ask)
     }
 
     func testTheWordsBesideAlwaysAllow() {

@@ -649,11 +649,12 @@ public static class CodeCommandRules
                 if (Full(given, folder) is not { } file) return null;
                 if (IsPath(ruled)) return Equal(Full(ruled, project), file) ? file : null;
                 var named = Runs(ruled, project);
+                // A file in the project that stands in for a program found elsewhere is not what a rule means.
+                if (Within(project, file) && Find(ruled, project, true) != null) return null;
                 return Equal(named, file) || named != null && Equal(Path.ChangeExtension(named, null), file) && !lookups.IsFile(file) ? named : null;
             }
             if (folder == null && Prompt) return null;
             var runs = Runs(given, folder ?? project);
-            // A file in the project that stands in for a program found elsewhere is not what a rule means.
             if (runs != null && Within(project, runs) && Find(given, folder ?? project, true) != null) return null;
             if (IsPath(ruled)) return runs != null && Equal(Full(ruled, project), runs) ? runs : null;
             var meant = Runs(ruled, project);

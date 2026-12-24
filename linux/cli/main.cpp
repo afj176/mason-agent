@@ -1434,7 +1434,7 @@ private:
             // What was offered, or what the user types instead.
             const bool edit = !request.files.empty();
             term::raw(false);
-            term::write((edit ? std::string("  Allow changes to [") : "  Allow " + label_of(request.tool) + " when it starts with [") + paint(term::cyan, *request.offer) + "] (Enter keeps it, a single - cancels): ");
+            term::write((edit ? std::string("  Allow changes to [") : "  Allow " + label_of(request.tool) + (commands ? " when it starts with [" : " for [")) + paint(term::cyan, *request.offer) + "] (Enter keeps it, a single - cancels): ");
             typing::comes_into_view();
             const std::string typed = typing::answered(trim(read_line().value_or("-")));
             typing::listen();

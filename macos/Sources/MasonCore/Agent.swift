@@ -85,22 +85,31 @@ public struct ApprovalRules {
         public init(tool: String, prefix: String, deny: Bool? = nil) { self.tool = tool; self.prefix = prefix; self.deny = deny }
     }
     let file: URL
+    /// What is in the file, for the words when it can't be read.
+    let what: String
     public private(set) var rules: [Rule] = []
     /// Set when the file is there but can't be read as rules. None answers then, none can be added, and the file stays as
     /// it is (docs/design/review-fixes.md §1).
     public private(set) var isUnreadable = false
 
-    public init(home: URL = DataHome.url, workspace: String) {
+    /// The folder with the rules of every project.
+    public static func folder(_ home: URL) -> URL { home.appendingPathComponent("approval-rules") }
+
+    public init(home: URL = DataHome.url, workspace: String, what: String = "This project's saved rules") {
+        self.what = what
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in workspace.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
-        file = home.appendingPathComponent("approval-rules").appendingPathComponent(String(hash, radix: 16) + ".json")
+        file = ApprovalRules.folder(home).appendingPathComponent(String(hash, radix: 16) + ".json")
         guard let data = try? Data(contentsOf: file) else {
             isUnreadable = access(file.path, F_OK) == 0 || errno != ENOENT
             return
         }
         // After a power cut a file can be there without its content: that is no file.
         if data.allSatisfy({ [0, 9, 10, 13, 32].contains($0) }) { return }
-        if let saved = try? JSONDecoder().decode([Rule].self, from: data) { rules = saved } else { isUnreadable = true }
+        let saved = try? JSONDecoder().decode([Rule].self, from: data)
+        // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
+        isUnreadable = saved?.contains { $0.tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true
+        if let saved, !isUnreadable { rules = saved }
     }
     public mutating func add(tool: String, prefix: String, deny: Bool = false) throws {
         let trimmed = prefix.trimmingCharacters(in: .whitespaces)
@@ -565,13 +574,11 @@ public final class Agent {
         guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: home) else { return nil }
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
-            let home = rulesHome, project = session.listedProject, always = NetworkSettings.alwaysAllowed(home: home, workspace: project)
+            let home = rulesHome, project = session.listedProject
             network = try? NetworkRelay(approve: { [weak self] host in
                 let rules = ApprovalRules(home: home, workspace: project)
-                if rules.denies(tool: "network", subject: host) { return false }
-                let offer = rules.offer(host)
                 // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
-                if always.contains(host) { return true }
+                if let said = rules.site(host) { return said }
                 // A host refused earlier in this run is not asked about again (agent-loop.md §12).
                 let key = "network\n" + host
                 if let known = remembered[key] { return known }
@@ -582,10 +589,11 @@ public final class Agent {
                     // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
                     let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
                     let name = host.split(separator: ":").first.map(String.init) ?? host
-                    let request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
+                    var request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
                                                   detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
-                                                  subject: host, offer: offer)
-                    answer.allowed = await self?.waitingForUser { await ask(request) } ?? false
+                                                  subject: host, offer: rules.offer(host))
+                    request.settled = { ApprovalRules(home: home, workspace: project).site(host) }
+                    answer.allowed = await self?.waitingForUser { [request] in await ask(request) } ?? false
                     answered.signal()
                 }
                 answered.wait()

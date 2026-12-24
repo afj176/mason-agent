@@ -225,8 +225,66 @@ final class SavedRulesRunTests: XCTestCase {
             try save(session, Rule(tool: "network", prefix: "bad.example", deny: true))
             let steps = await run(&session, call("web_fetch", ["url": "https://bad.example/"]))
             XCTAssertEqual(steps.map(\.state), [.denied], "\(level): \(steps)")
+            XCTAssertEqual(steps.first?.refusedBy, "Denied by project rule · bad.example", "\(level)")
+            XCTAssertEqual(steps.first?.result, "A saved project rule denies this operation. Do not retry it; ask the user if it is required.")
             XCTAssertTrue(asked.isEmpty && web.requested.isEmpty, "\(level): \(asked)")
         }
+    }
+
+    /// A site is allowed by its whole name. One that refuses names every site that starts like it.
+    func testASiteIsAllowedByItsWholeName() throws {
+        let session = try fresh("sites", .auto)
+        func said(_ hosts: String...) -> [Bool?] { hosts.map { ApprovalRules(home: home, workspace: session.workspace).site($0) } }
+        try save(session, Rule(tool: "network", prefix: "Shop.example"), Rule(tool: "network", prefix: "bad.example", deny: true))
+        XCTAssertEqual(said("shop.example", "shop.example.net", "shop.example:8443", "shop"), [true, nil, nil, nil])
+        XCTAssertEqual(said("BAD.example", "bad.example:8080", "good.example"), [false, false, nil])
+        XCTAssertEqual(NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace), ["shop.example"])
+    }
+
+    /// Two runs can ask for the same site at once, and a command beside them: the rule saved for the first answers them all.
+    func testARuleSavedForASiteAnswersTheQuestionsBehindIt() async throws {
+        let session = try fresh("sites", .auto)
+        let line = QuestionLine(session: session.id)
+        let agents = (0..<2).map { _ in Agent(store: store, model: ScriptedModel([]), approve: line.approve, emit: { _ in }) }
+        defer { withExtendedLifetime(agents) {} }
+        func waits(_ count: Int) async throws {
+            for _ in 0..<500 where line.waiting.count != count { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertEqual(line.waiting.count, count)
+        }
+        let one = agents[0].webReader(session), two = agents[1].webReader(session)
+        async let first = one.ask("good.example")
+        try await waits(1)
+        async let second = two.ask("good.example")
+        try await waits(2)
+        let card = try XCTUnwrap(line.current)
+        guard case .approval(let request) = card.kind else { return XCTFail("\(card)") }
+        XCTAssertEqual(request.offer, "good.example")
+        var rules = ApprovalRules(home: home, workspace: session.listedProject)
+        try rules.add(ApprovalRules.make(request, typed: "", project: session.workspace))
+        line.resolve(card.id, .yes)
+        try await waits(0)
+        while let left = line.current { line.resolve(left.id, .no) }
+        let answers = await [first, second]
+        XCTAssertEqual(answers, [true, true])
+
+        // A command's question about a site. Nothing is reached: the answer given here is no.
+        try save(session)
+        var said: [Bool?] = []
+        let project = session.listedProject, home = home!
+        let agent = Agent(store: store, model: ScriptedModel([]), approve: { request in
+            said.append(request.settled?())
+            var rules = ApprovalRules(home: home, workspace: project)
+            try? rules.add(tool: "network", prefix: request.subject)
+            said.append(request.settled?())
+            return false
+        }, emit: { _ in })
+        let relay = try XCTUnwrap(agent.relay(session))
+        defer { relay.stop(); withExtendedLifetime(agent) {} }
+        let descriptor = try XCTUnwrap(NetworkRelay.connected(to: ([127, 0, 0, 1], relay.port)))
+        defer { close(descriptor) }
+        NetworkRelay.send(descriptor, Array("CONNECT good.example:443 HTTP/1.1\r\n\r\n".utf8))
+        for _ in 0..<500 where said.count < 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(said, [nil, true])
     }
 
     /// Two helpers can ask at once. A rule saved on the first card answers the second, and its step says so.
@@ -314,7 +372,8 @@ final class SavedRulesRunTests: XCTestCase {
             XCTAssertEqual(offered().first, "git status")
         }
 
-        for text in ["{ \"rules\": ", "{}", "[{\"tool\": \"run_command\", \"prefix\": \"git push\", \"deny\": true}", "[{\"tool\": \"run_command\"}]"] {
+        for text in ["{ \"rules\": ", "{}", "[{\"tool\": \"run_command\", \"prefix\": \"git push\", \"deny\": true}", "[{\"tool\": \"run_command\"}]",
+                     "[{\"tool\": \"run_command\", \"prefix\": \"git status\"}, {\"tool\": \" \", \"prefix\": \"git push\", \"deny\": true}]"] {
             let file = try write(text, session), refused = "This project's saved rules could not be read, so nothing was changed. Repair or remove this file first: \(file.path)"
             var saved = rules()
             XCTAssertEqual(saved.problem, words(file), text)
@@ -400,6 +459,43 @@ final class SavedRulesRunTests: XCTestCase {
             seen = await exec(level)
             XCTAssertEqual(seen.said, [words(file) + ending], "once, apart from the JSON lines")
         }
+    }
+
+    /// An "Always" in a chat counts for the message it was given in, also when it can't be saved.
+    func testAnAlwaysInAChatThatCannotBeSavedCountsForItsMessage() async throws {
+        let python = try XCTUnwrap(MasonCoreTests.python, "python3 is needed for the MCP test server")
+        try Mcp.save([McpServer(name: "test", tools: ["echo"], executable: python, arguments: [MasonCoreTests.testServer, "stdio"])], home: home)
+        let file = Chat.chatRules(home).file, sites = home.appendingPathComponent("chat-hosts.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "[".write(to: file, atomically: true, encoding: .utf8)
+        // A folder in the place of the list of sites: nothing can be written there.
+        try FileManager.default.createDirectory(at: sites.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        web.page("https://good.example/", "<p>Hello.</p>")
+        let chats = try ChatStore(home: home)
+        var chat = try chats.create(), asked: [String] = [], steps: [ChatStep] = []
+        try Chat.setTools(&chat, kind: "mcp", on: true)
+        let tools = ChatTools(home: home, approve: { asked.append($0.subject); return .always }, onStep: { steps.append($0) })
+        tools.webTransport = web; tools.webResolve = { _ in [[93, 184, 216, 34]] }
+        func send(_ calls: ModelReply...) async throws { asked = []; steps = []; try await Chat.send(&chat, text: "Do it.", model: ScriptedModel(calls + [ModelReply(text: "Done.")]), store: chats, tools: tools) { _ in } }
+        func echo() -> ModelReply { call("mcp_call", ["server": "test", "tool": "echo", "arguments_json": "{\"text\": \"x\"}"]) }
+
+        try await send(echo(), echo(), call("web_fetch", ["url": "https://good.example/"]), call("web_fetch", ["url": "https://good.example/more"]))
+        XCTAssertEqual(asked, ["test/echo", "good.example"], "once for the whole message")
+        XCTAssertEqual(steps.first?.outcome, "done · “Always” was not saved: The tools always allowed in Chat could not be read, so nothing was changed. Repair or remove this file first: \(file.path)")
+        XCTAssertEqual(steps.map { $0.outcome.contains(" · “Always” was not saved: ") }, [true, false, true, false], "\(steps.map(\.outcome))")
+        XCTAssertEqual(steps.dropFirst(2).first?.outcome.hasSuffix(": The sites always allowed in Chat could not be read, so nothing was changed. Repair or remove this file first: \(sites.path)"), true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "[", "it is never written over")
+        try await send(echo())
+        XCTAssertEqual(asked, ["test/echo"], "the next message asks again")
+
+        // Put right, an answer is kept for every chat.
+        try FileManager.default.removeItem(at: file)
+        try await send(echo(), echo())
+        XCTAssertEqual(asked, ["test/echo"])
+        XCTAssertEqual(steps.map(\.outcome), ["done", "done"])
+        try await send(echo())
+        XCTAssertEqual(asked, [])
+        await Mcp.stopAll()
     }
 
     func testAStepNamesTheRuleThatRefusedIt() {

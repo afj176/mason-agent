@@ -400,12 +400,6 @@ std::string Jobs::start(const std::string& command, const Workspace& workspace, 
     return id;
 }
 
-std::string Jobs::command_of(const std::string& id) {
-    std::lock_guard<std::mutex> guard(lock_);
-    const auto found = jobs_.find(id);
-    return found == jobs_.end() ? "" : found->second->command;
-}
-
 std::string Jobs::send(const std::string& id, const std::string& text, bool eof) {
     std::lock_guard<std::mutex> guard(lock_);
     const auto found = jobs_.find(id);

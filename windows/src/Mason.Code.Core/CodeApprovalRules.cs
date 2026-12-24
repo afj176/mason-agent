@@ -12,8 +12,8 @@ public sealed record CodeApprovalRule(string Tool, string Subject, bool Allow, D
     public string Label => (Allow ? "Always allow " : "Always deny ") + Tool.Replace('_', ' ') + (Subject.Length == 0 ? " (any" + (Idle ? ", no longer used)" : ")") : " · " + Subject);
     /// <summary>What the rule is for, as the list in the settings shows it.</summary>
     [JsonIgnore] public string Covers => Subject.Length == 0 ? Idle ? "Any, no longer used" : "Any" : CodeEditRules.IsEditTool(Tool) || Allow && !CodeCommandRules.IsCommandTool(Tool) ? Subject : "Starts with " + Subject;
-    /// <summary>A rule for commands or edits that names nothing. It can refuse, but it no longer allows anything.</summary>
-    [JsonIgnore] public bool Idle => Allow && Subject.Trim().Length == 0 && (CodeCommandRules.IsCommandTool(Tool) || CodeEditRules.IsEditTool(Tool));
+    /// <summary>A rule that names nothing. It can refuse, but it no longer allows anything.</summary>
+    [JsonIgnore] public bool Idle => Allow && Subject.Trim().Length == 0;
 }
 
 /// <summary>
@@ -101,7 +101,7 @@ public static class CodeApprovalRules
     {
         var mine = rules.Where(r => CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*").ToArray();
         return mine.FirstOrDefault(r => !r.Allow && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase))
-            ?? mine.FirstOrDefault(r => r.Allow && (r.Subject.Length == 0 || subject == r.Subject || r.Subject.EndsWith('/') && Below(subject, r.Subject)));
+            ?? mine.FirstOrDefault(r => r.Allow && !r.Idle && (subject == r.Subject || r.Subject.EndsWith('/') && Below(subject, r.Subject)));
     }
 
     /// <summary>Whether a name is below another. One that leads out again, like site/../private.html, is not.</summary>

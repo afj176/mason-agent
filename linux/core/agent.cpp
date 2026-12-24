@@ -88,14 +88,11 @@ saved_rules::Verdict ApprovalRules::judge(const ApprovalRequest& request, const 
     const std::string tool = canonical_tool(request.tool);
     for (const bool allow : {false, true}) {
         for (const Rule& rule : rules_) {
-            if (rule.allow != allow || rule.tool != tool || rule.prefix.empty()) continue;
-            // A host is allowed by its whole name: "shop.example" says nothing about "shop.example.net".
-            if (allow && tool == saved_rules::kHosts ? to_lower(request.subject) == to_lower(rule.prefix) : starts_with(request.subject, rule.prefix)) return {allow ? Answer::Allow : Answer::Deny, rule};
+            if (rule.allow == allow && rule.tool == tool && rule.names(request.subject)) return {allow ? Answer::Allow : Answer::Deny, rule};
         }
     }
     saved_rules::Verdict ask;
-    const size_t slash = request.subject.rfind('/');
-    if (!request.subject.empty()) ask.offer = slash == std::string::npos ? request.subject : request.subject.substr(0, slash + 1);
+    if (!request.subject.empty()) ask.offer = request.subject;
     return ask;
 }
 
@@ -961,8 +958,9 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (!id) throw Error("terminal_input needs the terminal's id.");
         const bool eof = arguments.contains("eof") && ((arguments["eof"].is_boolean() && arguments["eof"].get<bool>()) || (arguments["eof"].is_string() && arguments["eof"].get<std::string>() == "true"));
         const std::string line = text("text").value_or("");
-        // A line typed into a shell is a command like any other (docs/design/review-fixes.md §1).
-        if (saved_rules::starts_shell(jobs_.command_of(*id))) may_run(call.name, saved_rules::Command::line(line, shell::path(), workspace.root(), workspace.root()), session);
+        // A typed line is a command like any other (docs/design/review-fixes.md §1). Any program can hand it to a shell,
+        // so it is checked whatever runs there.
+        may_run(call.name, {line, saved_rules::Reads::Unknown, workspace.root(), workspace.root()}, session);
         return Outcome{"completed", jobs_.send(*id, line, eof)};
     }
     if (call.name == "read_documentation") return Outcome{"completed", bundles::read(text("query").value_or(""), store_.home(), workspace)};
@@ -2443,10 +2441,11 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
     if (!network_settings::web(session, rules_home_)) throw Error("The internet is off for this session (/network). Answer without the web.");
     if (!web_) {
         web_ = std::make_unique<web::Access>([this, &session](const std::string& host) {
+            ApprovalRequest request{"network", "Allow Mason to read " + host + "?", "Mason reads pages from " + host + " over HTTPS for this request: a GET with no cookies or passwords.", host};
+            // A deny rule for the host refuses; Full access opens any other site without asking.
+            if (const saved_rules::Verdict said = ruled(request, session); said.answer == saved_rules::Answer::Deny) throw saved_rules::Refused(*said.rule);
             // A host kept for this project is not asked about again. The rule names it exactly.
             if (network_settings::always_allowed(rules_home_, session.listed_under()).count(host)) return true;
-            // A deny rule for the host refuses; Full access opens any other site without asking.
-            ApprovalRequest request{"network", "Allow Mason to read " + host + "?", "Mason reads pages from " + host + " over HTTPS for this request: a GET with no cookies or passwords.", host};
             if (const std::optional<bool> answered = answered_unasked(request, session)) return *answered;
             if (run_answers_.declined(request)) return false;
             if (ApprovalRules(rules_home_, session.listed_under()).problem().empty()) request.detail += " Always Allow keeps " + host + " for this project.";
@@ -2482,6 +2481,8 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
         activity.subject = subject + " · denied";
         state = "denied";
         return denied.what();
+    } catch (const saved_rules::Refused&) {
+        throw;  // The step names the rule, as for a command.
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& error) {

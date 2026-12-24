@@ -99,8 +99,8 @@ struct AgentEvent {
 };
 
 /// The answers a user saved for one project. They only skip the prompt or refuse; they never widen the sandbox. What a
-/// rule answers for is in saved_rules.hpp for commands and edits; any other rule answers for its own tool, for every
-/// subject that starts with its text. A rule with `allow` false refuses and wins (saved as "allow": false).
+/// rule answers for is in saved_rules.hpp; one for a workflow or a server's tool answers for its own tool only. A rule with
+/// `allow` false refuses and wins (saved as "allow": false).
 /// When their file can't be read there are none, so none allows anything, and it is never written over
 /// (docs/design/review-fixes.md §1, §26).
 class ApprovalRules {

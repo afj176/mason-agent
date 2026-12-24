@@ -1256,14 +1256,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 if(!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Load the web tools first with enable_tools group web.");
                 if(!CodeNetworkSettings.WebOffered(session))throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask.");
+                bool refused=false;
                 var web=new CodeWeb(async (host,token)=>{
+                    // docs/design/review-fixes.md §1: a saved rule that refuses a site comes first, at every access level.
+                    var site=new CodeApproval("network","",""){Subject=host};
+                    bool Barred()=>Rules(site).Answer==CodeRuleAnswer.Deny;
+                    if(Barred()){refused=true;Refuse(site);}
                     if(services.WebAllowed.Contains(host))return true;
                     bool Kept()=>CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,CodeApprovalRules.Home(session)).Contains(host);
                     if(Kept()){services.WebAllowed.Add(host);return true;}
                     if(CodeAccess.IsFull(session)){services.WebAllowed.Add(host);return true;}
                     var question=new CodeApproval("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request"+(CodeApprovalRules.Read(store.SettingsRoot,CodeApprovalRules.Home(session)).Problem==null?"; Always adds it to this project's allowed hosts.":".")){Subject=host};
                     if(Answers.Given(question)==null){session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();}
-                    bool allowed=await AskOncePerRun(question,token,()=>Kept()?true:null);
+                    bool allowed=await AskOncePerRun(question,token,()=>Barred()?false:Kept()?true:null);
                     token.ThrowIfCancellationRequested();session.State="Running";
                     if(allowed)services.WebAllowed.Add(host);
                     return allowed;
@@ -1277,7 +1282,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // A page comes in pieces that fit the model's window, so the "more: offset" note never skips text.
                     return new(await web.Fetch(S(a,"url"),offset,ct,CodeResultBudget.Characters(session.ContextTokens)-500));
                 }
-                finally{activity.Authorization=string.Join(" · ",web.Receipts.Select(r=>r.Host+" "+r.Outcome));}
+                finally{if(!refused)activity.Authorization=string.Join(" · ",web.Receipts.Select(r=>r.Host+" "+r.Outcome));}
             }
             case "inspect_symbol":
                 CodeProtocol.Exact(a,"path","line","column","mode");

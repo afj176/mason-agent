@@ -25,14 +25,18 @@ struct Rule {
     bool allow = true;
     /// A rule for commands or edits that names nothing. It can refuse, but it allows nothing.
     bool idle() const;
+    /// Whether it answers for this workflow, server's tool or host. It allows exactly what it names, or with / at its end
+    /// everything below. It refuses longer names too.
+    bool names(const std::string& subject) const;
     /// What the rule is for, as the list in the settings shows it: "Starts with git status", "src/", "Any".
     std::string covers() const;
     /// The whole rule on one line: "Always allow run command · git status".
     std::string label() const;
 };
 
-/// How the words of a command are read. None: one program with its own word list. Unknown: never plain.
-enum class Reads { None, Posix, Unknown };
+/// How the words of a command are read. None: one program with its own word list. Posix: bash and zsh. Sh: a shell that may
+/// know less than those two. Unknown: never plain.
+enum class Reads { None, Posix, Sh, Unknown };
 /// How this shell reads a line, by its name or path.
 Reads reads(const std::string& shell);
 
@@ -81,8 +85,6 @@ Verdict judge_edit(const std::vector<Rule>& rules, const std::string& tool, cons
 std::vector<std::string> words_of(const std::string& rule);
 /// Why this text can't be a rule for commands; empty when it can.
 std::string problem(const std::string& rule);
-/// Whether what is typed into a program started with this command is read by a shell.
-bool starts_shell(const std::string& command);
 
 /// A rule typed by hand (the settings, /rules, or the text beside "Always allow…"). Throws Error with what is wrong with
 /// it. A path is kept from the project, with a / at the end of a folder.

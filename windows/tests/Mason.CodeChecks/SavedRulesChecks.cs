@@ -33,6 +33,22 @@ static class SavedRulesChecks
         public override bool IsSet(string variable) => variables.Contains(variable);
     }
 
+    /// <summary>PATH leads into the project first: its own git, and behind it the one that is installed.</summary>
+    sealed class OwnFirst(string project) : CodeRuleLookups
+    {
+        const string Installed = "C:\\Program Files\\Git\\cmd\\git.exe";
+        string Own => Path.Combine(project, "bin", "git.exe");
+        public override string? OnPath(string name, string folder, CodeRuleShell shell, string? outside = null) => name.StartsWith("git", StringComparison.OrdinalIgnoreCase) ? outside == null ? Own : Installed : null;
+        public override string? InFolder(string name, string folder) => null;
+        public override bool IsFile(string path) => path.Equals(Own, StringComparison.OrdinalIgnoreCase) || path == Installed;
+        public override bool CanEnter(string folder) => true;
+        public override string Real(string path) => path;
+        public override bool IsSet(string variable) => false;
+    }
+
+    /// <summary>One folder of the project is a link to another.</summary>
+    sealed class Linked(string link, string target) : CodeRuleLookups { public override string Real(string path) => path.Replace(link, target, StringComparison.OrdinalIgnoreCase); }
+
     static CodeApprovalRule Rule(string tool, string subject, bool allow) => new(tool, subject, allow, DateTimeOffset.UnixEpoch);
 
     public static async Task Run(string root, Action<bool, string> check)
@@ -140,6 +156,15 @@ static class SavedRulesChecks
         check(CodeCommandRules.Judge([Rule("run_command", "git status", true)], "run_command", new("git status", CodeRuleShell.Unknown, project, project), sheet) is { Answer: CodeRuleAnswer.Ask, Plain: false, Offer: null }
             && CodeCommandRules.Judge([Rule("run_command", "git push", false)], "run_command", new("git ^push", CodeRuleShell.Unknown, project, project), sheet).Answer == CodeRuleAnswer.Deny, "with a shell Mason does not know a rule can only refuse");
 
+        // A program of the project that PATH finds first stands in for the installed one, however it is called.
+        var own = new OwnFirst(project);
+        foreach (var shell in new[] { CodeRuleShell.PowerShell, CodeRuleShell.Posix })
+        {
+            CodeRuleAnswer First(string rule, string text) => CodeCommandRules.Judge([Rule("run_command", rule, true)], "run_command", new(text, shell, project, project), own).Answer;
+            check(new[] { "git status", "./bin/git status", "bin/git status", "./bin/git.exe status" }.All(text => First("git status", text) == CodeRuleAnswer.Ask) && First("./bin/git status", "./bin/git status") == CodeRuleAnswer.Allow,
+                "a rule for git doesn't answer for the project's own git in " + shell + ", unless it names that one");
+        }
+
         // One program with its own words, which no shell reads.
         CodeRuleVerdict Program(CodeApprovalRule rule, string executable, params string[] arguments) => CodeCommandRules.Judge([rule], "run_command", CodeRuleCommand.Program(project, project, executable, arguments), sheet);
         check(Program(Rule("run_command", "git status", true), "git", "status", "; rm -rf build").Answer == CodeRuleAnswer.Allow && Program(Rule("run_command", "git log", true), "git", "log", "$(x)", "> y").Answer == CodeRuleAnswer.Allow,
@@ -174,11 +199,11 @@ static class SavedRulesChecks
             && CodeApprovalRules.Refusal(Rule(CodeEditRules.Tool, "secrets/", false), edit: true) == "A saved rule for this project says never to change secrets/. Don't try it another way. If the request needs it, ask the user.",
             "a refusal names what the rule names and says not to look for a way around it");
         check(Rule("run_command", "", true).Label == "Always allow run command (any, no longer used)" && Rule("edit_file", "", true).Idle && !Rule("edit_file", "", false).Idle && Rule("edit_file", "", false).Label == "Always deny edit file (any)"
-            && !Rule("mcp_call", "", true).Idle && Rule("mcp_call", "", true).Label == "Always allow mcp call (any)" && Rule(CodeEditRules.Tool, "src/", true).Label == "Always allow edits · src/",
+            && Rule("mcp_call", "", true).Idle && Rule("mcp_call", "", true).Label == "Always allow mcp call (any, no longer used)" && Rule(CodeEditRules.Tool, "src/", true).Label == "Always allow edits · src/",
             "an old rule that names nothing still shows as any, and says when it no longer allows");
         CodeApprovalRule[] others = [Rule("mcp_call", "", true), Rule("mcp_call", "github/delete", false), Rule("*", "docs/", true)];
-        check(CodeApprovalRules.Match(others, "mcp_call", "github/list")?.Allow == true && CodeApprovalRules.Match(others, "mcp_call", "GitHub/delete_repo")?.Allow == false && CodeApprovalRules.Match(others, "browse_page", "docs/a.html")?.Allow == true
-            && CodeApprovalRules.Match(others, "browse_page", "index.html") == null, "an old rule for any tool of a kind, or of every kind, still answers");
+        check(CodeApprovalRules.Match(others, "mcp_call", "github/list") == null && CodeApprovalRules.Match(others, "mcp_call", "GitHub/delete_repo")?.Allow == false && CodeApprovalRules.Match(others, "browse_page", "docs/a.html")?.Allow == true
+            && CodeApprovalRules.Match(others, "browse_page", "index.html") == null, "an old rule that names nothing allows nothing, and one for every kind of tool still answers for what it names");
         check(CodeApprovalRules.Judge([], new("mcp_call", "Call it?", "") { Subject = "jira/list" }, ".").Offer == "jira/list", "a question about a server's tool offers that tool");
         check(new[] { Rule("run_command", "git push", true), Rule("mcp_call", "docs/search", true), Rule("mcp_call", "docs/", true), Rule("mcp_call", "docs/delete", false), Rule("edits", "src/", false) }.Select(r => r.Covers)
             .SequenceEqual(["Starts with git push", "docs/search", "docs/", "Starts with docs/delete", "src/"]), "the list says what a rule is for");
@@ -195,6 +220,8 @@ static class SavedRulesChecks
             "a deny rule for edits holds for every tool that writes a file");
         check(CodeEditRules.Judge([Rule(CodeEditRules.Tool, "src/", true)], "apply_patch", project, ["src/a.cs", "docs/b.md"]) is { Answer: CodeRuleAnswer.Ask, Offer: "docs/" }, "the first file without a rule is the one to allow next");
         check(CodeEditRules.Judge([], "edit_file", project, ["../x.txt"]).Offer == null && CodeEditRules.Judge([], "edit_file", project, [""]).Offer == null, "nothing outside the project is offered, and never an empty rule");
+        var linked = new Linked(Path.Combine(project, "docs"), Path.Combine(project, "other"));
+        check(CodeEditRules.Judge([], "edit_file", project, ["docs/a.md"], linked) is { Answer: CodeRuleAnswer.Ask, Offer: null } && CodeEditRules.Judge([], "edit_file", project, ["src/a.cs"], linked).Offer == "src/", "no rule is offered for a file behind a link, where it would not answer");
         // The same folder has a second, short name on many computers.
         var short_ = CodePaths.Physical(Path.Combine(project, "SECRET~1", "ALONGK~1.TXT"));
         if (File.Exists(Path.Combine(project, "SECRET~1", "ALONGK~1.TXT")))
@@ -541,5 +568,17 @@ static class SavedRulesChecks
         await new CodeEngine(store, new StepModel(step => steps[step]), (request, _) => { asked.Add(request); return Task.FromResult(false); }, () => { }).Run(run, "Read the pages.", default);
         check(asked.Select(q => q.Tool + " " + q.Subject + " " + q.Offer).SequenceEqual(["network kept.invalid.example.invalid kept.invalid.example.invalid"]),
             "a host allowed in the project is not asked about in its copy, another one is, with Always: " + string.Join(", ", asked.Select(q => q.Tool + " " + q.Subject + " " + q.Offer)));
+
+        // A rule that refuses a host holds at every access level, without a question.
+        CodeApprovalRules.Add(home, project, Rule("network", "barred.invalid", false));
+        foreach (var level in new[] { CodePermission.ReviewEdits, CodePermission.FullAccess })
+        {
+            var session = store.New(project); CodeAccess.Apply(session, level); asked.Clear();
+            CodeAction[] reads = [Tool("enable_tools", new { group = "web" }), Tool("web_fetch", new { url = "https://barred.invalid/page" }), Done("Done.")];
+            await new CodeEngine(store, new StepModel(step => reads[step]), (request, _) => { asked.Add(request); return Task.FromResult(true); }, () => { }).Run(session, "Read the page.", default);
+            var read = session.Activities.Single(a => a.Tool == "web_fetch");
+            check(asked.Count == 0 && read.State == "Denied" && read.Authorization == "Denied by project rule · barred.invalid" && read.Result.Contains("A saved project rule denies this operation."),
+                "a host a rule refuses isn't read at " + level + ", and the step names the rule: " + read.State + " · " + read.Authorization + " · " + read.Result);
+        }
     }
 }

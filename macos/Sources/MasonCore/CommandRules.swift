@@ -237,7 +237,13 @@ public enum CommandRules {
             return before == count ? self : Word(start: start + before, count: count - before)
         }
         /// What follows the first = in it.
-        var value: Word? { strchr(start, Int32(Sign.equals.rawValue)).map { Word(start: UnsafePointer($0) + 1, count: count - (UnsafePointer($0) - start) - 1) } }
+        var value: Word? { strchr(start, Int32(Sign.equals.rawValue)).map(after) }
+        /// What follows the last one, when there are more.
+        var lastValue: Word? {
+            guard let first = strchr(start, Int32(Sign.equals.rawValue)), let last = strrchr(start, Int32(Sign.equals.rawValue)), first != last else { return nil }
+            return after(last)
+        }
+        private func after(_ sign: UnsafeMutablePointer<CChar>) -> Word { Word(start: UnsafePointer(sign) + 1, count: count - (UnsafePointer(sign) - start) - 1) }
         /// The first byte, small.
         var first: Int {
             let first = Int(UInt8(truncatingIfNeeded: start[0]))
@@ -852,6 +858,7 @@ public enum CommandRules {
                 if anywhere || at == words.startIndex {
                     var begins = rules.named(word)
                     if text || word.starts(.equals), let value = word.value { begins += rules.named(value) }
+                    if text, let last = word.lastValue { begins += rules.named(last) }
                     for ruled in begins { if ruled.words.count == 1 { return ruled.rule }; begun.append(Begun(ruled: ruled)) }
                 } else if begun.isEmpty { return nil }
             }

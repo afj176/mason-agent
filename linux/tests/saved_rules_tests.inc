@@ -23,6 +23,14 @@ struct RuleSheet : saved_rules::Lookups {
 
 static const std::string kRuleProject = "/home/me/project";
 
+/// PATH leads into the project first: its own git, and behind it the one that is installed.
+struct OwnGitFirst : RuleSheet {
+    std::optional<std::string> on_path(const std::string& name, const std::string&, const std::string& outside) const override {
+        if (name != "git") return std::nullopt;
+        return outside.empty() ? kRuleProject + "/bin/git" : "/usr/bin/git";
+    }
+};
+
 static RuleSheet rule_sheet() {
     static const json shared = json::parse(read_file(fs::path(MASON_SHARED_SOURCE) / "tests" / "command-rules.json"));
     RuleSheet sheet;
@@ -83,7 +91,24 @@ static void test_saved_rules_shared() {
         const std::optional<std::string> offer = judge_edit({}, "edit_file", kRuleProject, {item["path"].get<std::string>()}, sheet).offer;
         if (offer != std::optional<std::string>(item["suggest"].get<std::string>())) wrong(item, offer.value_or("nothing"));
     }
-    CHECK(commands > 100 && suggestions > 15 && edits > 20);
+    // A name: a workflow, or a server's tool.
+    size_t names = 0, typed = 0;
+    for (const json& item : shared["names"]) {
+        names++;
+        Sandbox box;
+        ApprovalRules rules(box.home, box.project.string());
+        for (const Rule& rule : rule_list(item["tool"], item)) rules.add(rule.tool, rule.prefix, rule.allow);
+        const Verdict verdict = rules.judge({item["tool"], "", "", item["name"]});
+        if (item["expect"] != rule_word(verdict) || (verdict.answer == Answer::Ask && verdict.offer != item["name"].get<std::string>())) wrong(item, rule_word(verdict) + " " + verdict.offer.value_or("nothing"));
+    }
+    // A line typed into a terminal: nobody knows what reads it there.
+    for (const json& item : shared["typed"]) {
+        if (!here(item)) continue;
+        typed++;
+        const std::string said = rule_word(judge_command(rule_list("run_command", item), "terminal_input", {item["line"], Reads::Unknown, kRuleProject, kRuleProject}, sheet));
+        if (item["expect"] != said) wrong(item, said);
+    }
+    CHECK(commands > 100 && suggestions > 15 && edits > 20 && names > 10 && typed > 9);
 }
 
 static void test_saved_rules_commands() {
@@ -103,6 +128,13 @@ static void test_saved_rules_commands() {
     const Verdict fish = judge_command({{"run_command", "git status"}}, "run_command", Command::line("git status", "/usr/bin/fish", kRuleProject, kRuleProject), sheet);
     CHECK(fish.answer == Answer::Ask && !fish.plain && !fish.offer);
     CHECK(judge_command({{"run_command", "git push", false}}, "run_command", Command::line("git push", "/usr/bin/fish", kRuleProject, kRuleProject), sheet).answer == Answer::Deny);
+    // dash knows no &>: there "a &>f b" runs a in the background and then b.
+    const auto in_shell = [&](const std::string& shell, const Rule& rule, const std::string& text) { return rule_word(judge_command({rule}, "run_command", Command::line(text, shell, kRuleProject, kRuleProject), sheet)); };
+    for (const char* bash : {"/bin/bash", "/usr/bin/zsh"}) CHECK(in_shell(bash, {"run_command", "git status"}, "git status &>/dev/null") == "allow" && in_shell(bash, {"run_command", "git status"}, "git status >/dev/null 2>&1") == "allow");
+    for (const char* other : {"/bin/sh", "/bin/dash", "/bin/ksh"}) {
+        CHECK(in_shell(other, {"run_command", "git status"}, "git status &>/dev/null npm test") == "ask" && in_shell(other, {"run_command", "git status"}, "git status &>/dev/null") == "ask" && in_shell(other, {"run_command", "git status"}, "git status >/dev/null 2>&1") == "allow");
+        CHECK(in_shell(other, {"run_command", "git push", false}, "true &>/dev/null git push") == "deny" && in_shell(other, {"run_command", "git push", false}, "git -C . push &>/dev/null") == "deny" && in_shell(other, {"run_command", "git push", false}, "git status &>/dev/null") == "ask");
+    }
 
     // One program with its own words, which no shell reads.
     const auto program = [&](const Rule& rule, const std::vector<std::string>& words) { return rule_word(judge_command({rule}, "run_command", Command::program(words, kRuleProject, kRuleProject), sheet)); };
@@ -116,6 +148,10 @@ static void test_saved_rules_commands() {
     // The program is the file that would run.
     sheet.programs["tool"] = kRuleProject + "/bin/tool";
     CHECK(allow("tool", "tool x") == "allow" && allow("./bin/tool", "tool x") == "allow" && allow("tool", "./bin/tool x") == "allow" && allow("tool", "./other/tool x") == "ask");
+    // The project's own git stands in for the installed one, however it is called.
+    const OwnGitFirst own;
+    for (const char* text : {"git status", "./bin/git status", "bin/git status"}) CHECK(rule_word(rule_line({{"run_command", "git status"}}, text, own)) == "ask");
+    CHECK(rule_word(rule_line({{"run_command", "./bin/git status"}}, "./bin/git status", own)) == "allow");
     CHECK(allow("Git status", "git status") == "ask" && allow("git status", "GIT status") == "ask" && deny("git push", "GIT push") == "deny" && deny("git push", "git.exe push") == "deny" && allow("git status", "git.exe status") == "ask");
     CHECK(allow("nothere x", "nothere x") == "allow" && allow("nothere x", "./nothere x") == "ask" && allow("./nothere", "nothere") == "ask");
     // Behind a link .. goes up from where the link leads, but a cd takes away the name before it.
@@ -161,7 +197,12 @@ static void test_saved_rules_words() {
     CHECK((Rule{"run_command", ""}).label() == "Always allow run command (any, no longer used)" && (Rule{"edit_file", "", false}).label() == "Always deny edit file (any)" && (Rule{"mcp_call", ""}).label() == "Always allow mcp call (any)");
     CHECK((Rule{kEdits, "src/"}).label() == "Always allow edits · src/" && (Rule{kEdits, "src/"}).covers() == "src/" && (Rule{"run_command", "git status"}).covers() == "Starts with git status");
     CHECK((Rule{"run_command", ""}).covers() == "Any, no longer used" && (Rule{"run_command", "", false}).covers() == "Any" && (Rule{"mcp_call", ""}).covers() == "Any");
-    CHECK(starts_shell("bash") && starts_shell("cd x && /usr/bin/zsh -i") && starts_shell("env A=1 sh") && !starts_shell("python3 -i") && !starts_shell("node repl.js"));
+    // What is allowed by its whole name shows just the name.
+    CHECK((Rule{"mcp_call", "docs/search"}).covers() == "docs/search" && (Rule{"mcp_call", "docs/"}).covers() == "docs/" && (Rule{"run_workflow", "test"}).covers() == "test" && (Rule{kHosts, "shop.example"}).covers() == "shop.example");
+    // What leads out of a folder again is not in it, however the browser would read that.
+    const Rule site{"browse_page", "site/"};
+    CHECK(site.names("site/a..b/index.html") && !site.names("site/%2e%2E/private.html") && !site.names("site/a/..%2f..\\private.html") && !site.names("site/.."));
+    CHECK((Rule{"mcp_call", "docs/delete", false}).covers() == "Starts with docs/delete" && (Rule{kHosts, "shop.example", false}).covers() == "Starts with shop.example" && (Rule{kEdits, "src/", false}).covers() == "src/");
 }
 
 static void test_saved_rules_edits() {
@@ -179,6 +220,8 @@ static void test_saved_rules_edits() {
     // A link to the folder is that folder.
     CHECK(edit("edit_file", {kEdits, "secrets/", false}, {"notes/key.txt"}) == "deny" && edit("write_file", {kEdits, "secrets/", false}, {"notes/new.txt"}) == "deny" && edit("edit_file", {kEdits, "notes/"}, {"notes/key.txt"}) == "ask");
     CHECK(judge_edit({{kEdits, "src/"}}, "apply_patch", project, {"src/a.cs", "docs/b.md"}).offer == std::optional<std::string>("docs/"));
+    // Behind a link a rule for the path alone would never answer, so none is offered.
+    CHECK(!judge_edit({}, "edit_file", project, {"notes/key.txt"}).offer && judge_edit({}, "edit_file", project, {"secrets/key.txt"}).offer == std::optional<std::string>("secrets/"));
     CHECK(!judge_edit({}, "edit_file", project, {"../x.txt"}).offer && !judge_edit({}, "edit_file", project, {""}).offer && !judge_edit({}, "edit_file", project, {}).offer);
 }
 

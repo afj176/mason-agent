@@ -307,7 +307,7 @@ public enum Chat {
     }
 
     /// The rules a chat's MCP calls are always allowed by, for the whole computer, kept apart from every project's.
-    static func chatRules(_ home: URL) -> ApprovalRules { ApprovalRules(home: home, workspace: "mason-chat") }
+    static func chatRules(_ home: URL) -> ApprovalRules { ApprovalRules(home: home, workspace: "mason-chat", what: "The tools always allowed in Chat") }
 
     /// The step a call ended as, in the conversation's words: the host, query or tool, and the outcome.
     static func step(_ call: ToolCall, arguments: [String: Any], state: Activity.State, result: String) -> ChatStep {
@@ -335,8 +335,9 @@ public enum Chat {
         return ChatStep(id: call.id, tool: call.name, subject: subject, state: state, outcome: outcome)
     }
 
-    /// Carries out one tool call of a chat and returns its state and what the model is told.
-    static func perform(_ call: ToolCall, arguments: [String: Any], tools: ChatTools, reader: inout WebReader?) async -> (Activity.State, String) {
+    /// Carries out one tool call of a chat and returns its state and what the model is told. `reader` and `always` last for
+    /// one message: what it may use without asking again.
+    static func perform(_ call: ToolCall, arguments: [String: Any], tools: ChatTools, reader: inout WebReader?, always: ChatAlways) async -> (Activity.State, String) {
         let home = tools.home
         do {
             switch call.name {
@@ -349,7 +350,7 @@ public enum Chat {
                         let answer = await approve(ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                                                    detail: "This chat reads pages from \(host) over HTTPS. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for every chat on this computer.",
                                                                    subject: host))
-                        if answer == .always { try? NetworkSettings.addChatHost(host, home: home) }
+                        if answer == .always { always.save { try NetworkSettings.addChatHost(host, home: home) } }
                         return answer != .no
                     }, transport: tools.webTransport, resolve: tools.webResolve, home: home)
                 }
@@ -372,21 +373,21 @@ public enum Chat {
                     throw MasonError("No MCP server named \(arguments["server"] as? String ?? "") is switched on. Switched on: " + Mcp.enabled(home: home).map(\.name).joined(separator: ", "))
                 }
                 if call.name == "mcp_tools" {
-                    if server.executable != nil, !chatRules(home).rules.contains(where: { $0.tool == "mcp_tools" && $0.prefix == server.name && $0.deny != true }) {
+                    if server.executable != nil, !always.allows("mcp_tools", server.name, home: home) {
                         let answer = await tools.approve(ApprovalRequest(tool: "mcp_tools", title: "Start \(server.name) to list what it offers", detail: server.transport, subject: server.name))
                         if answer == .no { return (.denied, "The user declined. Do not retry it.") }
-                        if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_tools", prefix: server.name) }
+                        if answer == .always { always.keep("mcp_tools", server.name, home: home) }
                     }
                     return (.completed, try await Mcp.request(server, .tools(all: false)))
                 }
                 guard let tool = arguments["tool"] as? String, server.tools.contains(tool) else { throw MasonError("Choose one of the tools allowed for \(server.name): " + server.tools.joined(separator: ", ")) }
                 guard let parsed = try? JSONSerialization.jsonObject(with: Data(((arguments["arguments_json"] as? String) ?? "{}").utf8)) as? [String: Any] else { throw MasonError("arguments_json must be a JSON object.") }
                 let subject = server.name + "/" + tool
-                if !chatRules(home).rules.contains(where: { $0.tool == "mcp_call" && $0.prefix == subject && $0.deny != true }) {
+                if !always.allows("mcp_call", subject, home: home) {
                     let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
                     let answer = await tools.approve(ApprovalRequest(tool: "mcp_call", title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: subject))
                     if answer == .no { return (.denied, "The user declined this MCP call. Do not retry it.") }
-                    if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_call", prefix: subject) }
+                    if answer == .always { always.keep("mcp_call", subject, home: home) }
                 }
                 let said = try await Mcp.call(server, tool: tool, arguments: parsed, home: home)
                 return (said.failed ? .failed : .completed, said.text)
@@ -476,6 +477,7 @@ public enum Chat {
         }
         // Up to eight rounds of tools; after that the model is sent no tools, so it must answer.
         var reader: WebReader?
+        let always = ChatAlways()
         defer { reader?.transport.close() }
         do {
             for round in 0...maxToolRounds {
@@ -531,10 +533,11 @@ public enum Chat {
                     onEvent(.activityStarted(row))
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
                     if let why = call.notRun { outcome = (.failed, why) }
-                    else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader) }
+                    else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader, always: always) }
                     let (state, result) = outcome
                     var made = step(call, arguments: arguments, state: state, result: result)
                     if call.notRun == WrittenJSON.cutWords { made.outcome = "not run · the reply was cut off" }
+                    if let why = always.unsaved { made.outcome += " · " + why; always.unsaved = nil }
                     row.state = state; row.result = made.outcome
                     onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))
@@ -548,6 +551,24 @@ public enum Chat {
             try? store.save(conversation)
             throw error
         }
+    }
+}
+
+/// What was answered with "Always" during one message of a chat. It counts for that message also when it can't be saved, and
+/// its step says why (docs/design/review-fixes.md §26).
+final class ChatAlways {
+    private var given: Set<String> = []
+    var unsaved: String?
+
+    func allows(_ tool: String, _ subject: String, home: URL) -> Bool {
+        given.contains(tool + "\n" + subject) || Chat.chatRules(home).rules.contains { $0.tool == tool && $0.prefix == subject && $0.deny != true }
+    }
+    func keep(_ tool: String, _ subject: String, home: URL) {
+        given.insert(tool + "\n" + subject)
+        save { var rules = Chat.chatRules(home); try rules.add(tool: tool, prefix: subject) }
+    }
+    func save(_ work: () throws -> Void) {
+        do { try work() } catch { unsaved = "“Always” was not saved: " + ToolFailure.words(error) }
     }
 }
 

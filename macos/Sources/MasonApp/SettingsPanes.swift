@@ -21,7 +21,7 @@ struct ApprovalsPane: View {
                 } else {
                     addRow
                     if let unread {
-                        Text(unread).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+                        UnreadRules(problem: unread, folder: ApprovalRules.folder(DataHome.url))
                     } else if rules.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("No saved rules")
@@ -47,8 +47,7 @@ struct ApprovalsPane: View {
         .formStyle(.grouped)
         .onAppear(perform: load)
         .onChange(of: model.selection) { _, _ in problem = nil; load() }
-        // The file may have been put right in another program.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in load() }
+        .onComingBack(perform: load)
     }
 
     /// One row: what the rule does, what it is for, its text and Add rule. What is wrong with it shows under them.
@@ -105,6 +104,19 @@ struct ApprovalsPane: View {
             if let index = saved.rules.firstIndex(of: rule) { try saved.remove(at: index) }
         } catch { model.notice = model.describe(error) }
         load()
+    }
+}
+
+/// Where a project's saved rules are listed while their file can't be read: what is wrong, and the folder it is in.
+struct UnreadRules: View {
+    let problem: String
+    let folder: URL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            UnreadFile(problem)
+            Text(SandboxPaths.shown(folder.path)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
     }
 }
 
@@ -206,7 +218,7 @@ struct ToolsPane: View {
                 }
                 Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
                 if let unread {
-                    Text(unread).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+                    UnreadRules(problem: unread, folder: ApprovalRules.folder(home))
                 } else if projectHosts.isEmpty && chatHosts.isEmpty && unreadSites == nil {
                     Text("No host is always allowed.").foregroundStyle(.secondary)
                 }
@@ -279,6 +291,7 @@ struct ToolsPane: View {
         .formStyle(.grouped)
         .onAppear(perform: load)
         .onChange(of: model.selection) { _, _ in load() }
+        .onComingBack(perform: load)
     }
 
     func title(_ group: String) -> String {

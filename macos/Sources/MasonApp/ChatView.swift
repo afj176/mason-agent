@@ -250,7 +250,7 @@ struct ChatStepRow: View {
             Text(step.subject).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
             Text(step.outcome).font(.system(size: 12))
                 .foregroundStyle(step.state == .completed ? Brand.muted : step.state == .denied ? Brand.caution : Brand.critical)
-                .lineLimit(1)
+                .lineLimit(1).help(step.outcome)
             if step.tool == "web_search", step.state == .failed {
                 Button("Search settings") { model.settingsTab = "general"; openSettings() }
                     .buttonStyle(LinkButtonStyle()).font(.system(size: 12)).fixedSize()

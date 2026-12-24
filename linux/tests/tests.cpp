@@ -3528,6 +3528,21 @@ static void test_web() {
         CHECK(requests.size() == 1 && session.activities.back().state == "completed");
         network_settings::forget(box.home, session.workspace, "shop.example");
         CHECK(network_settings::always_allowed(box.home, session.workspace).empty());
+        // A rule that refuses a site holds without a question, at Full access too, and the step names it.
+        ApprovalRules(box.home, session.workspace).add("network", "shop.example", false);
+        for (const Permission level : {Permission::ReviewEdits, Permission::FullAccess}) {
+            session.permission = level;
+            ScriptedModel barred;
+            barred.replies = {call("web_fetch", {{"url", "https://shop.example/page"}}), say("No.")};
+            Agent third(store, barred, [&](const ApprovalRequest& request) { requests.push_back(request); return true; }, [](const AgentEvent&) {});
+            third.set_web(site.resolve(), site.fetch());
+            third.run(session, "And now?");
+            const Activity& step = session.activities.back();
+            CHECK(requests.size() == 1 && step.state == "denied" && step.subject == "shop.example" && step.rule == "Denied by project rule · shop.example");
+            CHECK(step.result.find("A saved rule for this project says never to read shop.example. Don't try it another way.") != std::string::npos);
+        }
+        ApprovalRules(box.home, session.workspace).remove(0);
+        session.permission = Permission::ReviewEdits;
 
         // With the internet off, the web group is not offered at all.
         const Workspace workspace(box.project.string());
@@ -10349,10 +10364,10 @@ static void test_small_model_harness() {
         CHECK(!rules.allows("run_shell", "git status") && rules.judge({"run_shell", "", "", "git push"}).answer == Answer::Deny);
         rules.add("edit_file", "src/");
         CHECK(rules.allows("edit_file", "src/app.cpp") && !rules.allows("edit_file", "tests/app.cpp"));
-        // Other tools keep matching by prefix.
+        // Other tools match by their name, and with / at the end everything below it.
         rules.add("mcp_call", "files/");
         CHECK(rules.allows("mcp_call", "files/read") && !rules.allows("mcp_read", "files/read") && !rules.allows("mcp_call", "other/read"));
-        CHECK(rules.judge({"mcp_call", "", "", "other/read"}).offer == "other/" && rules.judge({"network", "", "", "example.com"}).offer == "example.com" && !rules.judge({"network", "", "", ""}).offer);
+        CHECK(rules.judge({"mcp_call", "", "", "other/read"}).offer == "other/read" && rules.judge({"network", "", "", "example.com"}).offer == "example.com" && !rules.judge({"network", "", "", ""}).offer);
     }
 
     // §2: about a tenth of the window in characters, 4,000 to 30,000, 32K when unknown.

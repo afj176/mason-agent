@@ -83,8 +83,6 @@ public:
     std::string start(const std::string& command, const Workspace& workspace, bool sandboxed, bool interactive = false);
     /// Writes one line to a terminal's standard input, and closes the input when `eof` is set.
     std::string send(const std::string& id, const std::string& text, bool eof);
-    /// What a job or terminal was started with; empty when there is none by that id.
-    std::string command_of(const std::string& id);
     /// The job's state and the end of its output so far. `stop` ends it first; otherwise waits up to `wait_ms` for it to finish.
     std::string observe(const std::string& id, bool stop, int wait_ms, const CancelToken& cancel = nullptr);
     void stop_all();

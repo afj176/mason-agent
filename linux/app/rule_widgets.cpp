@@ -94,7 +94,8 @@ GtkWidget* add_rule_row(NewRule& rule, std::function<void(const std::string& typ
 Gtk::Widget* always_allow(const ApprovalRequest& request, std::function<void(const std::string& typed)> save) {
     if (!request.offer) return nullptr;
     const bool edit = !request.files.empty();
-    auto* title = Gtk::make_managed<Gtk::Label>(edit ? "Always allow changes to" : request.tool == saved_rules::kHosts ? "Always allow this host" : "Always allow " + label_of(request.tool) + " when it starts with");
+    const bool command = saved_rules::is_command(request.tool);
+    auto* title = Gtk::make_managed<Gtk::Label>(edit ? "Always allow changes to" : request.tool == saved_rules::kHosts ? "Always allow this host" : command ? "Always allow " + label_of(request.tool) + " when it starts with" : "Only for");
     title->set_xalign(0);
     auto* text = Gtk::make_managed<Gtk::Entry>();
     text->set_text(*request.offer);
@@ -102,9 +103,9 @@ Gtk::Widget* always_allow(const ApprovalRequest& request, std::function<void(con
     text->add_css_class("monospace");
     gtk_accessible_update_property(GTK_ACCESSIBLE(text->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, title->get_text().c_str(), -1);
     // The Windows words, with Linux's place for the list (Settings › Saved rules).
-    auto* note = dim_label(saved_rules::is_command(request.tool)
-                               ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Settings."
-                               : "Saved for this project in your Mason profile. Remove it in Settings.");
+    auto* note = dim_label(command ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Settings."
+                                   : std::string(!edit && request.offer->find('/') != std::string::npos ? "With / at the end it is for everything below. " : "") +
+                                         "Saved for this project in your Mason profile. Remove it in Settings.");
     note->set_max_width_chars(40);
     note->set_wrap(true);
     note->set_xalign(0);

@@ -311,16 +311,16 @@ extension Agent {
         let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { [weak self] host in
             let rules = ApprovalRules(home: rulesHome, workspace: workspace)
-            if rules.denies(tool: "network", subject: host) { return false }
+            if let said = rules.site(host) { return said }
             if full { return true }
-            if NetworkSettings.alwaysAllowed(home: rulesHome, workspace: workspace).contains(host) { return true }
             // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
             let key = "network\n" + host
             if remembered[key] == false { return false }
-            let request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
+            var request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                           detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
                                           subject: host, offer: rules.offer(host))
-            let answer = await self?.waitingForUser { await ask(request) } ?? false
+            request.settled = { ApprovalRules(home: rulesHome, workspace: workspace).site(host) }
+            let answer = await self?.waitingForUser { [request] in await ask(request) } ?? false
             if !answer { remembered[key] = false }
             return answer
         }, transport: webTransport, resolve: webResolve, home: home)
@@ -342,6 +342,8 @@ extension Agent {
             emit(.status("Reading \(URL(string: url)?.host ?? url)"))
             return (.completed, try await reader.fetch(url, offset: WebReader.offset(arguments["offset"]), pageCharacters: WebReader.pageCharacters(window: session.contextWindow)))
         } catch let denied as WebDenied {
+            // The step names a saved rule that refuses the site, as for a command.
+            if let rule = refused(ApprovalRequest(tool: "network", title: "", detail: "", subject: denied.host), session) { return (.denied, rule) }
             return (.denied, "The user did not allow Mason to read \(denied.host). Do not retry it; use what you have or ask the user.")
         }
     }

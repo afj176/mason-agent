@@ -119,9 +119,11 @@ static void test_rules_commands_in_runs() {
         {call("start_terminal", {{"command", "bash -c 'git status'"}}), "denied"},
         {call("start_terminal", {{"command", "bash"}}), "completed"},
         {call("terminal_input", {{"text", "git status"}}), "denied"},
+        // Any program can hand a line to a shell, so the rule holds whatever runs in the terminal.
         {call("start_terminal", {{"command", "cat"}}), "completed"},
-        // What is typed into a program that is no shell is not a command.
-        {call("terminal_input", {{"text", "git status"}}), "completed"},
+        {call("terminal_input", {{"text", "git status"}}), "denied"},
+        {call("terminal_input", {{"text", "os.system('git status')"}}), "denied"},
+        {call("terminal_input", {{"text", "print(1)"}}), "completed"},
         {call("run_workflow", {{"name", "report"}}), "denied"},
     };
     std::vector<ModelReply> replies;
@@ -130,9 +132,13 @@ static void test_rules_commands_in_runs() {
     runs.before = [](ScriptedModel& model, size_t) {
         if (model.replies.empty() || model.replies.front().tool_calls.empty() || model.replies.front().tool_calls[0].name != "terminal_input") return;
         json arguments = json::parse(model.replies.front().tool_calls[0].arguments);
-        const std::string last = model.seen.back().back().content, words = "Started terminal ";
-        const size_t at = last.find(words);
-        if (at != std::string::npos) arguments["id"] = last.substr(at + words.size(), last.find('.', at) - at - words.size());
+        const std::string words = "Started terminal ";
+        const std::vector<ChatMessage>& said = model.seen.back();
+        const auto last = std::find_if(said.rbegin(), said.rend(), [&](const ChatMessage& message) { return message.content.find(words) != std::string::npos; });
+        if (last != said.rend()) {
+            const size_t at = last->content.find(words) + words.size();
+            arguments["id"] = last->content.substr(at, last->content.find('.', at) - at);
+        }
         model.replies.front().tool_calls[0].arguments = arguments.dump();
     };
     Session session = runs.session(Permission::FullAccess);

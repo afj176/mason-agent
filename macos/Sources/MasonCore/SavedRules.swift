@@ -46,20 +46,22 @@ extension ApprovalRules.Rule {
 }
 
 extension ApprovalRules {
-    private static let unread = "This project's saved rules could not be read"
     /// What is said where the rules are listed when their file can't be read; nil when it can.
-    public var problem: String? { isUnreadable ? ApprovalRules.unread + ": \(file.lastPathComponent)." : nil }
+    public var problem: String? { isUnreadable ? what + " could not be read: \(file.lastPathComponent)." : nil }
     /// The same when a run starts.
     public var warning: String? { problem.map { $0 + " Rules that refuse don't apply until it is put right." } }
 
     /// Throws when the file can't be read: it is never written over, because everything in it would be lost
     /// (docs/design/review-fixes.md §26).
     public func mayChange() throws {
-        if isUnreadable { throw MasonError(ApprovalRules.unread + ", so nothing was changed. Repair or remove this file first: \(file.path)") }
+        if isUnreadable { throw MasonError(what + " could not be read, so nothing was changed. Repair or remove this file first: \(file.path)") }
     }
 
     /// What "Always allow…" would keep for a host.
     func offer(_ host: String) -> String? { isUnreadable ? nil : host }
+
+    /// What the rules say about a host; nil asks the user.
+    func site(_ host: String) -> Bool? { denies(tool: "network", subject: host) ? false : allows(tool: "network", subject: host) ? true : nil }
 
     /// What the rules say about a request, deny first, and what "Always allow…" would save for it. The paths of an edit
     /// start from `project`.
