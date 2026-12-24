@@ -10641,6 +10641,7 @@ int main(int argc, char** argv) {
         {"background runs: the project's notes", test_notes_in_a_copy},
         {"background runs: hidden and writable paths", test_hidden_in_a_copy},
         {"experiments: begin with the project's choices", test_experiment_choices}, {"experiments: none while a choice can't be read", test_experiment_without_choices},
+        {"experiments: a folder in a deleted file's place", test_experiment_after_deleting},
         {"language servers: a list that can't be read", test_named_servers},
         {"terminal: /export with a name and a word", test_export_line},
         {"terminal: the session after another one", test_session_after_another},
@@ -10710,7 +10711,7 @@ int main(int argc, char** argv) {
         {"a command's own folder", test_command_folder},
         {"mason exec: your settings", test_settings_in_exec},
         {"a background run's copy: the project's choices", test_choices_in_a_copy},
-        {"applying a background run byte for byte", test_background_files_as_bytes}, {"applying a background run after you went on working", test_background_files_meanwhile}, {"applying a background run: your Git settings for diffs", test_diff_settings_change_nothing}, {"applying a background run: where a change may go", test_places_of_a_change}, {"applying a background run: among equal lines", test_equal_places}, {"applying a background run: some of its changes", test_chosen_parts},
+        {"applying a background run byte for byte", test_background_files_as_bytes}, {"applying a background run: files that became links", test_background_files_and_links}, {"applying a background run after you went on working", test_background_files_meanwhile}, {"applying a background run: your Git settings for diffs", test_diff_settings_change_nothing}, {"applying a background run: where a change may go", test_places_of_a_change}, {"applying a background run: among equal lines", test_equal_places}, {"applying a background run: some of its changes", test_chosen_parts},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

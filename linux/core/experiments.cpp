@@ -29,14 +29,21 @@ std::string snapshot(const Workspace& workspace, own_git::Use use = own_git::Use
     }
     const std::vector<std::string> same = git_state::same_as_pointer(workspace.root(), "HEAD", known);
     const std::set<std::string> left(same.begin(), same.end());
-    std::string paths;
+    std::string there, gone;
     for (const git_state::Dirty& file : status.files) {
-        if (!left.count(file.path)) paths += file.path + '\0';
+        if (left.count(file.path)) continue;
+        std::error_code ignored;
+        const fs::file_status found = fs::symlink_status(fs::path(workspace.root()) / file.path, ignored);
+        // A repository in the project is listed as a folder, with a slash at its end.
+        (fs::is_regular_file(found) || fs::is_symlink(found) || ends_with(file.path, "/") ? there : gone) += file.path + '\0';
     }
     const Removed index{fs::temp_directory_path() / ("mason-index-" + new_id())};
     git(workspace, {"read-tree", "HEAD"}, {.index = index.path.string()});
+    // First what is gone: a folder may be in its place by now, with files in it that the repository ignores. One that was only
+    // staged is no file that HEAD knows.
+    if (!gone.empty()) git(workspace, {"update-index", "--force-remove", "-z", "--stdin"}, {.input = gone, .index = index.path.string()});
     // None of these is ignored, or Git would not list it; "--force" is for one the user added all the same.
-    if (!paths.empty()) git(workspace, {"add", "--all", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.use = use, .input = paths, .index = index.path.string()});
+    if (!there.empty()) git(workspace, {"add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.use = use, .input = there, .index = index.path.string()});
     return trim(git(workspace, {"write-tree"}, {.index = index.path.string()}));
 }
 
@@ -189,8 +196,11 @@ std::string whole_diff(const Experiment& experiment, const std::string& path, ow
     if (outside || path.empty()) throw Error("Name a file inside the experiment.");
     const std::string tree = snapshot(fork, use);
     const std::string diff = git(fork, {"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", experiment.revision, tree, "--", path});
-    // When a file takes a folder's place, or a folder a file's, Git goes on with what is in the folder.
-    const size_t next = diff.find("\ndiff --git ");
+    // When a file takes a folder's place, or a folder a file's, Git goes on with what is in the folder. A file that became a
+    // link, or a link that became a file, comes in two parts of one name.
+    const std::string name = diff.substr(0, diff.find('\n') + 1);
+    size_t next = diff.find("\ndiff --git ");
+    while (next != std::string::npos && diff.compare(next + 1, name.size(), name) == 0) next = diff.find("\ndiff --git ", next + 1);
     return next == std::string::npos ? diff : diff.substr(0, next + 1);
 }
 }  // namespace
@@ -272,6 +282,16 @@ struct Place {
     }
 };
 
+/// Whether the project has what the run made in a link's place: the same link, the same file, or neither of them.
+bool has_already(const Place& place, const std::string& diff) {
+    if (diff.find(" 160000\n") != std::string::npos) return false;  // a submodule, which is a folder
+    std::error_code failure;
+    const bool link = Place::is(place.source, fs::file_type::symlink), there = Place::is(place.target, fs::file_type::symlink);
+    if (link != there || place.made != place.there()) return false;
+    if (link) return fs::read_symlink(place.source, failure) == fs::read_symlink(place.target, failure);
+    return !place.made || read_file(place.source) == read_file(place.target);
+}
+
 /// Takes a plain file over byte for byte, whatever its encoding, when the project does not have it or still has it as the
 /// experiment found it. False when it changed in the project: then it depends on whether the changes fit.
 bool take_over(const Place& place, const std::string& diff) {
@@ -332,6 +352,7 @@ void apply_file(const Experiment& experiment, const std::string& path) {
     const Place place(experiment, fork, parent, path);
     if (!place.plain) {
         // A link or a submodule: Git puts it in place.
+        if (has_already(place, diff)) return;
         try {
             git(parent, {"apply", "--check", "--whitespace=nowarn", "-"}, {.input = diff});
         } catch (const Error&) {

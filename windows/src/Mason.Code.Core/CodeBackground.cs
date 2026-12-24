@@ -284,21 +284,7 @@ public static partial class CodeBackground
                 var rows = CodeProtocol.Diff(c.Before, c.After).ToArray();
                 return new BackgroundFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'), 0);
             }).ToArray();
-        var fork = new CodeWorkspace(spec.Workspace);
-        var files = new List<BackgroundFile>();
-        foreach (var path in await CodeExperiment.Changed(fork, origin, ct))
-        {
-            var hunks = await CodeExperiment.Hunks(fork, origin, path, ct);
-            int added = 0, removed = 0;
-            foreach (var hunk in hunks)
-                foreach (var line in hunk.Patch.ReplaceLineEndings("\n").Split('\n').SkipWhile(l => !l.StartsWith("@@", StringComparison.Ordinal) && !hunk.Title.StartsWith("Whole", StringComparison.Ordinal)))
-                {
-                    if (line.StartsWith("+++", StringComparison.Ordinal) || line.StartsWith("---", StringComparison.Ordinal)) continue;
-                    if (line.StartsWith('+')) added++; else if (line.StartsWith('-')) removed++;
-                }
-            files.Add(new(path, added, removed, hunks.Length));
-        }
-        return files.ToArray();
+        return await CodeExperiment.Counted(new CodeWorkspace(spec.Workspace), origin, ct);
     }
 
     /// <summary>B5: copies the chosen files' changes from the worktree into the project. A file is written only when all its
@@ -306,18 +292,9 @@ public static partial class CodeBackground
     public static async Task<string[]> Apply(LocalTaskSpec spec, IEnumerable<string> paths, CancellationToken ct)
     {
         if (spec.Origin is not { } origin || spec.Branch == null) throw new InvalidOperationException("This run edited the project folder directly, so there is nothing to apply.");
-        var fork = new CodeWorkspace(spec.Workspace);
-        var results = new List<string>();
-        foreach (var path in paths)
-        {
-            try
-            {
-                await CodeExperiment.ApplyFile(fork, origin, path, ct);
-                results.Add("Applied " + path);
-            }
-            catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { results.Add("Not applied: " + (e.Message.StartsWith(path, StringComparison.Ordinal) ? "" : path + " · ") + e.Message.Split('\n')[0]); }
-        }
-        return results.ToArray();
+        var chosen = paths.ToArray();
+        var left = await CodeExperiment.ApplyFiles(new CodeWorkspace(spec.Workspace), origin, chosen, ct);
+        return chosen.Select((path, i) => left[i] is { } why ? "Not applied: " + why.Message : "Applied " + path).ToArray();
     }
 
     /// <summary>B5: removes the run's worktree, its branch and the worktree's undo snapshots (the user confirmed first),

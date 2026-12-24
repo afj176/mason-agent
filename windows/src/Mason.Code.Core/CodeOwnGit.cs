@@ -35,8 +35,11 @@ internal enum GitUse
 internal static class CodeOwnGit
 {
     static readonly string[] Always = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"],
+        // What the user set for their own diffs and patches changes nothing in Mason's (docs/design/review-fixes.md §24).
+        Plain = new[] { "core.quotePath=false", "diff.noprefix=false", "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.context=3", "diff.interHunkContext=0",
+            "diff.suppressBlankEmpty=false", "diff.relative=false", "diff.orderFile=NUL", "apply.ignoreWhitespace=no" }.SelectMany(setting => new[] { "-c", setting }).ToArray(),
         // A commit's hooks inherit what is set here, so theirs is only what concerns the commit.
-        Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "submodule.recurse=false", .. Always];
+        Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "submodule.recurse=false", .. Plain, .. Always];
     const string Probe = "mason.environment";
 
     /// <summary>The filters and hooks set up in the configuration (the repository's, the user's and the system's, with
@@ -112,7 +115,7 @@ internal static class CodeOwnGit
         var settings = new ProcessStartInfo(git) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8 };
         foreach (var arg in (use == GitUse.Commit ? Always : Fixed).Concat(args)) settings.ArgumentList.Add(arg);
-        foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS" }) settings.Environment.Remove(key);
+        foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS" }) settings.Environment.Remove(key);
         if (index != null) settings.Environment["GIT_INDEX_FILE"] = index;
         // Settings the user's own environment gives Git this way stay; Mason's come after them, so they win.
         int count = settings.Environment.TryGetValue("GIT_CONFIG_COUNT", out var given) && int.TryParse(given, out var own) && own > 0 ? own : 0;

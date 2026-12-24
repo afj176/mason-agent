@@ -136,6 +136,40 @@ static void test_background_files_as_bytes() {
     expect(p.run("git diff --cached --name-only").empty(), "nothing is staged");
 }
 
+/// Git writes a file that became a link, or a link that became a file, as two changes of one name.
+static void test_background_files_and_links() {
+    Repository p;
+    for (const char* name : {"kept.txt", "to-link.txt", "empty.txt", "changed.txt"}) p.write(name, name == std::string("empty.txt") ? "" : numbered(9));
+    p.run("ln -s kept.txt to-file && ln -s kept.txt turned && ln -s kept.txt gone && mkdir folder && ln -s ../kept.txt folder/to-folder");
+    p.commit("start");
+    const BackgroundRun run(p, [&](const fs::path& copy) {
+        for (const char* name : {"to-link.txt", "empty.txt", "changed.txt", "to-file", "turned", "gone", "folder/to-folder"}) fs::remove(copy / name);
+        for (const char* name : {"to-link.txt", "empty.txt", "changed.txt", "new"}) fs::create_symlink("kept.txt", copy / name);
+        fs::create_symlink("to-link.txt", copy / "turned");
+        write_file_atomic(copy / "to-file", "a file now\n");
+        write_file_atomic(copy / "folder/to-folder/in.txt", "in\n");
+    });
+    p.write("changed.txt", numbered(9) + "mine\n");
+    const auto link = [&](const char* name) {
+        std::error_code failure;
+        const fs::path to = fs::read_symlink(p.box.project / name, failure);
+        return failure ? std::string("no link") : to.string();
+    };
+    for (const std::string time : {"once", "twice"}) {
+        const background::Applied applied = run.apply();
+        for (const char* name : {"to-link.txt", "empty.txt", "new"}) {
+            expect(link(name) == "kept.txt", "applied " + time + ": " + name + " is the link that the run made of it: " + link(name) + " · " + applied.words());
+        }
+        expect(link("turned") == "to-link.txt", "applied " + time + ": a link leads where the run left it: " + link("turned"));
+        expect(link("to-file") == "no link" && p.read("to-file") == "a file now\n", "applied " + time + ": a link that became a file is a file");
+        expect(link("folder/to-folder") == "no link" && p.read("folder/to-folder/in.txt") == "in\n", "applied " + time + ": one that became a folder is a folder: " + applied.words());
+        std::error_code ignored;
+        expect(!fs::exists(fs::symlink_status(p.box.project / "gone", ignored)), "applied " + time + ": a link the run deleted is gone");
+        expect(applied.left == std::vector<std::string>{"changed.txt changed in the project since, so its changes do not fit and nothing was changed."} && p.read("changed.txt") == numbered(9) + "mine\n",
+               "applied " + time + ": only one that you changed meanwhile stays and is named: " + join(applied.left, " | "));
+    }
+}
+
 /// What the user did in the project while the run worked.
 static void test_background_files_meanwhile() {
     const std::string left = ", so its changes do not fit and nothing was changed.", since = " changed in the project since" + left;

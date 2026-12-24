@@ -454,6 +454,7 @@ try
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
     await OwnGitChecks.Run(root,Check);
+    await ApplyRunChecks.Run(root,Check);
     await UndoCommitChecks.Run(root,Check);
     await RewindForkChecks.Run(root,Check);
     await UndoFileChecks.Run(root,Check);

@@ -157,3 +157,20 @@ static void test_experiment_without_choices() {
     CHECK(shell::run("git branch --list 'mason/*'", box.workspace, false, 60).output.empty());
     CHECK(experiments::fork(box.workspace, "try", box.data).path == copy);
 }
+
+// A folder can stand in a deleted file's place, and a staged file can be gone again. The copy begins as the project is, without
+// what the repository ignores.
+static void test_experiment_after_deleting() {
+    const DataAtHome box;
+    const Workspace project(ChosenProject::committed(box.project));
+    CHECK(shell::run("echo .env > .gitignore && git add . && git commit -qm rules && rm a.txt keys.txt && mkdir keys.txt && echo new > keys.txt/new.txt && echo secret > keys.txt/.env && "
+                     "echo two > staged.txt && git add staged.txt && rm staged.txt", project, false, 60).exit_code == 0);
+    const std::string said = said_by([&] { experiments::fork(project, "try", box.data); });
+    CHECK(said.empty());
+    if (!said.empty()) std::cerr << "    " << said << "\n";
+    const std::vector<Experiment> made = experiments::load(box.data);
+    CHECK(made.size() == 1);
+    if (made.empty()) return;
+    CHECK(shell::run("git ls-files && cat keys.txt/new.txt", Workspace(made[0].path), false, 60).output == ".gitignore\nkeys.txt/new.txt\nprivate/key.txt\nnew\n");
+    CHECK(!fs::exists(fs::path(made[0].path) / "keys.txt/.env"));
+}

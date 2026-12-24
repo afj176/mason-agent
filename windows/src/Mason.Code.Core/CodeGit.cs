@@ -53,7 +53,7 @@ public static class CodeGit
         }
         return new(true, branch, files.ToArray(), worktrees, Words(files.Count));
     }
-    public static async Task<CodeGitStatus> FullStatus(string workspace,CancellationToken ct)
+    public static async Task<CodeGitStatus> FullStatus(string workspace,CancellationToken ct,long limit=240000)
     {
         var scope=new CodeWorkspace(workspace);
         var metadata=Path.Combine(scope.Root,".git");
@@ -62,7 +62,7 @@ public static class CodeGit
         return await Task.Run(()=>
         {
             var programs=CodeOwnGit.Programs(scope.Root,ct);
-            var said=CodeOwnGit.Run(scope.Root,programs,["status","--porcelain=v1","-z","--branch","--untracked-files=all","--ignore-submodules=all"],limit:240000,ct:ct);
+            var said=CodeOwnGit.Run(scope.Root,programs,["status","--porcelain=v1","-z","--branch","--untracked-files=all","--ignore-submodules=all"],limit:limit,ct:ct);
             if(said.Code!=0)throw new InvalidDataException("git failed: "+said.Error.Trim());
             var status=Parse(said.Text,"");
             // A Git LFS file that only looks changed is left out (docs/design/review-fixes.md §4).

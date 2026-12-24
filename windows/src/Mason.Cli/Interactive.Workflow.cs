@@ -497,8 +497,8 @@ internal sealed partial class Interactive
                 Term.Line(); Term.Line("  " + Term.Paint(Term.Bold, group.Key));
                 foreach (var patch in group)
                 {
-                    var body = patch.Hunk.Patch.ReplaceLineEndings("\n").Split('\n').Where(l => (l.StartsWith('+') || l.StartsWith('-')) && !l.StartsWith("+++") && !l.StartsWith("---")).ToArray();
-                    Term.Line("    " + Term.Paint(Term.Accent, patch.Hunk.Id[..8]) + "  " + Term.Clip(patch.Hunk.Title, Term.Width - 20) + Term.Paint(Term.Dim, $"  +{body.Count(l => l[0] == '+')} −{body.Count(l => l[0] == '-')}"));
+                    var (added, removed) = CodePatchPlaces.Counts(patch.Hunk.Bytes);
+                    Term.Line("    " + Term.Paint(Term.Accent, patch.Hunk.Id[..8]) + "  " + Term.Clip(patch.Hunk.Title, Term.Width - 20) + Term.Paint(Term.Dim, $"  +{added} −{removed}"));
                 }
             }
             Term.Line(Term.Paint(Term.Dim, "  /deliver draft " + words[1] + " ID,ID TITLE builds one commit from the ones you choose (or all)."));

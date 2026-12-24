@@ -23,9 +23,10 @@ public static class CodeDelivery
         catch(InvalidDataException){oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/heads/"+branch+"^{commit}"],ct);}
         if(!Oid(oid))throw new InvalidDataException("Cannot resolve target branch.");
         var origin=new ExperimentOrigin(workspace.Root,Guid.Empty,null,oid);var patches=new List<ReviewedPatch>();
-        foreach(var path in await CodeExperiment.Changed(workspace,origin,ct,forCommit:true)){
-            foreach(var h in await CodeExperiment.Hunks(workspace,origin,path,ct,forCommit:true))patches.Add(new(path,h));
-            if(patches.Count>128 || patches.Sum(p=>p.Hunk.Patch.Length)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
+        var changes=await CodeExperiment.Look(workspace,origin,ct,forCommit:true);
+        foreach(var path in changes.Files.Select(f=>f.Path)){
+            foreach(var h in await CodeExperiment.Hunks(workspace,origin,changes.Tree,path,ct))patches.Add(new(path,h));
+            if(patches.Count>128 || patches.Sum(p=>p.Hunk.Bytes.LongLength)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
         }
         return(oid,patches.ToArray());
     }
@@ -47,16 +48,17 @@ public static class CodeDelivery
         try {
             await CodeExperiment.Git(scope,["read-tree",pinned],ct,index:index);
             // Hunks for a file share a header. Git applies the combined patch against the same starting index.
-            var patch=new System.Text.StringBuilder();
+            var patch=new MemoryStream();
             foreach(var group in patches.GroupBy(p=>p.Path)){
-                bool first=true;
+                bool first=true;int moved=0;
                 foreach(var h in group){
-                    string text=h.Hunk.Patch;
-                    if(!first){int at=text.IndexOf("\n@@ ",StringComparison.Ordinal);if(at<0)throw new InvalidDataException("Invalid hunk group.");text=text[(at+1)..];}
-                    patch.Append(text);first=false;
+                    var bytes=h.Hunk.Bytes;
+                    if(CodePatchPlaces.OnePiece(bytes)){patch.Write(bytes);continue;}
+                    if(first)patch.Write(bytes.AsSpan(0,CodePatchPlaces.Starts(bytes)[0]));
+                    patch.Write(CodePatchPlaces.Placed(bytes,ref moved));first=false;
                 }
             }
-            await CodeExperiment.Git(scope,["apply","--cached","--whitespace=nowarn","-"],ct,patch.ToString(),index);
+            await CodeOwnGit.Ask(scope.Root,["apply","--cached","--whitespace=nowarn","-"],patch.ToArray(),ct,index,seconds:90);
             tree=await CodeExperiment.Git(scope,["write-tree"],ct,index:index);
         } finally {if(File.Exists(index))File.Delete(index);if(File.Exists(index+".lock"))File.Delete(index+".lock");}
         string commit=await CodeExperiment.Git(scope,["-c","commit.gpgsign=false","commit-tree",tree,"-p",pinned,"-m",title.Trim()],ct,snapshotIdentity:false);
