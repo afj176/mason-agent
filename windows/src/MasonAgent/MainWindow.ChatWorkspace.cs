@@ -93,6 +93,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Preview view");
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
+        bool wrote = false; object? handed = null; // whether the box had the keyboard when the answer began, and what has it since
         string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
         // The reply block Preview draws now; a block says "Showing in Preview" only while the panel is open on it.
         string? previewDrawn = null;
@@ -678,12 +679,17 @@ public sealed partial class MainWindow
         }
         send = ChatIcon("Send message", "\uE724", async (_, _) => await Send()); send.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; BrandAccent(send);
         stop = ChatIcon("Stop generating", "\uE71A", (_, _) => aiOperation?.Cancel()); stop.Visibility = Visibility.Collapsed;
+        // The box is off while an answer comes. Then it gets the keyboard back, unless you have put it somewhere else by then.
+        object? Keyboard() => message.XamlRoot == null ? null : FocusManager.GetFocusedElement(message.XamlRoot);
         void Enabled(bool enabled)
         {
+            if (!enabled) wrote = message.FocusState != FocusState.Unfocused || send.FocusState != FocusState.Unfocused;
             busy = !enabled; history.IsEnabled = historySearch.IsEnabled = newChat.IsEnabled = message.IsEnabled = attach.IsEnabled = settingsButton.IsEnabled = enabled;
             send.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
             foreach (var action in turnActions) action.IsEnabled = enabled;
             ServerControls(); ShowShortened();
+            if (!enabled) handed = Keyboard();
+            else if (wrote && Keyboard() is var now && (now == null || now == handed)) message.Focus(FocusState.Programmatic);
         }
         // The box shows the message being edited, or the one being written.
         void ShowBox() { if (message.IsReadOnly) GiveBack(); if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
@@ -747,7 +753,7 @@ public sealed partial class MainWindow
             void Unsent(string reason)
             {
                 frame.Stop(); transcript.Children.Remove(sent); transcript.Children.Remove(liveView.Panel);
-                state.Text = reason; aiOperation = null; Enabled(true); ShowBox(); QueueContextUsage();
+                state.Text = reason; aiOperation = null; Enabled(true); ShowBox(); message.SelectionStart = message.Text.Length; QueueContextUsage();
             }
             // The conversation keeps a summary made for this message, and the box shows how it was sent and what it takes.
             void Take(ChatPreparedRequest next)

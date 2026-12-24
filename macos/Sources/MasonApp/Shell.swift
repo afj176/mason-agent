@@ -228,6 +228,20 @@ struct SidebarGroupLabel: View {
     }
 }
 
+/// Names the files left out of the list above it because they can't be read (docs/design/review-fixes.md §25).
+struct UnreadableFiles: View {
+    let words: String
+    let folder: URL?
+
+    var body: some View {
+        Text(words)
+            .font(.system(size: 12)).foregroundStyle(Brand.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .help(folder?.path ?? "")
+    }
+}
+
 /// The sidebar: New session, Search, Models; a group per project with its sessions, newest first; Chats; then the
 /// update card, Add project and Settings. Folded, it is a 52 point rail of icons.
 struct ShellSidebar: View {
@@ -279,14 +293,7 @@ struct ShellSidebar: View {
                         SidebarGroupLabel(title: name, help: project) { model.newSession(in: project) }
                         ForEach(model.sessions(in: project)) { session in SessionRow(session: session, project: project) }
                     }
-                    // A file that can't be read is left out of the lists above and named under them (docs/design/review-fixes.md §25).
-                    if let words = model.unreadableSessions {
-                        Text(words)
-                            .font(.system(size: 12)).foregroundStyle(Brand.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .help(model.store?.folder.path ?? "")
-                    }
+                    if let words = model.unreadableSessions { UnreadableFiles(words: words, folder: model.store?.folder) }
                     if !model.chats.isEmpty {
                         SidebarGroupLabel(title: "Chats", help: "Ask sessions with no project") { model.newChat() }
                         ForEach(model.chats) { chat in
@@ -301,6 +308,7 @@ struct ShellSidebar: View {
                             .contextMenu { Button("Delete Chat…", role: .destructive) { model.askToDelete(chat) } }
                         }
                     }
+                    if let words = model.unreadableChats { UnreadableFiles(words: words, folder: model.chatsFolder) }
                     if model.sessions.isEmpty {
                         Text("Add a project folder to start a session.")
                             .font(.system(size: 12)).foregroundStyle(Brand.muted)

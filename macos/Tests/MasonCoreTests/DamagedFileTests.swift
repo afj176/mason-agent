@@ -2,8 +2,8 @@ import XCTest
 import Foundation
 @testable import MasonCore
 
-/// One damaged session file is left out and named, and every other one shows (docs/design/review-fixes.md §25). The file
-/// itself is never changed or deleted.
+/// One damaged session or chat file is left out and named, and every other one shows (docs/design/review-fixes.md §25).
+/// The file itself is never changed or deleted.
 final class DamagedFileTests: XCTestCase {
     var base: URL!, home: URL!, folder: String!
     let half = Data("{\"id\": \"half a ses".utf8)
@@ -72,5 +72,53 @@ final class DamagedFileTests: XCTestCase {
         XCTAssertTrue(store.summaries.contains { $0.title == "The total" })
         XCTAssertEqual(store.unreadable, [first.uuidString + ".json"])
         XCTAssertEqual(try Data(contentsOf: file(first)), half)
+    }
+
+    func testADamagedChatIsNamedAndTheOthersShow() throws {
+        let store = try ChatStore(home: home)
+        var ids: [String: UUID] = [:]
+        for title in ["Good one", "Bread", "Taxes"] {
+            var chat = ChatConversation()
+            chat.title = title
+            chat.messages = [ChatMessage(role: "user", content: "About " + title), ChatMessage(role: "assistant", content: "Yes.")]
+            try store.save(chat)
+            ids[title] = chat.id
+        }
+        XCTAssertEqual(store.unreadable, [])
+        XCTAssertNil(store.unreadableWords)
+
+        // One was written by half, and one is something else altogether.
+        let bread = store.folder.appendingPathComponent(try XCTUnwrap(ids["Bread"]).uuidString + ".json"), list = store.folder.appendingPathComponent("a list.json")
+        let good = try Data(contentsOf: bread), other = Data("[\"not a chat\"]".utf8)
+        try half.write(to: bread, options: .atomic)
+        try other.write(to: list, options: .atomic)
+        try store.reload()
+        let both = [bread, list].map(\.lastPathComponent).sorted().joined(separator: ", ")
+        XCTAssertEqual(Set(store.conversations.map(\.title)), ["Good one", "Taxes"])
+        XCTAssertEqual(store.unreadableWords, "2 chats could not be read: " + both)
+
+        // Whatever happens to the other chats, both files stay as they are.
+        var changed = try XCTUnwrap(store.conversations.first { $0.title == "Good one" })
+        changed.title = "A longer one"
+        try store.save(changed)
+        _ = try store.create()
+        store.delete(try XCTUnwrap(ids["Taxes"]))
+        let later = try ChatStore(home: home)
+        XCTAssertEqual(Set(later.conversations.map(\.title)), ["A longer one", "New chat"])
+        XCTAssertEqual(later.unreadableWords, "2 chats could not be read: " + both)
+        XCTAssertEqual(try Data(contentsOf: bread), half)
+        XCTAssertEqual(try Data(contentsOf: list), other)
+
+        // Put right again, it is back, and only the other one is named.
+        try good.write(to: bread, options: .atomic)
+        try store.reload()
+        XCTAssertTrue(store.conversations.contains { $0.title == "Bread" })
+        XCTAssertEqual(store.unreadableWords, "1 chat could not be read: a list.json")
+
+        // Of many, five are named.
+        let many = base.appendingPathComponent("many")
+        try FileManager.default.createDirectory(at: many.appendingPathComponent("chats"), withIntermediateDirectories: true)
+        for number in 1...7 { try half.write(to: many.appendingPathComponent("chats/\(number).json")) }
+        XCTAssertEqual(try ChatStore(home: many).unreadableWords, "7 chats could not be read: 1.json, 2.json, 3.json, 4.json, 5.json and 2 more")
     }
 }

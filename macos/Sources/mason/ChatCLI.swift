@@ -57,7 +57,7 @@ final class ChatCLI: ModelSelection {
             let store = try ChatStore()
             let conversation: ChatConversation
             if arguments.contains("--resume") {
-                guard let latest = store.conversations.first(where: { $0.messages.count > 1 }) else { throw MasonError("No saved chat to resume.") }
+                guard let latest = store.conversations.first(where: { $0.messages.count > 1 }) else { throw MasonError("No saved chat to resume." + (store.unreadableWords.map { "\n" + $0 } ?? "")) }
                 conversation = latest
             } else {
                 // A chat of its own: one in the list that has no message yet may be open in another Mason.
@@ -79,11 +79,17 @@ final class ChatCLI: ModelSelection {
     func banner(resumed: Bool) {
         Term.line()
         Term.line("  " + Term.paint(Term.bold + Term.accent, "Mason Chat") + Term.paint(Term.dim, "  ·  model ") + (endpoint == nil ? Term.paint(Term.yellow, needsModelChoice ? "choose with /model" : "none running") : endpointName) + Term.paint(Term.dim, "  ·  /help for commands"))
+        nameUnreadable()
         if resumed {
             Term.line(Term.paint(Term.dim, "  resumed ") + conversation.title)
             showHistory()
         }
         if endpoint == nil && !needsModelChoice { Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here.")) }
+    }
+
+    /// The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).
+    func nameUnreadable() {
+        if let words = store.unreadableWords { Term.line(Term.paint(Term.yellow, "  " + words)) }
     }
 
     /// The end of a resumed conversation, so it is clear where it stands.
@@ -146,7 +152,7 @@ final class ChatCLI: ModelSelection {
             // The app may have started or continued chats since this one began.
             try store.reload()
             let recent = store.conversations.filter { $0.messages.count > 1 }.prefix(20).map { $0 }
-            guard !recent.isEmpty else { Term.line(Term.paint(Term.dim, "  No saved chats yet.")); break }
+            guard !recent.isEmpty else { Term.line(Term.paint(Term.dim, "  No saved chats yet.")); nameUnreadable(); break }
             var choice = Int(rest)
             if choice == nil {
                 Term.line()
@@ -154,6 +160,7 @@ final class ChatCLI: ModelSelection {
                     let current = item.id == conversation.id
                     Term.line("  " + Term.paint(Term.dim, String(index + 1).leftPad(2)) + "  " + (current ? Term.paint(Term.bold, Term.clip(item.title, 60)) : Term.clip(item.title, 60)) + Term.paint(Term.dim, "  ·  " + (item.model ?? "no answer yet") + (current ? "  ← current" : "")))
                 }
+                nameUnreadable()
                 Term.write("  Number (Enter keeps this chat): ")
                 choice = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? "")
             }

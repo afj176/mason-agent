@@ -80,7 +80,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, needsModelChoice ? "choose with /model" : "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
         UpdateNotice();
-        if (library.UnreadNotice.Length > 0) Term.Line(Term.Paint(Term.Yellow, "  " + library.UnreadNotice));
+        NameUnread(library);
         if (resume && conversation.Turns.Count > 0) ShowRecent(conversation);
         if (profile == null && !needsModelChoice) NoModelHelp();
         while (true)
@@ -96,6 +96,9 @@ internal sealed partial class Interactive
             catch (Exception error) when (error is not OutOfMemoryException) { Term.Line(Term.Paint(Term.Red, "✗ " + error.Message)); }
         }
     }
+
+    /// <summary>The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).</summary>
+    static void NameUnread(ChatLibrary library) { if (library.UnreadNotice.Length > 0) Term.Line(Term.Paint(Term.Yellow, "  " + library.UnreadNotice)); }
 
     void SaveChats()
     {
@@ -135,13 +138,14 @@ internal sealed partial class Interactive
             {
                 library.Refresh();
                 var recent = library.State.Conversations.Where(c => c.Turns.Count > 0).OrderByDescending(c => c.Updated).Take(20).ToList();
-                if (recent.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  There are no earlier chats yet.")); return true; }
+                if (recent.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  There are no earlier chats yet.")); NameUnread(library); return true; }
                 if (rest.Length == 0)
                 {
                     Term.Line();
                     for (int i = 0; i < recent.Count; i++)
                         Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(recent[i] == chat ? Term.Paint(Term.Bold, Term.Clip(recent[i].Title, 60)) : Term.Clip(recent[i].Title, 60))}" +
                             Term.Paint(Term.Dim, $"  ·  {recent[i].Turns.Count(t => t.Role == "user")} messages  ·  {recent[i].Updated.LocalDateTime:g}" + (recent[i] == chat ? "  ← current" : "")));
+                    NameUnread(library);
                     if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER.")); return true; }
                     Term.Write("  Number to continue (Enter keeps this one): ");
                     rest = Console.ReadLine()?.Trim() ?? "";

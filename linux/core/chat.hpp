@@ -3,6 +3,7 @@
 // servers, each switched on or off per conversation, and every new host and every MCP call asks first.
 #pragma once
 #include <mutex>
+#include <set>
 
 #include "agent.hpp"
 #include "harness.hpp"
@@ -87,6 +88,12 @@ public:
     std::vector<ChatConversation> all() const;
     /// Reads the folder again, newest first, so chats another program saved (mason chat, or the app) appear.
     void reload();
+    /// The names of the files that can't be read as a chat. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    std::vector<std::string> unreadable() const;
+    /// What a list of chats says about them: "1 chat could not be read: NAME.json", with five names at most. Empty when
+    /// there are none.
+    std::string unreadable_words() const;
     ChatConversation create();
     void save(ChatConversation& conversation);
     /// Saves a changed setting of a chat. A chat of its own for mason chat is saved with its first message
@@ -99,6 +106,7 @@ public:
 private:
     fs::path folder_;
     std::vector<ChatConversation> conversations_;
+    std::set<std::string> unreadable_;
     mutable std::mutex lock_;
 };
 

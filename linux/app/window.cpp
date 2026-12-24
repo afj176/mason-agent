@@ -2031,8 +2031,8 @@ void MainWindow::refresh_sidebar() {
     for (const std::string& project : controller_.projects()) fingerprint += project + "|";
     for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + std::to_string(static_cast<int>(session_mark(item))) + (listed(item) ? "l" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
     for (const ChatConversation& chat : controller_.chats()) fingerprint += chat.id + chat.title + std::to_string(static_cast<int>(chat_mark(chat))) + "|";
-    const std::string unreadable = controller_.unreadable_sessions();
-    fingerprint += unreadable;
+    const std::string unreadable = controller_.unreadable_sessions(), unreadable_chats = controller_.unreadable_chats();
+    fingerprint += unreadable + "|" + unreadable_chats;
     if (fingerprint == sidebar_shown_) return;
     sidebar_shown_ = fingerprint;
     const bool was = updating_;
@@ -2101,6 +2101,27 @@ void MainWindow::refresh_sidebar() {
         sidebar_.append(*row);
         return row;
     };
+    // A file that can't be read is left out of the list above and named under it (docs/design/review-fixes.md §25).
+    const auto unreadable_row = [this](const std::string& said, const std::string& key, const std::string& folder) {
+        if (said.empty()) return;
+        auto* words = dim_label(said);
+        words->add_css_class("caption");
+        words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        // A name that is broken over two lines gets no hyphen: it would look like a part of the name.
+        Pango::AttrList plain;
+        Pango::AttrInt hyphens = Pango::Attribute::create_attr_insert_hyphens(false);
+        plain.insert(hyphens);
+        words->set_attributes(plain);
+        words->set_margin_top(6);
+        words->set_margin_bottom(6);
+        auto* row = Gtk::make_managed<Gtk::ListBoxRow>();
+        row->set_child(*words);
+        row->set_selectable(false);
+        row->set_activatable(false);
+        row->set_name(key);
+        row->set_tooltip_text(folder);
+        sidebar_.append(*row);
+    };
     for (const std::string& project : controller_.projects()) {
         const std::string name = fs::path(project).filename().string();
         group_header(caps(name), "New session in " + name, project, [this, project] {
@@ -2148,26 +2169,7 @@ void MainWindow::refresh_sidebar() {
             if (center_ == "code" && item.id == controller_.selection) sidebar_.select_row(*row);
         }
     }
-    // A file that can't be read is left out of the lists above and named under them (docs/design/review-fixes.md §25).
-    if (!unreadable.empty()) {
-        auto* words = dim_label(unreadable);
-        words->add_css_class("caption");
-        words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
-        // A name that is broken over two lines gets no hyphen: it would look like a part of the name.
-        Pango::AttrList plain;
-        Pango::AttrInt hyphens = Pango::Attribute::create_attr_insert_hyphens(false);
-        plain.insert(hyphens);
-        words->set_attributes(plain);
-        words->set_margin_top(6);
-        words->set_margin_bottom(6);
-        auto* row = Gtk::make_managed<Gtk::ListBoxRow>();
-        row->set_child(*words);
-        row->set_selectable(false);
-        row->set_activatable(false);
-        row->set_name("/unreadable");
-        row->set_tooltip_text(controller_.sessions_folder());
-        sidebar_.append(*row);
-    }
+    unreadable_row(unreadable, "/unreadable", controller_.sessions_folder());
     // Chats: talking to the model without a project.
     group_header("CHATS", "New chat", "/chats", [this] {
         controller_.new_chat();
@@ -2195,6 +2197,7 @@ void MainWindow::refresh_sidebar() {
         row->signal_destroy().connect([popover] { popover->unparent(); });
         if (center_ == "chat" && chat.id == controller_.chat_selection) sidebar_.select_row(*row);
     }
+    unreadable_row(unreadable_chats, "/unreadable-chats", controller_.chats_folder());
     updating_ = was;
 }
 

@@ -375,6 +375,9 @@ public:
 
     // ---- chat ----
     const std::vector<ChatConversation>& chats() const { return chats_; }
+    /// The chat files that can't be read, in words for the end of the list; empty when all can.
+    std::string unreadable_chats() const { return chat_store_ ? chat_store_->unreadable_words() : ""; }
+    std::string chats_folder() const { return chat_store_ ? chat_store_->folder().string() : ""; }
     const ChatConversation* chat() const;
     std::string chat_selection;
     bool chat_running = false;

@@ -4284,6 +4284,7 @@ public:
         term::line();
         term::line("  " + paint(std::string(term::bold) + term::accent, "Mason Chat") + paint(term::dim, "  ·  not tied to a project: no files, no commands"));
         term::line("  " + paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, needs_choice ? "choose with /model" : "none running")) + paint(term::dim, "  ·  /help for commands"));
+        name_unreadable();
         if (resume && conversation_.messages.size() > 1) {
             term::line("  " + paint(term::dim, "resumed ") + conversation_.title + paint(term::dim, "  ·  " + std::to_string(conversation_.messages.size()) + " messages"));
             show_last_answer();
@@ -4472,6 +4473,11 @@ private:
         if (!answered_with(printer.last_text())) show_last_answer();
     }
 
+    /// The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).
+    void name_unreadable() const {
+        if (const std::string words = store_.unreadable_words(); !words.empty()) term::line(paint(term::yellow, "  " + words));
+    }
+
     bool answered_with(const std::string& streamed) const {
         if (trim(streamed).empty()) return false;
         for (auto message = conversation_.messages.rbegin(); message != conversation_.messages.rend(); ++message) {
@@ -4522,7 +4528,7 @@ private:
             for (const ChatConversation& item : store_.conversations()) {
                 if (item.messages.size() > 1 && recent.size() < 20) recent.push_back(item);
             }
-            if (recent.empty()) { term::line(paint(term::dim, "  No saved chats yet.")); return true; }
+            if (recent.empty()) { term::line(paint(term::dim, "  No saved chats yet.")); name_unreadable(); return true; }
             int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number < 1) {
                 term::line();
@@ -4531,6 +4537,7 @@ private:
                     term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (current ? paint(term::bold, term::clip(recent[i].title, 60)) : term::clip(recent[i].title, 60)) +
                                paint(term::dim, "  ·  " + recent[i].updated.substr(0, 10) + (current ? "  ← current" : "")));
                 }
+                name_unreadable();
                 if (!term::interactive) { term::line(paint(term::dim, "  Continue one with /resume NUMBER.")); return true; }
                 term::write("  Which one? Type a number, or press Enter to stay: ");
                 number = std::atoi(trim(read_line().value_or("")).c_str());

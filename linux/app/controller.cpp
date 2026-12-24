@@ -1492,6 +1492,7 @@ void Controller::reload_chats() {
     const std::string print = disk_print({chat_store_->folder()}, 1);
     if (print == chats_print_) return;
     chats_print_ = print;
+    const std::string unreadable = unreadable_chats();
     chat_store_->reload();
     std::vector<ChatConversation> fresh = chat_store_->all();
     // Only a change on disk is shown; the selected chat follows its newer version, or the newest when it is gone.
@@ -1502,7 +1503,7 @@ void Controller::reload_chats() {
         }
         return true;
     };
-    if (same(fresh, chats_)) return;
+    if (same(fresh, chats_) && unreadable_chats() == unreadable) return;
     chats_ = std::move(fresh);
     const bool kept = std::any_of(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == chat_selection; });
     if (!kept) chat_selection = chats_.empty() ? "" : chats_.front().id;

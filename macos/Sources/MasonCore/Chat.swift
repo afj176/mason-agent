@@ -137,7 +137,18 @@ public final class ChatStore {
     public let folder: URL
     /// An answer is saved from its own task while the window reads the list and other chats are made.
     public var conversations: [ChatConversation] { lock.lock(); defer { lock.unlock() }; return list }
+    /// The names of the files that can't be read as a chat. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    public var unreadable: [String] { lock.lock(); defer { lock.unlock() }; return damaged.sorted() }
+    /// What a list of chats says about them: "1 chat could not be read: NAME.json", with five names at most. Nil when
+    /// there are none.
+    public var unreadableWords: String? {
+        let names = unreadable
+        guard !names.isEmpty else { return nil }
+        return (names.count == 1 ? "1 chat" : "\(names.count) chats") + " could not be read: " + names.prefix(5).joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
+    }
     private var list: [ChatConversation] = []
+    private var damaged: Set<String> = []
     private let lock = NSLock()
     let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }()
 
@@ -150,12 +161,15 @@ public final class ChatStore {
     /// Reads the folder again, newest first, so chats another Mason (the app or `mason chat`) saved since are seen.
     public func reload() throws {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        var found: [ChatConversation] = []
+        var found: [ChatConversation] = [], left: Set<String> = []
         for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
             if let data = try? Data(contentsOf: file), let conversation = try? decoder.decode(ChatConversation.self, from: data) { found.append(conversation) }
+            // It is left as it is and named; one that was deleted meanwhile is just gone.
+            else if FileManager.default.fileExists(atPath: file.path) { left.insert(file.lastPathComponent) }
         }
         lock.lock(); defer { lock.unlock() }
         list = found.sorted { $0.updated > $1.updated }
+        damaged = left
     }
 
     public func create() throws -> ChatConversation {
@@ -169,6 +183,7 @@ public final class ChatStore {
         copy.updated = Date()
         lock.lock(); defer { lock.unlock() }
         try encoder.encode(copy).write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
+        damaged.remove(copy.id.uuidString + ".json")
         if let index = list.firstIndex(where: { $0.id == copy.id }) { list[index] = copy } else { list.insert(copy, at: 0) }
     }
 
@@ -181,6 +196,7 @@ public final class ChatStore {
     public func delete(_ id: UUID) {
         lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
+        damaged.remove(id.uuidString + ".json")
         list.removeAll { $0.id == id }
     }
 }

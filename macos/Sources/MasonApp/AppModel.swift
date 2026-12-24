@@ -247,6 +247,9 @@ final class AppModel: ObservableObject {
     var openSessions: OpenSessions?
     /// The session files that can't be read, in words for the end of the sidebar's list. Nil when all can.
     @Published var unreadableSessions: String?
+    /// The same for the chats, for the end of theirs.
+    @Published var unreadableChats: String?
+    var chatsFolder: URL? { chatStore?.folder }
     /// What to say while the session in view is open in another mason, or its background run is going: it shows here for
     /// reading. Nil when it is open here.
     @Published var elsewhere: String?
@@ -294,6 +297,7 @@ final class AppModel: ObservableObject {
         if let opened = try? ChatStore() {
             chatStore = opened
             chats = opened.conversations
+            unreadableChats = opened.unreadableWords
             chatSelection = chats.first?.id
         }
         // What was typed and not sent, without the boxes of sessions and chats that were deleted elsewhere since.
@@ -527,6 +531,7 @@ final class AppModel: ObservableObject {
         guard let chatStore, !chatRunning else { return }
         do { try chatStore.reload() } catch { return }
         chats = chatStore.conversations
+        unreadableChats = chatStore.unreadableWords
         if let selected = chatSelection, !chats.contains(where: { $0.id == selected }) { chatSelection = chats.first?.id }
     }
 

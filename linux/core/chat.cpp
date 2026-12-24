@@ -223,19 +223,35 @@ ChatStore::ChatStore(const fs::path& home) : folder_(home / "chats") {
 
 void ChatStore::reload() {
     std::vector<ChatConversation> found;
+    std::set<std::string> damaged;
     std::error_code failure;
     for (const fs::directory_entry& entry : fs::directory_iterator(folder_, failure)) {
         if (entry.path().extension() != ".json") continue;
         try {
-            const json parsed = json::parse(read_file(entry.path()), nullptr, false);
-            if (parsed.is_object()) found.push_back(conversation_from_json(parsed));
+            found.push_back(conversation_from_json(json::parse(read_file(entry.path()))));
         } catch (const std::exception&) {
-            // A file that cannot be read is left where it is and not listed.
+            // It is left as it is and named; one that was deleted meanwhile is just gone.
+            std::error_code ignored;
+            if (fs::exists(entry.path(), ignored)) damaged.insert(entry.path().filename().string());
         }
     }
     std::sort(found.begin(), found.end(), [](const ChatConversation& a, const ChatConversation& b) { return a.updated > b.updated; });
     std::lock_guard<std::mutex> guard(lock_);
     conversations_ = std::move(found);
+    unreadable_ = std::move(damaged);
+}
+
+std::vector<std::string> ChatStore::unreadable() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    return {unreadable_.begin(), unreadable_.end()};
+}
+
+std::string ChatStore::unreadable_words() const {
+    std::vector<std::string> names = unreadable();
+    const size_t count = names.size();
+    if (count == 0) return "";
+    if (count > 5) names.resize(5);
+    return (count == 1 ? "1 chat" : std::to_string(count) + " chats") + " could not be read: " + join(names, ", ") + (count > 5 ? " and " + std::to_string(count - 5) + " more" : "");
 }
 
 std::vector<ChatConversation> ChatStore::all() const {
@@ -259,6 +275,7 @@ void ChatStore::save(ChatConversation& conversation) {
     std::lock_guard<std::mutex> guard(lock_);
     conversation.updated = now_iso();
     write_file_atomic(folder_ / (conversation.id + ".json"), conversation_json(conversation).dump(2));
+    unreadable_.erase(conversation.id + ".json");
     auto existing = std::find_if(conversations_.begin(), conversations_.end(), [&](const ChatConversation& item) { return item.id == conversation.id; });
     if (existing != conversations_.end()) *existing = conversation;
     else conversations_.insert(conversations_.begin(), conversation);
@@ -268,6 +285,7 @@ void ChatStore::remove(const std::string& id) {
     std::lock_guard<std::mutex> guard(lock_);
     std::error_code failure;
     fs::remove(folder_ / (id + ".json"), failure);
+    unreadable_.erase(id + ".json");
     conversations_.erase(std::remove_if(conversations_.begin(), conversations_.end(), [&](const ChatConversation& item) { return item.id == id; }), conversations_.end());
 }
 
