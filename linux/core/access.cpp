@@ -122,6 +122,12 @@ void start(Session& session, const fs::path& home) {
     set_review_when_done(session, keep::defaults(home).mode != keep::Mode::Keep);
 }
 
+void start_after(const Session& before, Session& session, const fs::path& home) {
+    start(session, home);
+    session.ask_only = before.ask_only;
+    if (before.permission != Permission::FullAccess) session.permission = before.permission;
+}
+
 std::string prompt_line(const Session& session) {
     const Level now = level_of(session);
     const Choice& level = choice(now);

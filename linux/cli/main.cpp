@@ -1556,10 +1556,10 @@ private:
         if (name == "/help" || name == "/?") { help(); return true; }
         if (name == "/new") {
             if (!session_.turns.empty() || !ours_) {
-                const Session previous = session_;
-                session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
-                session_.ask_only = previous.ask_only;
-                store_.save(session_);
+                Session fresh = store_.create(workspace_.root());
+                access_tools::start_after(session_, fresh, store_.home());
+                store_.save(fresh);
+                session_ = std::move(fresh);
             }
             term::line(paint(term::dim, "  New session · " + mode_name()));
             if (!rest.empty()) send(rest);
@@ -1586,11 +1586,11 @@ private:
                 store_.remove(doomed.id);
                 term::line(paint(term::dim, "  Deleted " + doomed.title + "."));
                 if (doomed.id == session_.id) {
-                    // The session in use is gone: carry on in a fresh one with the same permission.
-                    const Session previous = session_;
-                    session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
-                    session_.ask_only = previous.ask_only;
-                    store_.save(session_);
+                    // The session in use is gone: carry on in a fresh one.
+                    Session fresh = store_.create(workspace_.root());
+                    access_tools::start_after(session_, fresh, store_.home());
+                    store_.save(fresh);
+                    session_ = std::move(fresh);
                     term::line(paint(term::dim, "  New session · " + mode_name()));
                 }
                 return true;

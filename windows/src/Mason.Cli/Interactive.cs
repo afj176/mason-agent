@@ -765,7 +765,9 @@ internal sealed partial class Interactive : IDisposable
                 {
                     var previous = session;
                     Switch(Fresh(store, projectScope.Root));
-                    session.Permission = previous.Permission; session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
+                    // Full access belongs to the session it was given (docs/design/access.md).
+                    session.Permission = CodeAccess.IsFull(previous) ? CodePermission.ReviewEdits : previous.Permission;
+                    session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
                     store.Save(session);
                 }
                 Term.Line(Term.Paint(Term.Dim, "  New session · " + ModeName()));

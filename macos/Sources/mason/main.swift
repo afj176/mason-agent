@@ -934,9 +934,7 @@ final class CLI: ModelSelection {
         case "/theme": CLI.theme(rest)
         case "/new":
             if !session.turns.isEmpty || !ours {
-                let previous = session
-                session = try store.create(workspace: workspace.root.path, permission: previous.permission)
-                session.askOnly = previous.askOnly; try store.save(session)
+                session = try store.create(after: session, in: workspace.root.path)
             }
             Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
             if !rest.isEmpty { await send(rest) }
@@ -956,10 +954,8 @@ final class CLI: ModelSelection {
                 try store.delete(doomed.id)
                 Term.line(Term.paint(Term.dim, "  Deleted \(doomed.title)."))
                 if doomed.id == session.id {
-                    // The session in use is gone: carry on in a fresh one with the same permission.
-                    let previous = session
-                    session = try store.create(workspace: workspace.root.path, permission: previous.permission)
-                    session.askOnly = previous.askOnly; try store.save(session)
+                    // The session in use is gone: carry on in a fresh one.
+                    session = try store.create(after: session, in: workspace.root.path)
                     Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
                 }
             } else if let number = Int(rest), number >= 1, number <= mine.count {

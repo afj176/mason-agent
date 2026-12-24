@@ -43,6 +43,9 @@ bool review_when_done(const Session& session, const fs::path& home);
 void set_review_when_done(Session& session, bool on);
 /// A new session: Ask before changes, with "Review changes when done" as Settings says (on unless Settings says keep).
 void start(Session& session, const fs::path& home);
+/// A new session that takes the place of another one in the terminal: as start(), at the access level of the one before.
+/// Full access belongs to the session it was given and doesn't go on.
+void start_after(const Session& before, Session& session, const fs::path& home);
 
 /// The line every request's system prompt carries in place of any mode or permission words ("What the model is told"
 /// in docs/design/access.md): "Access level: Ask before changes. You OK each edit and each command. The user sets it…".
