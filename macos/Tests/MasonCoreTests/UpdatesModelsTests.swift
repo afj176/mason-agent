@@ -311,7 +311,7 @@ final class UpdatesModelsTests: XCTestCase {
         try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("""
         #!\(python)
-        import sys, time, json
+        import sys, time, json, socket
         from http.server import BaseHTTPRequestHandler, HTTPServer
         args = sys.argv[1:]
         if "--help" in args: sys.exit(0)
@@ -331,6 +331,8 @@ final class UpdatesModelsTests: XCTestCase {
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 self.send({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+        # HTTPServer looks up the name of its address, which takes half a minute on some Macs.
+        socket.getfqdn = lambda *name: "localhost"
         HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         """.utf8).write(to: server)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)

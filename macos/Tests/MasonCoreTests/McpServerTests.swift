@@ -181,6 +181,99 @@ final class McpServerTests: XCTestCase {
         XCTAssertEqual(words, "none stopped before answering initialize.")
     }
 
+    func testSilentServersHoldARequestUpForTheTimeOfOne() async throws {
+        defer { Mcp.askedAgain = 60 }
+        let http = try AskedServer { _ in Thread.sleep(forTimeInterval: 8); return .init(202) }
+        defer { http.stop() }
+        var servers = [server("one", ["ODD_WAIT": "60000"]), server("two", ["ODD_WAIT": "60000"]), McpServer(name: "web", endpoint: http.url + "/mcp", tools: Self.tools)]
+        for place in servers.indices { servers[place].timeoutSeconds = 4 }
+        servers.insert(server("slower", ["ODD_WAIT": "700"]), at: 1)
+        servers.append(server("quick"))
+        let offered = ["slower about", "slower fail", "quick about", "quick fail"]
+        func ask() async -> (names: [String], seconds: Double) {
+            let began = Date(), found = await Mcp.nativeTools(servers)
+            return (found.map { $0.server.name + " " + $0.tool.name }, Date().timeIntervalSince(began))
+        }
+        let first = await ask()
+        XCTAssertEqual(first.names, offered, "in the order they are registered in")
+        XCTAssertLessThan(first.seconds, 8, "side by side")
+        let second = await ask()
+        XCTAssertEqual(second.names, offered)
+        XCTAssertLessThan(second.seconds, 1, "they are left alone for a minute")
+        Mcp.askedAgain = 0
+        let third = await ask()
+        XCTAssertEqual(third.names, offered)
+        XCTAssertLessThan(third.seconds, 3.5, "then 2 seconds are enough for those that were silent")
+    }
+
+    func testAServerThatWasSilentIsFoundOnceItAnswers() async throws {
+        defer { Mcp.askedAgain = 60 }
+        var late = server("late", ["ODD_WAIT": "2500"])
+        late.timeoutSeconds = 1
+        let before = await Mcp.nativeTools([late])
+        XCTAssertTrue(before.isEmpty)
+        try await wait(2)
+        Mcp.askedAgain = 0
+        let after = await Mcp.nativeTools([late])
+        XCTAssertEqual(after.map(\.tool.name), ["about", "fail"])
+        XCTAssertEqual(starts, 1)
+    }
+
+    func testStopEndsTheWaitForASilentServer() async throws {
+        let late = server("late", ["ODD_WAIT": "1500"])
+        let asking = Task { await Mcp.nativeTools([late]).count }
+        try await wait(0.3)
+        var began = Date()
+        asking.cancel()
+        let stopped = await asking.value
+        XCTAssertEqual(stopped, 0)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1)
+        let next = await Mcp.nativeTools([late])
+        XCTAssertEqual(next.count, 2, "it had no time to answer, so the next request asks it again")
+
+        let silent = server("silent", ["ODD_WAIT": "60000"])
+        try Mcp.save([silent, late], home: home)
+        Mcp.rememberStart(silent, home: home)
+        let store = try SessionStore(home: home), model = ScriptedModel([ModelReply(text: "Hello.")])
+        let session = try store.create(workspace: try Workspace(path: project.path).root.path, permission: .auto)
+        let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        let run = Task { () -> Session in var working = session; await agent.run(&working, request: "Say hello."); return working }
+        try await wait(0.7)
+        began = Date()
+        run.cancel()
+        let ended = await run.value
+        XCTAssertLessThan(Date().timeIntervalSince(began), 5)
+        XCTAssertEqual(ended.state, "Stopped")
+        XCTAssertTrue(model.seen.isEmpty)
+    }
+
+    /// Servers are asked side by side, so two sign-ins may be renewed at once. A new one that is lost would have to be made
+    /// again by hand.
+    func testTwoSignInsRenewedAtOnceAreBothKept() async throws {
+        let lock = NSLock()
+        var asked = 0
+        let http = try AskedServer { request in
+            lock.withLock { asked += 1 }
+            // Neither gets its answer before both have asked.
+            for _ in 0..<300 where lock.withLock({ asked }) < 2 { usleep(10_000) }
+            let who = String(decoding: request.body, as: UTF8.self).contains("old-one") ? "one" : "two"
+            return .init(200, "{\"access_token\":\"new-\(who)\",\"refresh_token\":\"next-\(who)\",\"expires_in\":3600}", headers: ["Content-Type": "application/json"])
+        }
+        defer { http.stop() }
+        let servers = ["one", "two"].map { McpServer(name: $0, endpoint: "https://\($0).example.com/mcp") }
+        var saved: [String: McpOAuth.Saved] = [:]
+        for server in servers {
+            saved[McpOAuth.key(server)] = McpOAuth.Saved(accessToken: "old", refreshToken: "old-" + server.name, expiresAt: Date(timeIntervalSince1970: 0), clientId: "c", tokenEndpoint: http.url + "/token", endpoint: server.endpoint)
+        }
+        McpOAuth.store(saved, home: home)
+        async let one = McpOAuth.token(for: servers[0], home: home)
+        async let two = McpOAuth.token(for: servers[1], home: home)
+        let tokens = await [one, two]
+        XCTAssertEqual(tokens, ["new-one", "new-two"])
+        let kept = McpOAuth.load(home)
+        XCTAssertEqual(servers.map { kept[McpOAuth.key($0)]?.refreshToken }, ["next-one", "next-two"])
+    }
+
     func testTheAgentSeesAToolsOwnErrorAsThatStepsResult() async throws {
         try Mcp.save([server("talk")], home: home)
         let store = try SessionStore(home: home)

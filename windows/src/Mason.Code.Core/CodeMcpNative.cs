@@ -24,17 +24,26 @@ public static partial class CodeMcpNative
     sealed record Known(McpToolInfo[] Tools, DateTimeOffset At);
     static readonly Dictionary<string, Known> known = new(StringComparer.Ordinal);
     static readonly Dictionary<string, (McpRegistration Server, McpToolInfo Tool)> offered = new(StringComparer.Ordinal);
-    /// <summary>How tools are listed; checks replace it. A server that does not answer offers nothing (asked again after a minute).</summary>
+    /// <summary>How tools are listed; checks replace it. A server that does not answer offers nothing.</summary>
     public static Func<McpRegistration, string, CancellationToken, Task<McpToolInfo[]>> Lister { get; set; } = (server, home, ct) => CodeMcpRegistry.Discover(server, ct, home, signIn: false);
     /// <summary>Forgets what servers listed, so the next request asks again.</summary>
     public static void Forget() { lock (known) known.Clear(); }
 
+    /// <summary>How long a server that did not answer is left alone before it is asked again: npx may still have been downloading it.
+    /// Checks shorten it.</summary>
+    internal static TimeSpan AskedAgain { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>Every tool one server offers, as it said before or says now.</summary>
     static async Task<McpToolInfo[]> ToolsOf(McpRegistration server, string home, CancellationToken ct)
     {
         var key = server.Name + "\x1f" + server.Endpoint + server.Executable + "\x1f" + string.Join("\x1f", server.Arguments ?? []) + CodeMcpEnvironment.Key(server);
-        lock (known) if (known.TryGetValue(key, out var cached) && (cached.Tools.Length > 0 || DateTimeOffset.UtcNow - cached.At < TimeSpan.FromMinutes(1))) return cached.Tools;
+        Known? before;
+        lock (known) before = known.GetValueOrDefault(key);
+        if (before != null && (before.Tools.Length > 0 || DateTimeOffset.UtcNow - before.At < AskedAgain)) return before.Tools;
+        // Its full time is waited out once, so a server that hangs doesn't hold up a run again and again.
+        var asked = before == null ? server : server with { TimeoutSeconds = Math.Min(server.Timeout.TotalSeconds, 2) };
         McpToolInfo[] tools;
-        try { tools = await Lister(server, home, ct); }
+        try { tools = await Lister(asked, home, ct); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { tools = []; }
         lock (known) known[key] = new(tools, DateTimeOffset.UtcNow);
@@ -51,9 +60,12 @@ public static partial class CodeMcpNative
         try { if (CodeProjectPolicy.Load(home, session.Workspace)?.DisabledTools.Contains("mcp_call", StringComparer.Ordinal) == true) return []; }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException) { }
         bool plan = session.Mode == "ask" || session.Permission == CodePermission.ReadOnly;
+        // Asked side by side, so several slow ones take no longer than one. Stop ends the wait.
+        servers = servers.Where(s => s.Tools.Length > 0 && StartApproved(s, home)).ToArray();
+        var answers = await Task.WhenAll(servers.Select(s => Task.Run(() => ToolsOf(s, home, ct), ct))).WaitAsync(ct);
         var names = new List<string>(); int size = 0;
-        foreach (var server in servers.Where(s => s.Tools.Length > 0 && StartApproved(s, home)))
-            foreach (var tool in await ToolsOf(server, home, ct))
+        foreach (var (server, tools) in servers.Zip(answers))
+            foreach (var tool in tools)
             {
                 if (!server.Tools.Contains(tool.Name, StringComparer.Ordinal) || plan && tool.ReadOnly != true) continue;
                 var name = NativeName(server.Name, tool.Name);

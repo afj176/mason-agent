@@ -540,7 +540,7 @@ int Agent::instructions_tokens() {
     return measured;
 }
 
-std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace) const {
+std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace, const CancelToken& cancel) const {
     std::vector<ToolSpec> offered = tools();
     const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), rules_home_);
     offered.insert(offered.end(), extra.begin(), extra.end());
@@ -558,7 +558,7 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
         for (const McpServer& server : servers) {
             if (mcp::start_approved(server, rules_home_)) startable.push_back(server);
         }
-        for (const auto& [server, tool] : mcp::native_tools(startable)) {
+        for (const auto& [server, tool] : mcp::native_tools(startable, cancel)) {
             json schema = tool.schema.is_object() && !tool.schema.empty() ? tool.schema : json{{"type", "object"}, {"properties", json::object()}};
             if (!schema.contains("type")) schema["type"] = "object";
             offered.push_back({mcp::native_name(server.name, tool.name), utf8_prefix(tool.description.empty() ? "A tool of the MCP server " + server.name + "." : tool.description, 1000) + " (MCP server " + server.name + "; the user is asked first.)", schema});
@@ -1453,7 +1453,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     if (!resuming) session.comments.clear();
     if (session.title == "New session") session.title = utf8_length(input) > 55 ? utf8_prefix(input, 55) + "…" : input;
-    std::vector<ToolSpec> offered = offered_tools(session, *workspace);
+    std::vector<ToolSpec> offered = offered_tools(session, *workspace, cancel);
     // browse_page is offered wherever a browser is installed (harness-like-codex-claude.md §3); only the older check_page
     // stays tied to a request about a page.
     if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page"; }), offered.end());
@@ -3721,6 +3721,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 const mcp::Result result = mcp::call(server, tool.name, arguments, cancel);
                 return finish(result.failed ? "failed" : "completed", result.text);
             }
+            check_cancel(cancel);
             throw Error(call.name + " is not an MCP tool Mason may call now.");
         }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {

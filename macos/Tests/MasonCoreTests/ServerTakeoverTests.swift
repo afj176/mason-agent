@@ -69,7 +69,7 @@ final class ServerTakeoverTests: XCTestCase {
         let engine = folder.appendingPathComponent("llama-server")
         try Data("""
         #!/usr/bin/env python3
-        import json, sys
+        import json, socket, sys
         from http.server import BaseHTTPRequestHandler, HTTPServer
         arguments = sys.argv[1:]
         port, alias = int(arguments[arguments.index("--port") + 1]), arguments[arguments.index("--alias") + 1]
@@ -79,6 +79,8 @@ final class ServerTakeoverTests: XCTestCase {
                 body = json.dumps({"data": [{"id": alias}]}).encode()
                 self.send_response(200 if self.path == "/v1/models" else 503)
                 self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        # HTTPServer looks up the name of its address, which takes half a minute on some Macs.
+        socket.getfqdn = lambda *name: "localhost"
         HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         """.utf8).write(to: engine)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)

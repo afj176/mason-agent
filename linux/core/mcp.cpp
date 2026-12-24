@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
@@ -101,27 +102,38 @@ std::vector<std::pair<McpServer, McpTool>> native_tools(const std::vector<McpSer
     };
     static std::mutex lock;
     static std::map<std::string, Known> known;
-    std::vector<std::pair<McpServer, McpTool>> found;
-    for (const McpServer& server : servers) {
+    // Asked side by side, so several slow ones take no longer than one.
+    std::vector<std::vector<McpTool>> offered(servers.size());
+    std::vector<std::future<void>> asked;
+    for (size_t i = 0; i < servers.size(); i++) {
+        McpServer server = servers[i];
         const std::string key = server.name + "\x1f" + server.endpoint + server.executable + "\x1f" + join(server.arguments, "\x1f") + environment_key(server);
-        std::optional<std::vector<McpTool>> offered;
         {
-            // One that did not answer is asked again after a minute: npx may still have been downloading it.
             std::lock_guard<std::mutex> guard(lock);
-            const auto cached = known.find(key);
-            if (cached != known.end() && (!cached->second.tools.empty() || std::chrono::steady_clock::now() - cached->second.at < std::chrono::minutes(1))) offered = cached->second.tools;
+            if (const auto before = known.find(key); before != known.end()) {
+                offered[i] = before->second.tools;
+                // One that did not answer is asked again after a minute: npx may still have been downloading it. Its full
+                // time is waited out once, so a server that hangs doesn't hold up every request.
+                if (!offered[i].empty() || std::chrono::steady_clock::now() - before->second.at < std::chrono::minutes(1)) continue;
+                server.timeout_seconds = std::min(server.timeout_seconds, 2.0);
+            }
         }
-        if (!offered) {
+        asked.push_back(std::async(std::launch::async, [&offered, &cancel, i, key, server] {
             try {
-                offered = discover(server, cancel);
+                offered[i] = discover(server, cancel);
+            } catch (const Cancelled&) {
+                return;  // it had no time to answer
             } catch (const std::exception&) {
-                offered.emplace();
             }
             std::lock_guard<std::mutex> guard(lock);
-            known[key] = {*offered, std::chrono::steady_clock::now()};
-        }
-        for (const McpTool& tool : *offered) {
-            if (server.allows_tool(tool.name)) found.emplace_back(server, tool);
+            known[key] = {offered[i], std::chrono::steady_clock::now()};
+        }));
+    }
+    for (std::future<void>& one : asked) one.get();
+    std::vector<std::pair<McpServer, McpTool>> found;
+    for (size_t i = 0; i < servers.size(); i++) {
+        for (const McpTool& tool : offered[i]) {
+            if (servers[i].allows_tool(tool.name)) found.emplace_back(servers[i], tool);
         }
     }
     return found;

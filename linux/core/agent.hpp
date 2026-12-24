@@ -318,7 +318,7 @@ private:
     int readonly_asked_ = 0;
     /// The tools for this request: the built-in ones, the extra ones that fit the session and the project, and the
     /// MCP tools when a server is registered.
-    std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace) const;
+    std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace, const CancelToken& cancel) const;
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
     bool allowed(const ApprovalRequest& given, Session& session);

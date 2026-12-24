@@ -4943,13 +4943,13 @@ static void test_access_and_tools() {
     server.endpoint = "http://127.0.0.1:8088/mcp";
     server.tools = {"search", "read"};
     McpServer away;
-    away.name = "docs";
+    away.name = "handbook";
     away.endpoint = "https://Docs.example.com/mcp";
     away.tools = {"search"};
     mcp::save({server, away}, box.home);
     rows = access_tools::tool_rows(session, box.home);
     CHECK(access_tools::find_row(rows, "wiki") && access_tools::find_row(rows, "wiki")->detail == "HTTP on this computer · 2 tools");
-    CHECK(access_tools::find_row(rows, "docs") && access_tools::find_row(rows, "docs")->detail == "HTTPS on docs.example.com · 1 tool");
+    CHECK(access_tools::find_row(rows, "handbook") && access_tools::find_row(rows, "handbook")->detail == "HTTPS on docs.example.com · 1 tool");
     access_tools::tools_command("off wiki", session, box.home);
     CHECK(!mcp::all(box.home)[0].enabled);
     // /tools as text, and /tools add.
@@ -10538,6 +10538,7 @@ static void test_small_model_harness() {
 #include "written_value_tests.inc"
 #include "deep_json_tests.inc"
 #include "hook_limit_tests.inc"
+#include "silent_server_tests.inc"
 #include "command_folder_tests.inc"
 #include "exec_settings_tests.inc"
 #include "copy_choices_tests.inc"
@@ -10636,6 +10637,7 @@ int main(int argc, char** argv) {
         {"calls as text: values that are text", test_written_values},
         {"JSON that nests too deep", test_deep_json},
         {"hooks: their limit and Stop", test_hooks_end_in_time},
+        {"MCP servers: silent ones", test_silent_servers},
         {"a command's own folder", test_command_folder},
         {"mason exec: your settings", test_settings_in_exec},
         {"a background run's copy: the project's choices", test_choices_in_a_copy},

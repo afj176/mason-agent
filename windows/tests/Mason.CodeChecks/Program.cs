@@ -36,6 +36,7 @@ if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 if(args.Length==2 && args[0]=="--mcp-server-checks"){int count=0;await McpServerChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" MCP server checks passed.");return;}
+if(args.Length==2 && args[0]=="--mcp-silent-checks"){int count=0;await McpSilentChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" silent MCP server checks passed.");return;}
 if(args.Length==2 && args[0]=="--trust-checks"){int count=0;await TrustChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" trust checks passed.");return;}
 if(args.Length==2 && args[0]=="--model-timeout-checks"){int count=0;await ModelTimeoutChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model time limit checks passed.");return;}
 if(args.Length==2 && args[0]=="--download-break-checks"){int count=0;await DownloadBreakChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" download break checks passed.");return;}
@@ -237,6 +238,7 @@ try
     TypedAheadChecks.Run(Check);
     await OutputLetterChecks.Run(root, Check);
     await McpServerChecks.Run(Path.Combine(root, "mcp-servers"), Check);
+    await McpSilentChecks.Run(root, Check);
     await TrustChecks.Run(root, Check);
     await ModelTimeoutChecks.Run(Path.Combine(root, "model-timeouts"), Check);
     await DownloadBreakChecks.Run(root, Check);

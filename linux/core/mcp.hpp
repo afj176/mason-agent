@@ -76,7 +76,7 @@ std::vector<McpTool> discover(const McpServer& server, const CancelToken& cancel
 /// A native tool's name: mcp__<server>__<tool>, with characters a function name cannot hold turned into _.
 std::string native_name(const std::string& server, const std::string& tool);
 /// The allowed tools of each server, with their schemas, asked once per process and remembered. A server that does not
-/// answer offers nothing.
+/// answer offers nothing. Stop ends the wait and leaves out what has not answered yet.
 std::vector<std::pair<McpServer, McpTool>> native_tools(const std::vector<McpServer>& servers, const CancelToken& cancel = nullptr);
 /// The host of an HTTPS server, or empty for one on this computer or started as a program.
 std::string remote_host(const McpServer& server);

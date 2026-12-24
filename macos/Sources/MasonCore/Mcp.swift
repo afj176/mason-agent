@@ -183,23 +183,39 @@ public enum Mcp {
 
     private static let knownLock = NSLock()
     private static var known: [String: (tools: [McpTool], at: Date)] = [:]
+    /// How long one that did not answer is left alone before it is asked again: npx may still have been downloading it.
+    /// Tests shorten it.
+    static var askedAgain: TimeInterval = 60
     static func key(_ server: McpServer) -> String { server.name + "\u{1f}" + server.endpoint + (server.executable ?? "") + "\u{1f}" + (server.arguments ?? []).joined(separator: "\u{1f}") + McpEnvironment.key(server) }
 
-    /// The allowed tools of each server, with their schemas, asked once per process and remembered. A server that
-    /// does not answer offers nothing.
+    /// The allowed tools of each server, with their schemas, asked once per process and remembered. A server that does not
+    /// answer offers nothing. Stop ends the wait and leaves out what has not answered yet.
     public static func nativeTools(_ servers: [McpServer]) async -> [(server: McpServer, tool: McpTool)] {
+        // Asked side by side, so several slow ones take no longer than one.
+        let offered = await withTaskGroup(of: (Int, [McpTool]).self) { group -> [Int: [McpTool]] in
+            for (place, server) in servers.enumerated() { group.addTask { (place, await offeredTools(server)) } }
+            var answers: [Int: [McpTool]] = [:]
+            for await (place, tools) in group { answers[place] = tools }
+            return answers
+        }
         var found: [(server: McpServer, tool: McpTool)] = []
-        for server in servers {
-            let key = key(server)
-            // One that did not answer is asked again after a minute: npx may still have been downloading it.
-            var offered = knownLock.withLock { known[key] }.flatMap { $0.tools.isEmpty && Date().timeIntervalSince($0.at) > 60 ? nil : $0.tools }
-            if offered == nil {
-                offered = try? await discover(server)
-                if offered == nil, !Task.isCancelled { knownLock.withLock { known[key] = ([], Date()) } }
-            }
-            for tool in offered ?? [] where server.tools.contains(tool.name) { found.append((server, tool)) }
+        for (place, server) in servers.enumerated() {
+            for tool in offered[place] ?? [] where server.tools.contains(tool.name) { found.append((server, tool)) }
         }
         return found
+    }
+
+    /// Every tool one server offers, as it said before or says now.
+    private static func offeredTools(_ server: McpServer) async -> [McpTool] {
+        let key = key(server), before = knownLock.withLock { known[key] }
+        if let before, !before.tools.isEmpty || Date().timeIntervalSince(before.at) <= askedAgain { return before.tools }
+        // Its full time is waited out once, so a server that hangs doesn't hold up every request.
+        var asked = server
+        if before != nil { asked.timeoutSeconds = min(server.timeout, 2) }
+        if let tools = try? await discover(asked) { return tools }
+        // One that Stop left no time to answer is asked again by the next request.
+        if !Task.isCancelled { knownLock.withLock { known[key] = ([], Date()) } }
+        return []
     }
 
     /// The tool spec the model is sent for one native tool.

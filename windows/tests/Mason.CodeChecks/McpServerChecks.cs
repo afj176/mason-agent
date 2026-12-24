@@ -10,7 +10,7 @@ using Mason.Code;
 internal static class McpServerChecks
 {
     /// <summary>A server for the checks: its tools fail, talk in between, answer late, hang, end or tell about themselves.</summary>
-    const string StandIn = """
+    internal const string StandIn = """
         const fs=require('node:fs');
         if(process.env.STAND_IN_LOG)fs.appendFileSync(process.env.STAND_IN_LOG,process.pid+'\n');
         const answers=[];let calls=0;
@@ -260,6 +260,8 @@ internal static class McpServerChecks
     static void Import(string area, string node, Action<bool, string> check)
     {
         var home = Directory.CreateDirectory(Path.Combine(area, "home")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "project")).FullName;
+        // A repository of its own: these checks run inside Mason's, and what lies in the repository around a project counts as the project's.
+        Directory.CreateDirectory(Path.Combine(project, ".git"));
         check(CodeMcpNative.ImportProject(project, home) == "This project has no .mcp.json.", "mcp import: a project without the file is said so");
         File.WriteAllText(Path.Combine(project, ".mcp.json"), "{ \"mcpServers\": ");
         check(CodeMcpNative.ImportProject(project, home) == "This project's .mcp.json can't be read.", "mcp import: a broken file is said so, not that all is registered");

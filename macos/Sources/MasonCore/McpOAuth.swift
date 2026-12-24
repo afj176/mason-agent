@@ -32,29 +32,35 @@ public enum McpOAuth {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file(home).path)
     }
 
+    private static let changing = NSLock()
+
+    /// Puts one server's sign-in in its place, or takes it away. Servers are asked side by side, so another one's may be
+    /// renewed at the same moment.
+    private static func keep(_ saved: Saved?, for server: McpServer, home: URL) {
+        changing.withLock {
+            var all = load(home)
+            all[key(server)] = saved
+            store(all, home: home)
+        }
+    }
+
     /// Whether the user signed in to this server.
     public static func signedIn(_ server: McpServer, home: URL = DataHome.url) -> Bool { load(home)[key(server)] != nil }
 
-    public static func signOut(_ server: McpServer, home: URL = DataHome.url) {
-        var all = load(home)
-        all[key(server)] = nil
-        store(all, home: home)
-    }
+    public static func signOut(_ server: McpServer, home: URL = DataHome.url) { keep(nil, for: server, home: home) }
 
     /// The access token for this server, refreshed when it has expired; nil when the user has not signed in. A token
     /// is only ever given for the address it was issued for.
     public static func token(for server: McpServer, home: URL = DataHome.url) async -> String? {
-        var all = load(home)
         let address = address(server)
-        guard var saved = all[key(server)], saved.endpoint == address else { return nil }
+        guard var saved = load(home)[key(server)], saved.endpoint == address else { return nil }
         if let expires = saved.expiresAt, expires < Date().addingTimeInterval(30), let refresh = saved.refreshToken {
             let form = ["grant_type": "refresh_token", "refresh_token": refresh, "client_id": saved.clientId, "resource": address]
             if let answer = await post(saved.tokenEndpoint, form: form), let access = answer["access_token"] as? String {
                 saved.accessToken = access
                 if let newer = answer["refresh_token"] as? String { saved.refreshToken = newer }
                 saved.expiresAt = (answer["expires_in"] as? NSNumber).map { Date().addingTimeInterval($0.doubleValue) }
-                all[key(server)] = saved
-                store(all, home: home)
+                keep(saved, for: server, home: home)
             }
         }
         return saved.accessToken
@@ -139,11 +145,10 @@ public enum McpOAuth {
         guard let answer = await post(tokenEndpoint, form: form), let access = answer["access_token"] as? String else {
             throw MasonError("\(server.name) did not give Mason a token.")
         }
-        var all = load(home)
-        all[key(server)] = Saved(accessToken: access, refreshToken: answer["refresh_token"] as? String,
-                                 expiresAt: (answer["expires_in"] as? NSNumber).map { Date().addingTimeInterval($0.doubleValue) },
-                                 clientId: clientId, tokenEndpoint: tokenEndpoint, endpoint: address)
-        store(all, home: home)
+        let saved = Saved(accessToken: access, refreshToken: answer["refresh_token"] as? String,
+                          expiresAt: (answer["expires_in"] as? NSNumber).map { Date().addingTimeInterval($0.doubleValue) },
+                          clientId: clientId, tokenEndpoint: tokenEndpoint, endpoint: address)
+        keep(saved, for: server, home: home)
     }
 
     /// Where an authorization server may say what it offers. One with a path has it behind the well-known name (RFC 8414), or

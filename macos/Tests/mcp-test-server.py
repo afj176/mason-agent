@@ -11,6 +11,7 @@ tools/call as a server-sent event stream and everything else as plain JSON, so b
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -167,6 +168,8 @@ if __name__ == "__main__":
         odd()
         sys.exit()
     if len(sys.argv) >= 3 and sys.argv[1] == "http":
+        # HTTPServer looks up the name of its address, which takes half a minute on some Macs.
+        socket.getfqdn = lambda *name: "localhost"
         HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
     for line in sys.stdin:
         if not line.strip():
