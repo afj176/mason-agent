@@ -1,4 +1,5 @@
 #include "notes.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -30,6 +31,21 @@ std::string fingerprint(const std::string& data) {
 fs::path file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (fingerprint(workspace) + ".json"); }
 fs::path dismissed_file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (fingerprint(workspace) + ".dismissed.json"); }
 
+constexpr const char* kNotes = "The saved notes";
+
+std::vector<ProjectNote> notes_from(const json& saved) {
+    std::vector<ProjectNote> notes;
+    for (const json& entry : saved_file::list(saved)) {
+        const auto text = [&](const char* key) { return entry.contains(key) && entry[key].is_string() ? entry[key].get<std::string>() : std::string(); };
+        notes.push_back({text("id"), entry.at("text").get<std::string>(), text("source"), text("sourceHash"), text("saved")});
+    }
+    // ISO 8601 times sort as text.
+    std::stable_sort(notes.begin(), notes.end(), [](const ProjectNote& a, const ProjectNote& b) { return a.saved > b.saved; });
+    return notes;
+}
+
+std::vector<ProjectNote> to_change(const fs::path& home, const std::string& workspace) { return saved_file::to_change(file(home, workspace), kNotes, notes_from); }
+
 void save(const std::vector<ProjectNote>& notes, const fs::path& home, const std::string& workspace) {
     json all = json::array();
     for (const ProjectNote& note : notes) {
@@ -40,8 +56,7 @@ void save(const std::vector<ProjectNote>& notes, const fs::path& home, const std
         }
         all.push_back(entry);
     }
-    fs::create_directories(file(home, workspace).parent_path());
-    write_file_atomic(file(home, workspace), all.dump(2));
+    saved_file::write(file(home, workspace), all.dump(2), kNotes, notes_from);
 }
 
 size_t length(const std::string& text) {
@@ -62,25 +77,11 @@ std::string full() { return std::to_string(kLimit) + " of " + std::to_string(kLi
 
 }  // namespace
 
-std::vector<ProjectNote> load(const fs::path& home, const std::string& workspace) {
-    std::vector<ProjectNote> notes;
-    std::error_code failure;
-    if (!fs::exists(file(home, workspace), failure)) return notes;
-    json all;
-    try {
-        all = json::parse(read_file(file(home, workspace)), nullptr, false);
-    } catch (const std::exception&) {
-        return notes;
-    }
-    if (!all.is_array()) return notes;
-    for (const json& entry : all) {
-        if (!entry.is_object() || !entry.contains("text") || !entry["text"].is_string()) continue;
-        const auto text = [&](const char* key) { return entry.contains(key) && entry[key].is_string() ? entry[key].get<std::string>() : std::string(); };
-        notes.push_back({text("id"), text("text"), text("source"), text("sourceHash"), text("saved")});
-    }
-    // ISO 8601 times sort as text.
-    std::stable_sort(notes.begin(), notes.end(), [](const ProjectNote& a, const ProjectNote& b) { return a.saved > b.saved; });
-    return notes;
+std::vector<ProjectNote> load(const fs::path& home, const std::string& workspace) { return saved_file::read_or_nothing(file(home, workspace), notes_from); }
+
+std::string problem(const fs::path& home, const std::string& workspace) {
+    const fs::path notes = file(home, workspace);
+    return saved_file::problem(notes, kNotes, notes_from).empty() ? "" : saved_file::unread_at(kNotes, notes);
 }
 
 bool current(const ProjectNote& note, const Workspace& workspace) {
@@ -113,7 +114,7 @@ std::string context(const fs::path& home, const Workspace& workspace) {
 
 ProjectNote add(const std::string& text, const std::string& source, const Workspace& workspace, const fs::path& home) {
     const std::string trimmed = checked(text);
-    std::vector<ProjectNote> notes = load(home, workspace.root());
+    std::vector<ProjectNote> notes = to_change(home, workspace.root());
     if (notes.size() >= kLimit) throw Error(full());
     ProjectNote note{new_id(), trimmed, source, "", now_iso()};
     if (!source.empty()) {
@@ -128,7 +129,7 @@ ProjectNote add(const std::string& text, const std::string& source, const Worksp
 
 void edit(const std::string& id, const std::string& text, const Workspace& workspace, const fs::path& home) {
     const std::string trimmed = checked(text);
-    std::vector<ProjectNote> notes = load(home, workspace.root());
+    std::vector<ProjectNote> notes = to_change(home, workspace.root());
     for (ProjectNote& note : notes) {
         if (note.id == id) note.text = trimmed;
     }
@@ -136,7 +137,7 @@ void edit(const std::string& id, const std::string& text, const Workspace& works
 }
 
 void keep(const std::string& id, const Workspace& workspace, const fs::path& home) {
-    std::vector<ProjectNote> notes = load(home, workspace.root());
+    std::vector<ProjectNote> notes = to_change(home, workspace.root());
     for (ProjectNote& note : notes) {
         if (note.id != id || note.source.empty()) continue;
         const std::optional<std::string> data = workspace.data(note.source);
@@ -147,7 +148,7 @@ void keep(const std::string& id, const Workspace& workspace, const fs::path& hom
 }
 
 void remove(const std::string& id, const std::string& workspace, const fs::path& home) {
-    std::vector<ProjectNote> notes = load(home, workspace);
+    std::vector<ProjectNote> notes = to_change(home, workspace);
     notes.erase(std::remove_if(notes.begin(), notes.end(), [&](const ProjectNote& note) { return note.id == id; }), notes.end());
     save(notes, home, workspace);
 }
@@ -155,7 +156,7 @@ void remove(const std::string& id, const std::string& workspace, const fs::path&
 void clear(const std::string& workspace, const fs::path& home) { save({}, home, workspace); }
 
 void restore(const std::vector<ProjectNote>& removed, const std::string& workspace, const fs::path& home) {
-    std::vector<ProjectNote> notes = load(home, workspace);
+    std::vector<ProjectNote> notes = to_change(home, workspace);
     for (const ProjectNote& note : removed) {
         if (std::none_of(notes.begin(), notes.end(), [&](const ProjectNote& each) { return each.id == note.id; })) notes.push_back(note);
     }
@@ -181,29 +182,19 @@ std::string when(const std::string& saved) {
     return std::to_string(days) + " days ago";
 }
 
-std::vector<std::string> dismissed(const fs::path& home, const std::string& workspace) {
-    std::vector<std::string> texts;
-    std::error_code failure;
-    if (!fs::exists(dismissed_file(home, workspace), failure)) return texts;
-    try {
-        const json all = json::parse(read_file(dismissed_file(home, workspace)), nullptr, false);
-        if (!all.is_array()) return texts;
-        for (const json& entry : all) {
-            if (entry.is_string()) texts.push_back(entry.get<std::string>());
-        }
-    } catch (const std::exception&) {
-    }
-    return texts;
-}
+namespace {
+std::vector<std::string> texts_from(const json& saved) { return saved_file::list(saved).get<std::vector<std::string>>(); }
+}  // namespace
+
+std::vector<std::string> dismissed(const fs::path& home, const std::string& workspace) { return saved_file::read_or_nothing(dismissed_file(home, workspace), texts_from); }
 
 void dismiss(const std::string& text, const std::string& workspace, const fs::path& home) {
     const std::string trimmed = trim(text);
     if (trimmed.empty()) return;
-    std::vector<std::string> texts = dismissed(home, workspace);
+    std::vector<std::string> texts = saved_file::read_or_put_aside(dismissed_file(home, workspace), texts_from);
     texts.erase(std::remove_if(texts.begin(), texts.end(), [&](const std::string& each) { return same(each, trimmed); }), texts.end());
     texts.push_back(trimmed);
     if (texts.size() > kDismissedLimit) texts.erase(texts.begin(), texts.end() - static_cast<std::ptrdiff_t>(kDismissedLimit));
-    fs::create_directories(dismissed_file(home, workspace).parent_path());
     write_file_atomic(dismissed_file(home, workspace), json(texts).dump(2));
 }
 
@@ -231,6 +222,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     const std::vector<ProjectNote> notes = load(home, workspace.root());
     if (first == "help") return kHelp;
     if (first.empty()) {
+        if (const std::string unread = problem(home, workspace.root()); !unread.empty()) throw Error(unread);
         if (notes.empty()) return "No notes for this project. /note TEXT keeps one.";
         std::vector<std::string> lines = {kListTitle};
         for (size_t i = 0; i < notes.size(); i++) {
@@ -256,6 +248,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     if (first == "remove") {
         char* end = nullptr;
         const long number = std::strtol(more.c_str(), &end, 10);
+        to_change(home, workspace.root());  // none are listed when they can't be read, and this says so
         if (more.empty() || *end != '\0' || number < 1 || static_cast<size_t>(number) > notes.size()) throw Error("Use /notes remove NUMBER, with a number from /notes.");
         remove(notes[static_cast<size_t>(number) - 1].id, workspace.root(), home);
         return "Removed.";

@@ -8,6 +8,7 @@
 #include "model.hpp"
 #include "numbers.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1779,14 +1780,7 @@ std::string versions_folder(const std::string& frame) { return ".mason/design-ve
 namespace {
 fs::path versions_path(const std::string& project, const std::string& frame) { return fs::path(project) / versions_folder(frame); }
 
-json read_index(const fs::path& folder) {
-    try {
-        const json index = json::parse(read_file(folder / "index.json"), nullptr, false);
-        if (index.is_array()) return index;
-    } catch (const std::exception&) {
-    }
-    return json::array();
-}
+json read_index(const fs::path& folder) { return saved_file::read_or_nothing(folder / "index.json", saved_file::list); }
 
 std::string iso_utc(const timeval& now) {
     std::tm utc{};
@@ -1818,7 +1812,7 @@ std::time_t parse_iso(const std::string& at) {
 std::string save_version(const std::string& project, const std::string& frame, const std::string& content, const std::string& who, const std::string& request) {
     try {
         const fs::path folder = versions_path(project, frame);
-        json index = read_index(folder);
+        json index = saved_file::read_or_put_aside(folder / "index.json", saved_file::list);
         // The newest version already holds this: nothing new to keep.
         if (!index.empty() && index.back().is_object()) {
             try {

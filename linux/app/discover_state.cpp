@@ -1,6 +1,7 @@
 #include "discover_state.hpp"
 
 #include "controller.hpp"
+#include "saved_file.hpp"
 
 namespace mason::app {
 
@@ -471,15 +472,11 @@ discover::Results DiscoverState::results() {
 DiscoverState::Kept& DiscoverState::kept() {
     if (kept_) return *kept_;
     kept_.emplace();
-    std::error_code problem;
-    if (fs::exists(data_home() / kKeptFile, problem)) {
-        try {
-            const json saved = json::parse(read_file(data_home() / kKeptFile));
-            kept_->order = saved.value("putAway", std::vector<std::string>{});
-            kept_->put_away = {kept_->order.begin(), kept_->order.end()};
-        } catch (const std::exception&) {
-            // A file that can't be read is as good as none.
-        }
+    try {
+        kept_->order = saved_file::read_or_put_aside(data_home() / kKeptFile, [](const json& saved) { return saved_file::object(saved).value("putAway", std::vector<std::string>{}); });
+        kept_->put_away = {kept_->order.begin(), kept_->order.end()};
+    } catch (const std::exception&) {
+        // One that can't be opened is as good as none.
     }
     return *kept_;
 }

@@ -286,9 +286,7 @@ public sealed class ChatLibrary : IDisposable
             var output = new { Version = 1, State.LibraryOpen, State.PreviewOpen, State.Selected, Conversations = merged.Concat<object>(unread) };
             var json = JsonSerializer.Serialize(output, Indented);
             if (Encoding.UTF8.GetByteCount(json) > 32 * 1024 * 1024) throw new InvalidDataException("Chat history reached 32 MiB. Export and delete old conversations before saving more.");
-            var path = LibraryPath; var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try { File.WriteAllText(temp, json); File.Move(temp, path, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
+            Mason.Code.ModelRecords.WriteAtomic(LibraryPath, json);
         }
         State.Conversations.Clear(); State.Conversations.AddRange(merged);
         removed.Clear(); if (!write) removed.UnionWith(deleted.Where(id => disk.Conversations.Any(c => c.Id == id)));

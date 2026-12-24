@@ -120,6 +120,9 @@ struct ToolRow {
 const std::array<const char*, 3>& sections();
 /// Every row for the session's project, in section order.
 std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home);
+/// Why a section's list can't be read: the project's policy, which has the switches of tools and skills, or the list of
+/// MCP servers. Empty when it can (docs/design/review-fixes.md §26).
+std::string unreadable(ToolRow::Kind section, const Session& session, const fs::path& home);
 /// The Tools chip's count: the rows that are effectively on.
 int tools_on(const std::vector<ToolRow>& rows);
 /// Switches a row with the functions Settings uses: the project policy, the skill switch or the MCP registration.
@@ -137,7 +140,8 @@ struct ToolsSaid {
 /// /tools, /tools on|off NAME, /tools add [KIND …].
 ToolsSaid tools_command(const std::string& rest, const Session& session, const fs::path& home);
 /// /tools as text: groups in caps, ● or ○, the short id, the name and the detail.
-std::string tools_text(const std::vector<ToolRow>& rows);
+/// A section that has no rows says `connectors_problem`, or that there is nothing yet.
+std::string tools_text(const std::vector<ToolRow>& rows, const std::string& connectors_problem = "");
 /// The line a status bar or prompt shows: "Auto · Internet asks · Tools 12", with "Commands allowed" while the session allow is on.
 std::string status(const Session& session, const fs::path& home);
 

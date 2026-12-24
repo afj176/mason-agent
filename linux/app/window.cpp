@@ -1519,9 +1519,9 @@ void MainWindow::refresh_chips(bool force) {
     if (!project.empty() && !controller_.home().empty()) {
         try {
             const Workspace workspace(project);
-            pull_request = delivery::pull_request(delivery::current(workspace, controller_.home()));
             const Workspace owner(background::project_of(workspace.root(), controller_.home()));
             active = background::active_count(background::all(&owner, controller_.home()));
+            pull_request = delivery::pull_request(delivery::current(workspace, controller_.home()));
         } catch (const std::exception&) {
         }
     }

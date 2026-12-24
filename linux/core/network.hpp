@@ -50,6 +50,8 @@ void set_computer(const fs::path& home, const std::string& mode);
 /// A project's own setting ("ask", "web" or "off"), saved by "Allow internet for this project"; empty when it has none.
 /// A session without its own choice follows its project's, then the computer's.
 std::string project_mode(const fs::path& home, const std::string& project);
+/// Says that the projects' own settings can't be read; empty when they can. Sessions follow the computer's until then.
+std::string projects_problem(const fs::path& home);
 void set_project(const fs::path& home, const std::string& project, const std::string& mode);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
@@ -62,8 +64,10 @@ bool web(const Session& session, const fs::path& home);
 /// tools share this one list.
 std::set<std::string> always_allowed(const fs::path& home, const std::string& workspace);
 void forget(const fs::path& home, const std::string& workspace, const std::string& host);
-/// The hosts always allowed in Chat, for the whole computer, kept apart from the projects' lists.
+/// The hosts always allowed in Chat, for the whole computer, kept apart from the projects' lists. None when the list can't
+/// be read; `chat_hosts_problem` says so then.
 std::set<std::string> chat_hosts(const fs::path& home);
+std::string chat_hosts_problem(const fs::path& home);
 void allow_in_chat(const fs::path& home, const std::string& host);
 void forget_in_chat(const fs::path& home, const std::string& host);
 /// /network in a session: ask, web and off choose for this session, default goes back to the computer's setting, and

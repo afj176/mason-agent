@@ -59,15 +59,7 @@ public sealed class LocalTasks
         try {
             using (var stream = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
             { JsonSerializer.Serialize(stream, data); stream.Flush(true); }
-            // Windows refuses to replace a file for a moment while another process has it open (a client reading
-            // status.json, or a virus scanner opening the new file). That is transient, so retry for up to two
-            // seconds instead of failing the task.
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(temp,target,replace); break; }
-                catch (Exception e) when (replace && attempt < 40 && e is UnauthorizedAccessException or IOException && e is not FileNotFoundException && e is not DirectoryNotFoundException)
-                { Thread.Sleep(50); }
-            }
+            if (replace) CodeSavedFile.Replace(temp, target); else File.Move(temp, target);
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     public LocalTaskSpec Spec(Guid id) => Read<LocalTaskSpec>(Path.Combine(Folder(id),"request.json"));

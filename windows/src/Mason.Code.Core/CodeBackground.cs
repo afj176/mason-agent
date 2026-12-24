@@ -344,10 +344,7 @@ public static partial class CodeBackground
     {
         var known = CodeSavedFile.ReadOrPutAside<string[]>(Choices(dataHome)) ?? [];
         if (known.Contains(project, StringComparer.OrdinalIgnoreCase)) return;
-        Directory.CreateDirectory(dataHome);
-        var temp = Choices(dataHome) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(known.Append(project).TakeLast(256).ToArray()));
-        File.Move(temp, Choices(dataHome), true);
+        ModelRecords.WriteAtomic(Choices(dataHome), JsonSerializer.Serialize(known.Append(project).TakeLast(256).ToArray()));
     }
 
     /// <summary>/bg apply's answer: "a" (or "all") is every file, numbers pick files, anything else applies nothing.</summary>

@@ -28,6 +28,8 @@ struct Defaults {
     bool commit = false;
 };
 Defaults defaults(const fs::path& home);
+/// Says that they can't be read; empty when they can. The ones above are used until then, and can't be changed.
+std::string defaults_problem(const fs::path& home);
 void save_defaults(const fs::path& home, const Defaults& chosen);
 
 /// The session's choice, or the default when it has none.

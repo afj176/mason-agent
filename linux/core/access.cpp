@@ -250,7 +250,12 @@ std::string group_title(const std::string& key) {
 std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
     std::vector<ToolRow> rows;
     const std::string workspace = session.workspace;
-    const std::vector<std::string> off = workspace.empty() || home.empty() ? std::vector<std::string>{} : policies::disabled_tools(home, workspace);
+    std::vector<std::string> off;
+    try {
+        if (!workspace.empty() && !home.empty()) off = policies::disabled_tools(home, workspace);
+    } catch (const std::exception&) {
+        // `unreadable` says that nobody knows what is switched off.
+    }
     const int change = changes_index(session);
     const int net = internet_index(session, home);
     for (const BuiltIn& spec : built_in()) {
@@ -312,10 +317,16 @@ std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home) {
                 rows.push_back(row);
             }
         } catch (const std::exception&) {
-            // A list that cannot be read shows no connectors; Settings says why.
+            // `unreadable` says why there are none.
         }
     }
     return rows;
+}
+
+std::string unreadable(ToolRow::Kind section, const Session& session, const fs::path& home) {
+    if (home.empty()) return "";
+    if (section == ToolRow::Kind::Connector) return mcp::problem(home);
+    return session.workspace.empty() ? "" : policies::problem(home, session.workspace);
 }
 
 int tools_on(const std::vector<ToolRow>& rows) {
@@ -336,7 +347,7 @@ void set_row(const ToolRow& row, bool on, const std::string& workspace, const fs
             policies::set_skill(row.id, on, workspace, home);
             break;
         case ToolRow::Kind::Connector: {
-            std::vector<McpServer> all = mcp::all(home);
+            std::vector<McpServer> all = mcp::to_change(home);
             for (McpServer& server : all) {
                 if (server.name == row.id) server.enabled = on;
             }
@@ -357,7 +368,7 @@ const ToolRow* find_row(const std::vector<ToolRow>& rows, const std::string& nam
     return nullptr;
 }
 
-std::string tools_text(const std::vector<ToolRow>& rows) {
+std::string tools_text(const std::vector<ToolRow>& rows, const std::string& connectors_problem) {
     size_t id_width = 0, name_width = 0;
     for (const ToolRow& row : rows) {
         id_width = std::max(id_width, utf8_length(row.id));
@@ -377,7 +388,7 @@ std::string tools_text(const std::vector<ToolRow>& rows) {
             text += std::string("\n  ") + (row.effective() ? "● " : "○ ") + row.id + std::string(id_width + 2 - utf8_length(row.id), ' ') + row.name +
                     std::string(name_width + 2 - utf8_length(row.name), ' ') + (row.always_on && row.detail != "Always on" ? row.detail + " · Always on" : row.detail);
         }
-        if (!any) text += "\n  None yet";
+        if (!any) text += "\n  " + (kinds[section] == ToolRow::Kind::Connector && !connectors_problem.empty() ? connectors_problem : "None yet");
     }
     return text + "\n/tools on NAME · /tools off NAME · /tools add";
 }
@@ -387,7 +398,8 @@ ToolsSaid tools_command(const std::string& rest, const Session& session, const f
     const std::string verb = words.empty() ? "" : to_lower(words[0]);
     ToolsSaid said;
     if (verb.empty() || verb == "list") {
-        said.text = tools_text(tool_rows(session, home));
+        if (const std::string unread = unreadable(ToolRow::Kind::BuiltIn, session, home); !unread.empty()) throw Error(unread);
+        said.text = tools_text(tool_rows(session, home), unreadable(ToolRow::Kind::Connector, session, home));
         return said;
     }
     if (verb == "on" || verb == "off") {

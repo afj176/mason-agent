@@ -34,16 +34,19 @@ std::string written(const std::string& folder) {
     return path;
 }
 
+std::vector<std::string> folders_from(const json& saved) {
+    std::vector<std::string> folders;
+    if (saved.is_null()) return folders;
+    for (const json& folder : saved.at("folders")) {
+        if (folder.is_string() && !trim(folder.get<std::string>()).empty()) folders.push_back(folder.get<std::string>());
+    }
+    return folders;
+}
+
 /// The saved folders: none when nothing was saved yet, nothing at all when the file is there and can't be read.
 std::optional<std::vector<std::string>> load(const fs::path& home) {
     try {
-        std::vector<std::string> folders;
-        const json saved = saved_file::read(home / kFile);
-        if (saved.is_null()) return folders;
-        for (const json& folder : saved.at("folders")) {
-            if (folder.is_string() && !trim(folder.get<std::string>()).empty()) folders.push_back(folder.get<std::string>());
-        }
-        return folders;
+        return saved_file::read(home / kFile, "The list of trusted folders", folders_from);
     } catch (const std::exception&) {
         return std::nullopt;
     }
@@ -136,20 +139,13 @@ std::string accept(const std::string& folder, const fs::path& home) {
     try {
         if (!is_valid_utf8(place)) throw Error("Its name isn't UTF-8 text.");
         locked(home, [&] {
-            std::optional<std::vector<std::string>> folders = load(home);
-            if (!folders) {
-                // A list that can't be read may name folders trusted before: it is put aside, never written over (§26).
-                std::error_code failure;
-                fs::path kept = home / "trusted-folders.damaged.json";
-                for (int number = 2; fs::exists(kept, failure); number++) kept = home / ("trusted-folders.damaged-" + std::to_string(number) + ".json");
-                fs::rename(home / kFile, kept, failure);
-                if (failure) throw Error(failure.message() + ".");
-                note = "Mason couldn't read its list of trusted folders and started a new one. The old list is kept as " + kept.string() + ".";
-                folders.emplace();
-            }
-            if (std::any_of(folders->begin(), folders->end(), [&](const std::string& each) { return within(each, place); })) return;
-            folders->push_back(place);
-            save(*folders, home);
+            // A list that can't be read may name folders trusted before: it is put aside, never written over (§26).
+            std::string aside;
+            std::vector<std::string> folders = saved_file::read_or_put_aside(home / kFile, folders_from, &aside);
+            if (!aside.empty()) note = "Mason couldn't read its list of trusted folders and started a new one. The old list is kept as " + (home / aside).string() + ".";
+            if (std::any_of(folders.begin(), folders.end(), [&](const std::string& each) { return within(each, place); })) return;
+            folders.push_back(place);
+            save(folders, home);
         });
     } catch (const std::exception& error) {
         std::lock_guard<std::mutex> guard(unsaved_lock);

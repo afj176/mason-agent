@@ -13,6 +13,7 @@
 #include "turn_places.hpp"
 #include "workspace.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 
 namespace mason::keep {
 
@@ -197,19 +198,20 @@ std::string explain(Mode mode) {
     return "Edits land, then you keep or undo each file.";
 }
 
-Defaults defaults(const fs::path& home) {
-    Defaults found;
-    try {
-        const json saved = json::parse(read_file(home / kSettingsFile));
-        found.mode = mode_from(saved.value("mode", "review")).value_or(Mode::Review);
-        found.commit = saved.value("commit", false);
-    } catch (const std::exception&) {
-    }
-    return found;
+namespace {
+constexpr const char* kSettings = "The settings for reviewing changes";
+Defaults defaults_from(const json& given) {
+    const json saved = saved_file::object(given);
+    return {mode_from(saved.value("mode", "review")).value_or(Mode::Review), saved.value("commit", false)};
 }
+}  // namespace
+
+Defaults defaults(const fs::path& home) { return saved_file::read_or_nothing(home / kSettingsFile, defaults_from); }
+
+std::string defaults_problem(const fs::path& home) { return saved_file::problem(home / kSettingsFile, kSettings, defaults_from); }
 
 void save_defaults(const fs::path& home, const Defaults& chosen) {
-    write_file_atomic(home / kSettingsFile, json{{"mode", key(chosen.mode)}, {"commit", chosen.commit}}.dump(2) + "\n");
+    saved_file::write(home / kSettingsFile, json{{"mode", key(chosen.mode)}, {"commit", chosen.commit}}.dump(2) + "\n", kSettings, defaults_from);
 }
 
 Mode mode_of(const Session& session, const fs::path& home) {

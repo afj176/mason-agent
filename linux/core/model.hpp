@@ -169,8 +169,10 @@ std::string validated_endpoint(const std::string& text);
 struct RemoteServer {
     std::string url, key;
 };
-/// The remote servers the user added (remote-model-servers.json in Mason's data folder).
+/// The remote servers the user added (remote-model-servers.json in Mason's data folder). None when the list can't be read;
+/// `remote_servers_problem` says so then.
 std::vector<RemoteServer> remote_servers(const fs::path& home);
+std::string remote_servers_problem(const fs::path& home);
 /// Adds one: a private address (10.x, 172.16–31.x, 192.168.x, fd../fe80 IPv6), a .local or .lan name, or a one-word
 /// host name. Its key is sent to that host only.
 void add_remote_server(const fs::path& home, const std::string& url, const std::string& key = "");

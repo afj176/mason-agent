@@ -44,14 +44,7 @@ public sealed class CodeComputerSettings
         return read;
     }
 
-    public void Save(string settingsRoot)
-    {
-        Directory.CreateDirectory(settingsRoot);
-        var path = PathIn(settingsRoot);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(this, Json));
-        File.Move(temp, path, true);
-    }
+    public void Save(string settingsRoot) => ModelRecords.WriteAtomic(PathIn(settingsRoot), JsonSerializer.Serialize(this, Json));
 
     static CodeComputerSettings Change(string settingsRoot, Action<CodeComputerSettings> change)
     {
@@ -156,11 +149,7 @@ public static class CodeComputerLock
     public static bool TryTake(string settingsRoot, Guid session, bool force = false)
     {
         if (!force && Holder(settingsRoot, session) != null) return false;
-        Directory.CreateDirectory(settingsRoot);
-        var path = PathIn(settingsRoot);
-        var temp = path + "." + Environment.ProcessId + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new Owner(Environment.ProcessId, session)));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(PathIn(settingsRoot), JsonSerializer.Serialize(new Owner(Environment.ProcessId, session)));
         return true;
     }
 
@@ -175,7 +164,8 @@ public static class CodeComputerLock
 
     static Owner? Read(string settingsRoot)
     {
-        try { var path = PathIn(settingsRoot); return File.Exists(path) ? JsonSerializer.Deserialize<Owner>(File.ReadAllText(path)) : null; }
+        // A session that waits for the computer looks here again and again, and must not be in the way of the one that gives it back.
+        try { return CodeSavedFile.Text(PathIn(settingsRoot)) is { } text ? JsonSerializer.Deserialize<Owner>(text) : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 

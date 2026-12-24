@@ -40,12 +40,8 @@ public sealed record CodeChangesSettings(string Mode, bool CommitAfterRun)
     public static void Write(string root, CodeChangesSettings settings)
     {
         if (!Modes.Contains(settings.Mode)) throw new ArgumentException("Use ask, review or keep.");
-        Directory.CreateDirectory(root);
-        var path = File_(root);
-        CodeSavedFile.ToChange<System.Text.Json.Nodes.JsonObject>(path, What);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new { mode = settings.Mode, commit = settings.CommitAfterRun }));
-        File.Move(temp, path, true);
+        CodeSavedFile.ToChange<System.Text.Json.Nodes.JsonObject>(File_(root), What);
+        ModelRecords.WriteAtomic(File_(root), JsonSerializer.Serialize(new { mode = settings.Mode, commit = settings.CommitAfterRun }));
     }
 
     /// <summary>The session's mode: Ask before each edit is the review-edits permission itself; otherwise the session's

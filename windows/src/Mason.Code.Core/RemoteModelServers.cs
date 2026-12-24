@@ -68,12 +68,7 @@ public static class RemoteModelServers
         return (list, list.OfType<JsonObject>().Where(s => s["url"] is JsonValue url && url.TryGetValue<string>(out var text) && Root(text).Equals(root, StringComparison.OrdinalIgnoreCase)).ToArray());
     }
 
-    static void Write(string home, JsonArray list)
-    {
-        Directory.CreateDirectory(home);
-        var file = File_(home); var temporary = file + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temporary, list.ToJsonString(new JsonSerializerOptions { WriteIndented = true })); File.Move(temporary, file, true);
-    }
+    static void Write(string home, JsonArray list) => ModelRecords.WriteAtomic(File_(home), list.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
     /// <summary>Adds one: a private address (10.x, 172.16–31.x, 192.168.x, fd../fe80 IPv6), a .local or .lan name, or a
     /// one-word host name. Its key is sent to that host only.</summary>

@@ -122,7 +122,7 @@ public static class CodeTrust
             var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                using var saved = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(store, "code-projects.json")));
+                using var saved = JsonDocument.Parse(CodeSavedFile.Text(Path.Combine(store, "code-projects.json")) ?? "");
                 IEnumerable<string?> Folders(string list) => saved.RootElement.TryGetProperty(list, out var projects) ? projects.EnumerateArray().Select(p => p.GetProperty("Workspace").GetString()) : [];
                 foreach (var folder in Folders("RemovedProjects")) if (folder != null) removed.Add(Declared(folder));
                 foreach (var folder in Folders("Projects")) Add(folder);
@@ -145,13 +145,7 @@ public static class CodeTrust
     }
     static List<string> Folders(Saved? saved) => saved?.Folders?.Where(f => !string.IsNullOrWhiteSpace(f)).ToList() ?? [];
 
-    static void Save(string dataHome, List<string> folders)
-    {
-        for (int attempt = 0; ; attempt++)
-            try { ModelRecords.WriteAtomic(Path.Combine(dataHome, FileName), JsonSerializer.Serialize(new Saved(1, folders), Json)); return; }
-            // Windows refuses to replace a file for the moment another program is reading it.
-            catch (Exception e) when (attempt < 20 && e is IOException or UnauthorizedAccessException) { Thread.Sleep(25); }
-    }
+    static void Save(string dataHome, List<string> folders) => ModelRecords.WriteAtomic(Path.Combine(dataHome, FileName), JsonSerializer.Serialize(new Saved(1, folders), Json));
 
     static string Declared(string folder) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
     /// <summary>The folder with links followed; as written when it can't be opened now.</summary>

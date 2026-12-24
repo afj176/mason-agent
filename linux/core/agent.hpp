@@ -110,12 +110,12 @@ public:
     ApprovalRules(const fs::path& home, const std::string& workspace, const std::string& what = "This project's saved rules");
     const std::vector<Rule>& rules() const { return rules_; }
     /// Where the rules are listed: "This project's saved rules could not be read: 1f2e.json." Empty when they could.
-    std::string problem() const;
+    std::string problem() const { return problem_; }
     /// The same where a run starts, with what follows from it.
     std::string warning() const;
     static constexpr const char* kUnheld = "Rules that refuse don't apply until it is put right.";
     /// Throws, naming the file, when it can't be read.
-    void may_change() const;
+    void may_change();
     /// The folder with every project's rules.
     static fs::path folder(const fs::path& home) { return home / "approval-rules"; }
     /// What the rules say about a request, and what "Always allow…" would save for it. The files of an edit are looked up
@@ -129,10 +129,9 @@ public:
     void remove(size_t index);
 private:
     void persist() const;
-    std::string workspace_, what_;
+    std::string workspace_, what_, problem_;
     fs::path file_;
     std::vector<Rule> rules_;
-    bool unread_ = false;
 };
 
 struct UndoResult {
@@ -237,7 +236,7 @@ public:
     static std::string rules_unread(const Session& session, const fs::path& rules_home);
 
     /// `approve` and `emit` are called on the thread that calls `run`. `rules_home` is the data folder with what the user
-    /// chose for the project (saved rules, trust, sandbox, internet), when the session is kept in another one.
+    /// chose for the project (policy, saved rules, trust, sandbox, internet), when the session is kept in another one.
     Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
 
     static const std::vector<ToolSpec>& tools();

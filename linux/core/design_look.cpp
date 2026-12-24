@@ -1,5 +1,6 @@
 #include "design_look.hpp"
 #include "numbers.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -705,26 +706,16 @@ std::string use_match(const Workspace& workspace, Session& session, const MatchU
 
 namespace {
 fs::path left_file(const std::string& project) { return fs::path(project) / ".mason" / "design-match.json"; }
+constexpr const char* kLeft = "The list of what you left as it is";
+std::vector<std::string> keys_from(const json& saved) { return saved_file::list(saved).get<std::vector<std::string>>(); }
 }  // namespace
 
-std::vector<std::string> left_matches(const std::string& project) {
-    std::vector<std::string> keys;
-    try {
-        const json saved = json::parse(read_file(left_file(project)), nullptr, false);
-        if (!saved.is_array()) return keys;
-        for (const json& key : saved) {
-            if (key.is_string()) keys.push_back(key.get<std::string>());
-        }
-    } catch (const std::exception&) {
-    }
-    return keys;
-}
+std::vector<std::string> left_matches(const std::string& project) { return saved_file::read_or_nothing(left_file(project), keys_from); }
 
 void leave_match(const std::string& project, const std::string& key) {
-    std::vector<std::string> keys = left_matches(project);
+    std::vector<std::string> keys = saved_file::to_change(left_file(project), kLeft, keys_from);
     if (!has(keys, key)) keys.push_back(key);
-    fs::create_directories(left_file(project).parent_path());
-    write_file_atomic(left_file(project), json(keys).dump(-1, ' ', false, json::error_handler_t::replace));
+    saved_file::write(left_file(project), json(keys).dump(-1, ' ', false, json::error_handler_t::replace), kLeft, keys_from);
 }
 
 // ---- words -----------------------------------------------------------------------------------------------------------

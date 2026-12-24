@@ -112,6 +112,7 @@ void test_message_boxes() {
         held.hold({one, {"typed before"}});
         held.hold({one, {"/continue", {{"a.png", "data:a"}}}});
         held.hold({one, {"/queue"}});
+        held.hold({one, {"/Continue"}});
         held.hold({one, {"Make 3 variants of home"}, variants});
         held.hold({one, {"typed after"}});
         held.give_back(drafts);

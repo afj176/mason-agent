@@ -33,8 +33,10 @@ namespace policies {
 
 extern const char* const kUsage;
 
-/// The project's policy while it is in force.
+/// The project's policy while it is in force. Throws Error when it can't be read: nobody knows then what it switched off,
+/// so nothing runs and nothing is changed (docs/design/review-fixes.md §26). `problem` is that sentence, or empty.
 std::optional<ProjectPolicy> load(const fs::path& home, const std::string& workspace, bool include_expired = false);
+std::string problem(const fs::path& home, const std::string& workspace);
 /// Saves the policy, or removes it when given nothing.
 void set(const std::optional<ProjectPolicy>& policy, const fs::path& home, const std::string& workspace);
 /// The /policy command, shared by the command line and the app. Only the user can run it; the model has no tool for it.

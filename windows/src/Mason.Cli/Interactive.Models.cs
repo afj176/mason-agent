@@ -195,13 +195,8 @@ internal sealed partial class Interactive
     }
     IEnumerable<ModelLocation> ReadyDownloads()
     {
-        try
-        {
-            var path = Path.Combine(host, "model-downloads.json");
-            if (!File.Exists(path)) return [];
-            return (JsonSerializer.Deserialize<List<ModelDownload>>(File.ReadAllText(path)) ?? []).Where(j => j.State == "Ready in library").Select(j => new ModelLocation("Downloaded · " + j.Repository, j.Folder)).ToArray();
-        }
-        catch (Exception e) when (e is JsonException or IOException or ArgumentException) { return []; }
+        try { return (CodeSavedFile.Read<List<ModelDownload>>(Path.Combine(host, "model-downloads.json"), "The downloads") ?? []).Where(j => j.State == "Ready in library").Select(j => new ModelLocation("Downloaded · " + j.Repository, j.Folder)).ToArray(); }
+        catch (Exception e) when (e is IOException or ArgumentException) { return []; }
     }
 
     /// <summary>"/models start NUMBER|NAME [16k|1m] [cpu|gpu] [--alongside]". Without a size the picker opens; a typed size that is too big for the card asks how it should fit.</summary>
@@ -367,12 +362,8 @@ internal sealed partial class Interactive
         if (takesOver)
         {
             Use(live);
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(LastModelFile)!);
-                File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, ran.Gpu, ran.Context, ran.Gpu ? ran.Cache : null)));
-            }
-            catch (IOException) { /* Remembering the choice is a convenience; the model is already running. */ }
+            try { ModelRecords.WriteAtomic(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, ran.Gpu, ran.Context, ran.Gpu ? ran.Cache : null))); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* Remembering the choice is a convenience; the model is already running. */ }
         }
         Term.Line("  " + Term.Paint(Term.Green, "✓ Ready") + Term.Paint(Term.Dim, " · " + live.Profile.Endpoint.Replace("http://", "").TrimEnd('/') + " · ")
             + (takesOver ? (conversation == null ? "this session now codes with " : "this chat now uses ") + name : name + " is loaded beside " + NameOf(profile!) + ". /model " + name + " uses it") + Term.Paint(Term.Dim, " · stops when you leave mason"));
@@ -668,8 +659,8 @@ internal sealed partial class Interactive
         try
         {
             LastModel? last = null;
-            try { if (File.Exists(LastModelFile)) last = JsonSerializer.Deserialize<LastModel>(File.ReadAllText(LastModelFile)); }
-            catch (Exception e) when (e is JsonException or IOException) { }
+            try { last = CodeSavedFile.Read<LastModel>(LastModelFile, "The model used last"); }
+            catch (IOException) { }
             if (last != null && File.Exists(last.Path))
             {
                 var again = (await Task.Run(() => ModelDiscovery.Scan([new ModelLocation("Last used", Path.GetDirectoryName(last.Path)!)], CancellationToken.None))).Models

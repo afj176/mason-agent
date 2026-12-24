@@ -63,6 +63,9 @@ UnfinishedDownload prepare(const HubRepository& repository, const HubBuild& buil
 
 /// The unfinished downloads, oldest first.
 std::vector<UnfinishedDownload> unfinished(const fs::path& home = data_home());
+/// What model-downloads.json holds: the "unfinished" ones, and what is known of each finished one ("downloads"). Throws
+/// when it is something else.
+json list_from(const json& saved);
 /// The one whose name, file or key contains `text` (case ignored); the first when `text` is empty.
 std::optional<UnfinishedDownload> find(const std::string& text, const fs::path& home = data_home());
 void remember(const UnfinishedDownload& download, const fs::path& home = data_home());

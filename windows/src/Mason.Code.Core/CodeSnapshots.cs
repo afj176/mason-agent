@@ -287,11 +287,5 @@ public static partial class CodeSnapshots
         try { return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path)) : default; }
         catch (JsonException) { return default; }
     }
-    static void WriteJson<T>(string path, T value)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(value));
-        File.Move(temp, path, true);
-    }
+    static void WriteJson<T>(string path, T value) => ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(value));
 }

@@ -78,9 +78,9 @@ Controller::Controller() {
         for (const Session& item : sessions_) boxes.insert(item.id);
         for (const ChatConversation& item : chats_) boxes.insert(message_box::of_chat(item.id));
         try {
-            drafts = message_box::read(read_file(store_->home() / "drafts.json"), boxes);
+            drafts = message_box::load(store_->home() / "drafts.json", boxes);
         } catch (const std::exception&) {
-            // Nothing was typed.
+            // It can't be opened. The boxes start empty.
         }
         drafts_saved_ = message_box::saved(drafts, held);
     }
@@ -1335,7 +1335,7 @@ bool Controller::begin(const message_box::Outgoing& message) {
     const auto alive = alive_;
     run_endpoint_ = target;
     // Variants (or other host work) replace the plain request for this one run.
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, work = message.work]() mutable {
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, message, before = working.turns.size()]() mutable {
         try {
             OpenAIClient model(target);
             Agent agent(
@@ -1361,7 +1361,7 @@ bool Controller::begin(const message_box::Outgoing& message) {
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
-            if (work) work(agent, working, cancel);
+            if (message.work) message.work(agent, working, cancel);
             else agent.run(working, input, cancel);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }
         } catch (const std::exception& error) {
@@ -1374,17 +1374,24 @@ bool Controller::begin(const message_box::Outgoing& message) {
         if (!*alive) return;
         SessionStore::flush();
         const auto save_error = store_->take_write_error(working.id);
-        post([this, working, save_error]() mutable {
+        post([this, working, save_error, message, before]() mutable {
             approval.reset();
             if (!computer_app.empty()) {
                 computer_app.clear();
                 computer_changed.emit("");
             }
+            // One that could not begin is not in the session: what was typed and attached goes back to its box.
+            const bool begun = message_box::took(message, before, working);
+            if (!begun) working.pending_images.clear();
             end_run(working);
             replace(working);
             const std::optional<EndingStyle> look = working.ending ? ending_style(working.ending->code) : std::nullopt;
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
+            if (!begun) {
+                held.give_back(drafts, message);
+                if (message.box == box()) draft_suggested.emit();
+            }
             if (!save_error.empty()) save_failed.emit(working.id, save_error);
             waiting_follow_ups = 0;
             // What was not given to the model is queued as the next request now; no caption stays.
@@ -2161,6 +2168,10 @@ void Controller::discover_mcp(const std::string& name) {
 
 void Controller::show_mcp_servers() {
     if (!store_) return;
+    if (const std::string unread = mcp::problem(store_->home()); !unread.empty()) {
+        notice.emit(unread);
+        return;
+    }
     // Servers are registered for every project in Mason's data folder; the mason command manages them.
     const std::vector<McpServer> servers = mcp::enabled(store_->home());
     // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
@@ -2810,7 +2821,11 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
                                      before->second.cache.layers == started->cache.layers;
                 preferences.setups[model.path] = {started->context, started->cpu_only, started->cache, by_hand};
             }
-            preferences.save();
+            try {
+                preferences.save(remember);
+            } catch (const std::exception& error) {
+                notice.emit(error.what());
+            }
             if (in_use) model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
             if (!started->note.empty()) notice.emit(started->note);

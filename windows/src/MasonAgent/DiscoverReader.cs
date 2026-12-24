@@ -165,7 +165,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         if (key.Length > 0 && about.TryGetValue(key[..key.IndexOf('|')], out var page)) name = page.TryGetProperty("cardData", out var card) && Text(card, "pretty_name") is { Length: > 0 and < 40 } pretty ? pretty : "";
         await Task.WhenAll(list.SelectMany(m => new[] { m.Maker, m.BuildMaker }).Where(m => m.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Select(m => Maker(m, budget, ct))).ConfigureAwait(false);
         var day = new DiscoverDay(DateTimeOffset.UtcNow, list, new(makers, StringComparer.OrdinalIgnoreCase), key, name);
-        try { var path = Path.Combine(dataRoot, CacheFile); await File.WriteAllTextAsync(path + ".new", JsonSerializer.Serialize(day), ct).ConfigureAwait(false); File.Move(path + ".new", path, true); }
+        try { ModelRecords.WriteAtomic(Path.Combine(dataRoot, CacheFile), JsonSerializer.Serialize(day)); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return day;
     }
@@ -306,7 +306,7 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
         })).ConfigureAwait(false);
         lock (shapeGate)
         {
-            try { var path = Path.Combine(dataRoot, ShapesFile); File.WriteAllText(path + ".new", JsonSerializer.Serialize(Shapes().TakeLast(KeptShapes).ToDictionary(s => s.Key, s => s.Value))); File.Move(path + ".new", path, true); }
+            try { ModelRecords.WriteAtomic(Path.Combine(dataRoot, ShapesFile), JsonSerializer.Serialize(Shapes().TakeLast(KeptShapes).ToDictionary(s => s.Key, s => s.Value))); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
         }
     }

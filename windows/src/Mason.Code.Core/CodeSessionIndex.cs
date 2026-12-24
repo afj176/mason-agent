@@ -104,9 +104,10 @@ public sealed partial class CodeStore
         var file = Path.Combine(full, IndexFile);
         try
         {
-            if (!File.Exists(file)) return null;
-            var rows = JsonSerializer.Deserialize(File.ReadAllBytes(file), CodeSessionIndexJson.Default.ListCodeSessionSummary);
-            if (rows == null) return null;
+            // It may be another terminal's, which saves it as it works.
+            if (CodeSavedFile.Text(file) is not { } text) return null;
+            var rows = JsonSerializer.Deserialize(text, CodeSessionIndexJson.Default.ListCodeSessionSummary);
+            if (rows == null || rows.Any(row => row?.Title == null)) return null;
             if (!whole) return rows.OrderByDescending(r => r.Updated).ToArray();
             var folder = Path.Combine(full, "code-sessions");
             int onDisk = Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.json").Count() : 0;

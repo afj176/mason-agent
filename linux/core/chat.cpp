@@ -5,6 +5,7 @@
 
 #include "mcp.hpp"
 #include "numbers.hpp"
+#include "saved_file.hpp"
 #include "shell.hpp"
 #include "tool_failure.hpp"
 #include "tools.hpp"
@@ -373,7 +374,7 @@ namespace {
 /// Always-allow rules for MCP calls made in Chat, kept for the whole computer apart from every project's, and what they are
 /// called when they can't be read.
 const char* const kChatRules = "mason-chat:";
-const char* const kChatList = "The list of tools Chat may call";
+const char* const kChatList = "The tools always allowed in Chat";
 
 json name_schema(const std::vector<std::string>& names) {
     json properties = json::object();
@@ -407,17 +408,25 @@ std::string describe_tools(const ChatConversation& conversation, const ChatTools
     if (!tools.calls_tools) return kNoTools;
     const bool online = network_settings::web(tools.home);
     const size_t skill_count = skills::computer(tools.home).size(), servers = mcp::enabled(tools.home).size();
+    const std::string unread = mcp::problem(tools.home);
     auto row = [](const std::string& name, bool on, const std::string& note) { return name + std::string(8 - name.size(), ' ') + (on ? "on " : "off") + "  " + note; };
     return row("web", conversation.web, online ? "Read web pages and search, asking before each new host" : "The internet is off on this computer (/network)") + "\n" +
            row("skills", conversation.skills, skill_count == 0 ? "No skills: add them to " + (tools.home / "skills").string() + " or install a bundle" : std::to_string(skill_count) + (skill_count == 1 ? " skill" : " skills") + " from bundles and Mason's skills folder") + "\n" +
-           row("mcp", conversation.mcp, servers == 0 ? "No MCP server is switched on" : std::to_string(servers) + (servers == 1 ? " server" : " servers") + "; every call asks first unless a saved rule allows it");
+           row("mcp", conversation.mcp, !unread.empty() ? unread : servers == 0 ? "No MCP server is switched on" : std::to_string(servers) + (servers == 1 ? " server" : " servers") + "; every call asks first unless a saved rule allows it");
 }
 
 namespace {
 
+/// The user's answers for one message, which doesn't ask again: the web with the sites it may read, and the MCP calls.
+struct Answers {
+    std::unique_ptr<web::Access> web;
+    std::set<std::string> calls;
+    /// An "Always" that can't be saved still counts for this message (docs/design/review-fixes.md §26); the step says why.
+    std::string unsaved;
+};
+
 /// Carries out one tool call in a chat. Returns the result for the model; sets the step's subject and state.
-/// `access` and `allowed` last for one message: the hosts and the MCP calls it may use without asking again.
-std::string perform(const ToolCall& call, ChatConversation& conversation, const ChatTools& tools, std::unique_ptr<web::Access>& access, std::set<std::string>& allowed, Activity& step, const CancelToken& cancel) {
+std::string perform(const ToolCall& call, ChatConversation& conversation, const ChatTools& tools, Answers& answers, Activity& step, const CancelToken& cancel) {
     // docs/design/review-fixes.md §6: a call the reply stopped inside of holds half of what it was to say.
     if (call.cut) {
         step.state = "failed";
@@ -434,19 +443,22 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
         return "Unknown tool " + call.name + ". Use one of: " + (names.empty() ? std::string("none") : join(names, ", "));
     }
     const auto ask = [&tools](const ApprovalRequest& request) { return tools.approve ? tools.approve(request) : ChatAnswer::No; };
-    /// An "Always" that can't be saved still counts for this message (docs/design/review-fixes.md §26); the step says why.
     struct Unsaved {
         Activity& step;
-        std::string why = "";
-        ~Unsaved() { if (!why.empty()) step.subject += " · “Always” was not saved: " + why; }
-    } unsaved{step};
+        std::string& why;
+        ~Unsaved() { if (!why.empty()) step.subject += " · " + std::exchange(why, ""); }
+    } unsaved{step, answers.unsaved};
     try {
         if (call.name == "web_fetch" || call.name == "web_search") {
-            if (!access) {
-                access = std::make_unique<web::Access>([&tools, ask](const std::string& host) {
+            if (!answers.web) {
+                answers.web = std::make_unique<web::Access>([&tools, &answers, ask](const std::string& host) {
                     if (network_settings::chat_hosts(tools.home).count(host)) return true;
                     const ChatAnswer answer = ask({"network", "Allow Mason to read " + host + "?", "Chat reads pages from " + host + " over HTTPS: a GET with no cookies or passwords. Always keeps " + host + " for every chat on this computer.", host});
-                    if (answer == ChatAnswer::Always) network_settings::allow_in_chat(tools.home, host);
+                    try {
+                        if (answer == ChatAnswer::Always) network_settings::allow_in_chat(tools.home, host);
+                    } catch (const std::exception& error) {
+                        answers.unsaved = saved_file::always_unsaved(error);
+                    }
                     return answer != ChatAnswer::No;
                 }, tools.resolve, tools.fetch, tools.home);
             }
@@ -460,7 +472,7 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
             size_t offset = 0;
             if (arguments.contains("offset") && arguments["offset"].is_number_integer() && arguments["offset"].get<long long>() > 0) offset = static_cast<size_t>(arguments["offset"].get<long long>());
             try {
-                const web::Access::Result found = call.name == "web_search" ? access->search(query, cancel) : access->fetch(url, offset, cancel);
+                const web::Access::Result found = call.name == "web_search" ? answers.web->search(query, cancel) : answers.web->fetch(url, offset, cancel);
                 step.subject = (call.name == "web_search" ? subject + " · " + std::to_string(std::max(0, found.results)) + (found.results == 1 ? " result" : " results") : found.host) + " · allowed · " + byte_text(static_cast<int64_t>(found.bytes));
                 step.state = "completed";
                 return found.text;
@@ -497,14 +509,14 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
             const ApprovalRules saved(tools.home, kChatRules, kChatList);
             // A rule from Chat names one call, not every call that starts like it.
             const auto named = [&](const ApprovalRules::Rule& rule) { return rule.allow && rule.tool == request.tool && rule.prefix == request.subject; };
-            if (allowed.count(asked) || std::any_of(saved.rules().begin(), saved.rules().end(), named)) return true;
+            if (answers.calls.count(asked) || std::any_of(saved.rules().begin(), saved.rules().end(), named)) return true;
             const ChatAnswer answer = ask(request);
             if (answer == ChatAnswer::Always) {
-                allowed.insert(asked);
+                answers.calls.insert(asked);
                 try {
                     ApprovalRules(tools.home, kChatRules, kChatList).add(request.tool, request.subject);
                 } catch (const std::exception& error) {
-                    unsaved.why = error.what();
+                    answers.unsaved = saved_file::always_unsaved(error);
                 }
             }
             return answer != ChatAnswer::No;
@@ -644,8 +656,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         thinking_from.reset();
         thinking_to.reset();
     };
-    std::unique_ptr<web::Access> access;
-    std::set<std::string> allowed;
+    Answers answers;
     for (int round = 0;; round++) {
         // After eight rounds of tools the model is sent none, and told to answer.
         const bool last = round >= kMaxToolRounds;
@@ -710,7 +721,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
                 step.subject = address ? to_lower(address->host) : !field("query").empty() ? field("query") : !field("name").empty() ? field("name") : field("server");
             }
             if (tools->step) tools->step(step);
-            const std::string result = perform(call, conversation, *tools, access, allowed, step, cancel);
+            const std::string result = perform(call, conversation, *tools, answers, step, cancel);
             if (step.state == "running") step.state = "completed";
             step.result = utf8_prefix(result, 2000);
             conversation.steps.push_back(step);

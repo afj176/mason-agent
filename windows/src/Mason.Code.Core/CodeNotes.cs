@@ -40,13 +40,7 @@ public static class CodeNotes
         CodeSavedFile.ToChange<ProjectNote[]>(NotesFile(home, workspace), What, Json);
         return Load(home, workspace);
     }
-    static void Write<T>(string path, T[] items)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(items, Json));
-        File.Move(temporary, path, true);
-    }
+    static void Write<T>(string path, T[] items) => ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(items, Json));
 
     /// <summary>The project's notes, newest first. Notes saved by earlier versions in the project list move here once.</summary>
     public static ProjectNote[] Load(string home, string workspace, IReadOnlyList<ProjectNote>? legacy = null)

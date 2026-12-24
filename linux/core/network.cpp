@@ -2,6 +2,7 @@
 
 #include "agent.hpp"
 #include "sandbox.hpp"
+#include "saved_file.hpp"
 #include "shell.hpp"
 
 #include <algorithm>
@@ -183,36 +184,27 @@ std::string project_key(const std::string& project) {
     const fs::path resolved = fs::weakly_canonical(project, ignored);
     return resolved.empty() ? project : resolved.string();
 }
+constexpr const char* kProjects = "The internet settings of your projects";
 }  // namespace
 
 std::string project_mode(const fs::path& home, const std::string& project) {
     if (project.empty()) return "";
-    std::error_code failure;
-    if (!fs::exists(home / "network-projects.json", failure)) return "";
-    try {
-        const json value = json::parse(read_file(home / "network-projects.json"), nullptr, false);
-        const std::string key = project_key(project);
-        if (!value.is_object() || !value.contains(key) || !value[key].is_string()) return "";
-        const std::string word = value[key].get<std::string>();
-        return word == "ask" || word == "web" || word == "off" ? word : "";
-    } catch (const std::exception&) {
-        return "";
-    }
+    const json value = saved_file::read_or_nothing(home / "network-projects.json", saved_file::object);
+    const std::string key = project_key(project);
+    if (!value.contains(key) || !value[key].is_string()) return "";
+    const std::string word = value[key].get<std::string>();
+    return word == "ask" || word == "web" || word == "off" ? word : "";
 }
+
+std::string projects_problem(const fs::path& home) { return saved_file::problem(home / "network-projects.json", kProjects, saved_file::object); }
 
 void set_project(const fs::path& home, const std::string& project, const std::string& mode) {
     if (project.empty()) return;
     if (!mode.empty() && mode != "ask" && mode != "web" && mode != "off") throw Error("Use ask, web or off.");
-    json value = json::object();
-    try {
-        const json read = json::parse(read_file(home / "network-projects.json"), nullptr, false);
-        if (read.is_object()) value = read;
-    } catch (const std::exception&) {
-    }
+    json value = saved_file::to_change(home / "network-projects.json", kProjects, saved_file::object);
     if (mode.empty()) value.erase(project_key(project));
     else value[project_key(project)] = mode;
-    fs::create_directories(home);
-    write_file_atomic(home / "network-projects.json", value.dump(2));
+    saved_file::write(home / "network-projects.json", value.dump(2), kProjects, saved_file::object);
 }
 
 const std::array<const char*, 3>& modes() {
@@ -257,34 +249,31 @@ void forget(const fs::path& home, const std::string& workspace, const std::strin
     }
 }
 
-std::set<std::string> chat_hosts(const fs::path& home) {
+namespace {
+constexpr const char* kChatHosts = "The sites always allowed in Chat";
+std::set<std::string> hosts_from(const json& saved) {
     std::set<std::string> hosts;
-    std::error_code failure;
-    if (!fs::exists(home / "chat-hosts.json", failure)) return hosts;
-    const json value = json::parse(read_file(home / "chat-hosts.json"), nullptr, false);
-    if (!value.is_array()) return hosts;
-    for (const json& item : value) {
-        if (item.is_string()) hosts.insert(to_lower(item.get<std::string>()));
-    }
+    for (const json& item : saved_file::list(saved)) hosts.insert(to_lower(item.get<std::string>()));
     return hosts;
 }
-
-namespace {
 void save_chat_hosts(const fs::path& home, const std::set<std::string>& hosts) {
-    fs::create_directories(home);
-    write_file_atomic(home / "chat-hosts.json", json(std::vector<std::string>(hosts.begin(), hosts.end())).dump(1));
+    saved_file::write(home / "chat-hosts.json", json(std::vector<std::string>(hosts.begin(), hosts.end())).dump(1), kChatHosts, hosts_from);
 }
 }  // namespace
 
+std::set<std::string> chat_hosts(const fs::path& home) { return saved_file::read_or_nothing(home / "chat-hosts.json", hosts_from); }
+
+std::string chat_hosts_problem(const fs::path& home) { return saved_file::problem(home / "chat-hosts.json", kChatHosts, hosts_from); }
+
 void allow_in_chat(const fs::path& home, const std::string& host) {
-    std::set<std::string> hosts = chat_hosts(home);
+    std::set<std::string> hosts = saved_file::to_change(home / "chat-hosts.json", kChatHosts, hosts_from);
     if (hosts.size() >= 512) throw Error("At most 512 hosts can be always allowed in Chat.");
     hosts.insert(network_policy::host(host, 443));
     save_chat_hosts(home, hosts);
 }
 
 void forget_in_chat(const fs::path& home, const std::string& host) {
-    std::set<std::string> hosts = chat_hosts(home);
+    std::set<std::string> hosts = saved_file::to_change(home / "chat-hosts.json", kChatHosts, hosts_from);
     hosts.erase(to_lower(host));
     save_chat_hosts(home, hosts);
 }
@@ -322,7 +311,9 @@ std::string session_command(const std::string& rest, Session& session, const fs:
     said += "\nThe computer's setting is " + mode(home) + ".";
     const std::set<std::string> allowed = always_allowed(home, session.listed_under());
     if (!allowed.empty()) said += "\nAlways allowed in this project: " + join(std::vector<std::string>(allowed.begin(), allowed.end()), ", ");
-    if (const std::string problem = ApprovalRules(home, session.listed_under()).problem(); !problem.empty()) said += "\n" + problem;
+    for (const std::string& unread : {ApprovalRules(home, session.listed_under()).problem(), projects_problem(home)}) {
+        if (!unread.empty()) said += "\n" + unread;
+    }
     return said;
 }
 

@@ -5,6 +5,7 @@
 #include "design_board.hpp"
 #include "numbers.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 #include "transfer.hpp"
 #include "web.hpp"
 
@@ -416,27 +417,25 @@ Snapshot read(const std::string& project, const std::string& chosen) {
     return snapshot;
 }
 
+namespace {
+constexpr const char* kChosen = "The saved design systems";
+/// The folder chosen for each project.
+std::map<std::string, std::string> systems_from(const json& given) {
+    const json saved = saved_file::object(given);
+    return saved.contains("systems") ? saved["systems"].get<std::map<std::string, std::string>>() : std::map<std::string, std::string>();
+}
+}  // namespace
+
 std::string chosen_system(const fs::path& home, const std::string& project) {
-    try {
-        const json saved = json::parse(read_file(home / "design.json"), nullptr, false);
-        if (saved.is_object() && saved.contains("systems") && saved["systems"].is_object()) return saved["systems"].value(normal_project(project), "");
-    } catch (const std::exception&) {
-    }
-    return "";
+    const std::map<std::string, std::string> systems = saved_file::read_or_nothing(home / "design.json", systems_from);
+    const auto found = systems.find(normal_project(project));
+    return found == systems.end() ? "" : found->second;
 }
 
 void choose_system(const fs::path& home, const std::string& project, const std::string& folder) {
-    json saved = json::object();
-    try {
-        saved = json::parse(read_file(home / "design.json"), nullptr, false);
-        if (!saved.is_object()) saved = json::object();
-    } catch (const std::exception&) {
-    }
-    if (!saved.contains("systems") || !saved["systems"].is_object()) saved["systems"] = json::object();
-    saved["systems"][normal_project(project)] = folder;
-    std::error_code failure;
-    fs::create_directories(home, failure);
-    write_file_atomic(home / "design.json", saved.dump(2));
+    std::map<std::string, std::string> systems = saved_file::to_change(home / "design.json", kChosen, systems_from);
+    systems[normal_project(project)] = folder;
+    saved_file::write(home / "design.json", json{{"systems", systems}}.dump(2), kChosen, systems_from);
 }
 
 // ---- the state ----------------------------------------------------------------------------------------------------

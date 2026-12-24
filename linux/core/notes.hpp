@@ -20,8 +20,10 @@ namespace project_notes {
 /// A project keeps at most twelve notes, each 1 to 280 characters. Every current one is sent, up to twelve.
 /// Notes saved before these limits still load, show and send.
 constexpr size_t kLimit = 12, kTextLimit = 280, kSent = 12, kDismissedLimit = 50;
-/// The project's notes, newest first.
+/// The project's notes, newest first. None when they can't be read; `problem` says so then, and they can't be changed
+/// (docs/design/review-fixes.md §26).
 std::vector<ProjectNote> load(const fs::path& home, const std::string& workspace);
+std::string problem(const fs::path& home, const std::string& workspace);
 /// A note tied to a file is current while that file is as it was when the note was saved.
 bool current(const ProjectNote& note, const Workspace& workspace);
 /// How many of these notes go to the model: the current ones, up to twelve.

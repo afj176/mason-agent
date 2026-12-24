@@ -143,7 +143,7 @@ public sealed partial class CodeStore
     static ProjectState ReadProjects(string path)
     {
         if(new FileInfo(path).Length>2*1024*1024)throw new InvalidDataException("The saved project list exceeds 2 MiB.");
-        var read=JsonSerializer.Deserialize<ProjectState>(File.ReadAllBytes(path),Json)??throw new InvalidDataException("Empty project list.");
+        var read=JsonSerializer.Deserialize<ProjectState>(CodeSavedFile.Text(path)??"null",Json)??throw new InvalidDataException("Empty project list.");
         if(read.Version!=1||read.Projects==null||read.RemovedProjects==null||read.Projects.Count>512)throw new InvalidDataException("Unsupported project list.");
         var ids=new HashSet<Guid>();var folders=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var project in read.Projects.Concat(read.RemovedProjects))

@@ -142,7 +142,7 @@ std::string import_project(const std::string& project, const fs::path& home) {
     std::string problem;
     const std::vector<Entry> found = entries(project, problem);
     if (!problem.empty()) return problem;
-    std::vector<McpServer> registered = all(home);
+    std::vector<McpServer> registered = to_change(home);
     std::vector<std::string> added, skipped, notes, kept, asked;
     for (const Entry& entry : found) {
         const McpServer& server = entry.server;

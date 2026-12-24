@@ -114,9 +114,7 @@ public static class ChatTools
     {
         var rules = new SortedSet<string>(CodeSavedFile.ToChange<string[]>(RulesFile(root), "The tools always allowed in Chat") ?? [], StringComparer.Ordinal);
         if (allowed) rules.Add(subject); else rules.Remove(subject);
-        Directory.CreateDirectory(root);
-        var temp = RulesFile(root) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(rules.ToArray())); File.Move(temp, RulesFile(root), true);
+        ModelRecords.WriteAtomic(RulesFile(root), JsonSerializer.Serialize(rules.ToArray()));
     }
 
     /// <summary>The answers given during one message: allowed hosts are not asked again, denied ones stay denied.</summary>

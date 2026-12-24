@@ -2,6 +2,7 @@
 #include "mcp_environment.hpp"
 #include "mcp_links.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -126,11 +127,19 @@ std::vector<std::pair<McpServer, McpTool>> native_tools(const std::vector<McpSer
     return found;
 }
 
-std::vector<McpServer> all(const fs::path& home) {
-    std::vector<McpServer> servers = read_list(file(home));
+static std::vector<McpServer> servers_from(const json& saved);
+constexpr const char* kServers = "The list of MCP servers";
+
+static std::vector<McpServer> of_home(std::vector<McpServer> servers, const fs::path& home) {
     for (McpServer& server : servers) server.token_home = home.string();
     return servers;
 }
+
+std::vector<McpServer> all(const fs::path& home) { return of_home(saved_file::read(file(home), kServers, servers_from), home); }
+
+std::string problem(const fs::path& home) { return saved_file::problem(file(home), kServers, servers_from); }
+
+std::vector<McpServer> to_change(const fs::path& home) { return of_home(saved_file::to_change(file(home), kServers, servers_from), home); }
 
 namespace {
 std::string start_key(const McpServer& server) {
@@ -159,11 +168,8 @@ bool start_approved(const McpServer& server, const fs::path& home) {
 
 void remember_start(const McpServer& server, const fs::path& home) {
     if (!server.is_program()) return;
-    std::error_code failure;
-    json saved = fs::is_regular_file(started_file(home), failure) ? json::parse(read_file(started_file(home)), nullptr, false) : json::object();
-    if (!saved.is_object()) saved = json::object();
+    json saved = saved_file::read_or_put_aside(started_file(home), saved_file::object);
     saved[server.name] = start_key(server);
-    fs::create_directories(home);
     write_file_atomic(started_file(home), saved.dump(1));
 }
 
@@ -173,9 +179,13 @@ std::vector<McpServer> read_list(const fs::path& path) {
     if (fs::file_size(path, failure) > 262144) throw Error("The MCP configuration is larger than 256 KiB.");
     const json parsed = json::parse(read_file(path), nullptr, false);
     if (!parsed.is_array()) throw Error("The MCP configuration in " + path.string() + " is not a list of servers.");
+    return servers_from(parsed);
+}
+
+static std::vector<McpServer> servers_from(const json& saved) {
     std::vector<McpServer> servers;
-    for (const json& item : parsed) {
-        if (!item.is_object()) continue;
+    for (const json& item : saved_file::list(saved)) {
+        if (!item.is_object()) throw Error("An MCP registration is not an object.");
         McpServer server;
         const json* name = field(item, "name");
         if (!name || !name->is_string()) throw Error("An MCP registration has no name.");
@@ -242,10 +252,7 @@ static json entry(const McpServer& server) {
 void save(const std::vector<McpServer>& servers, const fs::path& home) {
     if (servers.size() > 16 || !distinct(servers)) throw Error("Register up to 16 MCP servers with distinct names.");
     json list = json::array(), before;
-    try {
-        for (const McpServer& server : read_list(file(home))) before.push_back(entry(server));
-    } catch (const std::exception&) {
-    }
+    for (const McpServer& server : to_change(home)) before.push_back(entry(server));
     for (const McpServer& server : servers) {
         json item = entry(server);
         // One that is saved already as it is was checked then. Its program may be gone since, which stops no change to another.
@@ -254,8 +261,7 @@ void save(const std::vector<McpServer>& servers, const fs::path& home) {
     }
     const std::string text = list.dump(2);
     if (text.size() > 262144) throw Error("The MCP configuration is larger than 256 KiB.");
-    fs::create_directories(home);
-    write_file_atomic(file(home), text);
+    saved_file::write(file(home), text, kServers, servers_from);
 }
 
 void validate(const McpServer& server) {

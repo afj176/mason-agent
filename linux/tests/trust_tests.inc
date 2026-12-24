@@ -380,7 +380,7 @@ static void test_workflow_before_check() {
     SessionStore journal(area.at("journal"));
     for (const bool refused : {false, true}) {
         session = journal.create(fresh(Permission::FullAccess).workspace, Permission::FullAccess);
-        policies::command("hooks on", Workspace(session.workspace), journal.home());
+        policies::command("hooks on", Workspace(session.workspace), area.data);
         if (refused) rule(session, "run_workflow", "workflow tests", false);
         ScriptedModel model;
         model.replies = {say("Done.")};

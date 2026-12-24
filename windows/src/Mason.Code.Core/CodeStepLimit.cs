@@ -41,10 +41,7 @@ public static class CodeStepLimit
         var path = Path.Combine(dataHome, FileName);
         if (steps is not { } chosen) { if (File.Exists(path)) File.Delete(path); return null; }
         if (chosen is < Min or > Max) throw new ArgumentOutOfRangeException(nameof(steps), $"Choose a step limit from {Min} to {Max}, or no limit.");
-        Directory.CreateDirectory(dataHome);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, chosen.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + Chosen);
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(path, chosen.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + Chosen);
         return chosen;
     }
 

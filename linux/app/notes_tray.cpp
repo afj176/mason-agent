@@ -128,6 +128,12 @@ void MainWindow::build_notes() {
     add_row->append(notes_add_);
     notes_tray_.append(*add_row);
 
+    notes_unread_.set_xalign(0);
+    notes_unread_.set_wrap(true);
+    notes_unread_.set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+    notes_unread_.add_css_class("notes-muted");
+    notes_tray_.append(notes_unread_);
+
     // ---- the empty state ----
     notes_empty_.set_margin_top(6);
     notes_empty_.set_margin_bottom(4);
@@ -285,11 +291,10 @@ void MainWindow::load_notes(bool force) {
     }
     notes_.clear();
     notes_current_.clear();
+    notes_problem_.clear();
     if (!workspace || controller_.home().empty()) return;
-    try {
-        notes_ = project_notes::load(controller_.home(), root);
-    } catch (const std::exception&) {
-    }
+    notes_ = project_notes::load(controller_.home(), root);
+    notes_problem_ = project_notes::problem(controller_.home(), root);
     for (const ProjectNote& note : notes_) notes_current_.push_back(project_notes::current(note, *workspace));
 }
 
@@ -310,7 +315,7 @@ void MainWindow::refresh_notes() {
     else notes_count_.remove_css_class("empty");
     gtk_accessible_update_property(GTK_ACCESSIBLE(notes_tab_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Notes, " + std::to_string(count)).c_str(), -1);
 
-    std::string print = notes_root_ + "|" + notes_editing_ + "|" + (notes_confirming_ ? "c" : "-") + (controller_.running ? "r" : "-") + "|";
+    std::string print = notes_root_ + "|" + notes_problem_ + "|" + notes_editing_ + "|" + (notes_confirming_ ? "c" : "-") + (controller_.running ? "r" : "-") + "|";
     for (size_t i = 0; i < notes_.size(); i++) print += notes_[i].id + notes_[i].text + notes_[i].saved + (notes_current_[i] ? "1" : "0") + "|";
     if (print == notes_shown_) return;
     notes_shown_ = print;
@@ -321,7 +326,9 @@ void MainWindow::refresh_notes() {
     notes_about_button_.set_sensitive(!full);
     notes_add_.set_sensitive(!full && !trim(notes_entry_.get_text()).empty());
     notes_running_.set_visible(controller_.running);
-    notes_empty_.set_visible(count == 0);
+    notes_unread_.set_text(notes_problem_);
+    notes_unread_.set_visible(!notes_problem_.empty());
+    notes_empty_.set_visible(count == 0 && notes_problem_.empty());
     notes_scroll_.set_visible(count > 0);
     notes_footer_.set_visible(count > 0 && !notes_confirming_);
     notes_confirm_.set_visible(count > 0 && notes_confirming_);
@@ -426,7 +433,7 @@ Gtk::Widget* MainWindow::note_row(const ProjectNote& note, bool current) {
             }
             const std::string root = notes_root_;
             notes_toast("Note removed", [this, note, root] {
-                try { project_notes::restore({note}, root, controller_.home()); } catch (const std::exception&) {}
+                try { project_notes::restore({note}, root, controller_.home()); } catch (const std::exception& error) { notes_toast(error.what(), nullptr); }
                 notes_changed();
             });
             notes_changed();
@@ -449,7 +456,7 @@ Gtk::Widget* MainWindow::note_row(const ProjectNote& note, bool current) {
         }
         const std::string root = notes_root_;
         notes_toast("Note removed", [this, note, root] {
-            try { project_notes::restore({note}, root, controller_.home()); } catch (const std::exception&) {}
+            try { project_notes::restore({note}, root, controller_.home()); } catch (const std::exception& error) { notes_toast(error.what(), nullptr); }
             notes_changed();
         });
         notes_changed();

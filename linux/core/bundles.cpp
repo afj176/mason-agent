@@ -146,7 +146,7 @@ std::vector<McpServer> servers(const InstalledBundle& bundle) {
 }
 
 std::vector<std::string> add_servers(const InstalledBundle& bundle, const fs::path& home) {
-    std::vector<McpServer> registered = mcp::all(home);
+    std::vector<McpServer> registered = mcp::to_change(home);
     std::vector<std::string> added;
     for (McpServer server : servers(bundle)) {
         if (std::any_of(registered.begin(), registered.end(), [&](const McpServer& existing) { return existing.name == server.name; })) continue;

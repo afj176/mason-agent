@@ -14,6 +14,7 @@ static class SavedFileChecks
         Refused(area, check);
         Shown(area, check);
         Empty(area, check);
+        Nulls(area, check);
         PutAside(area, check);
         await Downloads(area, check);
         await Always(area, check);
@@ -253,6 +254,27 @@ static class SavedFileChecks
         check(File.ReadAllText(hosts) == "[\"docs.exam" && first.Step.Outcome.Contains("was not saved") && first.Step.Outcome.Contains("chat-hosts.json") && !second.Step.Outcome.Contains("not saved"), "the list is left alone, and the first row says why: " + first.Step.Outcome);
     }
 
+    /// <summary>null where an entry or a text belongs, as another program can leave it.</summary>
+    static void Nulls(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "nulls")).FullName; var connections = Path.Combine(home, "ai-connections.json");
+        File.WriteAllText(connections, "[null,{\"Name\":null,\"Endpoint\":null,\"Model\":null,\"Checks\":null},{\"Name\":\"Mine\",\"Endpoint\":\"http://127.0.0.1:8080/\",\"Model\":\"m\"}]");
+        var said = Thrown(() => { if (CodeSavedFile.Read<List<AiEndpointProfile>>(connections, "The saved connections") is not [{ DisplayName.Length: > 0, Endpoint: "", Model: "", ForChat: true, Health.Length: > 0 }, { Name: "Mine" }]) throw new Exception("another list"); });
+        check(said == null, "a connection without a name or an address doesn't hide the others, and an empty entry is none: " + said?.Message);
+        foreach (var text in new[] { "null", "[1]", "\"Dark\"" })
+        {
+            File.WriteAllText(Path.Combine(home, "appearance.json"), text);
+            said = Thrown(() => { if (ThemeFamilies.Saved(home) != ThemeFamilies.Default || ThemeFamilies.SavedMode(home) != "Default") throw new Exception("another theme"); });
+            check(said == null, "appearance.json holding " + text + ": Mason looks as it does without one: " + said?.Message);
+        }
+        var project = Directory.CreateDirectory(Path.Combine(area, "nulls-project")).FullName;
+        using (var store = new CodeStore(home)) foreach (var title in new[] { "First", "Second" }) { var session = store.New(project); session.Turns.Add(new CodeTurn { Role = "user", Text = title }); session.Title = title; store.Save(session); }
+        var first = Directory.GetFiles(Path.Combine(home, "code-sessions"), "*.json").Single(f => File.ReadAllText(f).Contains("\"Title\": \"First\""));
+        File.WriteAllText(first, File.ReadAllText(first).Replace("\"Title\": \"First\"", "\"Title\": null")); File.WriteAllText(Only(home, "code-sessions.index.json"), "[null]");
+        said = Thrown(() => { using var store = new CodeStore(home, lazy: true); if (!store.Summaries.Select(s => s.Title).Order().SequenceEqual(["New session", "Second"])) throw new Exception(string.Join(", ", store.Summaries.Select(s => s.Title))); });
+        check(said == null, "a session without a title is listed with the others, and an index with an empty row is made again: " + said?.Message);
+    }
+
     sealed record Thing(string Name, int Count = 0);
     static void Helper(string area, Action<bool, string> check)
     {
@@ -282,5 +304,30 @@ static class SavedFileChecks
         using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             check(Thrown(() => CodeSavedFile.ToChange<List<Thing>>(file, what)) is IOException && Thrown(() => CodeSavedFile.ReadOrPutAside<List<Thing>>(file)) is IOException, "one that stays open is refused, and not put aside either");
         check(CodeSavedFile.Read<List<Thing>>(file, what)?.Count == 2 && Directory.GetFiles(folder).Length == 1, "and it is as it was");
+
+        // The other Mason and some other program read it all the time. Windows replaces no file that anyone has open.
+        int saved = 0, read = 0; var wrong = new List<string>();
+        void Save(int count) { CodeSavedFile.Write(file, Enumerable.Repeat(new Thing("many", count), count).ToList(), what); saved++; }
+        Save(2);
+        using (var stop = new CancellationTokenSource())
+        {
+            Task Reading(Action look, Action<Exception> refused) => Task.Run(() =>
+            {
+                while (!stop.IsCancellationRequested) { try { look(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { refused(e); } Thread.Sleep(1); }
+            });
+            var mason = Reading(() => { if (CodeSavedFile.Read<List<Thing>>(file, what) is { Count: > 1 } now && now.All(t => t.Count == now.Count)) read++; else wrong.Add("half a file"); }, e => wrong.Add(e.Message + " " + e.InnerException?.Message));
+            var other = Reading(() => File.ReadAllText(file), _ => { });
+            SpinWait.SpinUntil(() => read > 0, TimeSpan.FromSeconds(10));
+            var error = Thrown(() => { for (int count = 3; count <= 61; count++) Save(count); });
+            stop.Cancel(); Task.WaitAll(mason, other);
+            check(error == null && wrong.Count == 0 && saved == 60 && read > 0, "while others read a file all the time, each save gets through and each read finds a whole file: " + saved + " of 60 saves, " + read + " reads. " + error?.Message + string.Join(", ", wrong.Distinct()));
+        }
+        var before = File.ReadAllText(file);
+        using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is IOException or UnauthorizedAccessException, "one that a program keeps open is not replaced in the end");
+        File.SetAttributes(file, FileAttributes.ReadOnly); var clock = System.Diagnostics.Stopwatch.StartNew();
+        try { check(Thrown(() => CodeSavedFile.Write(file, new List<Thing> { new("lost") }, what)) is UnauthorizedAccessException && clock.Elapsed < TimeSpan.FromSeconds(2), "one that is marked read-only isn't either, and that is said at once"); }
+        finally { File.SetAttributes(file, FileAttributes.Normal); }
+        check(File.ReadAllText(file) == before && Directory.GetFiles(folder).Length == 1, "it still holds what it held, and nothing is left beside it");
     }
 }

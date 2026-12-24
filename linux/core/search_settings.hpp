@@ -37,8 +37,13 @@ std::string key_link_text(const std::string& provider);
 
 /// The choice; a missing or unreadable file, or an unknown provider, is DuckDuckGo.
 Choice load(const fs::path& home);
-/// Written atomically.
+/// Says that the choice, or the key it needs, can't be read; empty when it can. Nothing is searched for then: the words
+/// would go to a provider the user did not choose.
+std::string problem(const fs::path& home);
+/// Written atomically. Refused while the saved choice can't be read (docs/design/review-fixes.md §26); so are the keys.
 void save(const fs::path& home, const Choice& choice);
+/// The choice to change; throws when it can't be read.
+Choice to_change(const fs::path& home);
 
 /// The saved key for `provider`, or "" when there is none.
 std::string key(const fs::path& home, const std::string& provider);

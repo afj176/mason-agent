@@ -442,7 +442,9 @@ void MainWindow::fill_tools() {
         auto* heading = section_label(access_tools::sections()[section]);
         if (section == 0) heading->set_margin_top(0);
         tools_list_.append(*heading);
-        bool any = false;
+        const std::string unread = access_tools::unreadable(kinds[section], *session, home);
+        if (!unread.empty()) tools_list_.append(*line_label(unread, {"dim-label"}, 40));
+        bool any = !unread.empty();
         for (const access_tools::ToolRow& row : rows) {
             if (row.kind != kinds[section]) continue;
             any = true;
@@ -674,7 +676,7 @@ void MainWindow::show_add_tools(const std::string& section) {
         add->signal_clicked().connect([this, described, found, name, where, variables, home] {
             try {
                 McpServer server = described();
-                std::vector<McpServer> all = mcp::all(home);
+                std::vector<McpServer> all = mcp::to_change(home);
                 for (const McpServer& existing : all) {
                     if (to_lower(existing.name) == to_lower(server.name)) throw Error("A connector named " + server.name + " is already added.");
                 }

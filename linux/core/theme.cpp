@@ -1,4 +1,5 @@
 #include "theme.hpp"
+#include "saved_file.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -58,29 +59,14 @@ fs::path file_in(const fs::path& data_home) { return data_home / "appearance.jso
 }  // namespace
 
 const Family& saved(const fs::path& data_home) {
-    try {
-        const fs::path path = file_in(data_home);
-        if (!fs::exists(path)) return default_family();
-        const json document = json::parse(read_file(path));
-        if (document.is_object() && document.contains("Family") && document["Family"].is_string()) return find(document["Family"].get<std::string>());
-    } catch (const std::exception&) {
-        // An unreadable file means the default.
-    }
-    return default_family();
+    // An unreadable file means the default.
+    const json document = saved_file::read_or_nothing(file_in(data_home), saved_file::object);
+    return document.contains("Family") && document["Family"].is_string() ? find(document["Family"].get<std::string>()) : default_family();
 }
 
 void save(const fs::path& data_home, const Family& family) {
-    fs::create_directories(data_home);
     const fs::path path = file_in(data_home);
-    json values = json::object();
-    try {
-        if (fs::exists(path)) {
-            json document = json::parse(read_file(path));
-            if (document.is_object()) values = std::move(document);
-        }
-    } catch (const std::exception&) {
-        // A damaged file is replaced.
-    }
+    json values = saved_file::read_or_put_aside(path, saved_file::object);
     values["Family"] = family.name;
     write_file_atomic(path, values.dump(2));
 }

@@ -289,6 +289,6 @@ static void test_always_in_chat_not_saved() {
     answer = ChatAnswer::Always;
     const Words said = send({"find", "find"});
     CHECK(asked == Words{"notes/find"} && read_file(file) == "{ not json");
-    CHECK(said.size() == 2 && ends_with(said[0], " · “Always” was not saved: The list of tools Chat may call could not be read, so nothing was changed. Repair or remove this file first: " + file.string()) && said[1].find("Always") == std::string::npos);
+    CHECK(said.size() == 2 && ends_with(said[0], " · “Always” was not saved: The tools always allowed in Chat could not be read, so nothing was changed. Repair or remove this file first: " + file.string()) && said[1].find("Always") == std::string::npos);
     if (said.size() == 2 && !ends_with(said[0], file.string())) std::cerr << "    " << said[0] << "\n";
 }

@@ -34,11 +34,7 @@ public sealed record CodeLoopSettings(int TimeLimitMinutes)
     public static void Write(string root, CodeLoopSettings settings)
     {
         if (settings.TimeLimitMinutes is < 0 or > MaxMinutes) throw new ArgumentException($"Use a time limit from 1 to {MaxMinutes} minutes, or none.");
-        Directory.CreateDirectory(root);
-        var path = File_(root);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new { timeLimitMinutes = settings.TimeLimitMinutes }));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(File_(root), JsonSerializer.Serialize(new { timeLimitMinutes = settings.TimeLimitMinutes }));
     }
 
     /// <summary>The words for a time limit, for Settings and the CLI.</summary>

@@ -13,6 +13,7 @@
 
 #include "model.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 
 extern char** environ;
 
@@ -156,35 +157,46 @@ bool newer(const std::string& latest, const std::string& installed) {
     return a && b && *a > *b;
 }
 
-State load(const fs::path& home) {
+namespace {
+constexpr const char* kSettings = "The settings for updates";
+State state_from(const json& saved) {
     State state;
-    std::error_code failure;
-    if (home.empty() || !fs::exists(cache_path(home), failure)) return state;
-    try {
-        const json value = json::parse(read_file(cache_path(home)), nullptr, false);
-        if (!value.is_object()) return state;
-        if (value.contains("enabled") && value["enabled"].is_boolean()) state.enabled = value["enabled"].get<bool>();
-        if (value.contains("automatic") && value["automatic"].is_boolean()) state.automatic = value["automatic"].get<bool>();
-        if (value.contains("checkedAt") && value["checkedAt"].is_string()) state.checked_at = from_iso(value["checkedAt"].get<std::string>());
-        state.latest = value.value("latest", "");
-        state.url = value.value("url", "");
-        state.notes = value.value("notes", "");
-        state.dismissed = value.value("dismissed", "");
-        if (value.contains("assets") && value["assets"].is_array()) {
-            for (const json& item : value["assets"]) {
-                if (!item.is_object()) continue;
-                Asset asset{item.value("name", ""), item.value("url", ""), item.value("sha256", ""), item.value("size", int64_t{0})};
-                // The cache is checked again: only this project's pinned files survive it.
-                if (parse(state.latest) && pinned(asset.url, "v" + state.latest, asset.name)) state.assets.push_back(asset);
-                else if (parse(state.latest) && pinned(asset.url, state.latest, asset.name)) state.assets.push_back(asset);
-            }
+    const json value = saved_file::object(saved);
+    state.enabled = value.value("enabled", true);
+    state.automatic = value.value("automatic", false);
+    state.checked_at = value.contains("checkedAt") ? from_iso(value["checkedAt"].get<std::string>()) : 0;
+    state.latest = value.value("latest", "");
+    state.url = value.value("url", "");
+    state.notes = value.value("notes", "");
+    state.dismissed = value.value("dismissed", "");
+    if (value.contains("assets") && value["assets"].is_array()) {
+        for (const json& item : value["assets"]) {
+            if (!item.is_object()) continue;
+            Asset asset{item.value("name", ""), item.value("url", ""), item.value("sha256", ""), item.value("size", int64_t{0})};
+            // The cache is checked again: only this project's pinned files survive it.
+            if (parse(state.latest) && pinned(asset.url, "v" + state.latest, asset.name)) state.assets.push_back(asset);
+            else if (parse(state.latest) && pinned(asset.url, state.latest, asset.name)) state.assets.push_back(asset);
         }
-        if (!state.url.empty() && !starts_with(state.url, kPages)) state.url.clear();
-    } catch (const std::exception&) {
-        // A damaged cache is the same as none.
     }
+    if (!state.url.empty() && !starts_with(state.url, kPages)) state.url.clear();
     return state;
 }
+State to_change(const fs::path& home) { return saved_file::to_change(cache_path(home), kSettings, state_from); }
+}  // namespace
+
+State load(const fs::path& home) {
+    if (home.empty()) return {};
+    try {
+        return saved_file::read(cache_path(home), kSettings, state_from);
+    } catch (const std::exception&) {
+        // Checking may have been switched off, so nothing is asked until it can be read again.
+        State unknown;
+        unknown.enabled = false;
+        return unknown;
+    }
+}
+
+std::string problem(const fs::path& home) { return home.empty() ? "" : saved_file::problem(cache_path(home), kSettings, state_from); }
 
 void save(const State& state, const fs::path& home) {
     json value = {{"enabled", state.enabled}, {"automatic", state.automatic}};
@@ -197,24 +209,23 @@ void save(const State& state, const fs::path& home) {
         value["assets"] = json::array();
         for (const Asset& asset : state.assets) value["assets"].push_back(asset_json(asset));
     }
-    fs::create_directories(home);
-    write_file_atomic(cache_path(home), value.dump(2));
+    saved_file::write(cache_path(home), value.dump(2), kSettings, state_from);
 }
 
 void set_enabled(bool on, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.enabled = on;
     save(state, home);
 }
 
 void set_automatic(bool on, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.automatic = on;
     save(state, home);
 }
 
 void dismiss(const std::string& version, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.dismissed = version;
     save(state, home);
 }
@@ -570,6 +581,7 @@ std::string command(const std::string& rest, const fs::path& home, const std::fu
         return "Update checks are off. Mason will not ask GitHub for new releases.";
     }
     if (!word.empty()) return "/update          Check for a newer Mason release now\n/update install  Download, verify and install it\n/update on       Check once a day (the default)\n/update off      Never check";
+    if (const std::string unread = updates::problem(home); !unread.empty()) throw Error(unread);
     if (!load(home).enabled) return "Update checks are off. /update on switches them back on.";
     std::string problem;
     const State state = check(home, true, std::time(nullptr), get, &problem);

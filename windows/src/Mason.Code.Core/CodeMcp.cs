@@ -162,11 +162,9 @@ public static class CodeMcpRegistry
         // One that is saved already as it is was checked then. Its program may be gone since, which stops no change to another.
         HashSet<string> saved=[..(CodeSavedFile.ToChange<List<McpRegistration>>(Path_(root),What,Reading)??[]).Select(s=>JsonSerializer.Serialize(s))];
         foreach(var s in servers.Where(s=>s.Enabled&&!saved.Contains(JsonSerializer.Serialize(s))))CodeMcp.Validate(s);
-        Directory.CreateDirectory(root);
-        var path=Path_(root);var temp=path+"."+Guid.NewGuid().ToString("N")[..8]+".tmp";
         var json=JsonSerializer.Serialize(servers,new JsonSerializerOptions{WriteIndented=true,DefaultIgnoreCondition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull});
         if(Encoding.UTF8.GetByteCount(json)>262144)throw new InvalidDataException("MCP configuration exceeds 256 KiB.");
-        File.WriteAllText(temp,json);File.Move(temp,path,true);
+        ModelRecords.WriteAtomic(Path_(root),json);
     }
     /// <summary>The servers in use: switched-on registrations and the switched-on servers of enabled bundles.</summary>
     public static McpRegistration[] Active(string root)=>CodeMcp.Read(root);

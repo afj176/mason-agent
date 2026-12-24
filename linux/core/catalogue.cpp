@@ -98,7 +98,8 @@ std::string command(const std::string& rest, const std::string& workspace, const
     std::vector<McpServer> servers;
     try {
         servers = mcp::all(home);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
+        text += std::string("\nmcp: ") + error.what();
     }
     for (const McpServer& server : servers) {
         text += "\nmcp: " + server.name + " (" + std::to_string(server.tools.size()) + (server.tools.size() == 1 ? " tool allowed" : " tools allowed") + (server.enabled ? ")" : ", switched off)");

@@ -313,13 +313,7 @@ public static partial class LlamaRuntime
 
     static void SaveCheck(string root, LlamaRuntimeCheck check)
     {
-        lock (checkGate)
-        {
-            Directory.CreateDirectory(root);
-            var path = CheckFile(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-            try { File.WriteAllText(temp, JsonSerializer.Serialize(check)); File.Move(temp, path, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-        }
+        lock (checkGate) Mason.Code.ModelRecords.WriteAtomic(CheckFile(root), JsonSerializer.Serialize(check));
     }
 
     /// <summary>A build as it is now: one replaced in place is another build.</summary>

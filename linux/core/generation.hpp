@@ -19,6 +19,8 @@ struct GenerationField {
 
 namespace generation {
 const std::vector<GenerationField>& fields();
+/// Says that the settings can't be read; empty when they can.
+std::string problem(const fs::path& home = data_home());
 /// The settings kept for a connection (a server and a model on it), by request field.
 std::map<std::string, double> values(const ModelEndpoint& endpoint, const fs::path& home = data_home());
 /// The same settings as they go in a request: whole numbers where the server expects them.

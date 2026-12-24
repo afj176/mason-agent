@@ -189,15 +189,7 @@ public sealed class ModelDownloads : IAsyncDisposable
     {
         var temporary=statePath+".tmp";
         using(var stream=new FileStream(temporary,FileMode.Create,FileAccess.Write,FileShare.None)){JsonSerializer.Serialize(stream,jobs,new JsonSerializerOptions{WriteIndented=true});stream.Flush(true);}
-        // A scanner or briefly open reader can block atomic replacement on Windows.
-        for(int retry=0;;retry++)
-        {
-            try{File.Move(temporary,statePath,true);return;}
-            catch(Exception e) when(retry<4 && (e.HResult & 0xffff) is 5 or 32 or 33 && e is IOException or UnauthorizedAccessException)
-            {
-                Thread.Sleep(10 << retry);
-            }
-        }
+        Mason.Code.CodeSavedFile.Replace(temporary,statePath);
     }
     void Pump(){if(!stopping&&worker.IsCompleted)worker=Task.Run(Run);}
     async Task Run()

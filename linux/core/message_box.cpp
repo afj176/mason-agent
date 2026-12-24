@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "agent.hpp"
+#include "saved_file.hpp"
 
 namespace mason::message_box {
 
@@ -27,7 +28,7 @@ Message joined(const Message& first, const Message& then) {
 }
 
 bool from_button(const Outgoing& message) {
-    const std::string text = trim(message.message.text);
+    const std::string text = to_lower(trim(message.message.text));
     return message.work || text == Agent::kContinue || text == "/queue";
 }
 
@@ -35,6 +36,19 @@ bool from_button(const Outgoing& message) {
 bool alone(const Outgoing& message) { return message.work || starts_with(trim(message.message.text), "/"); }
 
 std::string named(const std::string& title, const char* other) { return title.empty() ? other : title; }
+
+Drafts drafts_from(const json& kept, const std::set<std::string>& boxes) {
+    Drafts drafts;
+    for (const char* kind : {"sessions", "chats"}) {
+        const auto place = kept.find(kind);
+        if (place == kept.end() || !place->is_object()) continue;
+        for (const auto& [id, text] : place->items()) {
+            const std::string box = std::string(kind) == "chats" ? of_chat(id) : id;
+            if (text.is_string() && boxes.count(box)) drafts[box].text = text.get<std::string>();
+        }
+    }
+    return drafts;
+}
 
 }  // namespace
 
@@ -111,18 +125,12 @@ std::string saved(const Drafts& drafts, const Waiting& held) {
 }
 
 Drafts read(const std::string& saved, const std::set<std::string>& boxes) {
-    Drafts drafts;
     const json kept = json::parse(saved, nullptr, false);
-    if (!kept.is_object()) return drafts;
-    for (const char* kind : {"sessions", "chats"}) {
-        const auto place = kept.find(kind);
-        if (place == kept.end() || !place->is_object()) continue;
-        for (const auto& [id, text] : place->items()) {
-            const std::string box = std::string(kind) == "chats" ? of_chat(id) : id;
-            if (text.is_string() && boxes.count(box)) drafts[box].text = text.get<std::string>();
-        }
-    }
-    return drafts;
+    return kept.is_object() ? drafts_from(kept, boxes) : Drafts();
+}
+
+Drafts load(const fs::path& file, const std::set<std::string>& boxes) {
+    return saved_file::read_or_put_aside(file, [&](const json& saved) { return drafts_from(saved_file::object(saved), boxes); });
 }
 
 bool took(const ChatConversation& before, const ChatConversation* after) {
@@ -135,6 +143,8 @@ bool took(const ChatConversation& before, const ChatConversation* after) {
     };
     return after && asked(*after) != asked(before);
 }
+
+bool took(const Outgoing& message, size_t turns, const Session& after) { return from_button(message) || after.turns.size() > turns; }
 
 std::string over_chat(const ChatConversation& chat, const std::string& problem) {
     const bool unanswered = !chat.messages.empty() && chat.messages.back().role == "user";

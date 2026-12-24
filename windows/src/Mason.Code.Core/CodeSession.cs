@@ -257,7 +257,7 @@ public sealed class CodeSession : IJsonOnDeserialized
     public List<CodeFollowUp> PendingInput {get;set;}=[];
     public int Version { get; set; } = 1;
     public Guid Id { get; set; } = Guid.NewGuid();
-    public string Title { get; set; } = "New session";
+    public string Title { get; set => field = value ?? "New session"; } = "New session";
     public string Workspace { get; set; } = "";
     public List<Guid> Terminals { get; set; } = [];
     public DeliveryDraft? Delivery {get;set;}
@@ -463,7 +463,7 @@ public sealed partial class CodeStore : IDisposable
     CodeSession LoadFile(string path)
     {
         if (new FileInfo(path).Length > CodeJournal.Limit) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
-        var session = Read(File.ReadAllText(path)) ?? throw new InvalidDataException("Empty code session: " + path);
+        var session = Read(CodeSavedFile.Text(path) ?? "null") ?? throw new InvalidDataException("Empty code session: " + path);
         if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
         foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
         _ = ProjectFolder(Home(session)); // it is listed under a folder
@@ -627,14 +627,7 @@ public sealed partial class CodeStore : IDisposable
     static void WriteSnapshot(string path, Action<Stream> write, bool durable)
     {
         using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { write(file); file.Flush(durable); }
-        for(int attempt=0;;attempt++)
-        {
-            try { File.Move(path+".tmp",path,true);break; }
-            // Windows readers/AV scanners can briefly omit FILE_SHARE_DELETE. Preserve the old journal
-            // and retry the atomic rename; never fall back to truncating the live snapshot.
-            catch(Exception error)when(attempt<4&&(error is IOException or UnauthorizedAccessException)&&(error.HResult&0xffff) is 5 or 32 or 33)
-            {Thread.Sleep(20*(attempt+1));}
-        }
+        CodeSavedFile.Replace(path + ".tmp", path);
     }
     public bool Delete(Guid id)
     {

@@ -4,6 +4,7 @@
 
 #include "design.hpp"
 #include "design_look.hpp"
+#include "saved_file.hpp"
 
 #include <cmath>
 #include <random>
@@ -594,6 +595,8 @@ void MainWindow::fill_design_match() {
             if (!state) return;
             try {
                 design::leave_match(state->project(), key);
+            } catch (const saved_file::Refused& error) {
+                controller_.notice.emit(error.what());
             } catch (const std::exception&) {
                 controller_.notice.emit("Mason could not save that in the project's .mason folder.");
             }

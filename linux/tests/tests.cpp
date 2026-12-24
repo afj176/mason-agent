@@ -10524,6 +10524,7 @@ static void test_small_model_harness() {
 #include "typing_tests.inc"
 #include "sandbox_git_tests.inc"
 #include "chat_shortening_tests.inc"
+#include "saved_file_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10548,6 +10549,9 @@ int main(int argc, char** argv) {
         {"computer use: taken over and used again", test_the_computer_is_taken_over_and_used_again}, {"computer use: an app's control", test_an_apps_control_takes_the_computer},
         {"computer use: two sessions of one Mason", test_two_sessions_of_one_mason}, {"computer use: Esc and two programs", test_escape_goes_with_the_computer},
         {"saved files: a damaged session", test_damaged_session},
+        {"saved files: a damaged chat", test_damaged_chat},
+        {"saved files: what the user entered", test_saved_by_the_user}, {"saved files: lists that can't be read", test_unreadable_lists_say_so}, {"saved files: a policy and notes that can't be read", test_unreadable_policy},
+        {"saved files: what Mason remembers", test_saved_by_mason}, {"saved files: an Always that can't be saved", test_always_that_cannot_be_saved}, {"saved files: reading and changing", test_saved_file_helper},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
         {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},
         {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},

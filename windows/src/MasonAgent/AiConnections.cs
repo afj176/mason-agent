@@ -166,12 +166,13 @@ public sealed record AiEndpointProfile
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CodeSampling? Sampling { get; init; }
     public Guid Id { get; init; } = Guid.NewGuid();
-    public string Name { get; init; } = "Local AI connection";
-    public string Endpoint { get; init; } = "";
-    public string Model { get; init; } = "";
+    // A saved one may hold null where a text belongs.
+    public string Name { get; init => field = value ?? "Local AI connection"; } = "Local AI connection";
+    public string Endpoint { get; init => field = value ?? ""; } = "";
+    public string Model { get; init => field = value ?? ""; } = "";
     public AiCapability? ManagedCapability { get; init; }
-    public string Secret { get; init; } = "";
-    public List<AiCheck> Checks { get; init; } = [];
+    public string Secret { get; init => field = value ?? ""; } = "";
+    public List<AiCheck> Checks { get; init => field = value ?? []; } = [];
     /// <summary>Chat-capable for agent roles: not a managed or verified embeddings/reranking-only server.</summary>
     [System.Text.Json.Serialization.JsonIgnore] public bool ForChat => ManagedCapability is null or AiCapability.Chat &&
         !(ManagedCapability == null && Checks.Any(c => c.State == "Passed" && c.Capability is AiCapability.Embeddings or AiCapability.Reranking) && !Checks.Any(c => c.State == "Passed" && c.Capability == AiCapability.Chat));

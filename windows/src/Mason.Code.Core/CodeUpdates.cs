@@ -82,13 +82,7 @@ public static partial class CodeUpdates
 
     public static void Save(string root, CodeUpdateState state)
     {
-        lock (gate)
-        {
-            Directory.CreateDirectory(root);
-            var path = File_(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-            try { File.WriteAllText(temp, JsonSerializer.Serialize(state)); File.Move(temp, path, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-        }
+        lock (gate) ModelRecords.WriteAtomic(File_(root), JsonSerializer.Serialize(state));
     }
 
     /// <summary>Whether a check may run now: switched on, and the last one is a day old (or in the future, after a clock change).</summary>

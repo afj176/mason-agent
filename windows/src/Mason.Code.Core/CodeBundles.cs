@@ -55,9 +55,7 @@ public static class CodeBundles
         var path=BundlePath(root,bundle.Name);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing=File.Exists(path)?List(root).FirstOrDefault(b=>b.Package.Name==bundle.Name):null;
         if(existing==null && List(root).Length>=32)throw new InvalidOperationException("32 extensions are already installed.");
-        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try{File.WriteAllText(temp,JsonSerializer.Serialize(new InstalledBundle(bundle,enabled){Installed=existing?.Installed??DateTimeOffset.UtcNow}));File.Move(temp,path,true);}
-        finally{if(File.Exists(temp))File.Delete(temp);}
+        ModelRecords.WriteAtomic(path,JsonSerializer.Serialize(new InstalledBundle(bundle,enabled){Installed=existing?.Installed??DateTimeOffset.UtcNow}));
     }
     public static void Remove(string root,string name)
     {

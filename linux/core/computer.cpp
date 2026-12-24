@@ -1,5 +1,6 @@
 #include "computer.hpp"
 #include "numbers.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -67,32 +68,37 @@ void classify(App& app, const std::string& categories, const std::string& mime_t
 
 // ---- settings ----
 
-Settings Settings::load(const fs::path& home) {
+namespace {
+constexpr const char* kSettings = "The settings for computer use";
+
+Settings settings_from(const json& saved) {
     Settings settings;
-    std::error_code failure;
-    if (home.empty() || !fs::exists(home / "computer-use.json", failure)) return settings;
-    const json value = json::parse(read_file(home / "computer-use.json"), nullptr, false);
-    if (!value.is_object()) return settings;
+    const json value = saved_file::object(saved);
     settings.enabled = value.value("enabled", false);
     settings.show_hidden_after = value.value("showHiddenAppsAfter", true);
-    const auto entries = [&](const char* key, std::vector<Entry>& into) {
-        if (!value.contains(key) || !value[key].is_array()) return;
-        for (const json& item : value[key]) {
-            if (item.is_object() && item.contains("id") && item["id"].is_string() && !item["id"].get<std::string>().empty()) into.push_back({item["id"].get<std::string>(), item.value("name", item["id"].get<std::string>())});
+    const auto entries = [&](const char* key, std::vector<Settings::Entry>& into) {
+        for (const json& item : saved_file::list(value.contains(key) ? value[key] : json())) {
+            const std::string id = item.at("id").get<std::string>();
+            if (!id.empty()) into.push_back({id, item.value("name", id)});
         }
     };
     entries("alwaysAllowed", settings.always_allowed);
     entries("denied", settings.denied);
     return settings;
 }
+}  // namespace
+
+Settings Settings::load(const fs::path& home) { return home.empty() ? Settings() : saved_file::read_or_nothing(home / "computer-use.json", settings_from); }
+
+Settings Settings::to_change(const fs::path& home) { return saved_file::to_change(home / "computer-use.json", kSettings, settings_from); }
+
+std::string Settings::problem(const fs::path& home) { return saved_file::problem(home / "computer-use.json", kSettings, settings_from); }
 
 void Settings::save(const fs::path& home) const {
     json value = {{"enabled", enabled}, {"alwaysAllowed", json::array()}, {"denied", json::array()}, {"showHiddenAppsAfter", show_hidden_after}};
     for (const Entry& entry : always_allowed) value["alwaysAllowed"].push_back({{"id", entry.id}, {"name", entry.name}});
     for (const Entry& entry : denied) value["denied"].push_back({{"id", entry.id}, {"name", entry.name}});
-    std::error_code failure;
-    fs::create_directories(home, failure);
-    write_file_atomic(home / "computer-use.json", value.dump(2) + "\n");
+    saved_file::write(home / "computer-use.json", value.dump(2) + "\n", kSettings, settings_from);
 }
 
 bool Settings::is_always(const std::string& id) const { return std::any_of(always_allowed.begin(), always_allowed.end(), [&](const Entry& e) { return e.id == id; }); }
@@ -1036,16 +1042,23 @@ std::string Run::request(const json& arguments, bool unattended, std::string& st
     asking_icon.clear();
     if (choice == 0 || choice == 1) {
         allow_for_session(session_, *app);
+        // An "Always" that can't be saved counts for this session (docs/design/review-fixes.md §26).
+        std::string unsaved;
         if (choice == 1) {
-            Settings saved = Settings::load(home_);
-            if (!saved.is_always(app->id)) saved.always_allowed.push_back({app->id, app->name});
-            saved.save(home_);
-            settings_ = saved;
+            try {
+                Settings saved = Settings::to_change(home_);
+                if (!saved.is_always(app->id)) saved.always_allowed.push_back({app->id, app->name});
+                saved.save(home_);
+                settings_ = saved;
+            } catch (const std::exception& error) {
+                unsaved = saved_file::always_unsaved(error);
+            }
         }
         // Its windows come back if they were hidden before it was allowed.
         driver_->unhide(app->id);
-        step = choice == 1 ? "Allowed " + app->name + " always" : "Allowed " + app->name + " for this session";
-        return "Allowed " + std::string(choice == 1 ? "always" : "for this session") + ". " + level + " Take a screenshot to see it.";
+        const bool always = choice == 1 && unsaved.empty();
+        step = "Allowed " + app->name + (always ? " always" : " for this session") + (unsaved.empty() ? "" : " · " + unsaved);
+        return "Allowed " + std::string(always ? "always" : "for this session") + ". " + level + " Take a screenshot to see it.";
     }
     step = "✕ Denied " + app->name;
     return "Refused: the user denied " + app->name + ". Don't ask for it again in this request; do the work another way or ask the user.";
@@ -1057,7 +1070,8 @@ std::string command(const std::string& rest, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
     const std::string verb = words.empty() ? "" : to_lower(words[0]);
     const std::string name = words.size() > 1 ? trim(rest.substr(rest.find(words[0]) + words[0].size())) : "";
-    Settings settings = Settings::load(home);
+    const bool changes = verb == "on" || verb == "off" || ((verb == "forget" || verb == "deny") && !name.empty());
+    Settings settings = changes ? Settings::to_change(home) : Settings::load(home);
     if (verb == "on" || verb == "off") {
         settings.enabled = verb == "on";
         settings.save(home);
@@ -1087,6 +1101,7 @@ std::string command(const std::string& rest, const fs::path& home) {
         return "Denied " + entry.name + ". Mason never asks for it.";
     }
     if (!verb.empty() && verb != "list") return "/computer              Computer use on or off, and the apps\n/computer on|off       Let Mason use apps on this computer\n/computer forget NAME  Remove an app from Always allowed or Denied\n/computer deny NAME    Never ask for an app";
+    if (const std::string problem = Settings::problem(home); !problem.empty()) throw Error(problem);
     std::vector<std::string> always, never;
     for (const Settings::Entry& entry : settings.always_allowed) always.push_back(entry.name);
     for (const Settings::Entry& entry : settings.denied) never.push_back(entry.name);

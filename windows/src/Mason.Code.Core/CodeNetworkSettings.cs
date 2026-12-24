@@ -38,10 +38,7 @@ public static class CodeNetworkSettings
         var path = File_(root);
         CodeSavedFile.ToChange<Saved>(path, ComputerWhat, AsSaved);
         if (mode != CodeNetworkMode.Off) { if (File.Exists(path)) File.Delete(path); return; }
-        Directory.CreateDirectory(root);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new { mode = "offline" }));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(new { mode = "offline" }));
     }
 
     /// <summary>The settings in the order the app lists them.</summary>
@@ -90,10 +87,7 @@ public static class CodeNetworkSettings
         var hosts = new SortedSet<string>((CodeSavedFile.ToChange<string[]>(ChatFile(root), ChatWhat) ?? []).OfType<string>().Select(h => h.ToLowerInvariant()), StringComparer.Ordinal);
         if (allowed) { if (hosts.Count >= 200) throw new InvalidOperationException("Chat can always allow up to 200 hosts."); hosts.Add(CodeNetworkPolicy.Host(host, 443)); }
         else hosts.Remove(host.ToLowerInvariant());
-        Directory.CreateDirectory(root);
-        var path = ChatFile(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(hosts.ToArray()));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(ChatFile(root), JsonSerializer.Serialize(hosts.ToArray()));
     }
 
     static string Name(CodeNetworkMode mode) => mode == CodeNetworkMode.Off ? "off" : "ask";

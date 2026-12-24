@@ -103,9 +103,7 @@ public static class ModelRecords
     {
         try
         {
-            var path = Path.Combine(dataRoot, "model-launches", profileId.ToString("N") + ".json"); var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new { Model = new { Path = modelPath } })); File.Move(temporary, path, true);
+            WriteAtomic(Path.Combine(dataRoot, "model-launches", profileId.ToString("N") + ".json"), JsonSerializer.Serialize(new { Model = new { Path = modelPath } }));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
@@ -138,11 +136,12 @@ public static class ModelRecords
     public static ModelRecord? Find(string dataRoot, string key) => Load(dataRoot).Models.GetValueOrDefault(key);
     public static string Serialize(ModelRecordFile file) => JsonSerializer.Serialize(file, Options);
 
+    /// <summary>Saves the text in one step: whoever reads the file finds all of the old text or all of the new one.</summary>
     public static void WriteAtomic(string path, string text)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try { File.WriteAllText(temp, text); File.Move(temp, path, true); }
+        try { File.WriteAllText(temp, text); CodeSavedFile.Replace(temp, path); }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     /// <summary>Runs <paramref name="work"/> while holding NAME.lock in the data home, retrying for up to five seconds

@@ -48,6 +48,20 @@ namespace mason {
 
 // ---- approval rules --------------------------------------------------------------------------------------------
 
+namespace {
+/// What a file of saved rules holds.
+std::vector<ApprovalRules::Rule> rules_from(const json& saved) {
+    std::vector<ApprovalRules::Rule> rules;
+    for (const json& item : saved_file::list(saved)) {
+        const std::string tool = item.at("tool").get<std::string>();
+        // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
+        if (trim(tool).empty()) throw Error("A rule without its tool.");
+        rules.push_back({canonical_tool(tool), item.at("prefix").get<std::string>(), item.value("allow", true)});
+    }
+    return rules;
+}
+}  // namespace
+
 ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace, const std::string& what) : workspace_(workspace), what_(what) {
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (unsigned char byte : workspace) hash = (hash ^ byte) * 0x100000001b3ULL;
@@ -55,32 +69,25 @@ ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace,
     std::snprintf(name, sizeof name, "%llx.json", static_cast<unsigned long long>(hash));
     file_ = folder(home) / name;
     try {
-        const json saved = saved_file::read(file_);
-        if (!saved.is_null() && !saved.is_array()) throw Error("Not a list of rules.");
-        for (const json& item : saved) {
-            const std::string tool = item.at("tool").get<std::string>();
-            // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
-            if (trim(tool).empty()) throw Error("A rule without its tool.");
-            rules_.push_back({canonical_tool(tool), item.at("prefix").get<std::string>(), item.value("allow", true)});
-        }
-    } catch (const std::exception&) {
-        rules_.clear();
-        unread_ = true;
+        rules_ = saved_file::read(file_, what_, rules_from);
+    } catch (const std::exception& error) {
+        problem_ = error.what();
     }
 }
 
-std::string ApprovalRules::problem() const { return unread_ ? saved_file::unread(what_, file_) : ""; }
+std::string ApprovalRules::warning() const { return problem_.empty() ? "" : problem_ + " " + kUnheld; }
 
-std::string ApprovalRules::warning() const { return unread_ ? problem() + " " + kUnheld : ""; }
-
-void ApprovalRules::may_change() const {
-    if (unread_) throw Error(saved_file::refusal(what_, file_));
+void ApprovalRules::may_change() {
+    if (problem_.empty()) return;
+    // It can be right again by now.
+    rules_ = saved_file::to_change(file_, what_, rules_from);
+    problem_.clear();
 }
 
 saved_rules::Verdict ApprovalRules::judge(const ApprovalRequest& request, const std::string& folder) const {
     using saved_rules::Answer;
     // "Always allow…" could not be saved, so it isn't offered.
-    if (unread_) return {};
+    if (!problem_.empty()) return {};
     if (request.command || saved_rules::is_command(request.tool)) return saved_rules::judge_command(rules_, request.tool, request.command.value_or(saved_rules::Command{request.subject}));
     if (!request.files.empty() || saved_rules::is_edit(request.tool)) {
         return saved_rules::judge_edit(rules_, request.tool, folder.empty() ? workspace_ : folder, request.files.empty() ? std::vector<std::string>{request.subject} : request.files);
@@ -121,7 +128,7 @@ void ApprovalRules::persist() const {
         if (!rule.allow) item["allow"] = false;
         saved.push_back(std::move(item));
     }
-    write_file_atomic(file_, saved.dump(1));
+    saved_file::write(file_, saved.dump(1), what_, rules_from);
 }
 
 // ---- the ask for a command -------------------------------------------------------------------------------------
@@ -1055,6 +1062,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
     } flush_at_end{depth_ == 0};
     apply_session_thinking(session);
     std::string input = request;
+    std::optional<FollowUp> queued;  // the message this request came from, when it waited in the line
     if (to_lower(trim(request)) == "/queue") {
         const FollowUp* next = next_follow_up(session.pending_input);
         if (!next) {
@@ -1065,8 +1073,8 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             return;
         }
         input = next->text;
-        const std::string id = next->id;
-        session.pending_input.erase(std::remove_if(session.pending_input.begin(), session.pending_input.end(), [&](const FollowUp& item) { return item.id == id; }), session.pending_input.end());
+        queued = *next;
+        session.pending_input.erase(std::remove_if(session.pending_input.begin(), session.pending_input.end(), [&](const FollowUp& item) { return item.id == queued->id; }), session.pending_input.end());
     }
     {
         std::lock_guard<std::mutex> guard(inbox_lock_);
@@ -1144,6 +1152,8 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         }
 
         const bool stopping = is_cancelled(cancel);
+        // A message from the line whose request could not begin still waits there.
+        const bool unbegun = queued && session.turns.size() == turns_before;
         bool continuing = false, steering = false;
         std::vector<FollowUp> arrived;
         {
@@ -1152,18 +1162,19 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             arrived.swap(inbox_);
             session.pending_input.insert(session.pending_input.end(), arrived.begin(), arrived.end());
             if (session.pending_input.size() > kFollowUpLimit) session.pending_input.erase(session.pending_input.begin(), session.pending_input.end() - static_cast<std::ptrdiff_t>(kFollowUpLimit));
-            const FollowUp* next = stopping ? nullptr : next_follow_up(session.pending_input);
+            const FollowUp* next = stopping || unbegun ? nullptr : next_follow_up(session.pending_input);
             continuing = next && (next->steer || session.state == "Completed");
             if (continuing) {
                 input = next->text;
                 steering = next->steer;
-                const std::string id = next->id;
-                session.pending_input.erase(std::remove_if(session.pending_input.begin(), session.pending_input.end(), [&](const FollowUp& item) { return item.id == id; }), session.pending_input.end());
+                queued = *next;
+                session.pending_input.erase(std::remove_if(session.pending_input.begin(), session.pending_input.end(), [&](const FollowUp& item) { return item.id == queued->id; }), session.pending_input.end());
             } else {
                 accepting_ = false;
+                if (unbegun) session.pending_input.insert(session.pending_input.begin(), *queued);
             }
         }
-        if (!arrived.empty() || continuing) store_.save(session);
+        if (!arrived.empty() || continuing || unbegun) store_.save(session);
         if (!continuing) {
             // Whatever the request left running in the background ends with it.
             jobs_.stop_all();
@@ -1406,6 +1417,17 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         end_run(session, "failed", false);
         return;
     }
+    // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
+    // begins (docs/design/review-fixes.md §26).
+    try {
+        policy_ = policies::load(rules_home_, workspace->root());
+        if (const std::string unread = project_notes::problem(store_.home(), workspace->root()); !unread.empty()) throw Error(unread);
+    } catch (const std::exception& error) {
+        session.state = "Failed";
+        session.detail = error.what();
+        end_run(session, "failed", false);
+        return;
+    }
     // Comments on lines of the project travel with the request, and only while those files are unchanged.
     if (!resuming) {
         try {
@@ -1426,7 +1448,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     if (!resuming) session.comments.clear();
     if (session.title == "New session") session.title = utf8_length(input) > 55 ? utf8_prefix(input, 55) + "…" : input;
-    policy_ = policies::load(store_.home(), workspace->root());
     std::vector<ToolSpec> offered = offered_tools(session, *workspace);
     // browse_page is offered wherever a browser is installed (harness-like-codex-claude.md §3); only the older check_page
     // stays tied to a request about a page.
@@ -3016,20 +3037,25 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
         allowed_note = "\n[The user allowed writing to " + found->folder + " for this project; it ran again in the sandbox.]";
     } else if (!outside) {
         // Allow the host (or the internet): this project's internet becomes Ask (kept for its later sessions too), the
-        // host is kept with the project's allowed hosts, and the command runs again through the relay.
+        // host is kept with the project's allowed hosts, and the command runs again through the relay. What can't be saved
+        // counts for now (docs/design/review-fixes.md §26), and the step says why.
+        const std::string host = picked == step_out::allow_host(found->host) ? found->host : "";
+        std::string unsaved;
         try {
             network_settings::set_project(rules_home_, session.project.empty() ? session.workspace : session.project, "ask");
-            if (!found->host.empty() && picked == step_out::allow_host(found->host)) {
-                ApprovalRules(rules_home_, session.listed_under()).add(saved_rules::kHosts, found->host);
-                if (network_) network_->allow(found->host);
-            }
-        } catch (const std::exception&) {
-            // Kept for this session at least.
+        } catch (const std::exception& error) {
+            unsaved = error.what();
+        }
+        try {
+            if (!host.empty()) ApprovalRules(rules_home_, session.listed_under()).add(saved_rules::kHosts, host);
+        } catch (const std::exception& error) {
+            unsaved = error.what();
         }
         session.network = "ask";
         store_.save(session);
-        allowed_note = found->host.empty() || picked != step_out::allow_host(found->host) ? "\n[The user allowed internet for this project; it ran again through Mason's relay.]"
-                                                                                          : "\n[The user allowed " + found->host + " for this project; it ran again through Mason's relay.]";
+        if (NetworkRelay* through = host.empty() ? nullptr : relay(session)) through->allow(host);
+        if (!unsaved.empty()) activity.subject += " · not saved for this project: " + unsaved;
+        allowed_note = "\n[The user allowed " + (host.empty() ? "internet" : host) + (unsaved.empty() ? " for this project" : " for now") + "; it ran again through Mason's relay.]";
     }
     emit_({AgentEvent::Kind::Status, outside ? "Running the command outside the sandbox" : writing ? "Running the command again" : "Running the command again with internet", {}});
     const snapshot::Map before = snapshot::capture(workspace, snapshot_);

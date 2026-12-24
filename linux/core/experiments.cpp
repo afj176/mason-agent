@@ -2,6 +2,7 @@
 
 #include "git_state.hpp"
 #include "shell.hpp"
+#include "saved_file.hpp"
 #include "rx.hpp"
 #include "trust.hpp"
 
@@ -44,13 +45,25 @@ std::string real(const std::string& path) {
     return resolved.empty() ? path : resolved.string();
 }
 
+constexpr const char* kExperiments = "The list of experiments";
+
+std::vector<Experiment> experiments_from(const json& saved) {
+    std::vector<Experiment> all;
+    for (const json& item : saved_file::list(saved)) {
+        all.push_back({item.at("name").get<std::string>(), item.value("parent", ""), item.at("path").get<std::string>(), item.value("branch", ""), item.value("revision", ""),
+                       static_cast<std::time_t>(item.value("created", 0LL))});
+    }
+    return all;
+}
+
+std::vector<Experiment> to_change(const fs::path& home) { return saved_file::to_change(home / "experiments.json", kExperiments, experiments_from); }
+
 void save(const std::vector<Experiment>& all, const fs::path& home) {
     json list = json::array();
     for (const Experiment& item : all) {
         list.push_back({{"name", item.name}, {"parent", item.parent}, {"path", item.path}, {"branch", item.branch}, {"revision", item.revision}, {"created", static_cast<long long>(item.created)}});
     }
-    fs::create_directories(home);
-    write_file_atomic(home / "experiments.json", list.dump(2));
+    saved_file::write(home / "experiments.json", list.dump(2), kExperiments, experiments_from);
 }
 
 bool same(const Experiment& a, const Experiment& b) { return a.parent == b.parent && a.name == b.name && a.path == b.path; }
@@ -96,24 +109,7 @@ std::string create_worktree(const Workspace& project, const std::string& destina
     return real(place);
 }
 
-std::vector<Experiment> load(const fs::path& home) {
-    std::vector<Experiment> all;
-    if (!fs::exists(home / "experiments.json")) return all;
-    const json parsed = json::parse(read_file(home / "experiments.json"), nullptr, false);
-    if (!parsed.is_array()) return all;
-    for (const json& item : parsed) {
-        if (!item.is_object()) continue;
-        Experiment experiment;
-        experiment.name = item.value("name", "");
-        experiment.parent = item.value("parent", "");
-        experiment.path = item.value("path", "");
-        experiment.branch = item.value("branch", "");
-        experiment.revision = item.value("revision", "");
-        experiment.created = static_cast<std::time_t>(item.value("created", 0LL));
-        if (!experiment.name.empty() && !experiment.path.empty()) all.push_back(experiment);
-    }
-    return all;
-}
+std::vector<Experiment> load(const fs::path& home) { return saved_file::read(home / "experiments.json", kExperiments, experiments_from); }
 
 std::vector<Experiment> list(const Workspace& workspace, const fs::path& home) {
     const std::string root = real(workspace.root());
@@ -162,7 +158,7 @@ std::pair<int, int> counts(const std::string& patch) {
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home) {
     if (!rx::regex_match(name, rx::regex("[A-Za-z0-9][A-Za-z0-9_-]{0,40}"))) throw Error("Name the experiment with letters, digits, - or _ (up to 41 characters).");
     const std::string root = real(workspace.root());
-    std::vector<Experiment> all = load(home);
+    std::vector<Experiment> all = to_change(home);
     for (const Experiment& item : all) {
         if (item.parent == root && to_lower(item.name) == to_lower(name)) throw Error("This project already has an experiment named " + name + ".");
     }
@@ -311,6 +307,8 @@ void apply_file(const Experiment& experiment, const std::string& path) {
 
 std::string command(const std::string& rest, const Workspace& workspace, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
+    const std::string verb = words.empty() ? "list" : to_lower(words[0]);
+    if (verb == "new" || verb == "forget") to_change(home);  // a change is refused in the words for one
     const std::vector<Experiment> all = list(workspace, home);
     auto named = [&](size_t at) -> Experiment {
         const std::string name = at < words.size() ? words[at] : "";
@@ -324,7 +322,6 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
         for (size_t i = from; i < to; i++) text += (i > from ? " " : "") + words[i];
         return text;
     };
-    const std::string verb = words.empty() ? "list" : to_lower(words[0]);
     if (verb == "list") {
         if (all.empty()) return "No experiments. /experiment new NAME copies this project, as it stands, into a worktree beside it.";
         std::string text;
@@ -371,7 +368,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     if (verb == "forget") {
         const Experiment experiment = named(1);
         std::vector<Experiment> kept;
-        for (const Experiment& item : load(home)) {
+        for (const Experiment& item : to_change(home)) {
             if (!same(item, experiment)) kept.push_back(item);
         }
         save(kept, home);

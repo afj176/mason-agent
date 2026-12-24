@@ -116,8 +116,6 @@ public static partial class CodeMcpNative
         if (server.Executable == null) return;
         var saved = CodeSavedFile.ReadOrPutAside<JsonObject>(StartedFile(home)) ?? new JsonObject();
         saved[server.Name] = StartKey(server);
-        Directory.CreateDirectory(home);
-        var temporary = StartedFile(home) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temporary, saved.ToJsonString(new JsonSerializerOptions { WriteIndented = true })); File.Move(temporary, StartedFile(home), true);
+        ModelRecords.WriteAtomic(StartedFile(home), saved.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 }

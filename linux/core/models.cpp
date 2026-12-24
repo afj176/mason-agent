@@ -2,6 +2,7 @@
 #include "downloads.hpp"
 #include "abilities.hpp"
 #include "model_sizes.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -172,7 +173,7 @@ bool same_folder(const std::string& a, const std::string& b) { return folder_pat
 }  // namespace
 
 void change_model_folder(const std::string& action, const std::string& value) {
-    Preferences prefs = Preferences::load();
+    Preferences prefs = Preferences::to_change();
     const auto same = [](const std::string& path) { return [path](const std::string& other) { return same_folder(other, path); }; };
     if (action == "common" && (value == "on" || value == "off")) {
         prefs.include_common = value == "on";
@@ -792,14 +793,7 @@ void prune_older(const std::string& answered) {
     if (build == 0 || is_link(root) || is_link(root.parent_path())) return;
     std::error_code failure;
     // Without its settings Mason doesn't know which build was chosen, so nothing goes.
-    const fs::path settings = data_home() / "preferences.json";
-    if (fs::exists(settings, failure)) {
-        try {
-            if (!json::parse(read_file(settings), nullptr, false).is_object()) return;
-        } catch (const std::exception&) {
-            return;
-        }
-    }
+    if (!Preferences::problem().empty()) return;
     std::set<fs::path> kept;
     for (const std::string& runtime : {answered, Preferences::load().runtime, find()}) kept.insert(build_folder_of(runtime).filename());
     std::vector<fs::path> going;
@@ -1626,49 +1620,57 @@ std::vector<RunningServer> detect_servers() {
     return all;
 }
 
-Preferences Preferences::load() {
+namespace {
+constexpr const char* kSavedSettings = "The saved settings";
+fs::path preferences_file() { return data_home() / "preferences.json"; }
+
+Preferences preferences_from(const json& given) {
     Preferences preferences;
-    try {
-        const json saved = json::parse(read_file(data_home() / "preferences.json"), nullptr, false);
-        if (!saved.is_object()) return preferences;
-        if (saved.contains("lastEndpoint") && saved["lastEndpoint"].is_object()) {
-            preferences.last_endpoint = ModelEndpoint{saved["lastEndpoint"].value("url", ""), saved["lastEndpoint"].value("model", ""), ""};
+    const json saved = saved_file::object(given);
+    if (saved.contains("lastEndpoint") && saved["lastEndpoint"].is_object()) {
+        preferences.last_endpoint = ModelEndpoint{saved["lastEndpoint"].value("url", ""), saved["lastEndpoint"].value("model", ""), ""};
+    }
+    preferences.last_model_path = saved.value("lastModelPath", "");
+    preferences.last_context = saved.value("lastContext", 0);
+    preferences.last_cpu = saved.value("lastCpu", false);
+    preferences.last_cache = {saved.value("lastKv", "f16"), saved.value("lastLayers", -1)};
+    if (saved.contains("modelSetups") && saved["modelSetups"].is_object()) {
+        for (const auto& [path, value] : saved["modelSetups"].items()) {
+            if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
+                !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
+            const auto context = value["context"].get<int64_t>();
+            if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}, value.value("byHand", false)};
         }
-        preferences.last_model_path = saved.value("lastModelPath", "");
-        preferences.last_context = saved.value("lastContext", 0);
-        preferences.last_cpu = saved.value("lastCpu", false);
-        preferences.last_cache = {saved.value("lastKv", "f16"), saved.value("lastLayers", -1)};
-        if (saved.contains("modelSetups") && saved["modelSetups"].is_object()) {
-            for (const auto& [path, value] : saved["modelSetups"].items()) {
-                if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
-                    !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
-                const auto context = value["context"].get<int64_t>();
-                if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}, value.value("byHand", false)};
-            }
+    }
+    preferences.python = saved.value("python", "");
+    preferences.runtime = saved.value("runtime", "");
+    preferences.full_step_details = saved.value("fullStepDetails", false);
+    preferences.step_limit = saved.value("stepLimit", 0);
+    preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
+    preferences.thread_beside_panel = std::max(0, saved.value("threadBesidePanel", 0));
+    preferences.sidebar_width = std::max(0, saved.value("sidebarWidth", 0));
+    preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
+    preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
+    preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
+    preferences.include_common = saved.value("includeCommonModelFolders", true);
+    preferences.model_destination = saved.value("modelDestination", "");
+    preferences.previous_downloads = saved.value("previousDownloads", std::vector<std::string>{});
+    if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
+        for (const json& folder : saved["modelFolders"]) {
+            if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
         }
-        preferences.python = saved.value("python", "");
-        preferences.runtime = saved.value("runtime", "");
-        preferences.full_step_details = saved.value("fullStepDetails", false);
-        preferences.step_limit = saved.value("stepLimit", 0);
-        preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
-        preferences.thread_beside_panel = std::max(0, saved.value("threadBesidePanel", 0));
-        preferences.sidebar_width = std::max(0, saved.value("sidebarWidth", 0));
-        preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
-        preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
-        preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
-        preferences.include_common = saved.value("includeCommonModelFolders", true);
-        preferences.model_destination = saved.value("modelDestination", "");
-        preferences.previous_downloads = saved.value("previousDownloads", std::vector<std::string>{});
-        if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
-            for (const json& folder : saved["modelFolders"]) {
-                if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
-            }
-        }
-    } catch (const Error&) {
-        // Nothing remembered yet.
     }
     return preferences;
 }
+}  // namespace
+
+Preferences Preferences::load() { return saved_file::read_or_nothing(preferences_file(), preferences_from); }
+
+std::string Preferences::problem() { return saved_file::problem(preferences_file(), kSavedSettings, preferences_from); }
+
+Preferences Preferences::read() { return saved_file::read(preferences_file(), kSavedSettings, preferences_from); }
+
+Preferences Preferences::to_change() { return saved_file::to_change(preferences_file(), kSavedSettings, preferences_from); }
 
 void Preferences::save(bool report_failure) const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
@@ -1692,7 +1694,7 @@ void Preferences::save(bool report_failure) const {
     if (!previous_downloads.empty()) saved["previousDownloads"] = previous_downloads;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
-    try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) { if (report_failure) throw; }
+    try { saved_file::write(preferences_file(), saved.dump(1), kSavedSettings, preferences_from); } catch (const Error&) { if (report_failure) throw; }
 }
 
 // ---- Hugging Face ----------------------------------------------------------------------------------------------

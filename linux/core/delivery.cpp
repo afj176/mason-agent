@@ -1,6 +1,7 @@
 #include "delivery.hpp"
 
 #include "shell.hpp"
+#include "saved_file.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
@@ -41,15 +42,13 @@ std::string gh(const Workspace& workspace, const std::vector<std::string>& argum
     return fs::exists(printed.path) ? trim(read_file(printed.path)) : "";
 }
 
-std::vector<DeliveryDraft> load(const fs::path& home) {
+constexpr const char* kDrafts = "The list of draft pull requests";
+
+std::vector<DeliveryDraft> drafts_from(const json& saved) {
     std::vector<DeliveryDraft> all;
-    if (!fs::exists(home / "deliveries.json")) return all;
-    const json parsed = json::parse(read_file(home / "deliveries.json"), nullptr, false);
-    if (!parsed.is_array()) return all;
-    for (const json& item : parsed) {
-        if (!item.is_object()) continue;
+    for (const json& item : saved_file::list(saved)) {
         DeliveryDraft draft;
-        draft.id = item.value("id", "");
+        draft.id = item.at("id").get<std::string>();
         draft.workspace = item.value("workspace", "");
         draft.base = item.value("base", "");
         draft.base_commit = item.value("baseCommit", "");
@@ -59,15 +58,14 @@ std::vector<DeliveryDraft> load(const fs::path& home) {
         draft.repository = item.value("repository", "");
         draft.branch = item.value("branch", "");
         draft.url = item.value("url", "");
-        if (item.contains("paths") && item["paths"].is_array()) {
-            for (const json& path : item["paths"]) {
-                if (path.is_string()) draft.paths.push_back(path.get<std::string>());
-            }
-        }
-        if (!draft.id.empty()) all.push_back(draft);
+        if (item.contains("paths")) draft.paths = item["paths"].get<std::vector<std::string>>();
+        all.push_back(draft);
     }
     return all;
 }
+
+std::vector<DeliveryDraft> load(const fs::path& home) { return saved_file::read(home / "deliveries.json", kDrafts, drafts_from); }
+std::vector<DeliveryDraft> to_change(const fs::path& home) { return saved_file::to_change(home / "deliveries.json", kDrafts, drafts_from); }
 
 void save(const std::vector<DeliveryDraft>& all, const fs::path& home) {
     json list = json::array();
@@ -77,8 +75,7 @@ void save(const std::vector<DeliveryDraft>& all, const fs::path& home) {
         if (!draft.url.empty()) item["url"] = draft.url;
         list.push_back(item);
     }
-    fs::create_directories(home);
-    write_file_atomic(home / "deliveries.json", list.dump(2));
+    saved_file::write(home / "deliveries.json", list.dump(2), kDrafts, drafts_from);
 }
 
 std::string field(const json& object, const char* name) {
@@ -148,6 +145,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     if (title.empty() || utf8_length(title) > 120 || title.find('\n') != std::string::npos || selected.empty() || selected.size() > 128) {
         throw Error("Choose reviewed hunks and a pull request title of up to 120 characters.");
     }
+    to_change(home);  // before a commit is made that could not be kept
     const DeliveryReview reviewed = review(workspace, base);
     if (reviewed.revision != pinned) throw Error(base + " moved since you reviewed. Review again.");
     std::vector<ReviewedPatch> patches;
@@ -189,7 +187,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     for (const std::string& path : made.paths) made.body += "- " + path + "\n";
     made.body += patches.size() != reviewed.patches.size() ? "\nThis is a selection of the checkout's changes." : "\nThis is every change in the checkout against " + base + ".";
     std::vector<DeliveryDraft> kept;
-    for (const DeliveryDraft& other : load(home)) {
+    for (const DeliveryDraft& other : to_change(home)) {
         if (other.workspace != made.workspace) kept.push_back(other);
     }
     kept.push_back(made);
@@ -198,6 +196,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
 }
 
 std::string publish(const Workspace& workspace, const DeliveryDraft& draft, const fs::path& home) {
+    to_change(home);  // before anything goes to GitHub whose address could not be kept
     check_branch(draft.base);
     check_branch(draft.branch);
     const std::string origin = repository(experiments::git(workspace, {"remote", "get-url", "origin"}));
@@ -218,7 +217,7 @@ std::string publish(const Workspace& workspace, const DeliveryDraft& draft, cons
         url = field(earlier[0], "url");
     }
     if (url.empty()) url = gh(workspace, {"pr", "create", "--draft", "--repo", draft.repository, "--base", draft.base, "--head", draft.branch, "--title", draft.title, "--body", draft.body});
-    std::vector<DeliveryDraft> all = load(home);
+    std::vector<DeliveryDraft> all = to_change(home);
     for (DeliveryDraft& other : all) {
         if (other.id == draft.id) other.url = url;
     }

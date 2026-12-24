@@ -57,16 +57,8 @@ public static class CodeSchedules
     /// one: then nothing may be written over it.</summary>
     public static List<CodeSchedule> Read(string root)
     {
-        var path = Location(root);
-        if (!File.Exists(path)) return [];
-        try
-        {
-            var text = File.ReadAllText(path);
-            if (string.IsNullOrWhiteSpace(text)) return [];
-            if (JsonSerializer.Deserialize<List<CodeSchedule>>(text) is { } all && all.All(s => s is { Name: not null, Workspace: not null, Prompt: not null })) return all;
-        }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
-        throw new IOException(Unreadable);
+        var all = CodeSavedFile.Read<List<CodeSchedule>>(Location(root), "The list of schedules") ?? [];
+        return all.All(s => s is { Name: not null, Workspace: not null, Prompt: not null }) ? all : throw new IOException(Unreadable);
     }
     /// <summary>The list, and none when it can't be read.</summary>
     public static List<CodeSchedule> Load(string root) { try { return Read(root); } catch (IOException) { return []; } }

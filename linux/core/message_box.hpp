@@ -84,9 +84,14 @@ private:
 std::string saved(const Drafts& drafts, const Waiting& held);
 /// Reads that back, for the sessions and chats that are still there.
 Drafts read(const std::string& saved, const std::set<std::string>& boxes);
+/// The same from the file. One that can't be read is put aside, so what was typed is not written over.
+Drafts load(const fs::path& file, const std::set<std::string>& boxes);
 
 /// Whether a chat has the message that was sent. One it refused, or that could not be saved, goes back to the box.
 bool took(const ChatConversation& before, const ChatConversation* after);
+/// The same for a session, which had `turns` requests before: one that could not begin is not in it. A button's words are
+/// never missed.
+bool took(const Outgoing& message, size_t turns, const Session& after);
 /// The line over a chat's box: why the last message is back in it (`problem`), else what the model does not read of the
 /// conversation. A question that got no answer says so in the conversation itself.
 std::string over_chat(const ChatConversation& chat, const std::string& problem);

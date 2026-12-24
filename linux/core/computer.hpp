@@ -37,7 +37,10 @@ struct Settings {
     bool enabled = false;
     std::vector<Entry> always_allowed, denied;
     bool show_hidden_after = true;
+    /// Off, and no apps, when they can't be read; `problem` says so then, and `to_change` and `save` refuse.
     static Settings load(const fs::path& home);
+    static Settings to_change(const fs::path& home);
+    static std::string problem(const fs::path& home);
     void save(const fs::path& home) const;
     bool is_always(const std::string& id) const;
     bool is_denied(const std::string& id) const;

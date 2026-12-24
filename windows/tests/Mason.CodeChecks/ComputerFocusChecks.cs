@@ -124,6 +124,15 @@ static partial class ComputerUseChecks
         check(last_.Kept && last_.Took, "Esc in the terminal picks the last answer, Wait, which leaves the other session alone");
         var pressed = await Busy(0);
         check(!pressed.Kept && pressed.Took, "only Stop it and continue takes the computer from the other session");
+        // The one that waits looks again and again whether the computer is free. Windows deletes no file that is open to be read only.
+        using (var stop = new CancellationTokenSource())
+        {
+            Guid mine = Guid.NewGuid(), waiting = Guid.NewGuid(); int kept = 0;
+            var looks = Task.Run(() => { while (!stop.IsCancellationRequested) CodeComputerLock.Holder(data, waiting); });
+            for (int n = 0; n < 200; n++) { CodeComputerLock.TryTake(data, mine); CodeComputerLock.Release(data, mine); if (CodeComputerLock.Holder(data, waiting) != null) kept++; }
+            stop.Cancel(); await looks;
+            check(kept == 0, "a session that waits for the computer doesn't keep the other one from giving it back: " + kept + " of 200 times it stayed taken");
+        }
 
         // Taken over between two calls of one request.
         foreach (bool done in new[] { true, false })

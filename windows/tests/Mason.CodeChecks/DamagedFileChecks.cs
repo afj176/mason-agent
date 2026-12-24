@@ -108,6 +108,13 @@ static class DamagedFileChecks
         using (var store = new CodeStore(list.Folder, lazy: true)) check(store.Projects.Count == 2 && store.Unreadable.Count == 0, "The next start has a good list again");
         File.WriteAllBytes(list.Projects, "[]"u8.ToArray());
         using (var store = new CodeStore(list.Folder, lazy: true)) check(store.Unreadable.SequenceEqual(["The project list could not be read: code-projects.damaged-2.json"]) && File.ReadAllBytes(Path.Combine(list.Folder, "code-projects.damaged.json")).AsSpan().SequenceEqual(Damaged), "A second damaged list doesn't take the place of the first");
+        // Another program has the files open, such as one that makes backups: that is no damage.
+        FileStream Open(string file) => new(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        var open = new Place(root, "open"); File.Delete(Path.Combine(open.Folder, CodeStore.IndexFile));
+        using (var first = Open(open.Projects)) using (var second = Open(open.FileOf(open.First)))
+        using (var store = new CodeStore(open.Folder))
+            check(store.Unreadable.Count == 0 && store.Sessions.Count == 3 && store.Projects.Count == 2 && !Directory.EnumerateFiles(open.Folder, "*damaged*").Any(), "Sessions and a project list that another program has open are read all the same: " + string.Join(", ", store.Unreadable));
+        using (var index = Open(Path.Combine(open.Folder, CodeStore.IndexFile))) check(CodeStore.ReadIndex(open.Folder)?.Count == 3, "And so is the list of sessions of another terminal");
         // A list that names what isn't there is no reason to stop.
         var lost = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(list.Projects))!; lost["SelectedProjectId"] = JsonSerializer.SerializeToElement(Guid.NewGuid());
         File.WriteAllText(list.Projects, JsonSerializer.Serialize(lost));

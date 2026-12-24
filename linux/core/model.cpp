@@ -6,6 +6,7 @@
 #include "models.hpp"
 #include "numbers.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 #include "written_calls.hpp"
 
 #include <algorithm>
@@ -807,6 +808,19 @@ bool lan_host(const std::string& host) {
 }
 
 fs::path remote_file(const fs::path& home) { return home / "remote-model-servers.json"; }
+constexpr const char* kRemoteServers = "The list of model servers on other computers";
+
+std::vector<RemoteServer> servers_from(const json& saved) {
+    std::vector<RemoteServer> found;
+    for (const json& item : saved_file::list(saved)) found.push_back({item.at("url").get<std::string>(), item.value("key", "")});
+    return found;
+}
+
+void save_servers(const fs::path& home, const std::vector<RemoteServer>& servers) {
+    json list = json::array();
+    for (const RemoteServer& item : servers) list.push_back({{"url", item.url}, {"key", item.key}});
+    saved_file::write(remote_file(home), list.dump(2), kRemoteServers, servers_from);
+}
 
 std::string root_of(const std::string& url) {
     std::string root = trim(url);
@@ -817,20 +831,9 @@ std::string root_of(const std::string& url) {
 
 }  // namespace
 
-std::vector<RemoteServer> remote_servers(const fs::path& home) {
-    std::vector<RemoteServer> found;
-    std::error_code failure;
-    if (!fs::is_regular_file(remote_file(home), failure)) return found;
-    try {
-        const json list = json::parse(read_file(remote_file(home)), nullptr, false);
-        if (!list.is_array()) return found;
-        for (const json& item : list) {
-            if (item.is_object() && item.contains("url") && item["url"].is_string()) found.push_back({item["url"].get<std::string>(), item.value("key", "")});
-        }
-    } catch (const std::exception&) {
-    }
-    return found;
-}
+std::vector<RemoteServer> remote_servers(const fs::path& home) { return saved_file::read_or_nothing(remote_file(home), servers_from); }
+
+std::string remote_servers_problem(const fs::path& home) { return saved_file::problem(remote_file(home), kRemoteServers, servers_from); }
 
 bool is_remote_url(const std::string& url) {
     const std::string host = server_host(url);
@@ -854,25 +857,20 @@ void add_remote_server(const fs::path& home, const std::string& url, const std::
     if (host.empty()) throw Error("Use the server's address, such as http://192.168.1.20:8080.");
     if (loopback_host(host)) throw Error("That server is on this computer; it needs no adding.");
     if (!lan_host(host)) throw Error(host + " is not on the local network. Add a server by its private address (192.168.x.x, 10.x.x.x), a .local name, or its one-word host name.");
-    std::vector<RemoteServer> servers = remote_servers(home);
+    std::vector<RemoteServer> servers = saved_file::to_change(remote_file(home), kRemoteServers, servers_from);
     const std::string root = root_of(url);
     servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const RemoteServer& item) { return root_of(item.url) == root; }), servers.end());
     servers.push_back({root, key});
-    json list = json::array();
-    for (const RemoteServer& item : servers) list.push_back({{"url", item.url}, {"key", item.key}});
-    fs::create_directories(home);
-    write_file_atomic(remote_file(home), list.dump(2));
+    save_servers(home, servers);
 }
 
 void remove_remote_server(const fs::path& home, const std::string& url) {
-    std::vector<RemoteServer> servers = remote_servers(home);
+    std::vector<RemoteServer> servers = saved_file::to_change(remote_file(home), kRemoteServers, servers_from);
     const std::string root = root_of(url);
     const size_t before = servers.size();
     servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const RemoteServer& item) { return root_of(item.url) == root; }), servers.end());
     if (servers.size() == before) throw Error("No remote server " + url + " was added.");
-    json list = json::array();
-    for (const RemoteServer& item : servers) list.push_back({{"url", item.url}, {"key", item.key}});
-    write_file_atomic(remote_file(home), list.dump(2));
+    save_servers(home, servers);
 }
 
 std::string remote_command(const std::string& arguments, const fs::path& home) {
@@ -887,7 +885,7 @@ std::string remote_command(const std::string& arguments, const fs::path& home) {
         return "Removed " + root_of(words[1]) + ".";
     }
     if (!verb.empty()) throw Error("Use /remote, /remote add URL [API_KEY] or /remote remove URL.");
-    const std::vector<RemoteServer> servers = remote_servers(home);
+    const std::vector<RemoteServer> servers = saved_file::read(remote_file(home), kRemoteServers, servers_from);
     if (servers.empty()) return "No model servers on other computers. Add one with /remote add http://192.168.1.20:8080 [API_KEY].";
     std::string said;
     for (const RemoteServer& item : servers) said += (said.empty() ? "" : "\n") + item.url + "  (remote" + (item.key.empty() ? "" : ", with a key") + ")";
@@ -906,7 +904,7 @@ std::string validated_endpoint(const std::string& text) {
     if (!(to_lower(bare) == "localhost" || bare == "::1" || rx::regex_match(bare, loopback))) {
         // A server on another computer only when the user added it (§15).
         const std::string root = match[1].str() + "://" + host + (match[4].matched ? ":" + match[4].str() : "") + "/";
-        const std::vector<RemoteServer> added = remote_servers(data_home());
+        const std::vector<RemoteServer> added = saved_file::read(remote_file(data_home()), kRemoteServers, servers_from);
         const bool known = std::any_of(added.begin(), added.end(), [&](const RemoteServer& item) { return to_lower(root_of(item.url)) == to_lower(root); });
         if (!known) throw Error("Local model connections require localhost or a loopback address. A server on another computer of your network can be used once you add it: /remote add " + root);
     }

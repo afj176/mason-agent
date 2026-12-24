@@ -305,9 +305,14 @@ void Controller::reload_on_new_runtime() {
 }
 
 void Controller::choose_runtime(const std::string& path) {
-    Preferences preferences = Preferences::load();
-    preferences.runtime = path;
-    preferences.save();
+    try {
+        Preferences preferences = Preferences::to_change();
+        preferences.runtime = path;
+        preferences.save(true);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return;
+    }
     runtime_path = llama::find();
     runtime_library_.reset();
     runtime_library_path_.clear();

@@ -43,7 +43,9 @@ struct State {
     std::vector<Asset> assets;
     std::string dismissed;  ///< The version whose card the user put off with Later.
 };
+/// Switched off when they can't be read; `problem` says so then, and nothing can be changed (docs/design/review-fixes.md §26).
 State load(const fs::path& home);
+std::string problem(const fs::path& home);
 void save(const State& state, const fs::path& home);
 void set_enabled(bool on, const fs::path& home);
 void set_automatic(bool on, const fs::path& home);

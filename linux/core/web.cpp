@@ -558,6 +558,7 @@ Access::Result Access::search(const std::string& query, const CancelToken& cance
 }
 
 SearchSetup search_setup(const fs::path& home) {
+    if (const std::string unread = search_settings::problem(home); !unread.empty()) throw SearchFailed(unread);
     const search_settings::Choice choice = search_settings::load(home);
     return {choice.provider, choice.searxng, search_settings::key(home, choice.provider)};
 }
@@ -683,7 +684,7 @@ SearchCheck test_search(const fs::path& home, const std::string& query, const Ca
     } catch (const SearchFailed& failed) {
         check.text = failed.what();
     } catch (const std::exception&) {
-        check.text = search_error(search_setup(home).provider, 0);
+        check.text = search_error(search_settings::load(home).provider, 0);
     }
     return check;
 }

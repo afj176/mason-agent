@@ -137,7 +137,7 @@ void search_command(const std::string& rest, const fs::path& home) {
         return;
     }
     const std::string provider = to_lower(words[1]);
-    search_settings::Choice choice = search_settings::load(home);
+    search_settings::Choice choice = search_settings::to_change(home);
     if (provider == search_settings::kSearxng) {
         const std::string typed = words.size() >= 3 ? words[2] : choice.searxng;
         const std::optional<std::string> address = search_settings::searxng_address(typed);
@@ -1662,7 +1662,7 @@ private:
             return true;
         }
         if (name == "/steps") {
-            Preferences preferences = Preferences::load();
+            Preferences preferences = rest.empty() ? Preferences::read() : Preferences::to_change();
             // docs/design/harness-like-codex-claude.md §1: no limit by default; /steps off clears a number.
             if (!rest.empty()) {
                 const std::string digits = to_lower(trim(rest));
@@ -1674,7 +1674,7 @@ private:
                     }
                     preferences.step_limit = std::stoi(digits);
                 }
-                preferences.save();
+                preferences.save(true);
             }
             const int limit = Agent::step_limit(preferences.step_limit);
             term::line("  Step limit: " + (limit > 0 ? std::to_string(limit) : std::string("none")) +
@@ -1682,13 +1682,13 @@ private:
             return true;
         }
         if (name == "/timelimit") {
-            Preferences preferences = Preferences::load();
             const std::string word = to_lower(trim(rest));
+            Preferences preferences = word.empty() ? Preferences::read() : Preferences::to_change();
             if (!word.empty()) {
                 if (word == "off" || word == "none" || word == "0") preferences.time_limit_minutes = 0;
                 else if (word.size() <= 4 && word.find_first_not_of("0123456789") == std::string::npos && std::stoi(word) >= 1 && std::stoi(word) <= 1440) preferences.time_limit_minutes = std::stoi(word);
                 else throw Error("Use /timelimit with minutes from 1 to 1440, or off.");
-                preferences.save();
+                preferences.save(true);
             }
             term::line("  Time limit: " + (preferences.time_limit_minutes > 0 ? std::to_string(preferences.time_limit_minutes) + " minutes per request" : std::string("none")) +
                        paint(term::dim, "  ·  time waiting for you never counts · /timelimit MINUTES|off"));
@@ -2461,7 +2461,8 @@ private:
     /// MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.
     void mcp_command(const std::string& rest) {
         const std::vector<std::string> words = mcp::command_words(rest);
-        std::vector<McpServer> servers = mcp::all(store_.home());
+        const std::string verb = words.empty() ? "list" : to_lower(words[0]);
+        std::vector<McpServer> servers = verb == "list" || verb == "tools" ? mcp::all(store_.home()) : mcp::to_change(store_.home());
         auto index = [&](size_t word) -> size_t {
             const std::string wanted = word < words.size() ? to_lower(words[word]) : "";
             for (size_t i = 0; i < servers.size(); i++) {
@@ -2483,7 +2484,6 @@ private:
                 term::line(paint(term::yellow, "  " + server.name + " did not answer: ") + error.what());
             }
         };
-        const std::string verb = words.empty() ? "list" : to_lower(words[0]);
         if (verb == "import") {
             for (const std::string& line : split(mcp::import_project(workspace_.root(), store_.home()), '\n')) term::line("  " + line);
             return;
@@ -2952,7 +2952,7 @@ private:
                 change_model_folder(argument.substr(0, split), split == std::string::npos ? "" : trim(argument.substr(split + 1)));
                 listed_.clear();
             }
-            term::line(Preferences::load().include_common ? "Common folders on" : "Common folders off");
+            term::line(Preferences::read().include_common ? "Common folders on" : "Common folders off");
             for (const ModelFolder& folder : model_folders()) term::line(folder.name + (folder.name == folder.path.string() ? "" : " · " + folder.path.string()));
             term::line("New downloads go to " + download_folder().string());
         }
@@ -2964,9 +2964,9 @@ private:
         else if (verb == "python") {
             if (!argument.empty()) {
                 if (access(argument.c_str(), X_OK) != 0) throw Error(argument + " is not a program.");
-                Preferences preferences = Preferences::load();
+                Preferences preferences = Preferences::to_change();
                 preferences.python = argument;
-                preferences.save();
+                preferences.save(true);
             }
             const std::string found = transformers::python();
             term::line(paint(term::dim, "  Transformers models run with ") + (found.empty() ? paint(term::yellow, "no python3 found") : found) + paint(term::dim, "  ·  it needs PyTorch and Transformers installed"));
@@ -2990,7 +2990,7 @@ private:
         else if (verb == "runtime") {
             // /models runtime PATH uses the user's own llama-server; /models runtime managed goes back to Mason's build.
             if (!argument.empty()) {
-                Preferences preferences = Preferences::load();
+                Preferences preferences = Preferences::to_change();
                 if (to_lower(argument) == "managed") preferences.runtime.clear();
                 else {
                     std::error_code failure;
@@ -2998,7 +2998,7 @@ private:
                     if (failure || ::access(chosen.c_str(), X_OK) != 0 || fs::is_directory(chosen, failure)) throw Error(argument + " is not a llama-server Mason can run.");
                     preferences.runtime = chosen.string();
                 }
-                preferences.save();
+                preferences.save(true);
                 term::line(paint(term::green, "  ✓ ") + (preferences.runtime.empty() ? "Using the llama.cpp Mason manages" : "Using your own llama-server") + paint(term::dim, "  " + llama::find()));
                 return;
             }
@@ -3771,9 +3771,9 @@ private:
         const auto settled = by_hand ? check_typed_size(chosen, context, cpu, plan, alongside) : std::make_optional(std::make_pair(context, cpu));
         if (settled && start(chosen, settled->first, settled->second, plan, alongside) && setup) {
             if (const ModelServer* server = loaded_.find(chosen.path)) {
-                auto prefs = Preferences::load();
+                auto prefs = Preferences::to_change();
                 prefs.setups[chosen.path] = {server->context, server->cpu_only, server->cache, by_hand};
-                prefs.save();
+                prefs.save(true);
             }
         }
     }
@@ -3921,6 +3921,7 @@ private:
     /// /update install: downloads the release file for this kind of install, checks it, and installs it.
     void install_update() {
         const fs::path home = store_.home();
+        if (const std::string unread = updates::problem(home); !unread.empty()) throw Error(unread);
         std::string problem;
         term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
         const updates::State state = updates::check(home, true, std::time(nullptr), nullptr, &problem);

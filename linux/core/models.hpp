@@ -364,7 +364,13 @@ struct Preferences {
     /// Where new downloads go when the user chose a folder, and where they went before: still looked in.
     std::string model_destination;
     std::vector<std::string> previous_downloads;
+    /// The defaults when the file can't be read; `problem` says so then. It isn't written over (docs/design/review-fixes.md §26).
     static Preferences load();
+    static std::string problem();
+    /// For what the user looks at, and for what they change: these throw when the file can't be read.
+    static Preferences read();
+    static Preferences to_change();
+    /// Pass true for what the user changes: it throws when it can't be saved.
     void save(bool report_failure = false) const;
 };
 

@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Mason;
 using Mason.Code;
 
@@ -51,12 +50,8 @@ internal sealed partial class Interactive
     ModelDownload[] SavedDownloads()
     {
         if (downloadQueue != null) return downloadQueue.Snapshot();
-        try
-        {
-            var path = Path.Combine(host, "model-downloads.json");
-            return File.Exists(path) ? (JsonSerializer.Deserialize<List<ModelDownload>>(File.ReadAllText(path)) ?? []).ToArray() : [];
-        }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return []; }
+        try { return [.. Mason.Code.CodeSavedFile.Read<List<ModelDownload>>(Path.Combine(host, "model-downloads.json"), "The downloads") ?? []]; }
+        catch (IOException) { return []; }
     }
 
     static string DownloadName(ModelDownload j) => (j.Name + " " + QuickSetup.Quant(j.Variant)).Trim();

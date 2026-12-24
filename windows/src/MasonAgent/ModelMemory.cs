@@ -82,10 +82,7 @@ public sealed class FitHistory
         try
         {
             starts.Add(new(tokens, gib is >0 and <65536 ? gib.Value : 0, Now));
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + Guid.NewGuid().ToString("N");
-            File.WriteAllText(tmp, JsonSerializer.Serialize(starts.TakeLast(24)));
-            File.Move(tmp,path,true);
+            Mason.Code.ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(starts.TakeLast(24)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
@@ -127,9 +124,7 @@ public sealed record LaunchPreset(int Context, bool Gpu, CachePlan? Cache = null
     }
     public static void Save(string home, string model, int context, bool gpu, CachePlan? cache = null, bool byHand = false)
     {
-        var path=FilePath(home,model);
-        var temp=path+"."+Guid.NewGuid().ToString("N");
-        try { Directory.CreateDirectory(Path.GetDirectoryName(path)!);File.WriteAllText(temp,JsonSerializer.Serialize(new LaunchPreset(context,gpu,cache){ByHand=byHand}));File.Move(temp,path,true); }
+        try { Mason.Code.ModelRecords.WriteAtomic(FilePath(home,model),JsonSerializer.Serialize(new LaunchPreset(context,gpu,cache){ByHand=byHand})); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Debug.WriteLine(e); }
     }
 }

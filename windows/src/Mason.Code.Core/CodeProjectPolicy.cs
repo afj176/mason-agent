@@ -33,10 +33,7 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
         string path=Location(host,workspace);
         if(CodePaths.Contains(workspace,path))throw new InvalidOperationException("Store policies outside the project.");
         if(policy==null){if(File.Exists(path))File.Delete(path);return;}
-        Validate(policy,workspace);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try{File.WriteAllText(temp,JsonSerializer.Serialize(policy));File.Move(temp,path,true);}
-        finally{if(File.Exists(temp))File.Delete(temp);}
+        Validate(policy,workspace);ModelRecords.WriteAtomic(path,JsonSerializer.Serialize(policy));
     }
     /// <summary>Changes this project's policy, starting one named after the folder when there is none, and saves it.</summary>
     public static CodeProjectPolicy Edit(string host,string workspace,Func<CodeProjectPolicy,CodeProjectPolicy> change)

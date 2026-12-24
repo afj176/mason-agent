@@ -232,8 +232,8 @@ public static class ModelsPage
     {
         var path = Path.Combine(dataRoot, PicksCacheFile);
         PicksCache? cache = null;
-        try { if (File.Exists(path)) cache = System.Text.Json.JsonSerializer.Deserialize<PicksCache>(File.ReadAllText(path)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        try { cache = CodeSavedFile.Read<PicksCache>(path, "The picks"); }
+        catch (IOException) { }
         if (force || cache == null || DateTimeOffset.UtcNow - cache.At > PicksFresh || cache.Repositories.Length == 0)
         {
             var found = new List<HubModel>();
@@ -255,7 +255,7 @@ public static class ModelsPage
             else
             {
                 cache = new(DateTimeOffset.UtcNow, repositories.ToArray(), candidates.ToDictionary(m => m.Id, m => new PickFacts(m.Downloads, m.Declared?.ToolCalls == true, m.Declared?.Thinks == true || m.Declared?.Reasoning.Length > 0, m.Declared?.TrainContext), StringComparer.OrdinalIgnoreCase));
-                try { File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cache)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                try { ModelRecords.WriteAtomic(path, System.Text.Json.JsonSerializer.Serialize(cache)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
         return cache;

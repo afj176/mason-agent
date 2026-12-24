@@ -341,7 +341,8 @@ void ModelsPage::fill_folders(const std::vector<ModelFolder>& folders) {
     const std::string home = home_dir();
     const std::string place = destination == data_home() / "Models" ? "Mason's folder" : starts_with(destination.string(), home + "/") ? "~" + destination.string().substr(home.size()) : destination.string();
     const double free = model_panels::free_bytes(destination);
-    destination_.set_text(place + (free < 0 ? "" : " · " + models_view::gb_text(free) + " free on this disk"));
+    const std::string unread = Preferences::problem();
+    destination_.set_text(!unread.empty() ? unread : place + (free < 0 ? "" : " · " + models_view::gb_text(free) + " free on this disk"));
     const bool common = Preferences::load().include_common;
     places_.set_text(usual_places());
     places_note_.set_text("Nothing found there yet.");

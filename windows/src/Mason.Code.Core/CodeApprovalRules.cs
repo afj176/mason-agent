@@ -54,10 +54,7 @@ public static class CodeApprovalRules
         var path = Location(host, workspace);
         var project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (Path.GetFullPath(path).StartsWith(project + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Store approval rules outside the project.");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(list));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(list));
     }
 
     public static void Add(string host, string workspace, CodeApprovalRule rule)

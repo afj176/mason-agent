@@ -104,17 +104,9 @@ public static class CodeWebSearchSettings
     {
         var saved = ToChange(root);
         address ??= saved.SearXNG;
-        Directory.CreateDirectory(root);
         var json = new JsonObject { ["provider"] = Id(provider) };
         if (address.Length > 0) json["searxng"] = address;
-        Atomic(ChoiceFile(root), json.ToJsonString());
-    }
-
-    static void Atomic(string path, string text)
-    {
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, text, new System.Text.UTF8Encoding(false));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(ChoiceFile(root), json.ToJsonString());
     }
 
     /// <summary>Chooses a provider; the SearXNG address is kept.</summary>
@@ -165,8 +157,7 @@ public static class CodeWebSearchSettings
         key = (key ?? "").Trim();
         if (key.Length == 0) { RemoveKey(root, provider); return; }
         if (key.Length > 4096 || key.Any(char.IsControl)) throw new ArgumentException("That doesn't look like an API key.");
-        Directory.CreateDirectory(root);
-        Atomic(KeyFile(root, provider), CodeProtect.Protect(key));
+        ModelRecords.WriteAtomic(KeyFile(root, provider), CodeProtect.Protect(key));
     }
 
     public static void RemoveKey(string root, CodeWebSearchProvider provider)

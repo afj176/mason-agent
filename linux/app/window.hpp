@@ -109,7 +109,16 @@ private:
     void build_general();
     /// Settings › When Mason changes files: the default for new sessions, and committing after each run.
     void build_changes();
-    GtkWidget* updates_row_ = nullptr;
+    GtkWidget *updates_row_ = nullptr, *automatic_row_ = nullptr, *review_row_ = nullptr, *commit_row_ = nullptr, *steps_row_ = nullptr, *minutes_row_ = nullptr;
+    /// Under them: that what they show could not be read (docs/design/review-fixes.md §26).
+    GtkWidget *updates_unread_ = nullptr, *changes_unread_ = nullptr, *limits_unread_ = nullptr;
+    std::string web_unread_;
+    /// These rows are built once. They show what is saved now: the terminal can have changed it, a change can have been
+    /// refused, and a file that could not be read can be right again.
+    void show_saved();
+    bool showing_saved_ = false;
+    /// Changes the step limit or the time limit, or says why it can't.
+    void save_limit(const std::function<void(Preferences&)>& change);
     /// Settings › Web search (docs/design/search-providers.md §3): where web_search sends searches, the chosen
     /// provider's address or key, and Test. Rebuilt in place when the choice changes.
     void build_web_search();
@@ -958,7 +967,7 @@ private:
     Gtk::Label notes_count_;
     Gtk::Revealer notes_revealer_;
     Gtk::Box notes_tray_{Gtk::Orientation::VERTICAL, 10};
-    Gtk::Label notes_running_;
+    Gtk::Label notes_running_, notes_unread_;
     Gtk::Entry notes_entry_, notes_about_entry_;
     Gtk::MenuButton notes_about_button_;
     Gtk::Popover notes_about_popover_;
@@ -975,6 +984,7 @@ private:
     std::vector<ProjectNote> notes_;
     std::vector<bool> notes_current_;
     std::string notes_root_;     ///< The project the notes are for.
+    std::string notes_problem_;  ///< Why they can't be shown, or empty.
     std::string notes_shown_;    ///< A fingerprint of the tray as shown.
     std::string notes_about_;    ///< The file the next note is about, or empty.
     std::string notes_editing_;  ///< The note being edited in place, or empty.

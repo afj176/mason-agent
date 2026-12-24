@@ -47,8 +47,12 @@ namespace mcp {
 /// The version of MCP Mason offers. It goes on with older ones a server answers with (mcp_messages.cpp).
 constexpr const char* kProtocolVersion = "2025-11-25";
 
+/// Says that the list can't be read; empty when it can.
+std::string problem(const fs::path& home);
 /// Every registration, including servers that are switched off. Throws Error when the file cannot be read.
 std::vector<McpServer> all(const fs::path& home);
+/// The same before a change to the list, which `save` refuses when the file cannot be read.
+std::vector<McpServer> to_change(const fs::path& home);
 /// The servers listed in a file of that format, such as a bundle's mcp.json. Nothing when the file does not exist.
 std::vector<McpServer> read_list(const fs::path& path);
 /// The servers the agent may use: switched on and valid. A broken file gives no servers.

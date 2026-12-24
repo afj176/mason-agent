@@ -6,6 +6,7 @@
 #include "gpu_lock.hpp"
 #include "models.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 #include "visible.hpp"
 
 #include <algorithm>
@@ -206,11 +207,9 @@ bool runs_here(const Workspace& workspace, const fs::path& home) {
 }
 
 void remember_here(const Workspace& workspace, const fs::path& home) {
-    json saved = read_json(here_file(home)).value_or(json::array());
-    if (!saved.is_array()) saved = json::array();
+    json saved = saved_file::read_or_put_aside(here_file(home), saved_file::list);
     const std::string root = real(workspace.root());
     if (std::none_of(saved.begin(), saved.end(), [&](const json& item) { return item == root; })) saved.push_back(root);
-    fs::create_directories(home);
     write_json(here_file(home), saved);
 }
 

@@ -2,6 +2,7 @@
 #include "abilities.hpp"
 #include "download_retry.hpp"
 #include "rx.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,14 +42,7 @@ struct ListLock {
     ListLock& operator=(const ListLock&) = delete;
 };
 
-json read_list(const fs::path& home) {
-    json saved = json::object();
-    try {
-        saved = json::parse(read_file(home / "model-downloads.json"), nullptr, false);
-    } catch (const std::exception&) {
-    }
-    return saved.is_object() ? saved : json::object();
-}
+json read_list(const fs::path& home) { return saved_file::read_or_nothing(home / "model-downloads.json", downloads::list_from); }
 
 json build_json(const HubBuild& build) { return {{"file", build.file}, {"bytes", build.bytes}, {"sha256", build.sha256}}; }
 
@@ -193,10 +187,17 @@ UnfinishedDownload prepare(const HubRepository& repository, const HubBuild& buil
     return download;
 }
 
+json list_from(const json& saved) {
+    const json all = saved_file::object(saved);
+    saved_file::list(all.value("unfinished", json()));
+    saved_file::object(all.value("downloads", json()));
+    return all;
+}
+
 std::vector<UnfinishedDownload> unfinished(const fs::path& home) {
     std::vector<UnfinishedDownload> found;
     const json saved = read_list(home);
-    if (!saved.contains("unfinished") || !saved["unfinished"].is_array()) return found;
+    if (!saved.contains("unfinished")) return found;
     for (const json& item : saved["unfinished"]) {
         if (auto download = download_from(item)) found.push_back(std::move(*download));
     }
@@ -215,8 +216,8 @@ namespace {
 /// Changes the list under its lock: `change` gets the "unfinished" array and edits it in place.
 void edit_list(const fs::path& home, const std::function<void(json&)>& change) {
     const ListLock lock(home);
-    json saved = read_list(home);
-    if (!saved.contains("unfinished") || !saved["unfinished"].is_array()) saved["unfinished"] = json::array();
+    json saved = saved_file::read_or_put_aside(home / "model-downloads.json", list_from);
+    if (!saved.contains("unfinished")) saved["unfinished"] = json::array();
     if (!saved.contains("version")) saved["version"] = 1;
     change(saved["unfinished"]);
     write_file_atomic(home / "model-downloads.json", saved.dump(1));
@@ -327,6 +328,8 @@ std::string file_url(const HubRepository& repository, const std::string& file, c
 
 fs::path fetch_file(const HubRepository& repository, const HubBuild& build, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel,
                     const Source& source, DownloadResult* result, const Note& note) {
+    // The folder the user chose for downloads is one of the saved settings.
+    if (const std::string unread = Preferences::problem(); !unread.empty()) throw Error("Downloads aren't available: " + unread);
     const fs::path target = target_of(repository.id, build);
     std::error_code failure;
     if (!fs::create_directories(target.parent_path(), failure) && failure) throw Error(DownloadRetry::disk_words(failure.value()));

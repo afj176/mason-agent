@@ -87,7 +87,7 @@ public static class ThemeFamilies
             using var document = JsonDocument.Parse(File.ReadAllText(path));
             return document.RootElement.TryGetProperty("Family", out var family) && family.ValueKind == JsonValueKind.String ? Find(family.GetString()) : Default;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return Default; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return Default; }
     }
 
     /// <summary>Saves the family into appearance.json, keeping every other appearance setting the app wrote.</summary>
@@ -104,7 +104,7 @@ public static class ThemeFamilies
             using var document = JsonDocument.Parse(File.ReadAllText(path));
             return document.RootElement.TryGetProperty("Theme", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() is "Light" or "Dark" ? mode.GetString()! : "Default";
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return "Default"; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return "Default"; }
     }
 
     /// <summary>Saves light, dark or system (Default) as the app's mode, keeping every other appearance setting.</summary>
@@ -121,12 +121,9 @@ public static class ThemeFamilies
 
     static void SaveValue(string dataHome, string key, string value)
     {
-        Directory.CreateDirectory(dataHome);
         var path = Path.Combine(dataHome, "appearance.json");
         var values = CodeSavedFile.ToChange<Dictionary<string, JsonElement>>(path, "The settings for how Mason looks") ?? [];
         values[key] = JsonSerializer.SerializeToElement(value);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(values, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(values, new JsonSerializerOptions { WriteIndented = true }));
     }
 }

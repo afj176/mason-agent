@@ -44,6 +44,18 @@ public static class CodeSavedFile
         ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(value, options));
     }
 
+    /// <summary>Puts a file that was written beside the saved one in its place. Windows refuses that while any program has the
+    /// saved one open, even if only to read it: the other Mason, a virus scanner. So it is tried again for about two seconds.
+    /// Until then the saved file stays whole; nothing is ever written into it instead.</summary>
+    public static void Replace(string written, string path)
+    {
+        for (int attempt = 0; ; attempt++)
+            try { File.Move(written, path, true); return; }
+            // One that is marked read-only stays refused, however long it is tried.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && (e.HResult & 0xffff) is 5 or 32 or 33 && attempt < 44 && new FileInfo(path) is not { Exists: true, IsReadOnly: true })
+            { Thread.Sleep(Math.Min(50, 10 * (attempt + 1))); }
+    }
+
     /// <summary>For what Mason remembers for itself: what the file holds. One that can't be understood is put aside, and
     /// then there is none.</summary>
     /// <param name="aside">The name it was given.</param>
@@ -72,14 +84,17 @@ public static class CodeSavedFile
             // After a power cut a file can be there without its content. Then nothing is lost by writing it again.
             var text = Text(path)?.Trim('\0');
             var saved = string.IsNullOrWhiteSpace(text) ? null : JsonSerializer.Deserialize<T>(text, options);
+            // An entry without anything in it is none.
+            if (saved is System.Collections.IList { IsFixedSize: false } list) while (list.Contains(null)) list.Remove(null);
             unread.TryRemove(path, out _);
             return saved;
         }
         catch (Exception e) when (Unreadable(e)) { unread[path] = true; throw; }
     }
 
-    /// <summary>Waits a moment for a file that another program has open, such as the other Mason while it saves.</summary>
-    static string? Text(string path)
+    /// <summary>The file's text, or null when there is none. It shares the file with everyone, so it isn't refused at the moment
+    /// the other Mason saves it, and waits a moment for one that a program keeps to itself.</summary>
+    public static string? Text(string path)
     {
         for (int attempt = 0; ; attempt++)
             try
