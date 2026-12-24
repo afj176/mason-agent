@@ -55,15 +55,23 @@ public enum NetworkSettings {
     public static let modes = ["ask", "web", "off"]
     public static let modeLabels = ["Default: commands and web ask", "Web only: commands offline, web asks", "Off: no internet"]
 
-    /// The computer's setting: "ask" (unset), "web" or "off".
+    private struct Computer: Codable { var mode: String? }
+    private static func computer(_ home: URL) -> SavedFile<Computer> { SavedFile(home.appendingPathComponent("network.json"), "The internet setting of this computer") }
+
+    /// The computer's setting: "ask" (unset), "web" or "off". While its file can't be read it counts as off, because "off"
+    /// may be what it says (docs/design/review-fixes.md §26).
     public static func mode(home: URL = DataHome.url) -> String {
-        guard let data = try? Data(contentsOf: home.appendingPathComponent("network.json")), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "ask" }
-        switch object["mode"] as? String {
-        case "web": return "web"
-        case "offline", "off": return "off"
-        default: return "ask"
-        }
+        do {
+            switch try computer(home).read()?.mode {
+            case "web": return "web"
+            case "offline", "off": return "off"
+            default: return "ask"
+            }
+        } catch { return "off" }
     }
+
+    /// Why the internet counts as off although nobody may have chosen that; nil when the computer's setting can be read.
+    public static func computerProblem(home: URL = DataHome.url) -> String? { computer(home).problem }
 
     /// A session's setting: its own choice when it has made one, otherwise its project's, otherwise the computer's.
     public static func mode(_ session: Session, home: URL = DataHome.url) -> String {
@@ -77,12 +85,12 @@ public enum NetworkSettings {
 
     /// Saves the computer's setting; "ask" removes it, so the computer is back to the default.
     public static func setComputer(_ mode: String, home: URL = DataHome.url) throws {
-        let file = home.appendingPathComponent("network.json")
+        let saved = computer(home)
         if mode == "web" || mode == "off" {
-            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            try JSONSerialization.data(withJSONObject: ["mode": mode == "web" ? "web" : "offline"]).write(to: file, options: .atomic)
+            try saved.write(JSONEncoder().encode(Computer(mode: mode == "web" ? "web" : "offline")))
         } else {
-            try? FileManager.default.removeItem(at: file)
+            _ = try saved.toChange()
+            try? FileManager.default.removeItem(at: saved.url)
         }
     }
 
@@ -95,6 +103,8 @@ public enum NetworkSettings {
         let all = (try? projects(home).read()) ?? [:]
         return all[projectKey(workspace)].flatMap { modes.contains($0) ? $0 : nil }
     }
+    /// Why the projects' own settings can't be read; nil when they can be. Sessions follow the computer's until then.
+    public static func projectsProblem(home: URL = DataHome.url) -> String? { projects(home).problem }
 
     /// Saves a project's setting ("ask", "web" or "off"), which its sessions follow unless they chose their own; nil
     /// removes it.
@@ -154,6 +164,12 @@ public enum NetworkSettings {
 
     public static let note = "Web pages are read over HTTPS from public hosts only. Every new host asks first."
 
+    /// What Chat's tools say while the internet is off on this computer; nil while it isn't.
+    public static func chatNote(home: URL = DataHome.url) -> String? {
+        if let unread = computerProblem(home: home) { return "Saved with this conversation. " + unread + " It counts as off, so Web stays off." }
+        return webAllowed(home: home) ? nil : "Saved with this conversation. The internet is off on this computer, so Web stays off."
+    }
+
     /// /network in a session: ask, web or off choose for this session, default takes the computer's setting, and
     /// "computer ask|web|off|default" changes the computer's setting.
     public static func sessionCommand(_ rest: String, session: inout Session, home: URL = DataHome.url) throws -> String {
@@ -174,10 +190,11 @@ public enum NetworkSettings {
         let current = mode(session, home: home)
         var said = "This session: " + describe(current)
         if current != "off" { said += " An answer lasts for that request; Always keeps a host for this project." }
-        said += "\nThe computer's setting is " + mode(home: home) + "."
+        if let unread = computerProblem(home: home) { said += "\n" + unread + " It counts as off." } else { said += "\nThe computer's setting is " + mode(home: home) + "." }
         let allowed = alwaysAllowed(home: home, workspace: session.listedProject).sorted()
         if !allowed.isEmpty { said += "\nAlways allowed in this project: " + allowed.joined(separator: ", ") }
         if let problem = ApprovalRules(home: home, workspace: session.listedProject).problem { said += "\n" + problem }
+        if let unread = projectsProblem(home: home) { said += "\n" + unread }
         return said
     }
 
@@ -190,9 +207,10 @@ public enum NetworkSettings {
         } else if !word.isEmpty {
             return "/network computer ask       New sessions: commands and web tools ask (the default). Chat: web tools ask\n/network computer web       New sessions: commands offline, web tools ask. Chat: web tools ask\n/network computer off       New sessions and Chat have no internet\n/network computer default   Back to ask"
         }
+        let reach = "\nOnly public hosts are reachable, each host and port asked once: not this computer, not your local network (see /sandbox local)."
+        if let unread = computerProblem(home: home) { return unread + " It counts as off, so new sessions and Chat have no web tools." + reach }
         let computer = mode(home: home)
-        return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
-            "\nOnly public hosts are reachable, each host and port asked once: not this computer, not your local network (see /sandbox local)."
+        return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") + reach
     }
 }
 

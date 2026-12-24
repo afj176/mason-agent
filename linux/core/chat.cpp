@@ -416,9 +416,9 @@ std::string describe_tools(const ChatConversation& conversation, const ChatTools
     if (!tools.calls_tools) return kNoTools;
     const bool online = network_settings::web(tools.home);
     const size_t skill_count = skills::computer(tools.home).size(), servers = mcp::enabled(tools.home).size();
-    const std::string unread = mcp::problem(tools.home);
+    const std::string unread = mcp::problem(tools.home), unread_internet = network_settings::computer_problem(tools.home);
     auto row = [](const std::string& name, bool on, const std::string& note) { return name + std::string(8 - name.size(), ' ') + (on ? "on " : "off") + "  " + note; };
-    return row("web", conversation.web, online ? "Read web pages and search, asking before each new host" : "The internet is off on this computer (/network)") + "\n" +
+    return row("web", conversation.web, online ? "Read web pages and search, asking before each new host" : unread_internet.empty() ? "The internet is off on this computer (/network)" : unread_internet + " It counts as off.") + "\n" +
            row("skills", conversation.skills, skill_count == 0 ? "No skills: add them to " + (tools.home / "skills").string() + " or install a bundle" : std::to_string(skill_count) + (skill_count == 1 ? " skill" : " skills") + " from bundles and Mason's skills folder") + "\n" +
            row("mcp", conversation.mcp, !unread.empty() ? unread : servers == 0 ? "No MCP server is switched on" : std::to_string(servers) + (servers == 1 ? " server" : " servers") + "; every call asks first unless a saved rule allows it");
 }

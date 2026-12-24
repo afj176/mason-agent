@@ -107,7 +107,7 @@ struct ApprovalsPane: View {
     }
 }
 
-/// Where a project's saved rules are listed while their file can't be read: what is wrong, and the folder it is in.
+/// Where something is listed while its file can't be read: what is wrong, and the folder it is in.
 struct UnreadRules: View {
     let problem: String
     let folder: URL
@@ -178,8 +178,10 @@ struct ToolsPane: View {
     /// What the list of sites says when the project's saved rules can't be read.
     @State private var unread: String?
     @State private var chatHosts: [String] = []
-    /// Why the project's policy, the sites Chat may read or the sandbox's choices can't be read.
+    /// Why the project's policy, the internet settings, the sites Chat may read or the sandbox's choices can't be read.
     @State private var unreadPolicy: String?
+    @State private var unreadInternet: String?
+    @State private var unreadProjects: String?
     @State private var unreadSites: String?
     @State private var unreadSandbox: String?
     @State private var sandbox = ProjectSandbox()
@@ -211,12 +213,17 @@ struct ToolsPane: View {
             }
             McpSection()
             Section {
-                Picker("Internet", selection: Binding(get: { internet }, set: { setInternet($0) })) {
-                    ForEach(Array(NetworkSettings.modes.enumerated()), id: \.offset) { index, mode in
-                        Text(NetworkSettings.modeLabels[index]).tag(mode)
+                if let unreadInternet {
+                    UnreadRules(problem: unreadInternet + " It counts as off.", folder: home)
+                } else {
+                    Picker("Internet", selection: Binding(get: { internet }, set: { setInternet($0) })) {
+                        ForEach(Array(NetworkSettings.modes.enumerated()), id: \.offset) { index, mode in
+                            Text(NetworkSettings.modeLabels[index]).tag(mode)
+                        }
                     }
+                    Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
+                if let unreadProjects { UnreadRules(problem: unreadProjects, folder: home) }
                 if let unread {
                     UnreadRules(problem: unread, folder: ApprovalRules.folder(home))
                 } else if projectHosts.isEmpty && chatHosts.isEmpty && unreadSites == nil {
@@ -326,6 +333,8 @@ struct ToolsPane: View {
         sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
         unreadPolicy = workspace.flatMap { Policies.problem(home: home, workspace: $0.project) }
+        unreadInternet = NetworkSettings.computerProblem(home: home)
+        unreadProjects = NetworkSettings.projectsProblem(home: home)
         unreadSites = NetworkSettings.chatHostsProblem(home: home)
         unreadSandbox = SandboxSettings.problem(home: home)
     }

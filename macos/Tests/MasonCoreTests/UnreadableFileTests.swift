@@ -79,6 +79,10 @@ final class UnreadableFileTests: XCTestCase {
                            make: { try NetworkSettings.addChatHost("first", home: home) },
                            changes: [{ try NetworkSettings.addChatHost("second", home: home) }, { try NetworkSettings.removeChatHost("first", home: home) }],
                            holds: { NetworkSettings.chatHosts(home: home).joined(separator: " ") }))
+        all.append(Entered(what: "The internet setting of this computer", file: home.appendingPathComponent("network.json"),
+                           make: { try NetworkSettings.setComputer("web", home: home) },
+                           changes: [{ try NetworkSettings.setComputer("off", home: home) }, { try NetworkSettings.setComputer("ask", home: home) }],
+                           holds: { ["web": "first", "off": "first second"][NetworkSettings.mode(home: home)] ?? "" }))
         all.append(Entered(what: "The internet settings of your projects", file: home.appendingPathComponent("project-network.json"),
                            make: { try NetworkSettings.setProject("ask", home: home, workspace: "/first") },
                            changes: [{ try NetworkSettings.setProject("off", home: home, workspace: "/second") }, { try NetworkSettings.setProject(nil, home: home, workspace: "/first") }],

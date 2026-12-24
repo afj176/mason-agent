@@ -236,12 +236,12 @@ final class ChatCLI: ModelSelection {
         let model = endpoint.flatMap { try? OpenAIClient($0) }
         Term.line()
         if let model, !Chat.canCallTools(model) { Term.line(Term.paint(Term.yellow, "  This model can't call tools.")) }
-        let internet = NetworkSettings.webAllowed(home: home)
+        let internet = NetworkSettings.webAllowed(home: home), off = NetworkSettings.computerProblem(home: home).map { $0 + " It counts as off." } ?? "the internet is off on this computer (/network in mason)"
         let skills = Chat.skills(home: home).count, servers = Mcp.enabled(home: home)
         func row(_ name: String, _ on: Bool, _ note: String) {
             Term.line("  " + name.padding(toLength: 8, withPad: " ", startingAt: 0) + (on ? Term.paint(Term.green, "on ") : Term.paint(Term.dim, "off")) + "  " + Term.paint(Term.dim, note))
         }
-        row("web", switches.web, internet ? "web_fetch and web_search; each new host asks first" : "the internet is off on this computer (/network in mason)")
+        row("web", switches.web, internet ? "web_fetch and web_search; each new host asks first" : off)
         row("skills", switches.skills, skills == 0 ? "no skills in bundles or \(home.appendingPathComponent("skills").path)" : "\(skills) skill\(skills == 1 ? "" : "s") from bundles and this computer")
         row("mcp", switches.mcp, servers.isEmpty ? "no MCP servers are switched on" : servers.map { "\($0.name) (\($0.tools.count) tools allowed)" }.joined(separator: ", ") + "; every call asks first")
         Term.line(Term.paint(Term.dim, "  Change one with /tools on|off web|skills|mcp. The choice is saved with this chat."))

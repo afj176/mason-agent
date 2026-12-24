@@ -39,8 +39,9 @@ bool is_public(std::vector<uint8_t> address);
 /// choose its own ("ask", "web" or "off"; empty follows the computer, and an older "default" reads as web).
 namespace network_settings {
 extern const char* const kHelp;
-/// "ask", "web" or "off".
+/// "ask", "web" or "off". While the computer's setting can't be read it counts as off; `computer_problem` says so then.
 std::string mode(const fs::path& home);
+std::string computer_problem(const fs::path& home);
 /// This session's setting: its own choice when it has made one, otherwise the computer's.
 std::string mode(const Session& session, const fs::path& home);
 /// The settings in the order the app lists them, and their labels.
@@ -56,6 +57,8 @@ std::string project_mode(const fs::path& home, const std::string& project);
 /// Says that the projects' own settings can't be read; empty when they can. Sessions follow the computer's until then.
 std::string projects_problem(const fs::path& home);
 void set_project(const fs::path& home, const std::string& project, const std::string& mode);
+/// What Chat's tools say while the internet is off on this computer; empty while it isn't.
+std::string chat_note(const fs::path& home);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
 /// Whether this session's commands ask: its own choice when it has made one, otherwise the computer's.

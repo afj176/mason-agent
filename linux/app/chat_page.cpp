@@ -476,7 +476,8 @@ void ChatPage::refresh_buttons() {
     const bool can_call = controller_.chat_calls_tools();
     const ChatConversation* current = controller_.chat();
     const bool online = !controller_.home().empty() && network_settings::web(controller_.home());
-    const std::string tools_print = (current ? current->id + (current->web ? "w" : "-") + (current->skills ? "s" : "-") + (current->mcp ? "m" : "-") : std::string("none")) + (can_call ? "c" : "-") + (online ? "o" : "-");
+    const std::string offline = online ? "" : network_settings::chat_note(controller_.home());
+    const std::string tools_print = (current ? current->id + (current->web ? "w" : "-") + (current->skills ? "s" : "-") + (current->mcp ? "m" : "-") : std::string("none")) + (can_call ? "c" : "-") + offline;
     if (tools_print != tools_shown_) {
         tools_shown_ = tools_print;
         tools_updating_ = true;
@@ -487,7 +488,7 @@ void ChatPage::refresh_buttons() {
         int on = current ? (current->web && online ? 1 : 0) + (current->skills ? 1 : 0) + (current->mcp ? 1 : 0) : 0;
         tools_.set_label(can_call && current ? "Tools " + std::to_string(on) : "Tools");
         tools_subtitle_.set_text("This chat · " + std::to_string(on) + " on");
-        tools_note_.set_text(!can_call ? chat::kNoTools : online ? "Chat never reads your files or runs commands." : "The internet is off on this computer, so the web tools are not offered. Change it in Settings, under Internet.");
+        tools_note_.set_text(!can_call ? chat::kNoTools : online ? "Chat never reads your files or runs commands." : offline);
         tools_.set_tooltip_text(can_call ? "What this chat may use: the web, skills and your MCP servers" : chat::kNoTools);
     }
     tools_web_.set_sensitive(can_call && online && !running);

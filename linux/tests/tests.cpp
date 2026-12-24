@@ -10563,6 +10563,7 @@ static void test_small_model_harness() {
 #include "linked_names_tests.inc"
 #include "chat_shortening_tests.inc"
 #include "saved_file_tests.inc"
+#include "unread_internet_tests.inc"
 #include "odd_reply_tests.inc"
 #include "stream_end_tests.inc"
 #include "written_value_tests.inc"
@@ -10600,6 +10601,7 @@ int main(int argc, char** argv) {
         {"saved files: a damaged chat", test_damaged_chat},
         {"saved files: what the user entered", test_saved_by_the_user}, {"saved files: lists that can't be read", test_unreadable_lists_say_so}, {"saved files: a policy and notes that can't be read", test_unreadable_policy},
         {"saved files: what Mason remembers", test_saved_by_mason}, {"saved files: an Always that can't be saved", test_always_that_cannot_be_saved}, {"saved files: reading and changing", test_saved_file_helper},
+        {"saved files: an internet setting that can't be read", test_unread_internet},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
         {"chat: mason chat has a chat of its own", test_chat_of_its_own},
         {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},

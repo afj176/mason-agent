@@ -329,6 +329,9 @@ struct ChatToolsMenu: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                if let note = NetworkSettings.chatNote(home: model.dataHome) {
+                    Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Button("Add tools…") {
                     open = false
                     model.showAddTools()

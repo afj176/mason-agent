@@ -195,18 +195,27 @@ namespace network_settings {
 
 const char* const kHelp = "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off";
 
+namespace {
+constexpr const char* kComputer = "The internet setting of this computer";
+constexpr const char* kProjects = "The internet settings of your projects";
+/// What network.json says; "ask" when nothing was chosen, or by a word Mason doesn't know.
+std::string mode_from(const json& saved) {
+    const json value = saved_file::object(saved);
+    const std::string word = value.contains("mode") && !value["mode"].is_null() ? value["mode"].get<std::string>() : "";
+    return word == "offline" || word == "off" ? "off" : word == "web" ? "web" : "ask";
+}
+}  // namespace
+
 std::string mode(const fs::path& home) {
-    std::error_code failure;
-    if (!fs::exists(home / "network.json", failure)) return "ask";
+    // "off" may be what a file says that can't be read, so it counts as off until then (docs/design/review-fixes.md §26).
     try {
-        const json value = json::parse(read_file(home / "network.json"), nullptr, false);
-        const json saved = value.is_object() && value.contains("mode") ? value["mode"] : json();
-        const std::string word = saved.is_string() ? saved.get<std::string>() : "";
-        return word == "offline" ? "off" : word == "web" ? "web" : "ask";
+        return saved_file::read(home / "network.json", kComputer, mode_from);
     } catch (const std::exception&) {
-        return "ask";
+        return "off";
     }
 }
+
+std::string computer_problem(const fs::path& home) { return saved_file::problem(home / "network.json", kComputer, mode_from); }
 
 std::string mode(const Session& session, const fs::path& home) {
     // "default" is what the access picker saved for web only before 2.19.
@@ -223,7 +232,6 @@ std::string project_key(const std::string& project) {
     const fs::path resolved = fs::weakly_canonical(project, ignored);
     return resolved.empty() ? project : resolved.string();
 }
-constexpr const char* kProjects = "The internet settings of your projects";
 }  // namespace
 
 std::string project_mode(const fs::path& home, const std::string& project) {
@@ -263,14 +271,22 @@ std::string describe(const std::string& mode) {
 }
 
 void set_computer(const fs::path& home, const std::string& mode) {
+    if (mode != "ask" && mode != "default" && mode != "web" && mode != "off") throw Error("Use ask, web, off or default.");
+    const fs::path file = home / "network.json";
+    saved_file::to_change(file, kComputer, mode_from);
     if (mode == "ask" || mode == "default") {
         std::error_code ignored;
-        fs::remove(home / "network.json", ignored);
+        fs::remove(file, ignored);
         return;
     }
-    if (mode != "web" && mode != "off") throw Error("Use ask, web, off or default.");
     fs::create_directories(home);
-    write_file_atomic(home / "network.json", json{{"mode", mode == "web" ? "web" : "offline"}}.dump());
+    saved_file::write(file, json{{"mode", mode == "web" ? "web" : "offline"}}.dump(), kComputer, mode_from);
+}
+
+std::string chat_note(const fs::path& home) {
+    const std::string unread = home.empty() ? "" : computer_problem(home);
+    if (!unread.empty()) return "Saved with this conversation. " + unread + " It counts as off, so Web stays off.";
+    return !home.empty() && web(home) ? "" : "The internet is off on this computer, so the web tools are not offered. Change it in Settings, under Internet.";
 }
 
 bool asks(const fs::path& home) { return mode(home) == "ask"; }
@@ -347,7 +363,8 @@ std::string session_command(const std::string& rest, Session& session, const fs:
     const std::string now = mode(session, home);
     std::string said = "This session: " + describe(now);
     if (now != "off") said += " An answer lasts for that request; Always keeps a host for this project.";
-    said += "\nThe computer's setting is " + mode(home) + ".";
+    const std::string unread_computer = computer_problem(home);
+    said += "\n" + (unread_computer.empty() ? "The computer's setting is " + mode(home) + "." : unread_computer + " It counts as off.");
     const std::set<std::string> allowed = always_allowed(home, session.listed_under());
     if (!allowed.empty()) said += "\nAlways allowed in this project: " + join(std::vector<std::string>(allowed.begin(), allowed.end()), ", ");
     for (const std::string& unread : {ApprovalRules(home, session.listed_under()).problem(), projects_problem(home)}) {
@@ -365,8 +382,9 @@ std::string command(const std::string& rest, const fs::path& home) {
                "/network computer off       New sessions and Chat have no internet\n"
                "/network computer default   Back to ask";
     }
-    const std::string now = mode(home);
-    return "On this computer, new sessions start with: " + describe(now) + (now == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+    const std::string now = mode(home), unread = computer_problem(home);
+    return (unread.empty() ? "On this computer, new sessions start with: " + describe(now) + (now == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.")
+                           : unread + " It counts as off, so new sessions and Chat have no web tools.") +
            "\nOnly HTTPS to public hosts is reachable: not this computer, not your local network, not plain HTTP.";
 }
 
