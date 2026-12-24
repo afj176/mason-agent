@@ -37,8 +37,8 @@ bool commits(const Session& session, const fs::path& home);
 /// is; Ask (the older word) also sets the review-edits permission, the Ask before changes level.
 void set_mode(Session& session, Mode mode);
 
-/// One file the session changed, across its requests that were not undone: as it was before the session first
-/// touched it, and Mason's latest version.
+/// One file the session changed, across its requests that were not undone: as the user last left it before Mason changed
+/// it (docs/design/review-fixes.md §2), and Mason's latest version.
 struct File {
     std::string path;
     std::optional<std::string> before, after;  ///< Nothing when the file did not exist (before) or was deleted (after).
@@ -48,6 +48,7 @@ struct File {
     std::string state;    ///< "", "kept" or "undone"
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
     std::string turn;     ///< The latest request that changed it.
+    std::string began;    ///< The request the change begins with.
     bool outside = false; ///< Not one of the session's changes: a file Git shows as not committed.
 };
 /// The session's changed files in the order they were first changed. `home` reads large and binary files' contents.

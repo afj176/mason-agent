@@ -1,6 +1,7 @@
 #include "keep.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 #include "git_state.hpp"
@@ -56,26 +57,34 @@ void decide(Session& session, const std::string& path, const std::string& state,
     else session.decisions.push_back({path, state, version});
 }
 
-/// A file's merged change from the requests in `turns` that were not undone.
-std::vector<File> merge(const Session& session, const fs::path& home, const std::string& only_turn) {
+/// A file's merged change from the requests that were not undone, from request number `first` on. It begins at the
+/// version the user last edited (docs/design/review-fixes.md §2): where a request found the file other than the one
+/// before had left it.
+std::vector<File> merge(const Session& session, const fs::path& home, const std::string& only_turn, size_t first = 0) {
     const BlobStore blobs(home);
     std::vector<File> found;
-    for (const Turn& turn : session.turns) {
+    std::map<std::string, const FileChange*> last;
+    for (size_t at = first; at < session.turns.size(); at++) {
+        const Turn& turn = session.turns[at];
         if (turn.undone) continue;
         if (!only_turn.empty() && turn.id != only_turn) continue;
         for (const FileChange& change : turn.changes) {
             bool readable = true;
             const std::optional<std::string> after = put_back::after(change, blobs, readable);
             auto existing = std::find_if(found.begin(), found.end(), [&](const File& item) { return item.path == change.path; });
-            if (existing == found.end()) {
+            const FileChange*& previous = last[change.path];
+            if (!previous || change.since || !previous->left(change.before ? &*change.before : nullptr, change.before_blob)) {
                 File file;
                 file.path = change.path;
-                file.before = put_back::before(change, blobs, file.before_read);
-                file.created = change.created();
-                found.push_back(std::move(file));
-                existing = found.end() - 1;
+                file.before = put_back::listed_from(change, blobs, file.before_read);
+                file.created = !file.before && file.before_read;
+                file.opaque = !(change.since ? change.since->blob : change.before_blob).empty();
+                file.began = turn.id;
+                if (existing != found.end()) *existing = std::move(file);
+                else existing = found.insert(found.end(), std::move(file));
             }
-            existing->opaque = existing->opaque || change.opaque() || !readable;
+            previous = &change;
+            existing->opaque = existing->opaque || !change.after_blob.empty() || !readable;
             existing->after = after;
             existing->after_read = readable;
             existing->deleted = change.after_missing;
@@ -335,10 +344,9 @@ Outcome put_files_back(Session& session, const std::vector<File>& chosen, std::v
         put_back::Step step{file.path, file.after, file.before};
         step.readable = file.before_read && file.after_read;
         for (const Turn& turn : session.turns) {
-            const auto first = turn.undone ? turn.changes.end() : std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; });
-            if (first == turn.changes.end()) continue;
-            step.why = put_back::why_not(workspace, turn, *first);
-            break;
+            if (turn.id != file.began) continue;
+            const auto first = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; });
+            if (first != turn.changes.end() && !first->since) step.why = put_back::why_not(workspace, turn, *first);
         }
         steps.push_back(std::move(step));
     }
@@ -781,36 +789,8 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
     plan.request = session.turns[turn].request;
     plan.quote = "“" + short_request(plan.request) + "” and everything after it.";
     plan.replies = static_cast<int>(session.turns.size() - turn);
-    const BlobStore blobs(home);
-    // Each file goes from the version before the first of these requests touched it to the latest one.
-    std::vector<std::pair<RewindFile, std::pair<std::optional<std::string>, std::optional<std::string>>>> sides;
-    for (size_t i = turn; i < session.turns.size(); i++) {
-        const Turn& item = session.turns[i];
-        if (item.undone) continue;
-        for (const FileChange& change : item.changes) {
-            bool readable = true;
-            const std::optional<std::string> after = put_back::after(change, blobs, readable);
-            auto existing = std::find_if(sides.begin(), sides.end(), [&](const auto& entry) { return entry.first.path == change.path; });
-            if (existing == sides.end()) {
-                RewindFile file;
-                file.path = change.path;
-                file.created = change.created();
-                file.opaque = change.opaque() || !readable;
-                sides.push_back({file, {put_back::before(change, blobs, readable), after}});
-            } else {
-                existing->first.opaque = existing->first.opaque || change.opaque() || !readable;
-                existing->second.second = after;
-            }
-        }
-    }
-    for (auto& [file, versions] : sides) {
-        if (!file.opaque) {
-            const DiffCounts counts = diff_counts(versions.first, versions.second.value_or(""));
-            file.added = counts.added;
-            file.removed = counts.removed;
-        }
-        plan.files.push_back(file);
-    }
+    // Each file goes from the latest version back to where the change begins, and not past an edit of the user's.
+    for (const File& file : merge(session, home, "", turn)) plan.files.push_back({file.path, file.added, file.removed, file.created, file.opaque});
     return plan;
 }
 

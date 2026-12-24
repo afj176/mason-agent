@@ -977,20 +977,12 @@ void record(Session& session, const std::string& path, const std::optional<std::
         turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
         session.turns.push_back(std::move(turn));
     }
-    Turn& turn = session.turns.back();
-    auto existing = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == path; });
-    if (existing != turn.changes.end()) {
-        existing->after = deleted ? "" : after;
-        existing->after_missing = deleted;
-        existing->after_blob.clear();
-        return;
-    }
     FileChange change;
     change.path = path;
     change.before = before;
     change.after = deleted ? "" : after;
     change.after_missing = deleted;
-    turn.changes.push_back(change);
+    session.turns.back().add(std::move(change));
 }
 
 namespace {

@@ -541,3 +541,111 @@ static void test_redo_order() {
         expect(made == first, "of \"" + marks + "\" Redo takes number " + first + ", not " + made);
     }
 }
+
+/// What the user writes between two requests, or while one runs, is never undone with Mason's own changes.
+static void test_work_between_requests() {
+    std::string text;
+    for (int i = 1; i <= 20; i++) text += "line " + std::to_string(i) + "\n";
+    const auto change = [](Repository& p, const std::string& from, const std::string& to) {
+        p.ask({call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", from + "\n"}, {"new_text", to + "\n"}})});
+    };
+    const std::string first = replace_all(text, "line 1\n", "ONE\n"), mine = replace_all(first, "line 10\n", "my own line\n"), last = replace_all(mine, "line 20\n", "TWENTY\n");
+    // Mason changes the first line, the user the tenth, Mason the last one.
+    const auto begin = [&](Repository& p) {
+        p.write("a.txt", text);
+        p.write("b.txt", "bee\n");
+        change(p, "line 1", "ONE");
+        p.write("a.txt", mine);
+        change(p, "line 20", "TWENTY");
+        expect(p.read("a.txt") == last, "the three changes are made");
+        p.session = session_from_json(json::parse(to_json(p.session).dump()));
+    };
+    for (const bool git : {false, true}) {
+        const std::string name = git ? "in a repository" : "without Git";
+        Repository file(git), part(git), run(git), back(git);
+        begin(file);
+        const std::vector<keep::File> listed = keep::files(file.session, file.box.home);
+        expect(listed.size() == 1 && listed[0].before == mine && listed[0].after == last && listed[0].added == 1 && listed[0].removed == 1 && !listed[0].created && keep::hunks(listed[0].before, *listed[0].after).size() == 1,
+               name + ": the list shows the change from the user's own version on");
+        keep::Outcome said = keep::undo_file(file.session, file.box.home, "a.txt");
+        expect(said.ok() && file.read("a.txt") == mine, name + ": Undo file goes back to that version: " + said.message + " " + file.read("a.txt"));
+        begin(part);
+        said = keep::undo_part(part.session, part.box.home, "a.txt", 0);
+        expect(part.read("a.txt") == mine, name + ": so does undoing its one part: " + said.message);
+        begin(run);
+        expect(Agent::undo_latest(run.session, run.store)->skipped.empty() && run.read("a.txt") == mine, name + ": and Undo of the run");
+        begin(back);
+        back.write("b.txt", "my own bee\n");
+        back.write("mine.txt", "a new file\n");
+        const std::optional<keep::RewindPlan> plan = keep::rewind_plan(back.session, back.box.home, 0);
+        expect(plan && plan->files.size() == 1 && plan->files[0].added == 1 && plan->files[0].removed == 1 && !plan->files[0].created, name + ": the question before a rewind counts no line of the user's");
+        said = keep::rewind(back.session, back.box.home, 0, keep::Rewind::Files);
+        expect(back.read("a.txt") == mine && back.read("b.txt") == "my own bee\n" && back.read("mine.txt") == "a new file\n" && said.conflicts == std::vector<std::string>{"a.txt"} &&
+                   said.message.find("a.txt changed after Mason edited it, so it was left alone.") != std::string::npos,
+               name + ": Rewind to before the first request keeps the user's work and names the file: " + said.message);
+    }
+
+    // A rewind and a fork over two requests: what the user did between them stays, the rest goes back.
+    for (const bool fork : {false, true}) {
+        const std::string name = fork ? "a fork with the files" : "a rewind";
+        Repository p;
+        p.write("a.txt", "one\n");
+        p.write("b.txt", "bee\n");
+        p.write("gone.txt", "gone\n");
+        p.commit("start");
+        p.ask({call("write_file", {{"path", "new.txt"}, {"content", "new\n"}}), line("echo two > a.txt; echo changed > b.txt; rm gone.txt")});
+        p.write("b.txt", "my bee\n");
+        p.write("mine.txt", "a new file\n");
+        p.write("gone.txt", "mine again\n");
+        p.ask({line("echo three > a.txt; echo more >> new.txt")});
+        std::vector<std::string> named;
+        std::string words;
+        if (fork) {
+            const SessionFork made = transfer::fork(p.session, p.store, 0, true);
+            named = made.skipped;
+            words = made.session.detail;
+        } else {
+            const keep::Outcome said = keep::rewind(p.session, p.box.home, 0, keep::Rewind::Files);
+            named = said.conflicts;
+            words = said.message;
+        }
+        std::sort(named.begin(), named.end());
+        const std::map<std::string, std::string> wanted = {{"a.txt", "one\n"}, {"b.txt", "my bee\n"}, {"gone.txt", "mine again\n"}, {"mine.txt", "a new file\n"}};
+        expect(p.files() == wanted, name + ": " + differences(wanted, p.files()));
+        expect(named == std::vector<std::string>{"b.txt", "gone.txt"} && words.find("b.txt") != std::string::npos && words.find("gone.txt") != std::string::npos, name + ": what stays is named: " + words);
+    }
+
+    // A file the first request made: the user's version of it stays. One the user deleted: the next request made it anew.
+    Repository made(false);
+    made.ask({call("write_file", {{"path", "n.txt"}, {"content", "one\n"}}), call("write_file", {{"path", "d.txt"}, {"content", "one\n"}}), call("write_file", {{"path", "s.txt"}, {"content", "one\n"}})});
+    made.write("n.txt", "one\nmine\n");
+    fs::remove(made.box.project / "d.txt");
+    made.ask({line("echo two >> n.txt; echo two > d.txt; echo two > s.txt")});
+    expect(keep::undo_file(made.session, made.box.home, "n.txt").message == "Put back n.txt." && made.read("n.txt") == "one\nmine\n", "a file Mason made and the user went on with is not deleted: " + made.read("n.txt"));
+    expect(keep::undo_file(made.session, made.box.home, "d.txt").message == "Removed d.txt." && made.read("d.txt") == "<none>", "one the user had deleted goes again");
+    expect(keep::undo_file(made.session, made.box.home, "s.txt").message == "Removed s.txt." && made.read("s.txt") == "<none>", "and one nobody else touched goes back past both requests");
+
+    // The same for a file Mason keeps as bytes: its versions are known by their names in the store.
+    Repository bytes(false);
+    bytes.write("b.bin", std::string("a\0b", 3));
+    bytes.ask({line("printf 'one\\000\\377' > b.bin")});
+    bytes.ask({line("printf 'two\\000\\377' > b.bin")});
+    expect(keep::undo_file(bytes.session, bytes.box.home, "b.bin").ok() && bytes.read("b.bin") == std::string("a\0b", 3), "a binary file nobody else touched goes back to the start");
+
+    // While a request runs, between two of its steps.
+    for (const bool command : {false, true}) {
+        const std::string name = command ? "the next step is a command" : "the next step is an edit";
+        Repository p(false);
+        p.write("a.txt", text);
+        const auto edit = [](const std::string& from, const std::string& to) { return call("edit_file", {{"path", "a.txt"}, {"old_text", from + "\n"}, {"new_text", to + "\n"}}); };
+        std::vector<ModelReply> steps = {call("read_file", {{"path", "a.txt"}}), edit("line 1", "ONE"), call("read_file", {{"path", "a.txt"}})};
+        steps.push_back(command ? line("sed -i 's/^line 20$/TWENTY/' a.txt") : edit("line 20", "TWENTY"));
+        steps.push_back(line("echo done > other.txt"));
+        p.ask(steps, [&] { p.write("a.txt", mine); }, 3);
+        expect(p.read("a.txt") == last, name + ": the changes are made: " + p.read("a.txt"));
+        p.session = session_from_json(json::parse(to_json(p.session).dump()));
+        const std::vector<keep::File> listed = keep::files(p.session, p.box.home);
+        expect(listed.size() == 2 && listed[0].before == mine && listed[0].added == 1, name + ": the list shows the change from the user's version on");
+        expect(keep::undo_file(p.session, p.box.home, "a.txt").ok() && p.read("a.txt") == mine, name + ": and Undo file goes back to it: " + p.read("a.txt"));
+    }
+}

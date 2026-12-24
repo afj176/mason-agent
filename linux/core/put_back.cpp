@@ -53,6 +53,10 @@ std::optional<std::string> after(const FileChange& change, const BlobStore& blob
     return change.after_missing ? std::nullopt : version(change.after, change.after_blob, blobs, readable);
 }
 
+std::optional<std::string> listed_from(const FileChange& change, const BlobStore& blobs, bool& readable) {
+    return change.since ? version(change.since->text, change.since->blob, blobs, readable) : before(change, blobs, readable);
+}
+
 std::string why_not(const Workspace& workspace, const Turn& turn, const FileChange& change) {
     if (change.lost()) return "its version can't be read from Git";
     if (!change.created() || !change.by_command || change.noted) return "";

@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "chat.hpp"
+#include "planning.hpp"
 #include "session_changes.hpp"
 #include "session_lock.hpp"
 
@@ -213,6 +214,11 @@ json change_json(const FileChange& change) {
     if (change.after_missing) item["afterMissing"] = true;
     if (change.by_command) item["byCommand"] = true;
     if (change.noted) item["noted"] = true;
+    if (change.since) {
+        item["since"] = json::object();
+        if (change.since->text) item["since"]["text"] = *change.since->text;
+        if (!change.since->blob.empty()) item["since"]["blob"] = change.since->blob;
+    }
     return item;
 }
 
@@ -224,9 +230,35 @@ FileChange change_from_json(const json& change) {
     entry.after_missing = change.value("afterMissing", false);
     entry.by_command = change.value("byCommand", false);
     entry.noted = change.value("noted", false);
+    if (change.contains("since") && change["since"].is_object()) {
+        const json& since = change["since"];
+        entry.since = FileChange::Version{std::nullopt, since.value("blob", "")};
+        if (since.contains("text") && since["text"].is_string()) entry.since->text = since["text"].get<std::string>();
+    }
     return entry;
 }
 }  // namespace
+
+bool FileChange::left(const std::string* text, const std::string& blob) const {
+    const bool there = text || !blob.empty();
+    if (after_missing || !there) return after_missing && !there;
+    if (after_blob.empty() && blob.empty()) return after == *text;
+    return (after_blob.empty() ? sha256_hex(after) : after_blob) == (blob.empty() ? sha256_hex(*text) : blob);
+}
+
+void Turn::add(FileChange change) {
+    const auto known = std::find_if(changes.begin(), changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+    if (known == changes.end()) {
+        changes.push_back(std::move(change));
+        return;
+    }
+    if (change.since) known->since = std::move(change.since);
+    else if (!known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
+    known->after = std::move(change.after);
+    known->after_blob = std::move(change.after_blob);
+    known->after_missing = change.after_missing;
+    known->by_command = known->by_command || change.by_command;
+}
 
 void Turn::add_unread(const FileChange& file) {
     if (std::none_of(unread.begin(), unread.end(), [&](const FileChange& known) { return known.path == file.path; })) unread.push_back(file);

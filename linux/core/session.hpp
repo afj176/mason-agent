@@ -125,6 +125,14 @@ struct FileChange {
     /// Mason looked at everything in the folder before the command ran, ignored files too, so a file it made is new
     /// (docs/design/review-fixes.md §2). Sessions of Mason 2.38 and earlier don't say so.
     bool noted = false;
+    /// Set when someone else wrote the file between two of the request's steps: what it was then, as text or by its name
+    /// in the blob store (neither: there was no file). In the lists the change begins there, so "Undo file" never goes
+    /// past what the user wrote (docs/design/review-fixes.md §2).
+    struct Version {
+        std::optional<std::string> text;
+        std::string blob = "";
+    };
+    std::optional<Version> since = std::nullopt;
 
     /// before_blob of a file whose earlier version could not be read from Git. No blob has this name.
     static constexpr const char* kLost = "lost";
@@ -132,6 +140,8 @@ struct FileChange {
     bool opaque() const { return !before_blob.empty() || !after_blob.empty(); }
     bool created() const { return !before && before_blob.empty(); }
     bool deleted() const { return after_missing; }
+    /// Whether this change left the file as this version: its text, or its name in the blob store; neither is no file.
+    bool left(const std::string* text, const std::string& blob = "") const;
 };
 
 /// A message sent while a request was running. A steering message joins the running request before its next model
@@ -193,6 +203,8 @@ struct Turn {
 
     /// Whether an undo has something to put back or to name.
     bool touched_files() const { return !changes.empty() || !unread.empty(); }
+    /// Adds what a step did to a file. The first version the file had in this request stays, so Undo goes back to that.
+    void add(FileChange change);
     /// Adds a file to `unread`. The first version it had in this request stays.
     void add_unread(const FileChange& file);
 };

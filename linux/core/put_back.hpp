@@ -10,6 +10,8 @@ namespace mason::put_back {
 /// `readable` turns false when that copy is gone.
 std::optional<std::string> before(const FileChange& change, const BlobStore& blobs, bool& readable);
 std::optional<std::string> after(const FileChange& change, const BlobStore& blobs, bool& readable);
+/// Where the change begins in the lists: at FileChange::since when it has one, else as `before`.
+std::optional<std::string> listed_from(const FileChange& change, const BlobStore& blobs, bool& readable);
 
 /// Why a change can't be taken back, in words; empty when it can. Its earlier version may be gone from Git. And a record
 /// that does not say what else was in the folder (FileChange::noted) may call a file new that was there all along: the
