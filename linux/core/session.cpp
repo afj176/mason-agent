@@ -334,6 +334,11 @@ json to_json(const Session& session) {
         if (turn.undo_number) saved["undoNumber"] = *turn.undo_number;
         if (turn.first_message) saved["firstMessage"] = *turn.first_message;
         for (const FileChange& change : turn.design) saved["design"].push_back(change_json(change));
+        if (turn.others) {
+            json& others = saved["others"] = {{"repository", turn.others->repository}, {"since", json::object()}, {"partly", json::array()}};
+            if (turn.others->inside) others["inside"] = true;
+            for (const auto& [path, commit] : turn.others->files) (commit ? others["since"][*commit] : others["partly"]).push_back(path);
+        }
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
@@ -546,6 +551,16 @@ Session session_from_json(const json& value) {
         }
         for (const json& change : item.value("changes", json::array())) turn.changes.push_back(change_from_json(change));
         for (const json& change : item.value("design", json::array())) turn.design.push_back(change_from_json(change));
+        if (item.contains("others") && item["others"].is_object()) {
+            turn.others.emplace();
+            turn.others->repository = item["others"].value("repository", true);
+            turn.others->inside = item["others"].value("inside", false);
+            const json since = item["others"].value("since", json::object());
+            for (const auto& [commit, paths] : since.items()) {
+                for (const json& path : paths) turn.others->files[path.get<std::string>()] = commit;
+            }
+            for (const json& path : item["others"].value("partly", json::array())) turn.others->files[path.get<std::string>()] = std::nullopt;
+        }
         for (const json& file : item.value("unread", json::array())) turn.unread.push_back(change_from_json(file));
         session.turns.push_back(std::move(turn));
     }

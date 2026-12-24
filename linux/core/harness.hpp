@@ -2,6 +2,8 @@
 #pragma once
 #include <chrono>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_set>
 
 #include "model.hpp"
@@ -57,6 +59,10 @@ struct Map : std::map<std::string, Entry> {
     std::shared_ptr<const Names> left_out;
     bool stopped = false;  ///< The file limit cut it off.
     Time began;            ///< When it began, by the clock that gives files their creation times.
+    /// In a project that is a folder inside a repository every file is held. When the run is to be committed, this names the
+    /// ones that Git showed as changed, against `head`; nothing when Git couldn't say.
+    std::optional<std::set<std::string>> uncommitted;
+    bool commits = false;  ///< The run is to be committed. The next capture takes it over from the one before.
 };
 
 struct Change {

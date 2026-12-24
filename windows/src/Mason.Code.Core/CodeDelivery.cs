@@ -15,16 +15,23 @@ public static class CodeDelivery
             throw new ArgumentException("Use the target branch name, such as main.");
     }
     static bool Oid(string value)=>Regex.IsMatch(value,@"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z");
+    /// <summary>The checkout a pull request is made from, and the project's folder in it as Git begins the names of its files: "apps/web/", or
+    /// "" when the project is the checkout itself.</summary>
+    static Task<(CodeWorkspace Checkout,string Folder)> Place(CodeWorkspace project,CancellationToken ct)=>
+        Task.Run(()=>CodeOwnGit.Place(project.Root,ct) is (var top,{Length:>0} folder)?(new CodeWorkspace(top),folder):(project,""),ct);
+    /// <summary>Everything the project has that the branch does not, a hunk at a time. When it is a folder inside the checkout, what is beside
+    /// it stays out; the files are named from the checkout's top, as in a pull request.</summary>
     public static async Task<(string Revision,ReviewedPatch[] Patches)> Review(CodeWorkspace workspace,string branch,CancellationToken ct)
     {
         BranchName(branch);
+        (workspace,var folder)=await Place(workspace,ct);
         string oid;
         try{oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/remotes/origin/"+branch+"^{commit}"],ct);}
         catch(InvalidDataException){oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/heads/"+branch+"^{commit}"],ct);}
         if(!Oid(oid))throw new InvalidDataException("Cannot resolve target branch.");
         var origin=new ExperimentOrigin(workspace.Root,Guid.Empty,null,oid);var patches=new List<ReviewedPatch>();
         var changes=await CodeExperiment.Look(workspace,origin,ct,forCommit:true);
-        foreach(var path in changes.Files.Select(f=>f.Path)){
+        foreach(var path in changes.Files.Select(f=>f.Path).Where(p=>p.StartsWith(folder,StringComparison.Ordinal))){
             foreach(var h in await CodeExperiment.Hunks(workspace,origin,changes.Tree,path,ct))patches.Add(new(path,h));
             if(patches.Count>128 || patches.Sum(p=>p.Hunk.Bytes.LongLength)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
         }
@@ -43,6 +50,7 @@ public static class CodeDelivery
         if(review.Revision!=pinned)throw new IOException("The base moved. Review again.");
         var patches=review.Patches.Where(p=>selected.Contains(p.Hunk.Id)).ToArray();
         if(patches.Length!=selected.Distinct().Count())throw new IOException("A selected hunk changed. Review it again.");
+        (scope,_)=await Place(scope,ct);
         string index=Path.Combine(Path.GetTempPath(),"mason-delivery-"+Guid.NewGuid().ToString("N"));
         string tree;
         try {

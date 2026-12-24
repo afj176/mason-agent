@@ -1,5 +1,6 @@
 #include "delivery.hpp"
 
+#include "git_state.hpp"
 #include "patch_places.hpp"
 #include "programs.hpp"
 #include "shell.hpp"
@@ -128,12 +129,15 @@ DeliveryReview review(const Workspace& workspace, const std::string& base) {
         }
     }
     if (!is_commit(reviewed.revision)) throw Error("There is no branch " + base + " here, as origin/" + base + " or locally.");
+    // The project can be a folder inside the checkout. The files are named from the checkout's top, as in a pull request.
     Experiment against;
-    against.parent = against.path = real(workspace.root());
+    against.parent = against.path = real(git_state::top(workspace.root()).string());
     against.revision = reviewed.revision;
+    const std::string way = git_state::way_from_top(workspace.root());
     size_t bytes = 0;
     // What the user picks here becomes a commit, so its files go through their filters as with "git add".
     for (const std::string& path : experiments::changed(against, own_git::Use::Add)) {
+        if (!starts_with(path, way)) continue;
         for (const ExperimentHunk& hunk : experiments::hunks(against, path, own_git::Use::Add)) {
             bytes += hunk.patch.size();
             reviewed.patches.push_back({path, hunk});
@@ -193,7 +197,8 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     made.branch = "mason/review-" + made.id.substr(0, 12);
     made.body = "## Changes\n\n";
     for (const std::string& path : made.paths) made.body += "- " + path + "\n";
-    made.body += patches.size() != reviewed.patches.size() ? "\nThis is a selection of the checkout's changes." : "\nThis is every change in the checkout against " + base + ".";
+    const bool every = patches.size() == reviewed.patches.size() && git_state::is_repository(workspace.root());
+    made.body += every ? "\nThis is every change in the checkout against " + base + "." : "\nThis is a selection of the checkout's changes.";
     std::vector<DeliveryDraft> kept;
     for (const DeliveryDraft& other : to_change(home)) {
         if (other.workspace != made.workspace) kept.push_back(other);

@@ -11,25 +11,32 @@ struct RunCommit {
 
     init(_ workspace: Workspace, home: URL) { root = workspace.root; self.workspace = workspace; blobs = BlobStore(home: home) }
 
-    static func isRepository(_ root: URL) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) }
+    /// Whether the project is in a repository: as its top, or as a folder inside it that Git doesn't ignore.
+    static func isRepository(_ root: URL) async -> Bool {
+        guard let top = OwnGit.top(root) else { return false }
+        guard top.path != root.path, let git = try? await OwnGit(root) else { return true }
+        return (try? await git.run(["--no-literal-pathspecs", "check-ignore", "--quiet", "."]))?.code != 0
+    }
 
     /// Makes the commit of the last request and returns what to say about it, or nil when nothing was left to commit. `held` is
     /// why this run may not be committed, whatever it changed.
     func finish(_ session: inout Session, held: String?) async throws -> String? {
         let at = session.turns.count - 1
         guard session.turns[at].changes.contains(where: \.isLeft) else { return nil }
-        guard RunCommit.isRepository(root) else { return "Not committed: this project isn't a Git repository." }
+        guard await RunCommit.isRepository(root) else { return "Not committed: this project isn't a Git repository." }
         let git = try await OwnGit(root)
+        // First the wait for another program: files and what is staged may change until it ends.
+        let isBusy = try await git.isBusy()
         await look(&session)
         // What the current commit already has needs no other, and an ignored file is not Git's. The names are Git's own.
-        let ignoresCase = FileManager.default.fileExists(atPath: root.appendingPathComponent(".GIT").path)
+        let ignoresCase = FileManager.default.fileExists(atPath: (OwnGit.top(root) ?? root).appendingPathComponent(".GIT").path)
         func known(_ path: String) -> String { ignoresCase ? path.lowercased() : path }
         let turn = session.turns[at], changes = Dictionary(turn.changes.filter(\.isLeft).map { (known($0.path), $0) }) { $1 }
-        let open = try await git.open().files.compactMap { file in changes[known(file.path)].map { (file: file, change: $0) } }
+        let files = try await git.open().files, open = files.compactMap { file in changes[known(file.path)].map { (file: file, change: $0) } }
         guard !open.isEmpty else { return nil }
         if let held { return held }
         guard turn.commitStart?.others != nil else { return "Not committed: Git couldn't say which files had other changes." }
-        let others = try await others(session, at, git), changed = Set(Keeping.stillAsRunLeft(turn, workspace: workspace).skipped)
+        let others = try await others(session, at, git, open: files), changed = Set(Keeping.stillAsRunLeft(turn, workspace: workspace).skipped)
         var paths: [String] = [], since: [(path: String, change: FileChange)] = [], stay = Set<String>()
         for (file, change) in open {
             if others.contains(change.path) { stay.insert(file.path) }
@@ -41,6 +48,7 @@ struct RunCommit {
         let named = RunCommit.names(stay.sorted())
         guard !paths.isEmpty || !since.isEmpty else { return "Not committed: \(named) had other uncommitted changes." }
         guard !git.isMidMerge else { return "Not committed: a merge or rebase is not finished yet." }
+        guard !isBusy else { return "Not committed: another Git program is working in this repository." }
 
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-index-" + UUID().uuidString)
         defer { for file in [index.path, index.path + ".lock"] { try? FileManager.default.removeItem(atPath: file) } }
@@ -51,7 +59,7 @@ struct RunCommit {
         }
         try await git.stage(paths, index: index.path, use: .add)
         try await stage(since, git, index: index.path)
-        let staged = try await git.names(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"], index: index.path)
+        let staged = try await git.names(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "--relative", "-z"], index: index.path)
         guard !staged.isEmpty else { return stay.isEmpty ? nil : "Not committed: \(named) had other uncommitted changes." }
         try await git.ask(["commit", "--quiet", "-m", Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: staged)], index: index.path, use: .commit)
         var said = "Committed \(staged.count) \(staged.count == 1 ? "file" : "files")."
@@ -64,9 +72,9 @@ struct RunCommit {
     /// its own rules for the file, and one that it knows can be run as before.
     private func stage(_ files: [(path: String, change: FileChange)], _ git: OwnGit, index: String) async throws {
         let gone = files.filter(\.change.deleted).map(\.path)
-        if !gone.isEmpty { try await git.ask(["rm", "--cached", "--quiet", "--ignore-unmatch"] + OwnGit.fromInput, input: OwnGit.list(gone), index: index, use: .add) }
+        try await git.remove(gone, index: index, use: .add)
         guard gone.count < files.count else { return }
-        let folder = try await git.line(["rev-parse", "--show-prefix"])
+        let folder = try await git.prefix()
         var entries = ""
         for (path, change) in files where !change.deleted {
             guard let content = try change.afterBytes(blobs) else { continue }

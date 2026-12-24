@@ -7,6 +7,7 @@
 
 #include "git_state.hpp"
 #include "harness.hpp"
+#include "other_changes.hpp"
 #include "own_git.hpp"
 #include "planning.hpp"
 #include "put_back.hpp"
@@ -522,14 +523,17 @@ std::string commit_message(const std::string& answer, const std::vector<File>& f
     return subject + "\n\nChanged by Mason:" + body + "\n";
 }
 
-Outcome commit(const Session& session, const fs::path& home, const Turn& turn, const std::optional<std::set<std::string>>& dirty) {
+Outcome commit(const Session& session, const fs::path& home, const Turn& turn) {
     Outcome outcome;
-    if (!is_repository(session)) { outcome.message = "Not committed: this project isn't a Git repository."; return outcome; }
+    // The project may be a folder inside the repository. Git then runs in that folder and is asked about it only.
+    if (!git_state::in_repository(session.workspace)) { outcome.message = "Not committed: this project isn't a Git repository."; return outcome; }
     const Workspace workspace(session.workspace);
     const std::string& root = workspace.root();
-    std::vector<std::string> paths;
+    std::vector<std::string> paths, out;
     bool followed = false;
     try {
+        // First the wait for another Git program: the files, what is staged and the current commit may change until it ends.
+        const bool busy = git_state::busy(root);
         // The files this run changed, its commands' included, as the run left them (docs/design/agent-loop.md §10). What
         // the current commit already has needs no other: the model may have committed its work itself, or moved to another
         // commit (docs/design/review-fixes.md §3).
@@ -537,14 +541,16 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
         for (const git_state::Dirty& file : git_state::read_status(root).files) open.insert(file.path);
         std::vector<File> chosen;
         for (File& file : files_of(session, home, turn.id, false)) {
-            if (file.state != "undone" && file.after_read && open.count(file.path)) chosen.push_back(std::move(file));
+            if (file.state == "undone" || !open.count(file.path)) continue;
+            // Without Mason's version there is nothing to commit but what is in the folder.
+            if (!file.after_read || (turn.others && turn.others->files.count(file.path))) out.push_back(file.path);
+            else chosen.push_back(std::move(file));
         }
+        if (!turn.others && !chosen.empty()) { outcome.message = "Not committed: Git couldn't say which files had other changes."; return outcome; }
+        if (!out.empty()) outcome.message = other_changes::not_committed(out);
         if (chosen.empty()) return outcome;
-        if (!dirty || std::any_of(chosen.begin(), chosen.end(), [&](const File& file) { return dirty->count(file.path) > 0; })) {
-            outcome.message = "Automatic commit skipped due to pre-existing or unknown Git changes";
-            return outcome;
-        }
         if (git_state::mid_merge(root)) { outcome.message = "Not committed: a merge or rebase is not finished yet."; return outcome; }
+        if (busy) { outcome.message = "Not committed: another Git program is working in this repository."; return outcome; }
         // A separate index holds HEAD plus Mason's version of each file, so an edit the user made meanwhile (in these files
         // or any other, staged or not) is never committed. git commit itself runs, so the user's identity, signing and
         // hooks apply; which programs run for those is their own settings' choice, never the repository's (own_git).
@@ -564,6 +570,7 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
         };
         const bool first = own_git::run(root, programs, {"rev-parse", "--verify", "--quiet", "HEAD^{commit}"}).code != 0;
         git(first ? std::vector<std::string>{"read-tree", "--empty"} : std::vector<std::string>{"read-tree", "HEAD"}, {});
+        const std::string way = git_state::way_from_top(root);  // Git takes the names of --cacheinfo from the top.
         std::string as_they_are, gone;
         for (size_t i = 0; i < chosen.size(); i++) {
             const File& file = chosen[i];
@@ -581,13 +588,13 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
             const std::string listed = git({"ls-files", "-s", "-z", "--", file.path}, {});
             std::error_code ignored;
             const bool runs = (fs::status(fs::path(root) / file.path, ignored).permissions() & fs::perms::owner_exec) != fs::perms::none;
-            git({"update-index", "--add", "--cacheinfo", (listed.size() > 6 ? listed.substr(0, 6) : runs ? "100755" : "100644") + "," + blob + "," + file.path}, {});
+            git({"update-index", "--add", "--cacheinfo", (listed.size() > 6 ? listed.substr(0, 6) : runs ? "100755" : "100644") + "," + blob + "," + way + file.path}, {});
         }
         if (!gone.empty()) git({"update-index", "--force-remove", "-z", "--stdin"}, {.input = gone});
         // Git lists none of these as ignored, or they would not be open; "--force" is for one the user added all the same.
         if (!as_they_are.empty()) git({"add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.use = own_git::Use::Add, .input = as_they_are});
         // "A", path, "M", path…: what the commit will hold, against the current one (or nothing, before the first).
-        const std::vector<std::string> staged = split(git({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z"}, {}), '\0', false);
+        const std::vector<std::string> staged = split(git({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--name-status", "-z"}, {}), '\0', false);
         std::vector<File> committed;
         std::string names;
         for (size_t i = 0; i + 1 < staged.size(); i += 2) {
@@ -602,8 +609,8 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
         if (committed.empty()) return outcome;
         write_file_atomic(scratch / "message", commit_message(turn.answer, committed));
         git({"commit", "-q", "-F", (scratch / "message").string()}, {.use = own_git::Use::Commit, .seconds = 120});
-        // The user's index follows the new commit for these files only; anything else they staged stays staged. An editor
-        // that looks at the repository holds the index for a moment, so this waits for it. The commit stands either way.
+        // The user's index follows the new commit for these files only; anything else they staged stays staged. Another Git
+        // program may have begun meanwhile, so this waits for it. The commit stands either way.
         for (int tries = 0; tries < 20 && !followed; tries++) {
             const own_git::Result said = own_git::run(root, programs, {"reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"}, {.input = names});
             followed = said.code == 0;
@@ -617,6 +624,7 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn, c
     }
     outcome.done = paths;
     outcome.message = "Committed " + std::to_string(paths.size()) + (paths.size() == 1 ? " file." : " files.");
+    if (!out.empty()) outcome.message += " " + other_changes::stay_out(out);
     if (!followed) outcome.message += " Another Git program was busy, so Git lists them as changed until you run git reset.";
     return outcome;
 }

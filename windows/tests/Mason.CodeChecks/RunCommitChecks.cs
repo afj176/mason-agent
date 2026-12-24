@@ -110,6 +110,37 @@ static class RunCommitChecks
                 "and in its report, and Undo brings it back");
         });
 
+        await Case("added although it is ignored", async () =>
+        {
+            var p = new Project(store, root, "ignored"); p.Session.CommitAfterRun = true;
+            p.Write(".gitignore", "dist/\n"); p.Write("a.txt", "start\n"); p.Commit("start");
+            await p.Do("Build it and add the result", null, See("a.txt"), Edit("a.txt", "start", "by Mason"), Shell("mkdir dist& echo built> dist\\out.txt& echo left> dist\\log.txt"), Git("add", "--force", "dist/out.txt"), Shell("echo again>> dist\\out.txt"));
+            check(p.Committed?.Result == "Committed 2 files." && Held(p) == "M a.txt, A dist/out.txt" && InHead(p, "dist/out.txt") == "built\nagain" && Status(p) == "", "a file the run added although it is ignored is in the commit, others there are not: " + p.Committed?.Result + " " + Held(p) + " · " + Status(p));
+        });
+
+        await Case("pictures that Git LFS keeps", async () =>
+        {
+            // The repository holds a pointer that names the picture. Without running the filter, Git takes the picture for a changed one.
+            static string Pointer(string picture) => "version https://git-lfs.github.com/spec/v1\noid sha256:" + CodeProtocol.Hash(Encoding.UTF8.GetBytes(picture)) + "\nsize " + picture.Length + "\n";
+            const string picture = "one picture\n", another = "another picture\n";
+            foreach (var folder in new[] { "", "art/" })
+            {
+                var outer = new Project(store, root, "lfs" + folder.Length); var what = folder == "" ? "pictures of Git LFS" : "pictures of Git LFS in a folder of the repository";
+                // Git LFS need not be on this PC: the checks take away its programs and write its pointers.
+                foreach (var kind in new[] { "clean", "smudge", "process" }) outer.Run("config", "filter.lfs." + kind, "");
+                outer.Run("config", "filter.lfs.required", "false");
+                outer.Write(".gitattributes", "*.png filter=lfs -text\n"); foreach (int i in new[] { 1, 2, 3, 4 }) outer.Write(folder + i + ".png", Pointer(picture));
+                outer.Commit("pictures");
+                foreach (int i in new[] { 1, 2 }) outer.Write(folder + i + ".png", picture);
+                outer.Write(folder + "3.png", "mine\n");
+                outer.Write(folder + "4.png", Pointer(another)); outer.Run("add", folder + "4.png"); outer.Write(folder + "4.png", another);
+                var p = folder == "" ? outer : Inside(outer, "art"); p.Session.CommitAfterRun = true;
+                await p.Do("Draw them anew", null, Shell("for %i in (1 2 3 4) do @echo drawn> %i.png"));
+                check(p.Committed?.Result == "Committed 2 files. 3.png and 4.png stay out: they had other uncommitted changes." && Held(outer) == "M " + folder + "1.png, M " + folder + "2.png",
+                    what + ": the ones nobody changed are committed, one the user changed or staged is not: " + p.Committed?.Result + " · " + Held(outer));
+            }
+        });
+
         await Case("a helper's work", async () =>
         {
             var p = new Project(store, root, "helper");
@@ -199,6 +230,15 @@ static class RunCommitChecks
             await p.Do("More of it", null, See("a.txt"), Edit("a.txt", "start", "start again"));
             File.Delete(locked);
             check(p.Committed?.Result == "Not committed: another Git program is working in this repository." && p.Head == head, "while another Git program works in the repository nothing is committed: " + p.Committed?.State + " " + p.Committed?.Result);
+            // This one is soon done, and a file is saved while Mason waits for it.
+            p.Commit("so far"); Task? soon = null;
+            await ScriptedRun.Do(p, "Once more", See("a.txt"), Edit("a.txt", "start again", "by Mason"), (Action)(() =>
+            {
+                File.WriteAllText(locked, "");
+                soon = Task.Run(async () => { while (p.Session.Activities[^1].Tool != CodeCommitStart.Tool) await Task.Delay(5); await Task.Delay(300); p.Write("a.txt", "mine\n"); await Task.Delay(300); File.Delete(locked); });
+            }));
+            await soon!;
+            check(p.Committed?.Result == "Committed 1 file." && InHead(p, "a.txt").StartsWith("by Mason") && p.Read("a.txt") == "mine\n" && Status(p) == " M a.txt", "a file saved while Mason waits for another Git program is committed in the run's version: " + p.Committed?.Result + " " + InHead(p, "a.txt") + " · " + Status(p));
         });
 
         await Case("many files", async () =>

@@ -34,7 +34,7 @@ extension RunCommit {
     func begin(_ session: inout Session, resuming: Bool) async -> CommitStart {
         let at = session.turns.count - 1
         var start = resuming ? session.turns[at].commitStart : nil
-        if RunCommit.isRepository(root) {
+        if await RunCommit.isRepository(root) {
             do { start = try await found(&session, resuming: resuming) } catch { start = CommitStart(others: nil) }
         } else if start == nil { start = CommitStart(isNew: true) }
         if resuming { session.turns[at].commitStart = start }
@@ -44,15 +44,16 @@ extension RunCommit {
     private func found(_ session: inout Session, resuming: Bool) async throws -> CommitStart {
         let git = try await OwnGit(root), head = try await git.head(), at = session.turns.count - 1
         if resuming { await look(&session, paused: true) }
+        let open = try await git.open().files
         // By now it can be said what the last request left. It may have ended without a word, when you stopped it.
         if let last = session.turns.lastIndex(where: { $0.commitStart?.others != nil }) {
-            for path in try await others(session, last, git) where session.turns[last].commitStart?.holds(path) == false { session.turns[last].commitStart?.others?[CommitStart.name(path)] = "" }
+            for path in try await others(session, last, git, open: open) where session.turns[last].commitStart?.holds(path) == false { session.turns[last].commitStart?.others?[CommitStart.name(path)] = "" }
             if !resuming || last != at { session.turns[last].keepOwnNames() }
         }
         let changed = Set(session.turns.flatMap { $0.changes.map { CommitStart.name($0.path) } }), left = versions(session, before: session.turns.count)
         let known = resuming ? session.turns[at].commitStart : nil
         var others: [String: String] = [:]
-        for file in try await git.open().files {
+        for file in open {
             let name = CommitStart.name(file.path)
             if !changed.contains(name) {
                 // A new file can be told by its text once a step changes it: no commit has that.
@@ -85,7 +86,7 @@ extension RunCommit {
     /// run changes in it from then on is only its own. After a pause it may be your commit as well.
     func look(_ session: inout Session, paused: Bool = false) async {
         let at = session.turns.count - 1
-        guard let start = session.turns[at].commitStart, start.others != nil, RunCommit.isRepository(root), let git = try? await OwnGit(root),
+        guard let start = session.turns[at].commitStart, start.others != nil, OwnGit.top(root) != nil, let git = try? await OwnGit(root),
               let head = try? await git.head(), head != start.looked, let open = try? await git.open().files,
               let taken = try? await committed(git, from: start.looked, to: head, since: session.turns[at].started) else { return }
         session.turns[at].commitStart?.looked = head
@@ -112,9 +113,12 @@ extension RunCommit {
     /// The files of a request that hold uncommitted changes which are not Mason's. Which files had some when it began is known.
     /// Of the others the version counts that its change begins at: a committed one, or what an earlier request left, held
     /// nothing else, and any other is one that you saved before Mason's first step on the file or between two of them.
-    func others(_ session: Session, _ at: Int, _ git: OwnGit) async throws -> Set<String> {
+    func others(_ session: Session, _ at: Int, _ git: OwnGit, open: [OwnGit.Open]) async throws -> Set<String> {
         let turn = session.turns[at], start = turn.commitStart ?? CommitStart(others: nil), left = versions(session, before: at)
         var found = Set<String>(), unsure: [FileChange] = []
+        // Most Mac disks open a file under any mix of capitals, but a commit has it under one name.
+        let names = Set(open.map(\.path)), known = Dictionary(names.map { (CommitStart.name($0), $0) }) { $1 }
+        func inGit(_ path: String) -> String { names.contains(path) ? path : known[CommitStart.name(path)] ?? path }
         for change in turn.changes {
             if change.committed == true { continue }
             if start.holds(change.path) { found.insert(change.path); continue }
@@ -123,14 +127,17 @@ extension RunCommit {
         }
         var unread = Set<String>()
         for commit in Set([start.commit, try await git.head()].compactMap { $0 }) where !unsure.isEmpty {
-            let kept = try await git.contents(unsure.map { (commit + ":./" + $0.path, $0.path) }, largest: Snapshot.maxFileBytes)
+            let kept = try await git.contents(unsure.map { (commit + ":./" + inGit($0.path), $0.path) }, largest: Snapshot.maxFileBytes)
             for (change, content) in zip(unsure, kept) { if let content, LfsPointer(content) == nil { unread.insert(change.path) } }
             unsure = zip(unsure, kept).filter { change, content in content.map { !change.begins(at: $0) } ?? true }.map(\.0)
         }
+        // Without the commit it began at, this is another repository: the run made one in a folder of yours.
+        var isNew = start.isNew == true
+        if !isNew, !unsure.isEmpty, let commit = start.commit { isNew = try await git.run(["cat-file", "-e", commit]).code != 0 }
         for change in unsure {
             // Where the commit can't be compared, only a version that you saved between two steps is known to be yours.
-            var isKnown = start.isNew != true && !change.path.contains("\n")
-            if isKnown, unread.contains(change.path) { isKnown = try await !git.isFiltered(change.path) }
+            var isKnown = !isNew && !change.path.contains("\n")
+            if isKnown, unread.contains(change.path) { isKnown = try await !git.isFiltered(inGit(change.path)) }
             if isKnown || change.startsOver == true { found.insert(change.path) }
         }
         // What was in a file that the run moved is under its new name now.

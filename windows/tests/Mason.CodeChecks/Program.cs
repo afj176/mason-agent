@@ -128,6 +128,7 @@ if(args.Length==2 && args[0]=="--snapshot-keeping-checks"){int count=0;await Sna
 if(args.Length==2 && args[0]=="--far-commit-checks"){int count=0;await FarCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" far commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-question-checks"){int count=0;await EditQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit question checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-apply-checks"){int count=0;await EditApplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit and apply checks passed.");return;}
+if(args.Length==2 && args[0]=="--moved-file-commit-checks"){int count=0;await MovedFileCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" moved file commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--partly-written-patch-checks"){int count=0;await PartlyWrittenPatchChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" partly written patch checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-endings-checks"){int count=0;EditEndingsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit endings checks passed.");return;}
 if(args.Length==2 && args[0]=="--apply-run-checks"){int count=0;await ApplyRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" apply run checks passed.");return;}
@@ -220,6 +221,23 @@ void Check(bool value, string name) { if (!value) throw new Exception("FAIL " + 
 void Reject(Action action, string name) { try { action(); } catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or InvalidOperationException or JsonException) { Check(true, name); return; } throw new Exception("FAIL did not reject " + name); }
 CodeAction Tool(string name, object args, string message = "") => new(message, name, JsonSerializer.SerializeToElement(args));
 CodeAction Done(string message = "Finished.") => new(message, null, default);
+// The suites that start Git hundreds of times. Run-Checks.ps1 runs them beside the others (--git-suites and --other-suites),
+// which takes half as long; without a flag every suite runs, one after the other.
+async Task GitSuites()
+{
+    await OwnGitChecks.Run(root,Check);
+    await ApplyRunChecks.Run(root,Check);
+    await UndoCommitChecks.Run(root,Check);
+    await RewindForkChecks.Run(root,Check);
+    await UndoFileChecks.Run(root,Check);
+    await HookRewriteChecks.Run(root,Check);
+    await UndoPartChecks.Run(root,Check);
+    await SavedDuringARunChecks.Run(root,Check);
+    await RunCommitChecks.Run(root,Check);
+    await SnapshotKeepingChecks.Run(root,Check);
+    await FarCommitChecks.Run(root,Check);
+    await MovedFileCommitChecks.Run(root,Check);
+}
 try
 {
     EnvironmentChecks.Run(Check);

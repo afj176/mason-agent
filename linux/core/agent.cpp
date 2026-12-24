@@ -10,6 +10,7 @@
 #include "browser.hpp"
 #include "design.hpp"
 #include "keep.hpp"
+#include "other_changes.hpp"
 #include "abilities.hpp"
 #include "access.hpp"
 #include "model_memory.hpp"
@@ -1081,6 +1082,11 @@ void Agent::apply_session_thinking(const Session& session) {
     apply_thinking(session.reasoning, declared && declared->thinks(), session.ask_only || session.permission == Permission::ReadOnly, model_);
 }
 
+namespace {
+/// held_back_ until the project's check has run, or there turns out to be none.
+constexpr const char* kNotChecked = "the project's check was not run";
+}  // namespace
+
 void Agent::run(Session& session, const std::string& request, const CancelToken& cancel) {
     // Saves during the run are written in the background; when the run ends, however it ends, they are on disk.
     struct FlushAtEnd {
@@ -1108,11 +1114,6 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         accepting_ = true;
     }
     while (true) {
-        // A file already dirty when the request began may contain the user's work, even after a command rewrites it.
-        std::optional<git_state::Status> initial;
-        if (depth_ == 0 && keep::commits(session, rules_home_)) {
-            try { initial = git_state::status(Workspace(session.workspace).root()); } catch (const std::exception&) {}
-        }
         // Each request has its own stop signal: steering sets it, and so does the caller's stop.
         const CancelToken turn = make_cancel();
         {
@@ -1142,7 +1143,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
                 Agent* agent;
                 ~EndComputer() { agent->computer_run_.reset(); agent->computer_session_ = nullptr; }
             } end_computer{this};
-            commit_allowed_ = false;
+            held_back_ = kNotChecked;
             session.verification.clear();
             // What goes wrong before the first step ends the request, never Mason.
             try {
@@ -1162,13 +1163,14 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         if (session.turns.size() > turns_before || (resuming_ && !session.turns.empty())) {
             Turn& ran = session.turns.back();
             ran.finished = now_iso();
+            other_changes::settle(ran, session.workspace);
+            // A paused request may go on, and needs its whole list then.
+            if (!session.ending || !resumable_ending(session.ending->code)) other_changes::shorten(ran);
             // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed. What a
             // helper changed belongs to the run it works for.
             if (depth_ == 0 && !ran.changes.empty() && session.state == "Completed" && keep::commits(session, rules_home_)) {
-                std::optional<std::set<std::string>> dirty;
-                if (initial) dirty.emplace();
-                if (initial) for (const auto& file : initial->files) dirty->insert(file.path);
-                const std::string message = !commit_allowed_ || is_cancelled(cancel) ? "Automatic commit skipped" : keep::commit(session, store_.home(), ran, dirty).message;
+                if (is_cancelled(cancel)) held_back_ = "you stopped the run";
+                const std::string message = held_back_.empty() ? keep::commit(session, store_.home(), ran).message : "Not committed: " + held_back_ + ".";
                 if (!message.empty()) {
                     // The activity line goes when the run ends; the session keeps the words (finished_note).
                     session.detail += (session.detail.empty() ? "" : " ") + message;
@@ -1599,6 +1601,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         }
         hooks_ = std::move(found);
     }
+    const bool commits = depth_ == 0 && keep::commits(session, rules_home_);
     // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
     // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
     if (!resuming) {
@@ -1679,8 +1682,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     turn.skills = added_skills;
     turn.first_activity = session.activities.size();
     turn.started = now_iso();
+    if (!session.turns.empty()) other_changes::shorten(session.turns.back());
     session.turns.push_back(std::move(turn));
     }
+    if (commits) other_changes::find(session);
+    if (depth_ == 0) snapshot_.commits = !session.turns.empty() && session.turns.back().others;
     if (left_out) say_left_out(session);
     session.state = "Running";
     session.detail.clear();
@@ -1981,19 +1987,25 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 // The project's beforeVerify hook.
                 std::optional<snapshot::Map> checked;
+                held_back_.clear();
                 if (!required || gate_config() != required) {
                     session.verification = "Project verification unavailable or changed";
+                    held_back_ = kNotChecked;
                 } else if (!required->empty()) {
                     bool complete = false;
                     auto before = snapshot::capture(*workspace, {}, &complete);
                     session.verification = "Project verification not run";
+                    held_back_ = kNotChecked;
                     bool ran_all = false;
                     if (const auto gate = run_hooks("beforeVerify", *workspace, session, cancel, &ran_all); !gate.empty()) {
                         session.verification = "Project verification failed";
+                        held_back_ = "the project's check did not pass";
                         note(session, "check_failed", "The project's beforeVerify hook failed.");
                         findings.push_back("The project's beforeVerify hook failed:\n" + gate);
                     } else if (ran_all) {
                         session.verification = "Project verification stale or incomplete";
+                        // Some files are too large to compare, or there are too many.
+                        held_back_ = complete ? "files changed after the project's check" : "Mason couldn't tell whether files changed after the project's check";
                         if (complete) checked = std::move(before);
                     }
                 }
@@ -2006,6 +2018,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (!broken.empty()) {
                     checked.reset();
                     session.verification = "Invalid JSON after editing: " + join(broken, ", ");
+                    held_back_ = "a JSON file the run changed can't be read";
                     findings.push_back(session.verification);
                 } else if (starts_with(session.verification, "Invalid JSON after editing:")) {
                     session.verification.clear();
@@ -2035,10 +2048,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     }
                     if (matches) {
                         session.verification = "Project verification passed";
-                        commit_allowed_ = true;
+                        held_back_.clear();
                     }
-                } else if (session.verification.empty()) {
-                    commit_allowed_ = true;
                 }
                 finished = true;
                 break;
@@ -2832,7 +2843,10 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
     turn.first_activity = session.activities.size();
     turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
     turn.started = now_iso();
+    if (!session.turns.empty()) other_changes::shorten(session.turns.back());
     session.turns.push_back(std::move(turn));
+    // Nothing is committed here, but a request that goes on with one of these files has to know that it is Mason's.
+    if (keep::commits(session, rules_home_)) other_changes::find(session);
     session.state = "Running";
     session.detail.clear();
     session.ending.reset();
@@ -3038,6 +3052,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     helper.hooks_need_sandbox_ = hooks_need_sandbox_;
     helper.web_resolve_ = web_resolve_;
     helper.web_fetch_ = web_fetch_;
+    helper.works_for_ = &session;
     // What this run knows of the files stays known while the helper works, and after it.
     helper.snapshot_ = snapshot_;
     helper.run(child, task + (check.empty() ? "" : "\n\nHow to check it: " + check), cancel);
@@ -3114,7 +3129,8 @@ void Agent::still_as_shown(const Workspace& workspace, const std::vector<std::pa
     if (!changed.empty()) throw Error(join(changed, "\n\n"));
 }
 
-void Agent::before_edit(const Workspace& workspace, const std::string& path) {
+void Agent::before_edit(const Workspace& workspace, Session& session, const std::string& path, const std::optional<std::string>& now) {
+    if (now) other_changes::look(works_for_ ? *works_for_ : session, session.turns.back(), workspace, workspace.name_of(path), *now);
     if (IgnoreRules::holds_rules(path)) snapshot_ = snapshot::capture(workspace, snapshot_);
 }
 
@@ -3531,7 +3547,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 still_as_shown(workspace, {{*path, before}});
             }
-            before_edit(workspace, *path);
+            before_edit(workspace, session, *path, before);
             workspace.write(*path, after);
             add_change(session, {workspace.name_of(*path), before, after});
             seen_[seen_key(workspace, *path)] = after;
@@ -3596,7 +3612,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 still_as_shown(workspace, {{*path, before}});
             }
-            before_edit(workspace, *path);
+            before_edit(workspace, session, *path, before);
             workspace.write(*path, after);
             add_change(session, {workspace.name_of(*path), before, after});
             seen_[key] = after;
@@ -3710,7 +3726,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 for (const Planned& item : planned) shown_files.push_back({item.path, item.before});
                 still_as_shown(workspace, shown_files);
             }
-            for (const Planned& item : planned) before_edit(workspace, item.path);
+            for (const Planned& item : planned) before_edit(workspace, session, item.path, item.before);
             std::string report;
             for (auto item = planned.begin(); item != planned.end(); ++item) {
                 try {
@@ -3954,6 +3970,7 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
         auto existing = record_in(turn.changes);
         if (by != By::Command && existing != turn.changes.end() && !existing->left(change.before.get())) continue;
         if (by == By::Hook && existing == turn.changes.end()) continue;
+        if (change.before) other_changes::look(works_for_ ? *works_for_ : session, turn, workspace, change.path, *change.before, &before);
         if (existing != turn.changes.end() && !change.unread && !change.lost && !existing->left(change.before.get())) {
             // Someone else wrote it after the request's last step on it.
             if (const Side found = side(change.before); found.saved) existing->since = FileChange::Version{found.text, found.blob};

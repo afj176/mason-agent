@@ -97,10 +97,10 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
 /// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch,
 /// docs/design/agent-loop.md §10): Mason's version of each file the run changed, its commands' changes included, and
 /// never an edit the user made meanwhile. It goes on top of the current commit and holds only what that one does not
-/// have yet; when nothing is left it says nothing (docs/design/review-fixes.md §3). `dirty` is what differed from the
-/// commit before the request (nothing: not known); such a file may hold the user's work, so there is no commit then. The
-/// user's git settings, signing included, apply, with programs only they chose (§4).
-Outcome commit(const Session& session, const fs::path& home, const Turn& turn, const std::optional<std::set<std::string>>& dirty = std::set<std::string>{});
+/// have yet; when nothing is left it says nothing (docs/design/review-fixes.md §3). A file with other uncommitted changes
+/// (Turn::others) stays out and is named. In a project that is a folder inside a repository, only files of that folder are
+/// committed, and named from there. The user's git settings, signing included, apply, with programs only they chose (§4).
+Outcome commit(const Session& session, const fs::path& home, const Turn& turn);
 /// The commit message: a short summary from the run's answer (or, when it says too little, from the files), then the files.
 std::string commit_message(const std::string& answer, const std::vector<File>& files);
 

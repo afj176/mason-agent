@@ -311,7 +311,8 @@ public:
     static void close_open_calls(Session& session);
 
 private:
-    bool commit_allowed_ = false;
+    /// Why this request's files don't go into a commit ("Also commit after each run"), as a clause; empty when they do.
+    std::string held_back_;
     void run_turn(Session& session, const std::string& request, const CancelToken& cancel);
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
@@ -320,6 +321,8 @@ private:
     /// delegate_readonly: one question about named files, answered in a separate context with checked citations.
     std::string ask_readonly(const json& arguments, const Workspace& workspace, const CancelToken& cancel);
     int depth_ = 0;
+    /// The session a helper works for. Its request keeps the list of files with other changes (Turn::others).
+    Session* works_for_ = nullptr;
     /// A helper's files: the only ones it may edit. Empty for a run that is not a helper.
     std::vector<std::string> scope_;
     /// A helper's system prompt, in place of the usual one.
@@ -529,9 +532,10 @@ private:
     /// Right before an approved edit is written: each file must still be the one its card was made from (nothing: no
     /// such file). Otherwise it throws, so nothing is written, and the model has seen the current text from then on.
     void still_as_shown(const Workspace& workspace, const std::vector<std::pair<std::string, std::optional<std::string>>>& files);
-    /// Called before an edit is written. One that changes the ignore rules may hide files the run's next command changes,
-    /// so what is there is noted first (docs/design/review-fixes.md §2).
-    void before_edit(const Workspace& workspace, const std::string& path);
+    /// Called before an edit is written, with what is in the file (nothing: there is none). It may hold changes that aren't
+    /// Mason's (other_changes::look). And an edit of the ignore rules may hide files the run's next command changes, so
+    /// what is there is noted first (docs/design/review-fixes.md §2).
+    void before_edit(const Workspace& workspace, Session& session, const std::string& path, const std::optional<std::string>& now);
     /// Set by perform when the latest call was refused (by the policy or the access level), so the batch stops there.
     bool last_refused_ = false;
     /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow

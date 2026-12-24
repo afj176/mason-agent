@@ -10,6 +10,20 @@ static void expect(bool ok, const std::string& what) {
     std::cerr << "  FAILED " << what << "\n";
 }
 
+/// Sets a variable for as long as it lives.
+struct Variable {
+    std::string name;
+    std::optional<std::string> before;
+    Variable(const std::string& name, const std::string& value) : name(name) {
+        if (const char* given = std::getenv(name.c_str())) before = given;
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+    ~Variable() {
+        if (before) setenv(name.c_str(), before->c_str(), 1);
+        else unsetenv(name.c_str());
+    }
+};
+
 /// A project in a fresh folder, with its session and what the checks need to look at it.
 struct Repository {
     Sandbox box;
@@ -459,24 +473,73 @@ static void test_commit_holds_every_file() {
     expect(runs.run("git ls-tree HEAD run.sh").substr(0, 6) == "100755" && runs.run("git show HEAD:run.sh") == "#!/bin/sh\necho two" && runs.read("run.sh") == "#!/bin/sh\necho mine\n" && runs.said == "Committed 1 file.",
            "a runnable file stays runnable: " + runs.run("git ls-tree HEAD run.sh") + " · " + runs.said);
 
-    // Another program holds the index: for a moment, and for good.
+    // Another Git program is at work when the run ends: for a moment, and for good.
     const std::vector<ModelReply> edit = {call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", "one"}, {"new_text", "ONE"}})};
-    start(busy);
-    std::thread done;
-    busy.ask(edit, [&] {
-        busy.write(".git/index.lock", "");
-        done = std::thread([file = busy.box.project / ".git/index.lock"] {
+    // It ends 600 ms after its lock is there.
+    const auto ends = [](const Repository& project) {
+        return std::thread([lock = project.box.project / ".git/index.lock"] {
+            for (int i = 0; i < 6000 && !fs::exists(lock); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
-            fs::remove(file);
+            fs::remove(lock);
         });
-    });
-    if (done.joinable()) done.join();
+    };
+    start(busy);
+    std::thread other = ends(busy);
+    busy.ask(edit, [&] { busy.write(".git/index.lock", ""); });
+    other.join();
     expect(busy.said == "Committed 1 file." && finished_note(busy.session) == busy.said && busy.commits() == "The files are ready now | start" && busy.run("git status --porcelain").empty(),
-           "the index follows as soon as it is free: " + finished_note(busy.session) + " · " + busy.run("git status --porcelain"));
+           "the commit waits for it: " + finished_note(busy.session) + " · " + busy.run("git status --porcelain"));
     start(stale);
     stale.ask(edit, [&] { stale.write(".git/index.lock", ""); });
-    expect(finished_note(stale.session) == "Committed 1 file. Another Git program was busy, so Git lists them as changed until you run git reset." && stale.commits() == "The files are ready now | start",
-           "a commit that was made is said to be made: " + finished_note(stale.session));
+    expect(finished_note(stale.session) == "Not committed: another Git program is working in this repository." && stale.commits() == "start" && stale.read("a.txt") == "ONE\ntwo\nthree\n",
+           "and is not made when that takes too long: " + finished_note(stale.session));
+
+    // What the user saves while it waits stays theirs. Here another program is at work, and then their own "git commit -a",
+    // with a second in the editor for the message.
+    Repository saves, commits;
+    for (Repository* project : {&saves, &commits}) {
+        start(*project);
+        const fs::path lock = project->box.project / ".git/index.lock";
+        std::thread user;
+        project->ask({line("echo two >> a.txt; echo two > made.txt")}, [&] {
+            user = std::thread([&, project] {
+                if (project == &saves) {
+                    project->write(".git/index.lock", "");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    project->write("a.txt", "mine\n");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    fs::remove(lock);
+                } else {
+                    project->write("a.txt", "mine\n");
+                    project->run("GIT_EDITOR='sleep 1; echo mine >' git commit -q -a");
+                }
+            });
+            for (int i = 0; i < 10000 && !fs::exists(lock); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        user.join();
+    }
+    expect(finished_note(saves.session) == "Committed 2 files." && saves.run("git show HEAD:a.txt") == "one\ntwo\nthree\ntwo" && saves.read("a.txt") == "mine\n" && saves.run("git status --porcelain") == "M a.txt",
+           "a file they save goes in as the run left it: " + finished_note(saves.session) + " · " + saves.run("git show HEAD:a.txt; git status --porcelain"));
+    expect(finished_note(commits.session) == "Committed 1 file." && commits.commits() == "The files are ready now | mine | start" && commits.run("git show HEAD:a.txt") == "mine" && commits.run("git status --porcelain").empty(),
+           "and one they commit stays as they committed it: " + finished_note(commits.session) + " · " + commits.run("git show HEAD:a.txt; git status --porcelain"));
+
+    // It begins right after the commit was made, which a hook that the user has for all repositories sees to here. The
+    // commit stands, and what is staged follows as soon as it can.
+    for (const bool moment : {true, false}) {
+        Repository late;
+        start(late);
+        const fs::path hook = late.box.base / "hooks/post-commit";
+        write_file_atomic(hook, "#!/bin/sh\necho > .git/index.lock\n");
+        fs::permissions(hook, fs::perms::owner_all);
+        write_file_atomic(late.box.base / "own.gitconfig", "[core]\n\thooksPath = " + hook.parent_path().string() + "\n");
+        const Variable own("GIT_CONFIG_GLOBAL", (late.box.base / "own.gitconfig").string());
+        std::thread after = moment ? ends(late) : std::thread();
+        late.ask(edit);
+        if (moment) after.join();
+        expect(finished_note(late.session) == "Committed 1 file." + std::string(moment ? "" : " Another Git program was busy, so Git lists them as changed until you run git reset.") &&
+                   late.commits() == "The files are ready now | start" && late.run("git status --porcelain") == (moment ? "" : "MM a.txt"),
+               "a commit that was made is said to be made: " + finished_note(late.session) + " · " + late.run("git status --porcelain"));
+    }
 
     // The setting for every session holds for a helper's session too. What it did is in the run's one commit.
     Repository helped;

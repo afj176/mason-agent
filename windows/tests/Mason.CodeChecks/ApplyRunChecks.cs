@@ -296,6 +296,23 @@ static class ApplyRunChecks
             check(draft.Commit.Length == 40 && differs == "", "a draft holds files of every kind byte for byte: " + differs);
             check(review.Patches.Single(x => x.Path == "latin-new.txt").Hunk.Patch.Contains("caf\u00E9 Gr\u00F6\u00DFe", StringComparison.Ordinal), "and a change of a file that isn't UTF-8 can be read");
         });
+
+        await Case("a draft in a folder inside the repository", async () =>
+        {
+            const string folder = "apps/web shop/"; var outer = new Project(store, root, "draft-inside");
+            foreach (var name in new[] { "top.txt", folder + "a.txt", folder + "b.txt", folder + "c.txt" }) outer.Write(name, "start\n");
+            outer.Commit("start"); outer.Run("switch", "-q", "-c", "work");
+            outer.Write("top.txt", "committed\n"); outer.Write(folder + "b.txt", "committed\n"); outer.Commit("work");
+            outer.Write(folder + "a.txt", "start\nmore\n"); outer.Write(folder + "new one.txt", "new\n"); File.Delete(outer.At(folder + "c.txt")); outer.Write("beside.txt", "mine\n");
+            string Open() => outer.Run("status", "--porcelain", "--untracked-files=all"); var open = Open();
+            var p = new Project(store, outer.Root, "apps/web shop", git: false); var scope = new CodeWorkspace(p.Root);
+            var review = await CodeDelivery.Review(scope, "main", default); var names = string.Join(", ", review.Patches.Select(x => x.Path));
+            check(names == folder + "a.txt, " + folder + "b.txt, " + folder + "c.txt, " + folder + "new one.txt", "a folder inside the repository: a draft offers what the project has that main does not: " + names);
+            var draft = await CodeDelivery.Draft(scope, p.Session, "main", review.Revision, "The shop", review.Patches.Select(x => x.Hunk.Id).ToArray(), default);
+            var held = outer.Run("diff", "--name-status", "--no-renames", "main", draft.Commit).Replace('\t', ' ').Replace("\n", ", ");
+            check(held == "M " + folder + "a.txt, M " + folder + "b.txt, D " + folder + "c.txt, A " + folder + "new one.txt", "and the commit holds only that: " + held);
+            check(outer.Run("show", draft.Commit + ":" + folder + "a.txt") == "start\nmore" && Open() == open, "with the text it has here, and the checkout stays as it was");
+        });
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]

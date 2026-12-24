@@ -43,21 +43,26 @@ public enum Delivery {
         return String(text[range])
     }
 
-    /// Everything the checkout has that the target branch does not, a hunk at a time, and the commit they were read against.
+    /// The top of the checkout, which a pull request names its files from; the project can be a folder inside it.
+    private static func top(_ workspace: Workspace) -> URL { OwnGit.top(workspace.root) ?? workspace.root }
+
+    /// Everything the project's checkout has that the target branch does not, a hunk at a time, and the commit they were read
+    /// against. When the project is a folder inside the checkout, only what is in that folder.
     public static func review(_ workspace: Workspace, base: String) async throws -> (revision: String, patches: [(path: String, hunk: ExperimentHunk)]) {
         try checkBranch(base)
-        let git = try await OwnGit(workspace.root)
+        let top = top(workspace), git = try await OwnGit(top)
+        let folder = top.path == workspace.root.path ? "" : try await OwnGit(workspace.root).prefix()
         var revision = ""
         for ref in ["refs/remotes/origin/" + base, "refs/heads/" + base] where revision.isEmpty {
             revision = (try? await git.line(["rev-parse", "--verify", ref + "^{commit}"])) ?? ""
         }
         guard isCommit(revision) else { throw MasonError("There is no branch \(base) here, as origin/\(base) or locally.") }
-        let root = realPath(workspace.root.path)
+        let root = realPath(top.path)
         let against = Experiment(name: "", parent: root, path: root, branch: "", revision: revision, created: Date())
         var patches: [(path: String, hunk: ExperimentHunk)] = []
         // Read as the commit will hold them, so a file goes through the repository's filters.
         let now = try await Experiments.changedNow(against, use: .add)
-        for path in now.paths {
+        for path in now.paths where path.hasPrefix(folder) {
             for hunk in try await Experiments.hunks(against, path: path, now: now) { patches.append((path, hunk)) }
             guard patches.count <= 128, patches.reduce(0, { $0 + $1.hunk.bytes.count }) <= 1_500_000 else { throw MasonError("That is more than 128 hunks or 1.5 MB. Narrow the delivery to a smaller change.") }
         }
@@ -73,7 +78,7 @@ public enum Delivery {
         guard reviewed.revision == pinned else { throw MasonError("\(base) moved since you reviewed. Review again.") }
         let patches = reviewed.patches.filter { selected.contains($0.hunk.id) }
         guard patches.count == selected.count else { throw MasonError("A chosen hunk changed. Review it again.") }
-        let git = try await OwnGit(workspace.root), index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-delivery-" + UUID().uuidString).path
+        let git = try await OwnGit(top(workspace)), index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-delivery-" + UUID().uuidString).path
         defer { for path in [index, index + ".lock"] { try? FileManager.default.removeItem(atPath: path) } }
         try await git.ask(["read-tree", pinned], index: index)
         // Hunks of one file share its header, so it comes once.
@@ -92,7 +97,7 @@ public enum Delivery {
         let commit = try await git.line(["commit-tree", tree, "-p", pinned, "-m", title])
         let remote = (try? await git.line(["remote", "get-url", "origin"])) ?? ""
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let whole = patches.count == reviewed.patches.count
+        let whole = patches.count == reviewed.patches.count && top(workspace).path == workspace.root.path
         let listed: String = paths.map { "- " + $0 }.joined(separator: "\n")
         let scope = whole ? "This is every change in the checkout against \(base)." : "This is a selection of the checkout's changes."
         let body: String = "## Changes\n\n" + listed + "\n\n" + scope

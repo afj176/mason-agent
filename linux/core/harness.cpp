@@ -166,6 +166,7 @@ Map capture(const Workspace& workspace, const Map& given, bool* complete) {
     const Map& previous = given.empty() ? remembered : given;
     if (git_state::is_repository(workspace.root())) {
         if (std::optional<Map> from = capture_git(workspace, previous, given, complete)) {
+            from->commits = given.commits;
             keep_for(workspace.root(), *from);
             return *from;
         }
@@ -196,6 +197,17 @@ Map capture(const Workspace& workspace, const Map& given, bool* complete) {
         }
     }
     look_again(workspace, given, entries, total);
+    entries.commits = given.commits;
+    if (entries.commits && git_state::in_repository(workspace.root())) {
+        try {
+            const git_state::Status status = git_state::read_status(workspace.root());
+            entries.head = status.head;
+            entries.uncommitted.emplace();
+            for (const git_state::Dirty& file : status.files) entries.uncommitted->insert(file.path);
+        } catch (const Error&) {
+            // Then nobody knows what was uncommitted (other_changes.hpp).
+        }
+    }
     if (complete) *complete = all;
     keep_for(workspace.root(), entries);
     return entries;

@@ -173,6 +173,19 @@ struct TurnNote {
 /// (small-model-harness.md §6).
 inline constexpr const char* kNoteState = "note";
 
+/// The files a request leaves out of its commit ("Also commit after each run"): they hold uncommitted changes that aren't
+/// Mason's (other_changes.hpp).
+struct OtherChanges {
+    /// By their path from the project, each with the commit that was current when these changes were noticed: a
+    /// `git commit` after it that has the file took them in. Nothing when that can't be said, as with a file that was only
+    /// staged in part.
+    std::map<std::string, std::optional<std::string>> files;
+    /// False when the folder was no Git repository when the request began, so nothing in it was uncommitted.
+    bool repository = true;
+    /// The project was a folder inside the repository. A repository that the request makes of it is another one.
+    bool inside = false;
+};
+
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
@@ -211,6 +224,9 @@ struct Turn {
     /// The generation speed of this request's last reply, when its server reported one; it goes on the model's record
     /// when the request ends and is not kept with the session.
     double tokens_per_second = 0;
+
+    /// Nothing when "Also commit after each run" was off, or when Git couldn't say.
+    std::optional<OtherChanges> others = std::nullopt;
 
     /// What the Changes list has of it, in order: its own changes, unless it is undone, and then the user's.
     std::vector<const FileChange*> listed() const;

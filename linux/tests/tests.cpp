@@ -6837,7 +6837,7 @@ static void test_keep_and_undo() {
         ScriptedModel invalid;
         invalid.replies = {call("write_file", {{"path", "broken.json"}, {"content", "{"}}), say("Done."), say("Still broken.")};
         Agent(repo_store, invalid, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(malformed, "Write a result");
-        CHECK(malformed.verification == "Invalid JSON after editing: broken.json");
+        CHECK(malformed.verification == "Invalid JSON after editing: broken.json" && finished_note(malformed) == "Not committed: a JSON file the run changed can't be read.");
         CHECK(shell::run("git rev-list --count HEAD", Workspace(repo.project.string()), false, 20).output.find("1") == 0);
         Session committing = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
         committing.commit_after_run = true;
@@ -6863,6 +6863,7 @@ static void test_keep_and_undo() {
             agent.set_hooks_need_sandbox(false);
             agent.run(run, "Write a result");
             CHECK(run.state == "Completed" && run.verification == "Project verification " + expected);
+            CHECK(finished_note(run) == (expected == "failed" ? "Not committed: the project's check did not pass." : expected == "passed" ? "Committed 1 file." : "Not committed: files changed after the project's check."));
             CHECK(trim(shell::run("git rev-list --count HEAD", project, false, 10).output) == (expected == "passed" ? "3" : "2"));
         }
     }
@@ -10551,6 +10552,10 @@ static void test_small_model_harness() {
 #include "schedule_tests.inc"
 #include "computer_focus_tests.inc"
 #include "undo_commit_tests.inc"
+#include "run_commit_tests.inc"
+#include "commit_in_a_folder_tests.inc"
+#include "commit_lfs_tests.inc"
+#include "delivery_in_a_folder_tests.inc"
 #include "message_box_tests.inc"
 #include "session_list_tests.inc"
 #include "rules_in_runs_tests.inc"
@@ -10696,6 +10701,13 @@ int main(int argc, char** argv) {
         {"changes during a run", test_changes_during_a_run},
         {"calls as text: between quotes", test_text_calls_between_quotes}, {"calls as text: every format", test_text_call_formats}, {"calls as text: only mentioned", test_text_call_mentions}, {"calls as text: long replies", test_long_text_calls},
         {"cut-off replies", test_cut_off_replies}, {"cut-off replies: from the server", test_cut_off_streams},
+        {"commit after a run: files that were open", test_run_commit_and_open_files}, {"commit after a run: files saved meanwhile", test_run_commit_and_files_saved_meanwhile}, {"commit after a run: files in another form", test_run_commit_and_files_in_another_form},
+        {"commit after a run: a pause", test_run_commit_and_a_pause},
+        {"commit after a run: after one that wasn't committed", test_run_commit_after_an_uncommitted_run}, {"commit after a run: commits it makes itself", test_run_commit_after_its_own_commits},
+        {"commit after a run: why there is none", test_run_commit_reasons}, {"commit after a run: what the session keeps", test_run_commit_and_the_session},
+        {"commit after a run: a folder inside a repository", test_commit_in_a_folder}, {"commit after a run: other kinds of such folders", test_commit_in_a_folder_of_other_kinds},
+        {"commit after a run: a picture nobody changed", test_commit_of_a_picture_nobody_changed},
+        {"commit and pull request: a folder inside a repository", test_delivery_in_a_folder},
         {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: what the run itself hides", test_undo_of_newly_ignored_files}, {"undo: what can't be read any more", test_undo_of_unreadable_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records}, {"undo: Redo goes forward in the same order", test_redo_order}, {"undo: what you did in between", test_work_between_requests}, {"undo: the commit holds every file", test_commit_holds_every_file}, {"undo: what you saved during a run", test_undo_of_what_you_saved_during_a_run}, {"undo: a change in the Design tab", test_undo_and_the_design_tab}, {"undo: one part of a change", test_undo_of_one_part}, {"undo: a script can still be run", test_undo_and_scripts}, {"undo: what a hook made of an edit", test_undo_of_what_a_hook_made},
         {"message boxes", test_message_boxes},
         {"session list marks", test_session_list_marks},

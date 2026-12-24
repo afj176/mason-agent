@@ -1055,6 +1055,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // Switched on while the run worked: the snapshot it began with knows what was there.
                     user.CommitStart ??= CodeCommitStart.From(requestStart is { } from ? CodeSnapshots.Read(store.SettingsRoot, session.Workspace, from) : null);
                     if (userSaves?.Under() is { Count: > 0 } saved) user.CommitStart = user.CommitStart?.And(saved);
+                    if (user.CommitStart is { } start) user.CommitStart = await Task.Run(() => start.Moved(store.SettingsRoot, session, user, requestStart, userSaves, commandFiles, commandLast));
                 }
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State),
                     changedFiles.Union(generated, StringComparer.OrdinalIgnoreCase).Count());

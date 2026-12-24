@@ -7,7 +7,7 @@ namespace Mason.Code;
 /// current, and the files with uncommitted changes that aren't Mason's, by their path from the project, with Git's two letters for
 /// each. They stay out of the commit after the run. <see cref="Others"/> is null when Git couldn't say.
 /// </summary>
-public sealed record CodeCommitStart(string? Head, Dictionary<string, string>? Others)
+public sealed partial record CodeCommitStart(string? Head, Dictionary<string, string>? Others)
 {
     /// <summary>The step of a run that is its commit: its result says what became of it.</summary>
     public const string Tool = "commit_run";
@@ -17,13 +17,15 @@ public sealed record CodeCommitStart(string? Head, Dictionary<string, string>? O
     /// <summary><paramref name="paused"/> is the request that Continue goes on with.</summary>
     internal static CodeCommitStart Now(string settingsRoot, CodeSession session, CodeWorkspace scope, CodeTurn? paused, CancellationToken ct)
     {
-        string? head; ILookup<string, CodeSnapshotGit.Changed> open;
+        string? head; ILookup<string, CodeSnapshotGit.Changed> open; HashSet<string> same = [];
         try
         {
             // A repository that the run itself makes begins with nothing of anybody's.
             if (!CodeOwnGit.InCheckout(scope.Root)) return new(null, []);
             if (CodeOwnGit.Place(scope.Root, ct) is not { } place) return new(null, null);
             open = CodeSnapshotGit.Dirty(place.Top, place.Folder, out head, ct);
+            // A Git LFS file that only looks changed (§4) holds nobody's work, unless a version of it is staged.
+            if (open.Where(f => f.All(c => c.Letters == ".M")).Select(f => f.First().Name).ToArray() is { Length: > 0 } looks) same = CodeOwnGit.SameAsPointer(place.Top, CodeOwnGit.Programs(place.Top, ct), looks, ct);
         }
         catch (Exception e) when (CodeSnapshotGit.Failed(e)) { return new(null, null); }
         // A paused request keeps what it found; to that comes what somebody else changed since.
@@ -34,7 +36,7 @@ public sealed record CodeCommitStart(string? Head, Dictionary<string, string>? O
         foreach (var turn in session.Turns.Where(t => t.Role == "user" && !t.Undone)) foreach (var path in Touched(turn)) last[path] = turn;
         var others = Copy(began?.Others);
         foreach (var file in open)
-            if (!others.ContainsKey(file.Key) && !(last.TryGetValue(file.Key, out var request) && IsMasons(settingsRoot, session, scope, request, file.Key))) others[file.Key] = file.First().Letters;
+            if (!same.Contains(file.First().Name) && !others.ContainsKey(file.Key) && !(last.TryGetValue(file.Key, out var request) && IsMasons(settingsRoot, session, scope, request, file.Key))) others[file.Key] = file.First().Letters;
         return began == null ? new(head, others) : began with { Others = others, GoesOnWith = paused!.Id };
     }
 

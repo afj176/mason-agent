@@ -365,8 +365,9 @@ public static class CodeChangeDecisions
                 other.Add(mode + " " + blob + "\t" + file.Name);
             }
             if (gone.Count > 0) await Git(["update-index", "--force-remove", "-z", "--stdin"], gone);
+            // A file the run added itself although the project ignores it is part of its work too. Only files Git lists come this far.
             foreach (var group in asIs.GroupBy(f => f.Bit, f => f.Name))
-                await Git(["add", .. group.Key is { } bit ? [bit] : Array.Empty<string>(), "--pathspec-from-file=-", "--pathspec-file-nul"], group, GitUse.Add);
+                await Git(["add", "--force", .. group.Key is { } bit ? [bit] : Array.Empty<string>(), "--pathspec-from-file=-", "--pathspec-file-nul"], group, GitUse.Add);
             if (other.Count > 0) await Git(["update-index", "-z", "--index-info"], other);
             // "A", path, "M", path…: what the commit will hold, against the current one (or nothing, before the first).
             var staged = (await Git(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z"], raw: true)).Split('\0', StringSplitOptions.RemoveEmptyEntries).Chunk(2).Where(f => f.Length == 2).ToArray();

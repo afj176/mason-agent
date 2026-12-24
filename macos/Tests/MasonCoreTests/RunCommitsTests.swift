@@ -196,18 +196,48 @@ final class RunCommitsTests: XCTestCase {
         XCTAssertEqual(try project.git("ls-tree", "-r", "--name-only", "HEAD").components(separatedBy: "\n"), ["a.txt/in it.txt", "b.txt", "folder", "gone.txt"])
     }
 
-    /// The commit is made by the time the user's index follows it.
+    /// Only one program at a time can change what is staged. Mason waits a moment for another one, and what you save meanwhile
+    /// stays yours.
     func testAnotherGitProgramThatHoldsTheIndex() async throws {
         for goesAway in [true, false] {
             let project = try committing(tracked()), lock = project.at(".git/index.lock")
             await project.run("Change a", [shell("echo two > a.txt; echo made > made.txt")], last: {
                 try? project.write(".git/index.lock", "")
-                if goesAway { DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { try? FileManager.default.removeItem(at: lock) } }
+                if goesAway { DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { try? project.write("a.txt", "mine\n"); try? FileManager.default.removeItem(at: lock) } }
             })
-            XCTAssertEqual(try project.commits(), [ready, "start"]); XCTAssertEqual(try inHead(project), ["a.txt", "made.txt"])
-            if goesAway { XCTAssertEqual(project.session.detail, "Committed 2 files."); XCTAssertEqual(try project.git("status", "--porcelain"), "", "Mason waits a moment for the other program") }
-            else { XCTAssertEqual(project.session.detail, "Committed 2 files. Another Git program was busy, so Git lists them as changed until you run git reset.") }
+            XCTAssertEqual(try project.commits(), goesAway ? [ready, "start"] : ["start"]); XCTAssertEqual(FileManager.default.fileExists(atPath: lock.path), !goesAway)
+            if goesAway {
+                XCTAssertEqual(project.session.detail, "Committed 2 files."); XCTAssertEqual(try inHead(project), ["a.txt", "made.txt"])
+                XCTAssertEqual(try project.git("show", "HEAD:a.txt"), "two", "as the run left it"); XCTAssertEqual(try project.git("status", "--porcelain"), " M a.txt"); assertSame(project.read("a.txt"), "mine\n", "your version")
+            } else { XCTAssertEqual(project.session.detail, working) }
         }
+    }
+    private let working = "Not committed: another Git program is working in this repository."
+
+    /// What is staged in a linked worktree is in a folder of its own, with a lock of its own.
+    func testAnotherGitProgramInALinkedWorktree() async throws {
+        for (folder, said) in [("main/.git", "Committed 1 file."), ("main/.git/worktrees/project", working)] {
+            let project = try committing(project(git: false)), main = project.base.appendingPathComponent("main")
+            try project.git("init", "-q", "-b", "main", main.path)
+            for (key, value) in [("user.name", "Check"), ("user.email", "check@localhost"), ("commit.gpgsign", "false")] { try project.git("config", key, value, in: main) }
+            try Data("one\n".utf8).write(to: main.appendingPathComponent("a.txt")); try project.git("add", "-A", in: main); try project.git("commit", "-q", "-m", "start", in: main)
+            try project.git("worktree", "add", "-q", "-b", "side", project.root.path, in: main)
+            await project.run("Change a", [shell("echo two > a.txt")], last: { try? Data().write(to: project.base.appendingPathComponent(folder + "/index.lock")) })
+            XCTAssertEqual(project.session.detail, said, folder); XCTAssertEqual(try project.commits(), said == working ? ["start"] : [ready, "start"], folder)
+        }
+    }
+
+    /// The commit is made by the time the user's index follows it, so another program in the way is no reason to say it wasn't.
+    func testAnotherGitProgramRightAfterTheCommit() async throws {
+        let project = try committing(tracked()), hooks = project.base.appendingPathComponent("hooks"), own = project.base.appendingPathComponent("own.gitconfig"), hook = hooks.appendingPathComponent("post-commit")
+        try FileManager.default.createDirectory(at: hooks, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n: > '\(project.at(".git/index.lock").path)'\n".utf8).write(to: hook); try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        try Data("[core]\n\thooksPath = \(hooks.path)\n".utf8).write(to: own)
+        let before = ProcessInfo.processInfo.environment["GIT_CONFIG_GLOBAL"]
+        setenv("GIT_CONFIG_GLOBAL", own.path, 1); defer { if let before { setenv("GIT_CONFIG_GLOBAL", before, 1) } else { unsetenv("GIT_CONFIG_GLOBAL") } }
+        await project.run("Change a", [shell("echo two > a.txt; echo made > made.txt")])
+        XCTAssertEqual(project.session.detail, "Committed 2 files. Another Git program was busy, so Git lists them as changed until you run git reset.")
+        XCTAssertEqual(try project.commits(), [ready, "start"]); XCTAssertEqual(try inHead(project), ["a.txt", "made.txt"])
     }
 
     func testAScriptStaysExecutable() async throws {

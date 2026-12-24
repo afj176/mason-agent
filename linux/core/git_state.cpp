@@ -6,6 +6,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace mason::git_state {
 
@@ -166,11 +167,11 @@ const char* const kModule = "160000";
 }  // namespace
 
 fs::path folder(const std::string& root) {
-    const fs::path git = fs::path(root) / ".git";
+    const fs::path above = top(root), checkout = above.empty() ? fs::path(root) : above, git = checkout / ".git";
     std::error_code failure;
     if (fs::is_regular_file(git, failure)) {
         try {
-            if (const std::string link = trim(read_file(git)); starts_with(link, "gitdir:")) return (fs::path(root) / trim(link.substr(7))).lexically_normal();
+            if (const std::string link = trim(read_file(git)); starts_with(link, "gitdir:")) return (checkout / trim(link.substr(7))).lexically_normal();
         } catch (const std::exception&) {
         }
     }
@@ -184,8 +185,38 @@ bool is_repository(const std::string& root) {
     return fs::is_regular_file(git, failure) || fs::exists(fs::symlink_status(git / "HEAD", failure));
 }
 
-Status read_status(const std::string& root, const CancelToken& cancel) {
-    const std::string said = own_git::ask(root, {"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all", "--no-renames"}, {.seconds = 60, .cancel = cancel});
+fs::path top(const std::string& root) {
+    for (fs::path at = root;; at = at.parent_path()) {
+        if (is_repository(at.string())) return at;
+        if (!at.has_relative_path()) return "";
+    }
+}
+
+std::string way_from_top(const std::string& root, const CancelToken& cancel) {
+    if (is_repository(root)) return "";
+    const std::string said = own_git::ask(root, {"rev-parse", "--show-prefix"}, {.seconds = 30, .cancel = cancel});
+    return said.substr(0, said.rfind('\n'));
+}
+
+bool in_repository(const std::string& root) {
+    if (is_repository(root)) return true;
+    if (top(root).empty()) return false;
+    try {
+        // Neither call runs a program of the repository's. A folder can also lie in .git, or on another drive.
+        if (own_git::run(root, {}, {"rev-parse", "--is-inside-work-tree"}).output != "true\n") return false;
+        return own_git::run(root, {}, {"--no-literal-pathspecs", "check-ignore", "--quiet", "."}).code != 0;
+    } catch (const Error&) {
+        return true;  // Git can't start. The call that needs it says why.
+    }
+}
+
+Status read_status(const std::string& root, const CancelToken& cancel, const std::string& only) {
+    const std::string way = way_from_top(root, cancel);
+    std::vector<std::string> arguments = {"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all", "--no-renames"};
+    if (!only.empty() || !way.empty()) arguments.insert(arguments.end(), {"--", only.empty() ? "." : only});
+    const std::string said = own_git::ask(root, arguments, {.seconds = 60, .cancel = cancel});
+    // Git begins each name at the top. A folder around the project that it ignores is none of the project's files.
+    const auto own = [&](const std::string& name) { return name.size() > way.size() && starts_with(name, way) ? name.substr(way.size()) : ""; };
     Status found;
     for (const std::string& record : split(said, '\0', false)) {
         if (starts_with(record, "# branch.oid ")) {
@@ -195,7 +226,8 @@ Status read_status(const std::string& root, const CancelToken& cancel) {
         if (record.size() < 3 || record[1] != ' ') continue;
         const char kind = record[0];
         if (kind == '?' || kind == '!') {
-            const std::string path = record.substr(2);
+            const std::string path = own(record.substr(2));
+            if (path.empty()) continue;
             // A nested repository or worktree shows as its folder.
             if (kind == '!' || path.back() == '/') found.left_out.push_back(path);
             else found.files.push_back({path, ""});
@@ -205,8 +237,8 @@ Status read_status(const std::string& root, const CancelToken& cancel) {
         if (kind != '1' && kind != 'u') continue;
         const std::vector<std::string> parts = leading(record, kind == '1' ? 8 : 10);
         if (parts.empty() || starts_with(parts[2], "S")) continue;
-        const std::string &id = parts[kind == '1' ? 6 : 8], &mode = parts[kind == '1' ? 3 : 4];
-        found.files.push_back({parts.back(), object(id) ? id : "", mode == kLink, mode == kRuns});
+        const std::string &id = parts[kind == '1' ? 6 : 8], &mode = parts[kind == '1' ? 3 : 4], path = own(parts.back());
+        if (!path.empty()) found.files.push_back({path, object(id) ? id : "", mode == kLink, mode == kRuns, parts[1].find('.') == std::string::npos});
     }
     return found;
 }
@@ -328,8 +360,8 @@ std::optional<std::vector<Difference>> differences(const std::string& root, cons
     const bool both = !before.empty() && !after.empty();
     std::vector<std::string> given;
     try {
-        given = split(own_git::ask(root, both ? std::vector<std::string>{"diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", before, after}
-                                              : std::vector<std::string>{"ls-tree", "-r", "-z", "--full-tree", before.empty() ? after : before}), '\0', false);
+        given = split(own_git::ask(root, both ? std::vector<std::string>{"diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", "--relative", before, after}
+                                              : std::vector<std::string>{"ls-tree", "-r", "-z", before.empty() ? after : before}), '\0', false);
     } catch (const Error&) {
         return std::nullopt;
     }
@@ -358,10 +390,13 @@ std::vector<std::pair<std::string, Version>> pointed(const std::string& root, co
     std::vector<std::pair<std::string, Version>> found;
     if (paths.empty()) return found;
     const std::vector<std::string> programs = own_git::programs(root, cancel);
+    const std::map<std::string, std::string> through = filters(root, programs, paths, cancel);
+    if (through.empty()) return found;
+    const std::string way = way_from_top(root, cancel);
     std::vector<std::string> names, own;
-    for (const auto& [path, filter] : filters(root, programs, paths, cancel)) {
+    for (const auto& [path, filter] : through) {
         if (!one_line(path)) continue;
-        names.push_back(revision + ":" + path);
+        names.push_back(revision + ":" + way + path);
         own.push_back(path);
     }
     if (names.empty()) return found;
@@ -442,6 +477,17 @@ bool mid_merge(const std::string& root) {
         if (fs::exists(git / name, failure)) return true;
     }
     return false;
+}
+
+bool busy(const std::string& root) {
+    // Git makes this file beside the index, which every linked worktree has of its own, and moves it over the index at the end.
+    const fs::path lock = folder(root) / "index.lock";
+    std::error_code failure;
+    for (int tries = 0; tries < 20; tries++) {
+        if (!fs::exists(fs::symlink_status(lock, failure))) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return true;
 }
 
 }  // namespace mason::git_state

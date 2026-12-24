@@ -47,6 +47,7 @@ core_sources = files(
   'core/own_git.cpp',
   'core/snapshot_compare.cpp',
   'core/put_back.cpp',
+  'core/other_changes.cpp',
   'core/message_box.cpp',
   'core/background_command.cpp',
   'core/saved_prompts.cpp',

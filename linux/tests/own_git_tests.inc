@@ -52,20 +52,6 @@ struct Armed {
     }
 };
 
-/// Sets a variable for as long as it lives.
-struct Variable {
-    std::string name;
-    std::optional<std::string> before;
-    Variable(const std::string& name, const std::string& value) : name(name) {
-        if (const char* given = std::getenv(name.c_str())) before = given;
-        setenv(name.c_str(), value.c_str(), 1);
-    }
-    ~Variable() {
-        if (before) setenv(name.c_str(), before->c_str(), 1);
-        else unsetenv(name.c_str());
-    }
-};
-
 static std::string paths_of(const std::vector<keep::File>& files) {
     std::string text;
     for (const keep::File& file : files) text += file.path + " ";

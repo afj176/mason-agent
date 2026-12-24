@@ -125,8 +125,13 @@ struct OwnGit {
     func stage(_ paths: [String], index: String? = nil, use: GitUse) async throws {
         let there = paths.filter { OwnGit.isFile(root.appendingPathComponent($0)) }, gone = Set(paths).subtracting(there).sorted()
         // First what is gone: a folder may be in the file's place by now.
-        if !gone.isEmpty { try await ask(["rm", "--cached", "--quiet", "--ignore-unmatch"] + OwnGit.fromInput, input: OwnGit.list(gone), index: index, use: use) }
+        try await remove(gone, index: index, use: use)
         if !there.isEmpty { try await ask(["add", "--force"] + OwnGit.fromInput, input: OwnGit.list(there), index: index, use: use) }
+    }
+    /// Takes files out of an index, whatever the folder has under their names. "git rm" reads no list of names in a folder
+    /// inside the repository.
+    func remove(_ paths: [String], index: String? = nil, use: GitUse) async throws {
+        if !paths.isEmpty { try await ask(["update-index", "--force-remove", "-z", "--stdin"], input: OwnGit.list(paths), index: index, use: use) }
     }
 
     /// Whether a file, or a link, is there: a folder in a file's place is not the file.
@@ -175,8 +180,8 @@ struct OwnGit {
     /// The folder of the hooks the user set up for all their repositories, unless it leads into this one.
     private var ownHooks: String? {
         guard let given = own("core.hookspath"), given.hasPrefix("/") || given.hasPrefix("~/") else { return nil }
-        let folder = realPath((given as NSString).expandingTildeInPath), project = realPath(root.path)
-        return folder == project || folder.hasPrefix(project + "/") ? nil : given
+        let folder = realPath((given as NSString).expandingTildeInPath), repository = realPath((OwnGit.top(root) ?? root).path)
+        return folder == repository || folder.hasPrefix(repository + "/") ? nil : given
     }
 
     /// The programs that sign. Whether to sign and with which key can be the repository's choice, but a program its

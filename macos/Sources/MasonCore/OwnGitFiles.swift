@@ -39,17 +39,20 @@ extension OwnGit {
 
     /// The files that are not as the last commit has them, new ones included, and the line that names the branch. Ignored
     /// files and what lies in submodules and other repositories are left out. With `asListed` it is the list Git shows by
-    /// default: a new folder is one line, and a renamed file another.
+    /// default: a new folder is one line, and a renamed file another. In a folder inside the repository, these are the
+    /// files in that folder. Git begins their names at the repository's top, and here they begin at the folder.
     func open(asListed: Bool = false) async throws -> (branch: String, files: [Open]) {
         let how: [String] = asListed ? ["--renames", "--untracked-files=normal"] : ["--no-renames", "--untracked-files=all"]
-        let said = try await ask(["status", "--porcelain=v1", "-z", "--branch", "--ignore-submodules=all"] + how)
+        let slash = UInt8(ascii: "/"), above = try await prefix().utf8.filter { $0 == slash }.count
+        func name(_ whole: Substring.UTF8View) -> String { whole.split(separator: slash, maxSplits: above, omittingEmptySubsequences: false).last.map { String(Substring($0)) } ?? "" }
+        let said = try await ask(["status", "--porcelain=v1", "-z", "--branch", "--ignore-submodules=all"] + how + (above > 0 ? ["--", "."] : []))
         var branch = "", files: [Open] = [], fields = said.text.components(separatedBy: "\0")[...]
         while let field = fields.popFirst() {
             if field.hasPrefix("## ") { branch = field; continue }
             guard field.utf8.count > 3 else { continue }
-            var file = Open(code: String(Substring(field.utf8.prefix(2))), path: String(Substring(field.utf8.dropFirst(3))))
+            var file = Open(code: String(Substring(field.utf8.prefix(2))), path: name(field[...].utf8.dropFirst(3)))
             // A renamed file is followed by the name it had.
-            if file.code.contains("R") || file.code.contains("C") { file.from = fields.popFirst() }
+            if file.code.contains("R") || file.code.contains("C") { file.from = fields.popFirst().map { name($0[...].utf8) } }
             files.append(file)
         }
         if !asListed { files.removeAll { $0.path.hasSuffix("/") } }
@@ -90,7 +93,7 @@ extension OwnGit {
 
     /// Of these files, the ones that are Git LFS pointers in a commit (or, for ":0", in the index).
     func pointers(_ paths: [String], in revision: String) async throws -> [String: LfsPointer] {
-        let filtered = try await filters(paths).keys.sorted(), kept = try await contents(filtered.map { (revision + ":" + $0, $0) }, largest: 1024)
+        let filtered = try await filters(paths).keys.sorted(), kept = try await contents(filtered.map { (revision + ":./" + $0, $0) }, largest: 1024)
         var found: [String: LfsPointer] = [:]
         for (path, content) in zip(filtered, kept) { if let content, let pointer = LfsPointer(content) { found[path] = pointer } }
         return found
@@ -185,11 +188,26 @@ extension OwnGit {
 
     // MARK: the folders of a repository
 
+    /// The top of the checkout a folder is in: the nearest one, from that folder up, that holds a .git. Nil when there is none.
+    static func top(_ folder: URL) -> URL? {
+        var at = folder.path
+        while true {
+            let top = URL(fileURLWithPath: at), git = top.appendingPathComponent(".git")
+            if kind(git) == .typeRegular || isFile(git.appendingPathComponent("HEAD")) { return top }
+            guard at.count > 1 else { return nil }
+            at = (at as NSString).deletingLastPathComponent
+        }
+    }
+    /// The way from there to this folder, as Git begins names with it: "apps/web/", or "" at the top.
+    func prefix() async throws -> String {
+        OwnGit.top(root)?.path == root.path ? "" : String(try await ask(["rev-parse", "--show-prefix"]).text.dropLast())
+    }
+
     /// The checkout's own Git folder. A linked worktree's .git is a file that names it.
     var folder: URL {
-        let git = root.appendingPathComponent(".git")
+        let top = OwnGit.top(root) ?? root, git = top.appendingPathComponent(".git")
         guard let link = try? String(contentsOf: git, encoding: .utf8), link.hasPrefix("gitdir:") else { return git }
-        return OwnGit.place(String(link.dropFirst("gitdir:".count)), from: root)
+        return OwnGit.place(String(link.dropFirst("gitdir:".count)), from: top)
     }
     private static func place(_ written: String, from folder: URL) -> URL {
         let path = written.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -222,5 +240,12 @@ extension OwnGit {
     /// Whether a merge, rebase, cherry-pick or revert was begun and not finished: the next commit would conclude it.
     var isMidMerge: Bool {
         ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"].contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+    }
+
+    /// Whether another Git program is changing what is staged, after two seconds at most for it to end.
+    func isBusy() async throws -> Bool {
+        let lock = folder.appendingPathComponent("index.lock").path
+        for _ in 0..<20 where FileManager.default.fileExists(atPath: lock) { try await Task.sleep(nanoseconds: 100_000_000) }
+        return FileManager.default.fileExists(atPath: lock)
     }
 }

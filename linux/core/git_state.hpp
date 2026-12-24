@@ -1,6 +1,7 @@
 // What Git already knows about a project (docs/design/agent-loop.md §9, docs/design/review-fixes.md §2–§4): which files
 // differ from HEAD, what is ignored, and what a file is in a commit. A project counts as a repository when its own
-// folder holds .git, the same rule as the Changes panel and "Also commit after each run".
+// folder holds .git, the same rule as the Changes panel. "Also commit after each run" also works in a folder inside a
+// repository: it asks for the files of that folder only, and every path here begins at the project.
 #pragma once
 #include "util.hpp"
 
@@ -10,15 +11,22 @@ namespace mason::git_state {
 /// folder without a HEAD is none. An empty one stands there while a sandboxed command runs in a project without a
 /// repository, so that the command can't make one (docs/design/sandbox.md §3).
 bool is_repository(const std::string& root);
-/// The checkout's Git folder. A linked worktree's .git is a file that names it.
+/// Whether the project belongs to a repository: it is one, or a folder inside one that Git doesn't ignore there.
+bool in_repository(const std::string& root);
+/// The top of the repository: the nearest folder that is one, from the project up. Empty when there is none.
+fs::path top(const std::string& root);
+/// The way to the project from there, as Git begins the names of its files: "apps/web/", or "" when it is the top itself.
+std::string way_from_top(const std::string& root, const CancelToken& cancel = nullptr);
+/// The checkout's Git folder; the project may be a folder inside the checkout. A linked worktree's .git is a file that
+/// names it.
 fs::path folder(const std::string& root);
 
 /// One file that differs from HEAD, relative to the project. `base` is Git's name for HEAD's version of it, empty when
 /// HEAD does not have the file. `link`: what HEAD has there is a link, so that version is no file's content. `runs`: HEAD's
-/// version can be run.
+/// version can be run. `partly`: some of its changes are staged and some are not.
 struct Dirty {
     std::string path, base;
-    bool link = false, runs = false;
+    bool link = false, runs = false, partly = false;
 };
 struct Status {
     std::string head;  ///< HEAD's commit id; empty in a repository with no commit yet.
@@ -26,8 +34,9 @@ struct Status {
     /// What Git does not list as a change: what the ignore rules hide, and nested repositories. A folder ends in "/".
     std::vector<std::string> left_out;
 };
-/// `git status` against HEAD, untracked files included. Throws an Error with Git's words when it fails.
-Status read_status(const std::string& root, const CancelToken& cancel = nullptr);
+/// `git status` against HEAD, untracked files included, of the project or only of the file `path`. Throws an Error with
+/// Git's words when it fails.
+Status read_status(const std::string& root, const CancelToken& cancel = nullptr, const std::string& path = "");
 /// The same, or nothing when this is no repository or Git can't say.
 std::optional<Status> status(const std::string& root);
 
@@ -61,8 +70,8 @@ struct Difference {
     /// The earlier version can be run.
     bool ran() const;
 };
-/// The files that differ between two commits; every file when there is only one (the other name is empty). Nothing when
-/// Git can't tell: a commit is gone.
+/// The project's files that differ between two commits; every file when there is only one (the other name is empty).
+/// Nothing when Git can't tell: a commit is gone.
 std::optional<std::vector<Difference>> differences(const std::string& root, const std::string& before, const std::string& after);
 
 /// Whether a file goes through a filter that is set up: the folder and the repository then hold different content for it.
@@ -84,5 +93,7 @@ void fill_pointers(const std::string& root);
 
 /// Whether a merge, rebase, cherry-pick or revert was begun and not finished: the next commit would conclude it.
 bool mid_merge(const std::string& root);
+/// Whether another Git program is changing the list of staged files, after up to two seconds of waiting for it to end.
+bool busy(const std::string& root);
 
 }  // namespace mason::git_state
