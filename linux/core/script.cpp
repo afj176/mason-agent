@@ -18,6 +18,7 @@
 #include "json_schema.hpp"
 #include "models.hpp"
 #include "trust.hpp"
+#include "visible.hpp"
 
 #include <unistd.h>
 
@@ -71,7 +72,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
     std::mutex writing;
     auto event = [&](const std::string& type, const json& data) {
         const std::lock_guard<std::mutex> hold(writing);
-        write(json{{"type", type}, {"data", data}}.dump(-1, ' ', false, json::error_handler_t::replace));
+        write(visible::json(json{{"type", type}, {"data", data}}.dump(-1, ' ', false, json::error_handler_t::replace)));
     };
     try {
         if (arguments.empty() || !names().count(arguments[0])) throw Error("Unknown operation.");

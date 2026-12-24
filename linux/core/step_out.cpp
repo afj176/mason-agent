@@ -73,11 +73,12 @@ bool under(const std::string& path, const std::string& folder) {
     return !base.empty() && (path == base || starts_with(path, base == "/" ? base : base + "/"));
 }
 
+}  // namespace
+
 std::string first_words(const std::string& command) {
     const std::string line = trim(command.substr(0, command.find('\n')));
     return utf8_length(line) > 80 ? utf8_prefix(line, 79) + "…" : line;
 }
-}  // namespace
 
 std::optional<Cause> cause(const std::string& command, const std::string& output, const std::string& workspace, const std::vector<std::string>& refused) {
     const std::string home = home_dir();

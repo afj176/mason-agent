@@ -3105,6 +3105,8 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     // A folder and a host are kept with the project's rules, so they are offered only while those can be read.
     if (!ApprovalRules(rules_home_, session.listed_under()).problem().empty()) found->folder = found->host = "";
     ApprovalRequest request{"sandbox", found->title, found->line, shown};
+    // A yes runs all of it, so a long one follows whole (docs/design/review-fixes.md §22).
+    if (step_out::first_words(shown) != shown) request.detail += "\n\n" + shown;
     request.choices = step_out::choices(*found, network_settings::asks(session, rules_home_));
     request.chosen = std::make_shared<int>(-1);
     session.state = "Awaiting review";

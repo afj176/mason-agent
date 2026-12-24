@@ -10,6 +10,10 @@ static void test_visible_text() {
     const std::string plain = "né e\u0301 \U0001f469\u200d\U0001f4bb 👍🏽 שלום \u200fעולם\u200e مرحبا 日本語 \u00a0 \ufeff ← “q”";
     CHECK(visible::text(plain) == plain && visible::text("") == "");
     CHECK(visible::line("a\nb\tc\r\nd\x1b") == "a␊b c␊d␛");
+    // In a line of JSON each is JSON's own escape: whoever reads it gets the text as it was.
+    const json said = {{"text", "a\u202eb\u009bc\x7f né 日本語\n"}};
+    const std::string line = visible::json(said.dump());
+    CHECK(line == "{\"text\":\"a\\u202eb\\u009bc\\u007f né 日本語\\n\"}" && json::parse(line) == said && visible::text(line) == line);
     std::string all;
     for (gunichar c = 0; c < 0x3000; c++) {
         char bytes[8] = {};

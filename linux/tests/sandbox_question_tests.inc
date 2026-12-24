@@ -17,8 +17,10 @@ void test_second_try() {
         ScriptedModel model;
         model.replies = {call("run_command", arguments), say("Done.")};
         std::vector<std::string> asked;
+        std::string detail;
         Agent agent(store, model, [&](const ApprovalRequest& request) {
             asked.push_back(request.title);
+            detail = request.detail;
             const auto outside = std::find(request.choices.begin(), request.choices.end(), step_out::kRunOutside);
             if (outside != request.choices.end() && request.chosen) *request.chosen = static_cast<int>(outside - request.choices.begin());
             return true;
@@ -27,6 +29,8 @@ void test_second_try() {
         agent.run(session, "Make the folder.");
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         CHECK(asked == std::vector<std::string>{step_out::kBlockedTitle});
+        // A yes runs all of it, so all of it can be read.
+        CHECK(detail.find(work) != std::string::npos);
         const std::string result = session.activities.empty() ? "" : session.activities.back().result;
         CHECK(result.find("\n" + fs::weakly_canonical(box.project).string() + "/sub\n") != std::string::npos);
         CHECK(result.find("[Stopped: the command exceeded 2 seconds.]") != std::string::npos && result.find("[The user ran this once outside the sandbox.]") != std::string::npos);

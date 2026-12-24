@@ -26,14 +26,16 @@ std::string named(unsigned code) {
     return name;
 }
 
-}  // namespace
+constexpr unsigned kBroken = 0xfffd;
 
-std::string text(const std::string& given) {
+/// The text with what `sign` gives for each character a terminal acts on and each mark that turns text around.
+template <typename Sign>
+std::string replaced(const std::string& given, const Sign& sign) {
     std::string shown;
     size_t from = 0;
-    const auto show = [&](size_t at, size_t bytes, const std::string& sign) {
+    const auto show = [&](size_t at, size_t bytes, unsigned code) {
         shown.append(given, from, at - from);
-        shown += sign;
+        shown += sign(code);
         from = at + bytes;
     };
     for (size_t i = 0; i < given.size();) {
@@ -42,27 +44,39 @@ std::string text(const std::string& given) {
             i++;
             continue;
         }
-        if (c < 0x80) {
-            // The signs for the control characters stand in their order from U+2400; the one for delete is U+2421.
-            show(i, 1, std::string("\xe2\x90") + static_cast<char>(0x80 + (c == 0x7f ? 0x21 : c)));
-            i++;
-            continue;
-        }
         const size_t bytes = length_at(given, i);
-        if (bytes == 0) {
-            show(i, 1, "\xef\xbf\xbd");  // no character at all
+        if (bytes < 2) {
+            show(i, 1, bytes ? c : kBroken);
             i++;
             continue;
         }
         const unsigned second = static_cast<unsigned char>(given[i + 1]), third = bytes > 2 ? static_cast<unsigned char>(given[i + 2]) : 0;
-        if (bytes == 2 && c == 0xc2 && second < 0xa0) show(i, 2, named(second));
-        else if (bytes == 3 && c == 0xe2 && second == 0x80 && third >= 0xaa && third <= 0xae) show(i, 3, named(0x2000 + (third & 0x3f)));
-        else if (bytes == 3 && c == 0xe2 && second == 0x81 && third >= 0xa6 && third <= 0xa9) show(i, 3, named(0x2040 + (third & 0x3f)));
+        if (bytes == 2 && c == 0xc2 && second < 0xa0) show(i, 2, second);
+        else if (bytes == 3 && c == 0xe2 && second == 0x80 && third >= 0xaa && third <= 0xae) show(i, 3, 0x2000 + (third & 0x3f));
+        else if (bytes == 3 && c == 0xe2 && second == 0x81 && third >= 0xa6 && third <= 0xa9) show(i, 3, 0x2040 + (third & 0x3f));
         i += bytes;
     }
     if (from == 0) return given;
     shown.append(given, from, std::string::npos);
     return shown;
+}
+
+}  // namespace
+
+std::string text(const std::string& given) {
+    return replaced(given, [](unsigned code) -> std::string {
+        if (code == kBroken) return "\xef\xbf\xbd";  // no character at all
+        // The signs for the control characters stand in their order from U+2400; the one for delete is U+2421.
+        return code < 0x80 ? std::string("\xe2\x90") + static_cast<char>(0x80 + (code == 0x7f ? 0x21 : code)) : named(code);
+    });
+}
+
+std::string json(const std::string& given) {
+    return replaced(given, [](unsigned code) -> std::string {
+        char escape[16];
+        std::snprintf(escape, sizeof escape, "\\u%04x", code);
+        return escape;
+    });
 }
 
 std::string line(const std::string& given) { return replace_all(replace_all(replace_all(text(given), "\r\n", "␊"), "\n", "␊"), "\t", " "); }
