@@ -34,6 +34,7 @@
 #include "saved_file.hpp"
 #include "rx.hpp"
 #include "tool_failure.hpp"
+#include "trust.hpp"
 #include "written_calls.hpp"
 
 #include <algorithm>
@@ -118,6 +119,12 @@ void ApprovalRules::remove(size_t index) {
     may_change();
     if (index >= rules_.size()) throw Error("There is no rule with that number.");
     rules_.erase(rules_.begin() + static_cast<std::ptrdiff_t>(index));
+    persist();
+}
+
+void ApprovalRules::replace(std::vector<Rule> rules) {
+    may_change();
+    rules_ = std::move(rules);
     persist();
 }
 
@@ -3118,6 +3125,8 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     if (!found) return std::nullopt;
     // A folder and a host are kept with the project's rules, so they are offered only while those can be read.
     if (!ApprovalRules(rules_home_, session.listed_under()).problem().empty()) found->folder = found->host = "";
+    // What is writable in the project is the copy's own folder for a background run, so the project's isn't offered there.
+    if (workspace.project() != workspace.root() && trust::within(workspace.project(), found->folder)) found->folder.clear();
     ApprovalRequest request{"sandbox", found->title, found->line, shown};
     // A yes runs all of it, so a long one follows whole (docs/design/review-fixes.md §22).
     if (step_out::first_words(shown) != shown) request.detail += "\n\n" + shown;

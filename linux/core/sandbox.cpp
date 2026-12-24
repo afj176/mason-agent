@@ -74,6 +74,17 @@ std::string normal(const std::string& path) {
     return out;
 }
 
+/// Where a path lies in a project: "src/private", "." for the project itself and "" for a path outside it. A path that leads
+/// there through a link counts too.
+std::string part_of(const std::string& project, const std::string& path) {
+    std::error_code failure;
+    for (const std::string& place : {path, normal(fs::weakly_canonical(path, failure).string())}) {
+        if (place == project) return ".";
+        if (inside(place, project)) return place.substr(project.size() + 1);
+    }
+    return "";
+}
+
 /// "~/x" and absolute paths as they are; anything else relative to the project.
 std::string expand(const std::string& given, const std::string& home, const std::string& workspace) {
     const std::string value = trim(given);
@@ -246,6 +257,24 @@ void set_local_servers(const fs::path& home, const std::string& workspace, bool 
     else if (load(home, workspace).local_servers) remove_rule(home, workspace, kOption, kLocalServers);
 }
 
+std::vector<saved_rules::Rule> rules_in_copy(std::vector<saved_rules::Rule> rules, const std::string& project, const std::string& copy) {
+    const std::string home = normal(home_dir());
+    std::set<std::string> hidden;
+    for (saved_rules::Rule& rule : rules) {
+        if (rule.tool != kWrite && rule.tool != kRead) continue;
+        const std::string path = expand(rule.prefix, home, project), part = part_of(project, path);
+        const std::string there = part.empty() ? path : normal(copy + "/" + part);
+        if (rule.tool == kWrite) rule.prefix = there;
+        else hidden.insert({path, there});
+    }
+    // One written from the project names the same place in the copy already.
+    for (const saved_rules::Rule& rule : rules) {
+        if (rule.tool == kRead) hidden.erase(expand(rule.prefix, home, copy));
+    }
+    for (const std::string& path : hidden) rules.push_back({kRead, path});
+    return rules;
+}
+
 std::string command(const std::string& rest, const fs::path& home, const std::string& workspace) {
     const std::string text = trim(rest);
     const size_t space = text.find(' ');
@@ -356,6 +385,8 @@ Policy policy_for(const std::string& workspace, const std::string& project) {
     policy.cache = cache_root(policy.home);
     policy.data_folder = normal(data_home().string());
     policy.project = load(choices_home(), project.empty() ? workspace : project);
+    // A folder of the project that was made writable is the copy's own here, and all of the copy is writable.
+    if (!policy.copied_from.empty()) std::erase_if(policy.project.writable, [&](const std::string& folder) { return !part_of(policy.copied_from, folder).empty(); });
     std::error_code ignored;
     policy.executable = fs::read_symlink("/proc/self/exe", ignored).string();
     policy.process_limit = process_limit;
@@ -468,10 +499,10 @@ std::vector<std::string> arguments(const Policy& policy) {
     // §4 the project's own hidden paths, after the binds so they win inside the project too. A copy holds the same files,
     // so there they are hidden at both places.
     for (const std::string& given : policy.project.deny_read) {
-        const std::string& project = policy.copied_from.empty() ? policy.workspace : policy.copied_from;
-        const std::string path = expand(given, home, project);
+        const std::string path = expand(given, home, policy.copied_from.empty() ? policy.workspace : policy.copied_from);
         mask(path);
-        if (project != policy.workspace && inside(path, project)) mask(policy.workspace + path.substr(project.size()));
+        if (policy.copied_from.empty()) continue;
+        if (const std::string part = part_of(policy.copied_from, path); !part.empty()) mask(normal(policy.workspace + "/" + part));
     }
     // The relay's folder comes after the private /tmp, so it shows through when it lives there.
     if (!policy.relay_folder.empty()) args.insert(args.end(), {"--ro-bind", policy.relay_folder, policy.relay_folder});

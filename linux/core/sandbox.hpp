@@ -2,6 +2,7 @@
 // Mason installs itself just before the command starts, a filtered environment, and the project's own sandbox choices.
 #pragma once
 #include "sandbox_git.hpp"
+#include "saved_rules.hpp"
 #include "stand_ins.hpp"
 #include "util.hpp"
 
@@ -35,6 +36,9 @@ void pass_env(const fs::path& home, const std::string& workspace, const std::str
 void forget_env(const fs::path& home, const std::string& workspace, const std::string& name);
 void set_hide_home(const fs::path& home, const std::string& workspace, bool on);
 void set_local_servers(const fs::path& home, const std::string& workspace, bool on);
+/// A project's saved rules for a copy of it that is a project of its own. What is hidden is hidden at both places, and a
+/// writable folder of the project is the copy's own.
+std::vector<saved_rules::Rule> rules_in_copy(std::vector<saved_rules::Rule> rules, const std::string& project, const std::string& copy);
 /// /sandbox in the command line: lists, adds and removes the project's sandbox choices.
 std::string command(const std::string& rest, const fs::path& home, const std::string& workspace);
 

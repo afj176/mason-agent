@@ -1,5 +1,6 @@
 #include "notes.hpp"
 #include "saved_file.hpp"
+#include "trust.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -28,8 +29,11 @@ std::string fingerprint(const std::string& data) {
     return text;
 }
 
-fs::path file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (fingerprint(workspace) + ".json"); }
-fs::path dismissed_file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (fingerprint(workspace) + ".dismissed.json"); }
+/// What a project's files here are called. A background run works in a copy of the project and has the project's notes.
+std::string key(const fs::path& home, const std::string& workspace) { return fingerprint(trust::project_of(workspace, home)); }
+
+fs::path file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (key(home, workspace) + ".json"); }
+fs::path dismissed_file(const fs::path& home, const std::string& workspace) { return home / "project-notes" / (key(home, workspace) + ".dismissed.json"); }
 
 constexpr const char* kNotes = "The saved notes";
 

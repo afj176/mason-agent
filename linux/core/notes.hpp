@@ -17,7 +17,8 @@ struct ProjectNote {
 };
 
 namespace project_notes {
-/// A project keeps at most twelve notes, each 1 to 280 characters. Every current one is sent, up to twelve.
+/// A project keeps at most twelve notes, each 1 to 280 characters. Every current one is sent, up to twelve. The copy a
+/// background run works in has its project's, and the files in the copy say which of those are current there.
 /// Notes saved before these limits still load, show and send.
 constexpr size_t kLimit = 12, kTextLimit = 280, kSent = 12, kDismissedLimit = 50;
 /// The project's notes, newest first. None when they can't be read; `problem` says so then, and they can't be changed

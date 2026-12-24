@@ -10592,6 +10592,8 @@ static void test_small_model_harness() {
 #include "terminal_lines_tests.inc"
 #include "workflow_file_tests.inc"
 #include "named_servers_tests.inc"
+#include "hidden_in_a_copy_tests.inc"
+#include "project_choices_tests.inc"
 #include "host_question_tests.inc"
 #include "stop_question_tests.inc"
 
@@ -10637,7 +10639,8 @@ int main(int argc, char** argv) {
         {"excluded content under another name", test_linked_names},
         {"undo: a waiting summary stays", test_waiting_summary},
         {"background runs: the project's notes", test_notes_in_a_copy},
-        {"workflows: a file that can't be read", test_workflow_file},
+        {"background runs: hidden and writable paths", test_hidden_in_a_copy},
+        {"experiments: begin with the project's choices", test_experiment_choices}, {"experiments: none while a choice can't be read", test_experiment_without_choices},
         {"language servers: a list that can't be read", test_named_servers},
         {"terminal: /export with a name and a word", test_export_line},
         {"terminal: the session after another one", test_session_after_another},

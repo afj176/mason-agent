@@ -2,10 +2,10 @@
 
 #include "git_state.hpp"
 #include "patch_places.hpp"
+#include "project_choices.hpp"
 #include "shell.hpp"
 #include "saved_file.hpp"
 #include "rx.hpp"
-#include "trust.hpp"
 
 #include <fstream>
 #include <set>
@@ -165,8 +165,10 @@ Experiment fork(const Workspace& workspace, const std::string& name, const fs::p
         if (item.parent == root && to_lower(item.name) == to_lower(name)) throw Error("This project already has an experiment named " + name + ".");
     }
     if (!git_state::is_repository(root)) throw Error("Experiments need a Git repository, and this project is not one.");
-    const Experiment experiment = capture(workspace, name, "mason/" + name, (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string());
-    trust::accept_copy(root, experiment.path, home);
+    const std::string place = (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string();
+    const ProjectChoices choices(root, place, home);
+    const Experiment experiment = capture(workspace, name, "mason/" + name, place);
+    choices.give(experiment.path);
     all.push_back(experiment);
     save(all, home);
     return experiment;

@@ -47,7 +47,8 @@ Experiment capture(const Workspace& workspace, const std::string& name, const st
 void discard(const Experiment& experiment);
 /// Lines added and removed by one hunk or patch.
 std::pair<int, int> counts(const std::string& patch);
-/// Starts an experiment beside the project, in `PROJECT-NAME` on the branch `mason/NAME`.
+/// Starts an experiment beside the project, in `PROJECT-NAME` on the branch `mason/NAME`, with what the user chose for the
+/// project (project_choices.hpp).
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home);
 /// The files the experiment has changed since it began. `use` is Add when they are for a commit the user asked for.
 std::vector<std::string> changed(const Experiment& experiment, own_git::Use use = own_git::Use::Look);

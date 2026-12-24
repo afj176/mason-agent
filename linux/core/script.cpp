@@ -17,6 +17,7 @@
 #include "documents.hpp"
 #include "json_schema.hpp"
 #include "models.hpp"
+#include "project_choices.hpp"
 #include "trust.hpp"
 #include "visible.hpp"
 
@@ -253,8 +254,9 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             return body ? 0 : 2;
         }
         if (operation == "worktree") {
+            const ProjectChoices choices(workspace.root(), get("destination"), data_home());
             const std::string made = experiments::create_worktree(workspace, get("destination"), get("branch"));
-            trust::accept_copy(workspace.root(), made, data_home());
+            choices.give(made);
             event("worktree.created", {{"path", made}});
             return 0;
         }

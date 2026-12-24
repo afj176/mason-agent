@@ -132,6 +132,8 @@ public:
     /// can't be a rule.
     Rule add(const std::string& tool, const std::string& prefix, bool allow = true);
     void remove(size_t index);
+    /// These take the place of all there are, each as it is.
+    void replace(std::vector<Rule> rules);
 private:
     void persist() const;
     std::string workspace_, what_, problem_;
