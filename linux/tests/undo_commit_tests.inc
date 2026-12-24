@@ -46,11 +46,16 @@ struct Repository {
     /// One request through the agent: these calls, then an answer. `meanwhile` runs just before reply number `at`, or
     /// before the answer.
     void ask(std::vector<ModelReply> steps, const std::function<void()>& meanwhile = nullptr, size_t at = 0) {
-        const size_t first = session.activities.size(), count = steps.size() + 1;
+        ask_while(steps, {{at == 0 ? steps.size() + 1 : at, meanwhile}});
+    }
+    void ask_while(const std::vector<ModelReply>& steps, const std::map<size_t, std::function<void()>>& meanwhile) {
+        const size_t first = session.activities.size();
         ScriptedModel model;
         model.replies.assign(steps.begin(), steps.end());
         model.replies.push_back(say("The files are ready now."));
-        model.on_request = [&](size_t number) { if (number == (at == 0 ? count : at) && meanwhile) meanwhile(); };
+        model.on_request = [&](size_t number) {
+            if (const auto found = meanwhile.find(number); found != meanwhile.end() && found->second) found->second();
+        };
         Agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { if (event.kind == AgentEvent::Kind::Status) said = event.text; }).run(session, "Do the work");
         expect(session.state == "Completed", "the scripted run ended as written: " + session.state + " · " + session.detail);
         for (size_t i = first; i < session.activities.size(); i++) {
@@ -715,6 +720,152 @@ static void test_work_between_requests() {
     }
 }
 
+/// A file the user saves while a request runs: the request's change of it begins at that version, so nothing takes it
+/// back past that, each says so, and Redo brings again what the run left.
+static void test_undo_of_what_you_saved_during_a_run() {
+    const std::string start = "one\ntwo\nthree\nfour\n", mine = "mine\nTWO\nthree\nfour\n", last = "mine\nTWO\nthree\nFOUR\n";
+    const auto read = [](const std::string& path) { return call("read_file", {{"path", path}}); };
+    const auto edit = [](const std::string& path, const std::string& from, const std::string& to) { return call("edit_file", {{"path", path}, {"old_text", from}, {"new_text", to}}); };
+    const auto patched = [](const std::string& from, const std::string& to) { return call("apply_patch", {{"input", "*** Begin Patch\n*** Update File: a.txt\n-" + from + "\n+" + to + "\n*** End Patch"}}); };
+    const auto write = [](const std::string& text) { return call("write_file", {{"path", "a.txt"}, {"content", text}}); };
+    struct Way {
+        std::string name;
+        ModelReply first, second;
+        std::string left, end;  ///< What the first step leaves, and the run.
+        int added = 1, removed = 1;
+    };
+    const std::vector<Way> ways = {
+        {"edit_file", edit("a.txt", "two", "TWO"), edit("a.txt", "four", "FOUR"), "one\nTWO\nthree\nfour\n", last},
+        {"write_file", write("one\nTWO\nthree\nfour\n"), write(last), "one\nTWO\nthree\nfour\n", last},
+        {"apply_patch", patched("two", "TWO"), patched("four", "FOUR"), "one\nTWO\nthree\nfour\n", last},
+        {"a command", line("echo five >> a.txt"), line("echo six >> a.txt"), start + "five\n", mine + "six\n", 1, 0},
+        {"a command that deletes it", line("echo five >> a.txt"), line("rm a.txt"), start + "five\n", "<none>", 0, 4},
+    };
+    const std::string words = "a.txt went back to the version you saved during the run.";
+    for (const bool git : {false, true}) {
+        for (const Way& way : ways) {
+            const std::string name = way.name + (git ? ", in a repository" : ", without Git");
+            const auto begin = [&](Repository& p) {
+                p.write("a.txt", start);
+                if (git) p.commit("start");
+                p.ask({read("a.txt"), way.first, read("a.txt"), way.second}, [&] {
+                    expect(p.read("a.txt") == way.left, name + ": the first step is made: " + p.read("a.txt"));
+                    p.write("a.txt", mine);
+                }, 3);
+                expect(p.read("a.txt") == way.end, name + ": and the second one: " + p.read("a.txt"));
+                p.session = session_from_json(json::parse(to_json(p.session).dump()));
+            };
+            const auto is_mine = [&](const Repository& p, const std::string& what, const std::string& said) {
+                expect(p.read("a.txt") == mine, name + ": " + what + " goes back to your version: " + p.read("a.txt"));
+                expect(said.find(words) != std::string::npos, name + ": " + what + " says so: " + said);
+            };
+            Repository run(git), card(git), all(git), back(git);
+            begin(run);
+            for (int time = 0; time < 2; time++) {
+                const std::optional<UndoResult> undone = Agent::undo_latest(run.session, run.store);
+                is_mine(run, "Undo", undone ? undone->saved : "");
+                expect(undone && undone->restored == std::vector<std::string>{"a.txt"} && undone->skipped.empty() && undone->kept.empty(), name + ": and takes nothing for a change made since");
+                const std::optional<UndoResult> again = Agent::undo_latest(run.session, run.store, true);
+                expect(again && again->restored.size() == 1 && again->skipped.empty() && again->saved.empty() && run.read("a.txt") == way.end, name + ": Redo brings what the run left: " + run.read("a.txt"));
+            }
+            begin(card);
+            const std::vector<keep::File> listed = keep::files_of(card.session, card.box.home, card.session.turns[0].id);
+            expect(listed.size() == 1 && listed[0].before == mine && listed[0].added == way.added && listed[0].removed == way.removed, name + ": the card counts what goes back");
+            is_mine(card, "Undo run", keep::undo_run(card.session, card.box.home, card.session.turns[0].id).message);
+            begin(all);
+            is_mine(all, "Undo all", keep::undo_all(all.session, all.box.home).message);
+            begin(back);
+            const std::optional<keep::RewindPlan> plan = keep::rewind_plan(back.session, back.box.home, 0);
+            expect(plan && plan->files.size() == 1 && plan->files[0].added == way.added && plan->files[0].removed == way.removed, name + ": so does the question before a rewind");
+            const keep::Outcome rewound = keep::rewind(back.session, back.box.home, 0, keep::Rewind::Both);
+            is_mine(back, "Rewind", rewound.message);
+            expect(rewound.done == std::vector<std::string>{"a.txt"} && rewound.ok(), name + ": and Rewind leaves nothing alone");
+        }
+    }
+
+    // Several files, one the user deleted meanwhile and the run made again, and one nobody else touched.
+    Repository p(false);
+    const std::vector<std::string> names = {"a.txt", "b.txt", "c.txt", "d.txt", "gone.txt", "mason.txt"};
+    for (const std::string& name : names) p.write(name, start);
+    const auto append = [&](const std::string& text) { return line("for f in " + join(names, " ") + "; do echo " + text + " >> $f; done"); };
+    p.ask({append("five"), append("six")}, [&] {
+        for (const std::string& name : names) {
+            if (name == "gone.txt") fs::remove(p.box.project / name);
+            else if (name != "mason.txt") p.write(name, mine);
+        }
+    }, 2);
+    const std::string said = keep::undo_run(p.session, p.box.home, p.session.turns[0].id).message;
+    expect(said == "Undid the run: put back 6 files. a.txt, b.txt, c.txt and 1 more went back to the versions you saved during the run.", "several files are named: " + said);
+    expect(p.files() == std::map<std::string, std::string>{{"a.txt", mine}, {"b.txt", mine}, {"c.txt", mine}, {"d.txt", mine}, {"mason.txt", start}}, "each is as you had it");
+
+    // The last version you saved counts, whatever the run did before it, also when the file is no text.
+    const auto back_to = [&](const std::string& what, const std::string& path, const std::string& before, const std::vector<ModelReply>& steps, const std::map<size_t, std::string>& saves, const std::string& wanted) {
+        Repository one(false);
+        one.write(path, before);
+        std::map<size_t, std::function<void()>> meanwhile;
+        for (const auto& [number, text] : saves) meanwhile[number] = [&one, path, text] { one.write(path, text); };
+        one.ask_while(steps, meanwhile);
+        const std::string said = keep::undo_all(one.session, one.box.home).message;
+        expect(one.read(path) == wanted && said == "Put back 1 file. " + path + " went back to the version you saved during the run.", what + ": " + one.read(path) + said);
+    };
+    back_to("saved twice", "a.txt", start, {line("echo 1 >> a.txt"), line("echo 2 >> a.txt"), line("echo 3 >> a.txt")}, {{2, "first\n"}, {3, "second\n"}}, "second\n");
+    back_to("made again after rm", "a.txt", start, {line("rm a.txt"), line("echo more >> a.txt")}, {{2, mine}}, mine);
+    back_to("made again after a patch", "a.txt", start, {call("apply_patch", {{"input", "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"}}), line("echo more >> a.txt")}, {{2, mine}}, mine);
+    back_to("no text", "a.bin", std::string("\xff\0", 2), {line("printf '\\377\\001' > a.bin"), line("printf '\\377\\002' > a.bin")}, {{2, "\xff\x03"}}, "\xff\x03");
+    const ModelReply helper = call("delegate_task", {{"task", "Change it."}, {"files", {"a.txt"}}}), done = say("Done.");
+    back_to("saved before a helper's first step", "a.txt", start, {read("a.txt"), edit("a.txt", "one", "ONE"), helper, read("a.txt"), edit("a.txt", "four", "FOUR"), done}, {{3, mine}}, mine);
+    back_to("saved between two steps of a helper", "a.txt", start, {helper, read("a.txt"), edit("a.txt", "one", "ONE"), read("a.txt"), edit("a.txt", "four", "FOUR"), done}, {{4, mine}}, mine);
+
+    // Mason's own steps are never taken for yours, whichever way they change a file.
+    Repository own(false);
+    std::string lengthy;
+    while (lengthy.size() <= Workspace::kMaxFileBytes) lengthy += "a long line of text\n";
+    own.write("a.txt", start);
+    own.write("long.txt", lengthy);
+    own.write("a.bin", std::string("\xff\0", 2));
+    const ModelReply twice = line("printf '\\377\\001' >> a.bin; echo more >> long.txt; echo more >> new.txt");
+    own.ask({read("a.txt"), edit("a.txt", "one", "ONE"), line("echo five >> a.txt; printf '\\r\\n' >> a.txt"), edit("a.txt", "two", "TWO"), patched("five", "FIVE"), helper, read("a.txt"), edit("a.txt", "FIVE", "5"), done,
+             line("echo six >> a.txt"), line("rm a.txt"), write("again\n"), line("echo more >> a.txt"), twice, twice, line("rm new.txt; echo new > new.txt"), line("mv new.txt moved.txt"), line("echo more >> moved.txt")});
+    expect(own.changed() == std::vector<std::string>{"a.bin", "a.txt", "long.txt", "moved.txt"} &&
+               std::none_of(own.session.turns[0].changes.begin(), own.session.turns[0].changes.end(), [](const FileChange& change) { return change.since.has_value(); }),
+           "nothing Mason did is yours: " + join(own.changed(), ", "));
+    const std::string all_of_it = keep::undo_all(own.session, own.box.home).message;
+    expect(all_of_it == "Put back 4 files." && own.read("a.txt") == start && own.read("a.bin") == std::string("\xff\0", 2) && own.read("long.txt") == lengthy && own.read("new.txt") == "<none>" && own.read("moved.txt") == "<none>",
+           "and all of it goes back: " + all_of_it);
+
+    // Two requests: the one before finds your version, leaves the file and names it.
+    for (const bool fork : {false, true}) {
+        Repository two(false);
+        two.write("a.txt", start);
+        two.write("b.txt", start);
+        two.ask({read("a.txt"), edit("a.txt", "two", "TWO"), read("b.txt"), edit("b.txt", "two", "TWO")});
+        two.ask({read("a.txt"), edit("a.txt", "one", "ONE"), read("a.txt"), edit("a.txt", "four", "FOUR"), read("b.txt"), edit("b.txt", "four", "FOUR"), read("b.txt"), edit("b.txt", "three", "THREE")}, [&] { two.write("a.txt", mine); }, 3);
+        const std::optional<keep::RewindPlan> plan = keep::rewind_plan(two.session, two.box.home, 0);
+        expect(plan && plan->files.size() == 2 && plan->files[0].path == "a.txt" && plan->files[0].added == 1 && plan->files[0].removed == 1 && plan->files[1].added == 3, "the question counts the lines that go back");
+        std::string words, left;
+        if (fork) {
+            const SessionFork made = transfer::fork(two.session, two.store, 0, true);
+            words = made.session.detail;
+            left = join(made.skipped, ", ");
+        } else {
+            const keep::Outcome outcome = keep::rewind(two.session, two.box.home, 0, keep::Rewind::Files);
+            words = outcome.message;
+            left = join(outcome.conflicts, ", ");
+        }
+        expect(two.read("a.txt") == mine && two.read("b.txt") == start && left == "a.txt", std::string(fork ? "a fork" : "a rewind") + " over two requests keeps your version: " + two.read("a.txt") + two.read("b.txt") + left);
+        expect(words.ends_with(fork ? " Files put back: 2; changed since and left alone: a.txt. a.txt went back to the version you saved during the run."
+                                    : "Put back 2 files. a.txt went back to the version you saved during the run. a.txt changed after Mason edited it, so it was left alone."),
+               "both are said: " + words);
+        for (int time = 0; time < 2; time++) Agent::undo_latest(two.session, two.store, true);
+        expect(two.read("a.txt") == last && two.read("b.txt") == "one\nTWO\nTHREE\nFOUR\n", "and Redo ends where the second request did: " + two.read("a.txt") + two.read("b.txt"));
+    }
+
+    // The words for one, two and three files.
+    expect(put_back::saved_words({"src/a.txt"}) == words && put_back::saved_words({"src/a.txt", "b.txt"}) == "a.txt and b.txt went back to the versions you saved during the run." &&
+               put_back::saved_words({"a.txt", "b.txt", "c.txt"}) == "a.txt, b.txt and c.txt went back to the versions you saved during the run." && put_back::saved_words({}).empty(),
+           "the words");
+}
+
 /// A change in the Design tab is the user's own, made through Mason: it can be undone, and what Mason does next begins
 /// after it.
 static void test_undo_and_the_design_tab() {
@@ -777,6 +928,44 @@ static void test_undo_and_scripts() {
     for (const bool redo : {false, true}) Agent::undo_latest(patched.session, patched.store, redo);
     expect(patched.files() == std::map<std::string, std::string>{{"moved.sh", "#x echo moved\n"}}, "a script a patch moves stays one");
     there_and_back("a script made runnable after it was written", later, {"new.sh"}, {call("write_file", {{"path", "new.sh"}, {"content", "echo new\n"}}), line("chmod +x new.sh")});
+}
+
+/// What a hook makes of an edited file, as a formatter does, is part of the edit: it goes back with it, and into the commit.
+static void test_undo_of_what_a_hook_made() {
+    const auto start = [](Repository& p, const std::string& event, const std::string& besides = "") {
+        p.write("a.txt", "one\ntwo\n");
+        p.write(".mason/hooks.json", R"({"hooks": {")" + event + R"(": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "tr a-z A-Z < a.txt > t && cat t > a.txt && rm t)" + besides + R"("}]}]}})");
+        trust::accept(p.workspace.root(), p.box.home);
+    };
+    const std::vector<ModelReply> edit = {call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", "two"}, {"new_text", "three"}})};
+    for (const std::string event : {"PostToolUse", "Stop"}) {
+        Repository p(false), committed;
+        start(p, event);
+        there_and_back("a file that a " + event + " hook formats", p, {"a.txt"}, edit);
+        for (const bool redo : {false, true}) Agent::undo_latest(p.session, p.store, redo);
+        expect(p.read("a.txt") == "ONE\nTHREE\n" && !p.session.turns.back().changes[0].by_command, event + ": the change holds what the hook made: " + p.read("a.txt"));
+        start(committed, event);
+        committed.commit("start");
+        committed.session.commit_after_run = true;
+        committed.ask(edit);
+        expect(committed.said == "Committed 1 file." && committed.run("git show HEAD:a.txt") == "ONE\nTHREE" && committed.run("git status --porcelain").empty(),
+               event + ": and so does the commit: " + committed.said + " " + committed.run("git show HEAD:a.txt") + " " + committed.run("git status --porcelain"));
+    }
+    // What else a hook writes, a log for one, is not the request's.
+    Repository logged(false);
+    start(logged, "PostToolUse", "; echo formatted >> log.txt");
+    logged.write("log.txt", "started\n");
+    logged.ask(edit);
+    expect(logged.changed() == std::vector<std::string>{"a.txt"} && Agent::undo_latest(logged.session, logged.store)->skipped.empty() && logged.read("a.txt") == "one\ntwo\n" && logged.read("log.txt") == "started\nformatted\n",
+           "a hook's own log is no change of the request's: " + join(logged.changed(), ", ") + " " + logged.read("log.txt"));
+    // The user's own version stays theirs, also when a hook goes over it.
+    Repository mine(false);
+    start(mine, "PostToolUse");
+    std::vector<ModelReply> more = edit;
+    more.push_back(call("write_file", {{"path", "b.txt"}, {"content", "bee\n"}}));
+    mine.ask(more, [&] { mine.write("a.txt", "mine\n"); }, 3);
+    const std::optional<UndoResult> said = Agent::undo_latest(mine.session, mine.store);
+    expect(said && said->skipped == std::vector<std::string>{"a.txt"} && mine.read("a.txt") == "MINE\n" && mine.read("b.txt") == "<none>", "a version of your own stays: " + mine.read("a.txt") + (said ? join(said->skipped, ", ") : ""));
 }
 
 /// Undoing one part of a change leaves the rest of the file as it is, line endings and all.

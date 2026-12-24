@@ -35,6 +35,37 @@ final class UndoPartTests: XCTestCase {
         }
     }
 
+    /// With the only part everything goes back, as Undo file does it: the file is undone then, not a change of nothing.
+    func testTheOnlyPartIsTheWholeFile() async throws {
+        let project = try RunProject(git: false); made.append(project)
+        for (path, text) in ["change.txt": "one\ntwo\n", "end.txt": "one\ntwo", "gone.txt": "to\r\ndelete\n", "both.txt": "one\ntwo\nthree\nfour\nfive\nsix\nseven\n"] { try project.write(path, text) }
+        let before = try project.files(), workspace = try Workspace(path: project.root.path)
+        await project.run("Change them", [call("write_file", ["path": "made.txt", "content": "made\n"]), shell("mkdir new; echo made > new/by.txt"),
+                                          shell("printf 'one\\nTWO\\n' > change.txt; printf 'one\\nTWO\\n' > end.txt; rm gone.txt; printf 'ONE\\ntwo\\nthree\\nfour\\nfive\\nsix\\nSEVEN\\n' > both.txt")])
+        func file(_ path: String) -> Keeping.File? { Keeping.files(project.session, workspace: workspace).first { $0.path == path } }
+        func parts(_ path: String) -> [Keeping.Hunk] { file(path).map { Keeping.hunks(before: $0.before, current: $0.current ?? "") } ?? [] }
+        func undo(_ path: String) throws -> Keeping.Outcome { try Keeping.undoPart(&project.session, path: path, hunk: try XCTUnwrap(parts(path).first, path), store: project.store) }
+
+        // What you make yourself where the run deleted a file is yours.
+        try project.write("gone.txt", "my own\n")
+        XCTAssertEqual(try undo("gone.txt"), Keeping.Outcome(conflicts: ["gone.txt"], message: Keeping.conflictWords(["gone.txt"])))
+        assertSame(project.read("gone.txt"), "my own\n", "your own file")
+        try FileManager.default.removeItem(at: project.at("gone.txt"))
+
+        XCTAssertEqual(parts("both.txt").count, 2)
+        XCTAssertEqual(try undo("both.txt").done, ["both.txt"])
+        XCTAssertEqual(file("both.txt")?.state, .open, "one of its two parts is still changed")
+        for (path, said) in ["made.txt": "Removed made.txt, which Mason created.", "new/by.txt": "Removed new/by.txt, which Mason created.", "change.txt": "Put change.txt back as it was.",
+                             "end.txt": "Put end.txt back as it was.", "gone.txt": "Put gone.txt back as it was.", "both.txt": "Put both.txt back as it was."] {
+            XCTAssertEqual(parts(path).count, 1, path)
+            XCTAssertEqual(try undo(path), Keeping.Outcome(done: [path], message: said), path)
+            XCTAssertEqual(file(path)?.state, .undone, path)
+        }
+        XCTAssertEqual(RunProject.differences(before, try project.files()), "", "every file is as it was, to the last byte")
+        XCTAssertEqual(try Agent.undoRun(&project.session, turn: project.turn.id, store: project.store)?.skipped, [], "and nothing of it is taken for a change of yours")
+        XCTAssertEqual(RunProject.differences(before, try project.files()), "", "after Undo run too")
+    }
+
     func testUndoOfOnePartKeepsTheOtherLinesAsTheyAre() {
         let before = "one\r\ntwo\nthree\r\nfour\nfive\n", now = "ONE\r\ntwo\nthree\r\nFOUR\nfive\n"
         assertSame(Keeping.revert(before: before, current: now, hunk: 0), "one\r\ntwo\nthree\r\nFOUR\nfive\n", "a file with both kinds of line ending")

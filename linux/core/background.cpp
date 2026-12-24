@@ -618,7 +618,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
             if (spec->isolated()) files = changed_files(*spec);
             else if (!session.turns.empty()) {
                 for (const FileChange& changed : session.turns.back().changes) {
-                    const DiffCounts counts = changed.opaque() ? DiffCounts{} : diff_counts(changed.before, changed.deleted() ? "" : changed.after);
+                    const DiffCounts counts = changed.opaque() ? DiffCounts{} : diff_counts(changed.from(), changed.deleted() ? "" : changed.after);
                     files.push_back({changed.path, counts.added, counts.removed, 0});
                 }
             }

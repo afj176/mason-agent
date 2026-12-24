@@ -28,6 +28,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
         made.restored = back.done;
         made.skipped = back.conflicts;
         made.kept = put_back::words(back.kept);
+        made.saved = put_back::saved_words(back.saved);
     }
     Session copy = store.create(source.workspace, auto_or_full(source.permission) ? Permission::ReviewEdits : source.permission);
     copy.title = (utf8_length(source.title) > 46 ? utf8_prefix(source.title, 46) + "…" : source.title) + " · fork";
@@ -44,6 +45,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
     copy.detail = "Forked before “" + (utf8_length(turn.request) > 50 ? utf8_prefix(turn.request, 50) + "…" : turn.request) + "”. Edit the request and send it.";
     if (restore_files) {
         copy.detail += " Files put back: " + std::to_string(made.restored.size()) + (made.skipped.empty() ? "." : "; changed since and left alone: " + join(made.skipped, ", ") + ".");
+        if (!made.saved.empty()) copy.detail += " " + made.saved;
         if (!made.kept.empty()) copy.detail += " Could not be put back: " + made.kept + ".";
     }
     store.save(copy);

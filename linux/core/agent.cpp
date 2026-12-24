@@ -1224,7 +1224,7 @@ int kept_files(const Session& session) {
     if (session.turns.empty() || session.turns.back().undone) return 0;
     int kept = 0;
     for (const FileChange& change : session.turns.back().changes) {
-        const bool same = !change.opaque() && !change.deleted() && change.before && *change.before == change.after;
+        const bool same = !change.opaque() && !change.deleted() && change.from() && *change.from() == change.after;
         if (!same) kept++;
     }
     return kept;
@@ -1935,7 +1935,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 // A Stop hook may send the model back to work, with its reason (at most three times a request).
                 if (!hooks_.empty() && stop_blocks_ < 3) {
-                    const hooks::Outcome stop = hooks::run(hooks_, "Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, workspace->root(), session.id, cancel);
+                    const hooks::Outcome stop = ask_hooks("Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, *workspace, session, cancel);
                     if (stop.deny) {
                         stop_blocks_++;
                         note(session, "hook", "A Stop hook asked the model to keep going.");
@@ -1974,7 +1974,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 std::vector<std::string> broken;
                 for (const auto& change : session.turns.back().changes) {
                     if (change.deleted() || change.opaque() || change.by_command || !to_lower(change.path).ends_with(".json")) continue;
-                    if (!json::accept(change.after) && (!change.before || json::accept(*change.before))) broken.push_back(change.path);
+                    if (!json::accept(change.after) && (!change.from() || json::accept(*change.from()))) broken.push_back(change.path);
                     if (broken.size() == 5) break;
                 }
                 if (!broken.empty()) {
@@ -2130,7 +2130,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
                 if (!hooks_.empty() && !hook_denied_) try {
                     const json given = json::parse(call.arguments, nullptr, false);
-                    const hooks::Outcome after = hooks::run(hooks_, "PostToolUse", call.name, {{"tool_name", call.name}, {"tool_input", given.is_object() ? given : json::object()}, {"tool_response", utf8_prefix(result, 32000)}}, workspace->root(), session.id, cancel);
+                    const hooks::Outcome after = ask_hooks("PostToolUse", call.name, {{"tool_name", call.name}, {"tool_input", given.is_object() ? given : json::object()}, {"tool_response", utf8_prefix(result, 32000)}}, *workspace, session, cancel);
                     if (after.deny) result += "\n[A PostToolUse hook flagged this: " + after.reason + "]";
                     if (!after.context.empty()) result += "\n[From the PostToolUse hook:] " + after.context;
                 } catch (const Cancelled&) {
@@ -2401,7 +2401,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
         ~Record() {
             if (!before || session.turns.empty()) return;
             try {
-                agent.record_command_changes(*before, workspace, session);
+                agent.record_command_changes(*before, workspace, session, By::Workflow);
             } catch (const std::exception&) {
             }
         }
@@ -2438,6 +2438,33 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
     }
     if (ran_all) *ran_all = ran && !skipped;
     return failures;
+}
+
+hooks::Outcome Agent::ask_hooks(const std::string& event, const std::string& subject, const json& input, const Workspace& workspace, Session& session, const CancelToken& cancel) {
+    std::optional<snapshot::Map> before;
+    if (!session.turns.back().changes.empty() && hooks::any(hooks_, event, subject)) {
+        try {
+            before = snapshot::capture(workspace, snapshot_);
+        } catch (const std::exception&) {
+        }
+    }
+    const auto note = [&] {
+        if (!before) return;
+        try {
+            record_command_changes(*before, workspace, session, By::Hook);
+        } catch (const std::exception&) {
+        }
+    };
+    hooks::Outcome said;
+    try {
+        said = hooks::run(hooks_, event, subject, input, workspace.root(), session.id, cancel);
+    } catch (...) {
+        // Stopped while a hook was at work: what it made until then goes back too.
+        note();
+        throw;
+    }
+    note();
+    return said;
 }
 
 NetworkRelay* Agent::relay(const Session& session) {
@@ -3234,7 +3261,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
         // PreToolUse hooks may refuse the call, allow it without asking, or add context.
         if (!hooks_.empty()) {
-            const hooks::Outcome before = hooks::run(hooks_, "PreToolUse", call.name, {{"tool_name", call.name}, {"tool_input", arguments}}, workspace.root(), session.id, cancel);
+            const hooks::Outcome before = ask_hooks("PreToolUse", call.name, {{"tool_name", call.name}, {"tool_input", arguments}}, workspace, session, cancel);
             if (before.deny) {
                 last_refused_ = true;
                 hook_denied_ = true;
@@ -3841,7 +3868,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     }
 }
 
-std::vector<std::string> Agent::record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session) {
+std::vector<std::string> Agent::record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session, By by) {
     snapshot_ = snapshot::capture(workspace, before);
     const BlobStore blobs(store_.home());
     // Text is kept in the session like an edit; anything binary or over the text limit goes to the blob store. So does
@@ -3877,6 +3904,8 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
         const Side now = side(change.after);
         if (!now.saved) continue;
         auto existing = record_in(turn.changes);
+        if (by != By::Command && existing != turn.changes.end() && !existing->left(change.before.get())) continue;
+        if (by == By::Hook && existing == turn.changes.end()) continue;
         if (existing != turn.changes.end() && !change.unread && !change.lost && (existing->yours || !existing->left(change.before.get()))) {
             // Someone else wrote it after the request's last step on it.
             if (const Side found = side(change.before); found.saved) existing->since = FileChange::Version{found.text, found.blob};
@@ -3895,7 +3924,7 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             // The file is as it was before the request: put away and taken back (git stash), made and removed again.
             turn.changes.erase(existing);
         } else if (existing != turn.changes.end()) {
-            existing->by_command = true;
+            existing->by_command = existing->by_command || by == By::Command;
             existing->yours = false;
             existing->after = now.text.value_or("");
             existing->after_blob = now.blob;
@@ -3914,11 +3943,12 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             if (change.unread) turn.add_unread(entry);
             else add_change(session, std::move(entry));
         }
-        // The model's own command changed it, so what it last saw of the file is now what the command left.
+        // The model's own command changed it, so what it last saw of the file is now what the command left. A hook that goes
+        // over a version the model has not seen changes nothing about that.
         const std::string key = seen_key(workspace, change.path);
-        if (seen_.count(key)) {
-            if (now.text) seen_[key] = *now.text;
-            else seen_.erase(key);
+        if (const auto last = seen_.find(key); last != seen_.end() && !(by != By::Command && change.before && last->second != *change.before)) {
+            if (now.text) last->second = *now.text;
+            else seen_.erase(last);
         }
         if (!change.unread) paths.push_back(change.path);
     }
@@ -3936,7 +3966,7 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
     if (!found) return std::nullopt;
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *found, BlobStore(store.home()), redo));
-    const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept)};
+    const UndoResult result{moved.done, moved.conflicts, put_back::words(moved.kept), put_back::saved_words(moved.saved)};
     put_back::remember(session, moved);
     put_back::mark_undone(session, *found, !redo);
     session.pending_note = (redo ? std::string("The user reapplied the changes of an earlier request.")

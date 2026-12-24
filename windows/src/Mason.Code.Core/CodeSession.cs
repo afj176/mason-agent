@@ -205,8 +205,8 @@ public sealed class CodeChange
     /// <summary>The change is closed: its file was put back or, when the decision is <see cref="CodeChangeDecisions.Kept"/>, a newer change
     /// of it began at a version of the user's.</summary>
     public bool Restored { get; set; }
-    /// <summary>The file as Mason's own commands and hooks left it after this edit (its hash, "-" when they removed it); null when they
-    /// did not touch it. Empty when the last edit was one the user made in the Design tab.</summary>
+    /// <summary>The file as Mason's own commands and hooks left it after this edit, when it is no text any more (its hash). Empty when
+    /// the last edit was one the user made in the Design tab.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Own { get; set; }
     /// <summary>A helper's change that goes on with one of the session it works for.</summary>

@@ -71,7 +71,7 @@ std::pair<int, int> edit_counts(const Turn& turn, const std::vector<std::string>
     for (const std::string& path : paths) {
         const FileChange* change = change_of(turn, path);
         if (!change || change->opaque()) continue;
-        const DiffCounts counts = diff_counts(change->before, change->deleted() ? "" : change->after);
+        const DiffCounts counts = diff_counts(change->from(), change->deleted() ? "" : change->after);
         added += counts.added;
         removed += counts.removed;
     }
@@ -100,7 +100,7 @@ Gtk::Widget* diff_peek(const FileChange& change, bool full, const std::function<
         box->append(*words("A binary or large file, so there are no lines to show.", "step-note"));
         return box;
     }
-    const std::vector<DiffLine> rows = visible_rows(diff_lines(change.before, change.deleted() ? "" : change.after));
+    const std::vector<DiffLine> rows = visible_rows(diff_lines(change.from(), change.deleted() ? "" : change.after));
     size_t changed = 0;
     for (const DiffLine& row : rows) changed += row.kind == '+' || row.kind == '-' ? 1 : 0;
     const size_t limit = full ? std::min<size_t>(rows.size(), 400) : std::min<size_t>(rows.size(), change.created() ? 4 : 8);

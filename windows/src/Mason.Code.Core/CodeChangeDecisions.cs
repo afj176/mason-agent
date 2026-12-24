@@ -164,17 +164,18 @@ public static class CodeChangeDecisions
         return n;
     }
 
-    /// <summary>True when the file on disk is still exactly what Mason last wrote.</summary>
-    static bool Unchanged(CodeWorkspace scope, CodeChange change, out CodeFile? current)
+    /// <summary>True when the file on disk is still exactly as Mason left it, its commands and hooks included.</summary>
+    static bool Unchanged(CodeWorkspace scope, CodeChange change)
     {
-        current = null;
         var path = scope.Resolve(change.Path);
-        // A file Mason deleted (apply_patch) is unchanged while it is still gone.
-        if (change.AfterMissing) return !File.Exists(path);
+        // A file Mason removed is unchanged while it is still gone.
+        if (CodeOwnVersions.Left(change) is not { } left) return !File.Exists(path) && !Directory.Exists(path);
         if (!File.Exists(path)) return false;
-        current = scope.Read(change.Path);
-        return current.Sha256 == change.AfterHash;
+        using var file = File.OpenRead(path);
+        return HashOf(file) == left;
     }
+
+    static string HashOf(Stream file) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(file));
 
     static string Conflict(string path) => $"{path} changed after Mason's edit, so it was left as it is.";
 
@@ -185,10 +186,18 @@ public static class CodeChangeDecisions
         Idle(session);
         var change = Find(session, path);
         var scope = new CodeWorkspace(session.Workspace);
-        if (!Unchanged(scope, change, out var current)) throw new IOException(Conflict(change.Path));
-        if (change.AfterMissing) { if (change.Before != null) { var back = scope.Resolve(change.Path); Directory.CreateDirectory(Path.GetDirectoryName(back)!); File.WriteAllBytes(back, CodeWorkspace.Bytes(change.Before, change.BeforeBom)); } }
-        else if (change.Before == null) File.Delete(scope.Resolve(change.Path));
-        else scope.Edit(change.Path, current!.Sha256, current.Content, change.Before, (_, _) => { });
+        if (!Unchanged(scope, change)) throw new IOException(Conflict(change.Path));
+        var full = scope.Resolve(change.Path);
+        if (change.Before != null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            // Held while it is written, and written only if it is still the one that was looked at.
+            using var file = new FileStream(full, CodeOwnVersions.Left(change) == null ? FileMode.CreateNew : FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            if (CodeOwnVersions.Left(change) is { } left && HashOf(file) != left) throw new IOException(Conflict(change.Path));
+            var before = CodeWorkspace.TextBytes(change.Before, change.BeforeBom);
+            file.Position = 0; file.Write(before); file.SetLength(before.Length); file.Flush(true);
+        }
+        else if (File.Exists(full)) File.Delete(full);
         change.Restored = true; change.Decision = Undone;
         session.Messages.Add(new("user", "The user undid Mason's change to " + change.Path + (change.Before == null ? " (the file was removed)" : " (it is back as the user last had it)") + ". Re-read it before relying on earlier observations."));
         session.Activities.Add(new() { Tool = "undo_file", State = "Completed", Arguments = JsonSerializer.Serialize(new { path = change.Path }), Result = "Undid " + change.Path });
@@ -229,29 +238,40 @@ public static class CodeChangeDecisions
         Idle(session);
         var change = Find(session, path);
         var scope = new CodeWorkspace(session.Workspace);
-        if (!Unchanged(scope, change, out var current)) throw new IOException(Conflict(change.Path));
-        if (current == null) return Undo(store, session, path);
+        // Its parts are those between two texts: when a command left something else, there are none to undo.
+        if (!Unchanged(scope, change) || !change.AfterMissing && CodeOwnVersions.Left(change) != change.AfterHash) throw new IOException(Conflict(change.Path));
         var parts = Hunks(change);
         if (hunk < 0 || hunk >= parts.Count) throw new ArgumentException("That part of " + change.Path + " is no longer in the change.");
+        // With the only part everything goes back: a file Mason made goes, and any other is as it was to the last byte.
+        if (parts.Count == 1) return Undo(store, session, path);
         var part = parts[hunk];
-        string text = current!.Content;
-        string ending = text.Contains("\r\n") ? "\r\n" : "\n";
-        bool finalNewline = text.EndsWith('\n');
-        var normalized = text.Replace("\r\n", "\n");
-        var lines = (normalized.EndsWith('\n') ? normalized[..^1] : normalized).Split('\n').ToList();
-        if (normalized.Length == 0) lines.Clear();
-        int at = Math.Clamp(part.NewStart - 1, 0, lines.Count);
-        for (int k = 0; k < part.NewCount && at < lines.Count; k++) lines.RemoveAt(at);
-        lines.InsertRange(at, part.OldLines);
-        string updated = string.Join(ending, lines) + (finalNewline && lines.Count > 0 ? ending : "");
-        if (change.Before != null && updated.Replace("\r\n", "\n") == change.Before.Replace("\r\n", "\n")) updated = change.Before;
-        var written = scope.Edit(change.Path, current.Sha256, current.Content, updated, (_, _) => { });
+        var current = scope.Read(change.Path);
+        var written = scope.Edit(change.Path, current.Sha256, current.Content, Without(part, change.Before ?? "", current.Content), (_, _) => { });
         change.After = written.Content; change.AfterHash = written.Sha256; if (change.Own != "") change.Own = null;
-        if (change.Before != null && written.Content == change.Before) { change.Restored = true; change.Decision = Undone; }
         session.Messages.Add(new("user", "The user undid one part of Mason's change to " + change.Path + " (" + part.Title + "). Re-read the file before relying on earlier observations."));
         session.Activities.Add(new() { Tool = "undo_part", State = "Completed", Arguments = JsonSerializer.Serialize(new { path = change.Path }), Result = "Undid " + part.Title + " in " + change.Path });
         store.Save(session);
         return "Undid " + part.Title.ToLowerInvariant() + " in " + change.Path + ".";
+    }
+
+    /// <summary>A file's text with one part as it was before. Every other line keeps its own ending. A line that comes back takes the one
+    /// all lines of the file have now, or its own when the file has both kinds.</summary>
+    static string Without(CodeHunk part, string before, string now)
+    {
+        static List<(string Text, string End)> Lines(string text)
+        {
+            var lines = text.Split('\n').Select(l => l.EndsWith('\r') ? (l[..^1], "\r\n") : (l, "\n")).ToList();
+            // What follows the last line break is a line only when there is something, and has no ending.
+            var last = text[(text.LastIndexOf('\n') + 1)..]; lines.RemoveAt(lines.Count - 1);
+            if (last.Length > 0) lines.Add((last, ""));
+            return lines;
+        }
+        var lines = Lines(now); var back = Lines(before).GetRange(part.OldStart - 1, part.OldCount);
+        var ends = lines.Where(l => l.End.Length > 0).GroupBy(l => l.End).OrderByDescending(g => g.Count()).Select(g => g.Key).ToArray();
+        if (ends.Length == 1) back = back.ConvertAll(l => (l.Text, ends[0]));
+        lines.RemoveRange(part.NewStart - 1, part.NewCount); lines.InsertRange(part.NewStart - 1, back);
+        string usual = ends.FirstOrDefault() ?? back.Select(l => l.End).FirstOrDefault(e => e.Length > 0) ?? "\n"; bool closed = now.EndsWith('\n');
+        return string.Concat(lines.Select((l, i) => l.Text + (i == lines.Count - 1 && !closed ? "" : l.End.Length == 0 ? usual : l.End)));
     }
 
     /// <summary>The run's whole undo (the request-level snapshots), named for the card. Changes whose files are back as
@@ -371,8 +391,8 @@ public static class CodeChangeDecisions
     /// <summary>What Mason last wrote to a file, byte for byte.</summary>
     static byte[] Written(CodeChange change)
     {
-        var bytes = System.Text.Encoding.UTF8.GetBytes(change.After); byte[] marked = [0xEF, 0xBB, 0xBF, .. bytes];
-        return CodeProtocol.Hash(marked) == change.AfterHash ? marked : bytes;
+        var marked = CodeWorkspace.TextBytes(change.After, bom: true);
+        return CodeProtocol.Hash(marked) == change.AfterHash ? marked : CodeWorkspace.TextBytes(change.After, bom: false);
     }
 
     internal static bool MatchesRun(CodeWorkspace scope, CodeSession session, CodeTurn request,

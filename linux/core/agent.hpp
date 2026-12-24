@@ -142,6 +142,7 @@ private:
 struct UndoResult {
     std::vector<std::string> restored, skipped;
     std::string kept;  ///< The files that could not be put back, each with the reason: "a.txt (its version can't be read from Git)".
+    std::string saved;  ///< "a.txt went back to the version you saved during the run.", or nothing.
 };
 
 
@@ -358,8 +359,14 @@ private:
     /// Sends where the request stands to the app: caught entries, speed and context.
     void report_progress(const Session& session);
     int window_ = 0;
-    /// Records what a command created, changed or deleted, and returns the paths.
-    std::vector<std::string> record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session);
+    /// Who changed the files: a command, a workflow that runs at an event, or a hook. What the last two make of a file the
+    /// request edited, as a formatter does, is part of that edit; a version the user wrote since stays the user's when they go
+    /// over it. Nothing else a hook writes, such as a log, is the request's.
+    enum class By { Command, Workflow, Hook };
+    /// Records what was created, changed or deleted, and returns the paths.
+    std::vector<std::string> record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session, By by = By::Command);
+    /// Runs your hooks for an event, and records what they made of the files this request changed.
+    hooks::Outcome ask_hooks(const std::string& event, const std::string& subject, const json& input, const Workspace& workspace, Session& session, const CancelToken& cancel);
 
     SessionStore& store_;
     ChatModel& model_;

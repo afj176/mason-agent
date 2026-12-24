@@ -185,6 +185,16 @@ bool matches(const std::string& matcher, const std::string& tool) {
     return false;
 }
 
+namespace {
+bool applies(const Command& command, const std::string& event, const std::string& subject) {
+    return command.event == event && ((event != "PreToolUse" && event != "PostToolUse") || matches(command.matcher, subject));
+}
+}  // namespace
+
+bool any(const std::vector<Command>& commands, const std::string& event, const std::string& subject) {
+    return std::any_of(commands.begin(), commands.end(), [&](const Command& command) { return applies(command, event, subject); });
+}
+
 Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id, const CancelToken& cancel) {
     Outcome outcome;
     input["hook_event_name"] = event;
@@ -193,8 +203,7 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
     const std::string body = input.dump();
     const std::vector<std::pair<std::string, std::string>> env = {{"MASON_PROJECT_DIR", project}, {"CLAUDE_PROJECT_DIR", project}};
     for (const Command& command : commands) {
-        if (command.event != event) continue;
-        if ((event == "PreToolUse" || event == "PostToolUse") && !matches(command.matcher, subject)) continue;
+        if (!applies(command, event, subject)) continue;
         const Ran ran = run_command(command.command, body, project, command.timeout_seconds, env, cancel);
         outcome.ran.push_back(command.command);
         if (ran.timed_out) {

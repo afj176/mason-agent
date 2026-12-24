@@ -50,9 +50,46 @@ final class BetweenRequestsTests: XCTestCase {
             try project.write(page, mine)
             _ = try DesignRecord.textEdit(&project.session, workspace: try Workspace(path: project.root.path), frame: page, old: "Hello", new: "Welcome", selector: "h1", description: "heading")
             assertSame(project.read(page), "<h1>Welcome</h1>\n<p>mine</p>\n", "after your change in the tab")
-            XCTAssertEqual(try Agent.undoLatest(&project.session, store: project.store)?.restored, [page])
+            let undone = try Agent.undoLatest(&project.session, store: project.store)
+            XCTAssertEqual(undone?.restored, [page]); XCTAssertEqual(undone?.saved, [], "you saved it after the run, not during it")
             assertSame(project.read(page), mine, before == nil ? "a page the run made" : "a page that was there before")
         }
+    }
+
+    /// A change in the Design tab is your own, made through Mason: it can be undone, and what Mason does next begins after it.
+    func testWhatYouChangeInTheDesignTabIsYours() async throws {
+        let project = try project(), workspace = try Workspace(path: project.root.path), page = "page.html", mine = "<h1>Hello there</h1>\n<p>text</p>\n"
+        func inTab(_ old: String, _ new: String) throws {
+            let before = DesignRecord.read(workspace, [page])
+            try project.write(page, try XCTUnwrap(project.read(page)).replacingOccurrences(of: old, with: new))
+            XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: [page], note: "Changed text"), [page])
+        }
+        func undoFile(goesTo version: String, _ name: String) throws {
+            assertSame(Keeping.files(project.session, workspace: workspace).first?.before, version, name + ": the list begins there")
+            XCTAssertEqual(try Keeping.undo(&project.session, path: page, store: project.store).conflicts, [], name)
+            assertSame(project.read(page), version, name)
+        }
+        let start = "<h1>Hello</h1>\n<p>text</p>\n"
+        try project.write(page, start)
+        for _ in 1...2 {
+            await project.run("Look at it", [call("read_file", ["path": page])])
+            try inTab("Hello", "Hello there")
+        }
+        try undoFile(goesTo: start, "two of yours with a request in between that left the file alone")
+        try inTab("Hello", "Hello there")
+        await project.run("Change it", edit(page, "text", "text by Mason"))
+        try undoFile(goesTo: mine, "an edit of Mason's after it")
+        try inTab("text", "more text"); try inTab("Hello there", "Hi there")
+        try undoFile(goesTo: mine, "two of yours go back together, also after Undo file")
+        try inTab("text", "more text")
+        let typed = try XCTUnwrap(project.read(page)) + "<footer>mine</footer>\n"
+        try project.write(page, typed); try inTab("Hello there", "Hi there")
+        try undoFile(goesTo: typed, "one after you typed in the file")
+        try inTab("Hello there", "Hi there")
+        let hi = try XCTUnwrap(project.read(page))
+        await project.run("Go on", [shell("echo '<p>a command</p>' >> page.html")])
+        try inTab("a command", "a command and me")
+        try undoFile(goesTo: hi, "a command of Mason's after it, with what you did then")
     }
 
     /// Undoing a request between two others, or one file, is Mason's own doing: the change goes on from there.

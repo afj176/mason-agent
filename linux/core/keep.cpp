@@ -41,9 +41,10 @@ std::string conflict_words(const std::vector<std::string>& paths) {
            (paths.size() == 1 ? "it was" : "they were") + " left alone.";
 }
 
-/// What an undo says of the files it did not put back.
+/// What an undo says of the files that did not go back to what they were before Mason's changes.
 std::vector<std::string> left_words(const Outcome& outcome) {
     std::vector<std::string> said;
+    if (!outcome.saved.empty()) said.push_back(put_back::saved_words(outcome.saved));
     if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
     if (!outcome.kept.empty()) said.push_back("Could not be put back: " + put_back::words(outcome.kept) + ".");
     return said;
@@ -78,7 +79,8 @@ std::vector<File> merge(const Session& session, const fs::path& home, const std:
             if (!previous || change.since || !previous->left(change.before ? &*change.before : nullptr, change.before_blob)) {
                 File file;
                 file.path = change.path;
-                file.before = put_back::listed_from(change, blobs, file.before_read);
+                file.before = put_back::begins(change, blobs, file.before_read);
+                file.saved = change.from_saved();
                 file.created = !file.before && file.before_read;
                 file.opaque = !(change.since ? change.since->blob : change.before_blob).empty();
                 file.began = turn.id;
@@ -346,6 +348,7 @@ Outcome put_files_back(Session& session, const std::vector<File>& chosen, std::v
     for (const File& file : chosen) {
         put_back::Step step{file.path, file.after, file.before};
         step.readable = file.before_read && file.after_read;
+        step.saved = file.saved;
         for (const Turn& turn : session.turns) {
             if (turn.id != file.began) continue;
             const auto first = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; });
@@ -361,7 +364,7 @@ Outcome put_files_back(Session& session, const std::vector<File>& chosen, std::v
             if (std::find(back->begin(), back->end(), file.path) != back->end()) decide(session, file.path, "undone", file.version);
         }
     }
-    return {moved.done, moved.conflicts, "", moved.kept};
+    return {moved.done, moved.conflicts, "", moved.kept, moved.saved};
 }
 
 /// The same for several files, with what to say of them.
@@ -467,7 +470,7 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     const Workspace workspace(session.workspace);
     const put_back::Moved moved = put_back::move(workspace, put_back::steps(workspace, *turn, BlobStore(home)));
     put_back::remember(session, moved);
-    outcome = {moved.done, moved.conflicts, "", moved.kept};
+    outcome = {moved.done, moved.conflicts, "", moved.kept, moved.saved};
     for (const std::string& path : moved.done) decide(session, path, "", "");
     for (const std::string& path : moved.same) decide(session, path, "", "");
     put_back::mark_undone(session, *turn, true);
@@ -863,7 +866,9 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
             const Outcome one = undo_run(session, home, session.turns[i].id);
             for (const std::string& path : one.done) {
                 if (std::find(outcome.done.begin(), outcome.done.end(), path) == outcome.done.end()) outcome.done.push_back(path);
+                outcome.saved.erase(std::remove(outcome.saved.begin(), outcome.saved.end(), path), outcome.saved.end());  // it went on from there
             }
+            outcome.saved.insert(outcome.saved.end(), one.saved.begin(), one.saved.end());
             for (const auto& [path, why] : one.kept) {
                 if (!named(path)) outcome.kept.push_back({path, why});
             }
@@ -871,8 +876,10 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
                 if (!named(path)) outcome.conflicts.push_back(path);
             }
         }
-        // A file put back by one request and left alone by an earlier one is still changed: it is named, not counted.
-        outcome.done.erase(std::remove_if(outcome.done.begin(), outcome.done.end(), named), outcome.done.end());
+        // A file put back by one request and left alone by an earlier one is still changed: it is named, not counted. One
+        // that went back to a version the user saved during a run is both, since that is said of it.
+        const auto only_named = [&](const std::string& path) { return named(path) && std::find(outcome.saved.begin(), outcome.saved.end(), path) == outcome.saved.end(); };
+        outcome.done.erase(std::remove_if(outcome.done.begin(), outcome.done.end(), only_named), outcome.done.end());
     }
     const std::string summary = what == Rewind::Files ? "" : drop_turns(session, turn, place.at);
     std::vector<std::string> said;

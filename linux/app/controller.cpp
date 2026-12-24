@@ -2181,6 +2181,7 @@ void Controller::undo(bool redo) {
         replace(updated);
         restored_at = std::chrono::steady_clock::now();
         std::string message = std::to_string(result->restored.size()) + (result->restored.size() == 1 ? " file " : " files ") + (redo ? "reapplied." : "put back.");
+        if (!result->saved.empty()) message += " " + result->saved;
         if (!result->skipped.empty()) message += " Changed since and left alone: " + join(result->skipped, ", ") + ".";
         if (!result->kept.empty()) message += " Could not be put back: " + result->kept + ".";
         notice.emit(message);

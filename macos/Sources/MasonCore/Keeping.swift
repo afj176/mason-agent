@@ -240,7 +240,7 @@ public enum Keeping {
             for change in turn.changes {
                 let earlier = merged[change.path]
                 if earlier == nil { order.append(change.path) }
-                if let earlier, change.follows(earlier.change) {
+                if let earlier, change.goesOn(from: earlier.change) {
                     merged[change.path] = (earlier.change.then(change), turn.id, change.created ? turn.started : earlier.started)
                 } else { merged[change.path] = (change, turn.id, turn.started) }
             }
@@ -421,18 +421,20 @@ public enum Keeping {
 
     /// UndoPart(file, hunk): one part of the file's current diff goes back as it was. `hunk` is the part as the panel
     /// showed it; when the file no longer has that part there, nothing changes. A file that changed after Mason's last edit
-    /// is left alone, as Undo file leaves it: what is written here counts as Mason's from then on.
+    /// is left alone, as Undo file leaves it: what is written here counts as Mason's from then on. The only part is the
+    /// whole change, so it goes back as Undo file does it.
     public static func undoPart(_ session: inout Session, path: String, hunk: Hunk, store: SessionStore) throws -> Outcome {
         let workspace = try Workspace(path: session.workspace)
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         guard !entry.change.isOpaque else { throw MasonError("\(path) is binary or too large to undo a part of. Use Undo file.") }
         let data = try? workspace.data(path)
         guard entry.change.left(data) else { return Outcome(conflicts: [path], message: conflictWords([path])) }
-        guard let data, let current = String(data: data, encoding: .utf8) else {
-            return Outcome(conflicts: [path], message: "\(path) is not there any more, so there is no part to put back.")
-        }
+        // Where the run deleted the file, its text is gone and the only part is all of it.
+        let current = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
         let parts = hunks(before: entry.change.before, current: current)
         guard hunk.index < parts.count, parts[hunk.index] == hunk else { return Outcome(conflicts: [path], message: "\(path) changed since you looked at it. Look again, then undo the part.") }
+        // Line endings and the end of the file too.
+        if parts.count == 1 { return try undo(&session, path: path, store: store) }
         let reverted = revert(before: entry.change.before, current: current, hunk: hunk.index)
         try workspace.write(path, data: Data(reverted.utf8))
         // The latest request's record follows the file, so undoing the run or the file later still matches it.

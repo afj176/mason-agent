@@ -42,6 +42,24 @@ static void test_saved_while_waiting() {
         Agent::undo_latest(p.session, p.store);
         expect(p.read("a.txt") == "one\ntwo\nmine\n", name + ": Undo brings back your version, not the older text: " + p.read("a.txt"));
     }
+    // The run had changed the file before: what it does after your version is a change of its own, and Undo says so.
+    Repository later(false);
+    start(later);
+    later.session.permission = Permission::ReviewEdits;
+    {
+        ScriptedModel model;
+        const auto edit = [](const std::string& from, const std::string& to) { return call("edit_file", {{"path", "a.txt"}, {"old_text", from}, {"new_text", to}}); };
+        model.replies = {read, edit("one", "ONE"), edit("two", "TWO"), edit("mine", "mine too"), say("The edit is ready now.")};
+        size_t cards = 0;
+        const auto answer = [&](const ApprovalRequest&) {
+            if (++cards == 2) later.write("a.txt", "ONE\ntwo\nmine\n");
+            return true;
+        };
+        Agent(later.store, model, answer, [](const AgentEvent&) {}).run(later.session, "Change a.txt");
+        expect(cards == 3 && later.read("a.txt") == "ONE\ntwo\nmine too\n", "the second card's edit is not made, and the third one's is: " + later.read("a.txt"));
+        const std::optional<UndoResult> undone = Agent::undo_latest(later.session, later.store);
+        expect(undone && undone->saved == "a.txt went back to the version you saved during the run." && later.read("a.txt") == "ONE\ntwo\nmine\n", "Undo goes back to the version you saved while the second card was open: " + later.read("a.txt"));
+    }
     Repository appeared(false), gone(false), untouched(false), lengthy(false);
     std::vector<std::string> told = waited(appeared, [&] { appeared.write("new.txt", "yours\n"); }, {call("write_file", {{"path", "new.txt"}, {"content", "model\n"}})});
     expect(appeared.read("new.txt") == "yours\n" && !told.empty() && told.back().find("new.txt" + words + " Its current text:\n1\tyours\n") != std::string::npos, "a file that appeared while the card for creating it was open stays: " + join(told, " | "));

@@ -10,8 +10,8 @@ namespace mason::put_back {
 /// `readable` turns false when that copy is gone.
 std::optional<std::string> before(const FileChange& change, const BlobStore& blobs, bool& readable);
 std::optional<std::string> after(const FileChange& change, const BlobStore& blobs, bool& readable);
-/// Where the change begins in the lists: at FileChange::since when it has one, else as `before`.
-std::optional<std::string> listed_from(const FileChange& change, const BlobStore& blobs, bool& readable);
+/// Where the change begins: at FileChange::since when it has one, else as `before`.
+std::optional<std::string> begins(const FileChange& change, const BlobStore& blobs, bool& readable);
 
 /// Why a change can't be taken back, in words; empty when it can. Its earlier version may be gone from Git. And a record
 /// that does not say what else was in the folder (FileChange::noted) may call a file new that was there all along: the
@@ -25,8 +25,9 @@ struct Step {
     std::string why = "";  ///< Set for a file that stays as it is, in words.
     bool readable = true;  ///< False when Mason's own copy of one of the two is gone.
     bool runs = false;     ///< The file can be run when it comes back.
+    bool saved = false;    ///< It goes back to a version the user saved while the request ran.
 };
-/// The steps that undo a request's changes, or make them again.
+/// The steps that undo a request's changes, or make them again. Neither goes past a version the user saved meanwhile.
 std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const BlobStore& blobs, bool redo = false);
 /// The files this request left that Mason could not read (Turn::unread), as steps that write nothing: one that is what it
 /// was needs no word, and any other counts as changed since.
@@ -45,6 +46,7 @@ struct Moved {
     std::vector<std::string> conflicts;  ///< Files that changed since, left alone.
     Reasons kept;                        ///< Files that could not be put back.
     std::vector<std::string> ran;        ///< Of the files that were removed, those that could be run.
+    std::vector<std::string> saved;      ///< Of `done`, those that went back to a version the user saved while the request ran.
 };
 /// Files that go come first, so a folder can take the place of a file and a file that of a folder. One file that can't
 /// be written does not leave the others half way.
@@ -54,5 +56,7 @@ void remember(Session& session, const Moved& moved);
 
 /// "a.txt (its version can't be read from Git), b.txt (it could not be written) and 3 more"
 std::string words(const Reasons& kept);
+/// "a.txt went back to the version you saved during the run." Empty when no file did.
+std::string saved_words(const std::vector<std::string>& paths);
 
 }  // namespace mason::put_back

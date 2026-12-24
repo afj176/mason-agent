@@ -550,16 +550,17 @@ public static partial class CodeDesign
             turn = new CodeTurn { Text = action, FirstActivity = session.Activities.Count, FirstCaught = session.Caught.Count, MessageIndex = session.Messages.Count };
             session.Turns.Add(turn);
         }
-        var afterHash = "";
-        try { var full = Path.Combine(session.Workspace, path); if (File.Exists(full)) afterHash = CodeProtocol.Hash(File.ReadAllBytes(full)); }
+        // The text is read without its byte order mark, and an edit here keeps the one the file has.
+        var afterHash = ""; bool marked = false;
+        try { var full = Path.Combine(session.Workspace, path); if (File.Exists(full)) { var now = File.ReadAllBytes(full); afterHash = CodeProtocol.Hash(now); marked = before != null && now is [0xEF, 0xBB, 0xBF, ..]; } }
         catch (IOException) { }
         int at = turn.Edits.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
-        if (at < 0) turn.Edits.Add(new(path, before, before != null && before.StartsWith('﻿'), afterHash));
+        if (at < 0) turn.Edits.Add(new(path, before, marked, afterHash));
         else turn.Edits[at] = turn.Edits[at] with { AfterHash = afterHash };
         var change = session.Changes.LastOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
         // A file the user edited outside Mason since begins a change of its own (docs/design/review-fixes.md §2).
         if (change != null && !CodeOwnVersions.Same(change, before)) { CodeFileEdit.Close(change); change = null; }
-        if (change == null) { change = new() { Path = path, Before = before }; session.Changes.Add(change); }
+        if (change == null) { change = new() { Path = path, Before = before, BeforeBom = marked }; session.Changes.Add(change); }
         else change.Decision = null;
         change.After = after ?? ""; change.AfterMissing = after == null;
         change.AfterHash = after == null ? "" : CodeProtocol.Hash(Encoding.UTF8.GetBytes(after));

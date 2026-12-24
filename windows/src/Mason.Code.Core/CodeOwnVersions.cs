@@ -3,7 +3,7 @@ namespace Mason.Code;
 /// <summary>
 /// Where a file's change begins in the list of changed files (docs/design/review-fixes.md §2): at the version the user last
 /// edited, so "Undo file" never goes past it. While the file is as Mason's own work left it, an edit belongs to the change it
-/// has. Commands, hooks and helpers are Mason's own work too: what they make of a file is noted with its change.
+/// has. Commands, hooks and helpers are Mason's own work too: what they make of a file is part of its change.
 /// </summary>
 sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
 {
@@ -15,6 +15,9 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
     readonly Dictionary<CodeChange, Theirs> theirs = [];
     sealed record Theirs((DateTime, long) At, string Now, string? Text, bool Bom);
 
+    /// <summary>The request at work, once it has begun: its hooks can run before that.</summary>
+    public CodeTurn? Request { get; set; }
+
     public bool For(CodeSession other) => session == other;
 
     static CodeChange? Current(CodeSession session, string path) => session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
@@ -24,14 +27,14 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
         return change.Own == null ? now == after : change.Own.Length > 0 && (now == after || now == change.Own);
     }
 
-    /// <summary>The hash of a file as Mason left it, with what a command or a hook made of it after the last edit. Null: no file.</summary>
+    /// <summary>The hash of a file as Mason left it, its commands and hooks included. Null: no file.</summary>
     internal static string? Left(CodeChange change) => change.Own is { Length: > 0 } own ? own == None ? null : own : change.AfterMissing ? null : change.AfterHash;
 
     /// <summary>Whether a file with this text is as the change left it.</summary>
     internal static bool Same(CodeChange change, string? text) => change.AfterMissing ? text == null
         : text != null && (text == change.After || IsOwn(change, HashOf(text, false)) || IsOwn(change, HashOf(text, true)));
 
-    static string HashOf(string? text, bool bom) => text == null ? None : CodeProtocol.Hash([.. bom ? new byte[] { 0xEF, 0xBB, 0xBF } : [], .. System.Text.Encoding.UTF8.GetBytes(text)]);
+    static string HashOf(string text, bool bom) => CodeProtocol.Hash(CodeWorkspace.TextBytes(text, bom));
 
     /// <summary>Around a step in which Mason's own work can change files without an edit tool: a command, a workflow or a hook. A
     /// helper has such steps of its own, and what it changes is its parent's work.</summary>
@@ -44,12 +47,17 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
             var now = Hash(change.Path);
             own.Remove(change); theirs.Remove(change);
             if (IsOwn(change, now)) { own[change] = at; continue; }
-            CodeFile? file = null;
-            try { if (now != None) file = scope.Read(change.Path); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { }
+            var file = Text(change.Path);
             theirs[change] = new(at, now, file?.Content, file?.Bom == true);
         }
         return new Step(this);
+    }
+
+    /// <summary>The file, when it is one that can be read as text.</summary>
+    CodeFile? Text(string path)
+    {
+        try { return scope.Read(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException) { return null; }
     }
 
     sealed class Step(CodeOwnVersions versions) : IDisposable { public void Dispose() => versions.Done(); }
@@ -61,10 +69,32 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope)
             var at = At(change.Path);
             if (theirs.TryGetValue(change, out var known)) { if (known.At != at) theirs[change] = known with { At = at, Now = Hash(change.Path) }; continue; }
             if (own.TryGetValue(change, out var mine) && mine == at) continue;
-            var now = Hash(change.Path);
-            change.Own = now == (change.AfterMissing ? None : change.AfterHash) ? null : now;
-            own[change] = at;
+            Follow(change); own[change] = at;
         }
+    }
+
+    /// <summary>What the step made of a file is Mason's version of it from now on: "Undo file", its parts, the lines shown and the
+    /// commit after the run all start from that one. A file that is no text any more is known by its hash.</summary>
+    void Follow(CodeChange change)
+    {
+        string now = Hash(change.Path), was = change.AfterMissing ? None : change.AfterHash;
+        if (now == was) { change.Own = null; return; }
+        if (now != Unreadable) { Follow(Request, change.Path, was, now); Follow(session.HelperParent?.Turns.LastOrDefault(t => t.Role == "user"), change.Path, was, now); }
+        var file = now == None ? null : Text(change.Path);
+        if (now != None && file?.Sha256 != now) { change.Own = now; return; }
+        // A kept file Mason changes again is undecided again.
+        (change.After, change.AfterHash, change.AfterMissing, change.Own, change.Decision) = (file?.Content ?? "", file?.Sha256 ?? "", file == null, null, null);
+        // One that Mason made and removed again is no change.
+        if (file == null && change.Before == null) change.Restored = true;
+    }
+
+    /// <summary>The same for what a request notes about its own edit of the file.</summary>
+    static void Follow(CodeTurn? request, string path, string was, string now)
+    {
+        int i = request?.Edits.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && (e.AfterHash.Length == 0 ? None : e.AfterHash) == was) ?? -1;
+        if (i < 0) return;
+        if (now == None && request!.Edits[i].Before == null) request.Edits.RemoveAt(i);
+        else request!.Edits[i] = request.Edits[i] with { AfterHash = now == None ? "" : now };
     }
 
     /// <summary>The change an edit of a file belongs to. <paramref name="found"/> is the file as the edit finds it, null without one.

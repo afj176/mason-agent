@@ -9,6 +9,7 @@ struct SessionFork {
     std::string request;  ///< The request the fork stops before, for the user to edit and send again.
     std::vector<std::string> restored, skipped;
     std::string kept;  ///< The files that could not be put back, each with the reason.
+    std::string saved;  ///< "a.txt went back to the version you saved during the run.", or nothing.
 };
 
 namespace transfer {

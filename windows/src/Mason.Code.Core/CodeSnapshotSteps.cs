@@ -82,7 +82,7 @@ public static partial class CodeSnapshots
         foreach (var edit in edits)
         {
             var path = edit.Path.Replace('\\', '/');
-            string? to = edit.Before == null ? null : versions.Give(CodeWorkspace.Bytes(edit.Before, edit.Bom)), from = edit.AfterHash.Length == 0 ? null : edit.AfterHash;
+            string? to = edit.Before == null ? null : versions.Give(CodeWorkspace.TextBytes(edit.Before, edit.Bom)), from = edit.AfterHash.Length == 0 ? null : edit.AfterHash;
             var current = folder.Hash(path);
             changes[path] = new(path, from, to, current != to && (current != from || edit.ExternalChange)) { There = current == to };
         }

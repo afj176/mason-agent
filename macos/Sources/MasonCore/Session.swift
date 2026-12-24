@@ -235,6 +235,9 @@ public struct FileChange: Codable, Equatable {
     public var startsOver: Bool? = nil
     /// True for a file that could be run when it went away, or when the request made it: bringing it back makes it so again.
     public var executable: Bool? = nil
+    /// Set when the last step was your own, in the Design tab: what Mason does to the file after it is a change of its own
+    /// (§2). True when there was no other step, so that it belongs with a change of yours before it.
+    public var yours: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;

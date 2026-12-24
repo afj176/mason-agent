@@ -682,7 +682,10 @@ public enum DesignRecord {
                 turn.firstMessage = session.messages.count
                 session.turns.append(turn)
             }
-            session.turns[session.turns.count - 1].add(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil))
+            let last = session.turns.count - 1, turn = session.turns[last].id
+            session.turns[last].add(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil, yours: true))
+            // That you kept or undid the file was said of how it was before this.
+            session.decisions?.removeAll { $0.path == path && $0.turn == turn }
             changed.append(path)
             // A user change of a frame is a version of it, and the frame is not checked until Mason looks again
             // (design-live.md §1, §5).

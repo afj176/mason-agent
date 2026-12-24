@@ -141,15 +141,24 @@ extension FileChange {
         return found == earlier.afterBlob ?? StoredSnapshots.hash(Data(earlier.after.utf8))
     }
 
+    /// Whether this change and the earlier one are one. What Mason does after a change of yours in the Design tab is not.
+    func goesOn(from earlier: FileChange) -> Bool { follows(earlier) && (earlier.yours == nil || yours == true) }
+
     /// This change and a later one of the same file as one: how the file was at first, and how it is now. When the later one
     /// did not find it as this one left it, you saved it in between, and the change begins at your version.
     func then(_ later: FileChange) -> FileChange {
-        guard later.startsOver != true, later.follows(self) else { var yours = later; yours.startsOver = true; return yours }
+        guard later.startsOver != true, later.goesOn(from: self) else {
+            var new = later
+            // The Design tab changes nothing while a request works, so what you saved before that you saved after the run.
+            if later.yours == nil { new.startsOver = true } else { new.yours = false }
+            return new
+        }
         var all = self
         all.after = later.after; all.afterBlob = later.afterBlob; all.afterMissing = later.afterMissing
         if later.byCommand == true { all.byCommand = true }
         if later.created || later.deleted { all.executable = later.executable }
         if later.created { all.made = later.made }
+        all.yours = later.yours.map { $0 && yours == true }
         return all
     }
 }

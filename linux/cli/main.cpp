@@ -1238,7 +1238,7 @@ private:
                 const std::string source = change.by_command ? paint(term::dim, "  by a command") : "";
                 const std::string name = visible::line(change.path);
                 if (change.opaque()) { term::line("  " + mark + " " + name + "  " + paint(term::dim, "binary or large file") + source); continue; }
-                const DiffCounts counts = diff_counts(change.before, change.deleted() ? "" : change.after);
+                const DiffCounts counts = diff_counts(change.from(), change.deleted() ? "" : change.after);
                 term::line("  " + mark + " " + name + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
             }
             term::line(paint(term::dim, "  /diff shows the changes · /undo puts the files back"));
@@ -1705,6 +1705,7 @@ private:
             term::line(paint(term::green, "  ✓ " + std::to_string(result->restored.size()) + " file" + (result->restored.size() == 1 ? "" : "s") + (redo ? " reapplied" : " put back")) +
                        (result->skipped.empty() ? "" : paint(term::yellow, "  ·  changed since, left alone: " + join(result->skipped, ", "))) +
                        (result->kept.empty() ? "" : paint(term::yellow, "  ·  could not be put back: " + result->kept)));
+            if (!result->saved.empty()) term::line(paint(term::dim, "  " + result->saved));
             return true;
         }
         if (name == "/rules") { rules(rest); return true; }
@@ -2682,30 +2683,23 @@ private:
     }
 
     void diff(const std::string& filter) {
-        std::vector<FileChange> merged;
-        for (const Turn& turn : session_.turns) {
-            if (turn.undone) continue;
-            for (const FileChange& change : turn.changes) {
-                if (!filter.empty() && !contains_ci(change.path, filter)) continue;
-                auto existing = std::find_if(merged.begin(), merged.end(), [&](const FileChange& item) { return item.path == change.path; });
-                if (existing != merged.end()) { existing->after = change.after; existing->after_blob = change.after_blob; existing->after_missing = change.after_missing; }
-                else merged.push_back(change);
-            }
+        // As /changes lists them: from the version the user last had, so no line of theirs shows as Mason's.
+        std::vector<keep::File> found;
+        for (keep::File& file : keep::files(session_, store_.home())) {
+            if (filter.empty() || contains_ci(file.path, filter)) found.push_back(std::move(file));
         }
-        if (merged.empty()) { term::line(paint(term::dim, filter.empty() ? "  This session has not changed any files." : "  No changed file matches " + filter + ".")); return; }
+        if (found.empty()) { term::line(paint(term::dim, filter.empty() ? "  This session has not changed any files." : "  No changed file matches " + filter + ".")); return; }
         int budget = 400;
-        for (const FileChange& change : merged) {
-            if (change.opaque()) {
+        for (const keep::File& file : found) {
+            if (file.opaque) {
                 term::line();
-                term::line("  " + paint(term::bold, visible::line(change.path)) + paint(term::dim, std::string("  binary or large file, ") + (change.deleted() ? "deleted" : change.created() ? "created" : "changed")));
+                term::line("  " + paint(term::bold, visible::line(file.path)) + paint(term::dim, std::string("  binary or large file, ") + (file.deleted ? "deleted" : file.created ? "created" : "changed")));
                 continue;
             }
-            const std::string after = change.deleted() ? "" : change.after;
-            const std::vector<DiffLine> rows = diff_lines(change.before, after);
-            const DiffCounts counts = diff_counts(change.before, after);
+            const std::vector<DiffLine> rows = diff_lines(file.before, file.after.value_or(""));
             term::line();
-            term::line("  " + paint(term::bold, visible::line(change.path)) + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) +
-                       (change.deleted() ? paint(term::dim, "  deleted") : change.created() ? paint(term::dim, "  new file") : "") + (change.by_command ? paint(term::dim, "  by a command") : ""));
+            term::line("  " + paint(term::bold, visible::line(file.path)) + "  " + paint(term::green, "+" + std::to_string(file.added)) + " " + paint(term::red, "−" + std::to_string(file.removed)) +
+                       (file.deleted ? paint(term::dim, "  deleted") : file.created ? paint(term::dim, "  new file") : "") + (file.by_command ? paint(term::dim, "  by a command") : ""));
             // Two lines of context around each change, with gaps marked.
             std::vector<bool> keep(rows.size(), false);
             for (size_t i = 0; i < rows.size(); i++) {

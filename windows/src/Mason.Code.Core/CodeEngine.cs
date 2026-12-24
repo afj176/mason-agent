@@ -325,11 +325,15 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // docs/design/harness-parity.md §12: this request's hooks; SessionStart and UserPromptSubmit run here, the rest below.
         var priorState = session.State;
         var hookRun = await CodeHookRun.Start(store.SettingsRoot, session, scope.Root, scope.Trusted, (ask, token) => AskUser(ask, token), waiting => { session.State = waiting ? "Awaiting review" : priorState; store.Save(session); Changed(); }, cancellation);
-        var (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
+        // What these make of a file is Mason's own work, as with every hook.
+        ownVersions = null;
+        string? hookedRequest; string hookRefusal;
+        using (hookRun.Any ? OwnVersions(session, scope).Work() : null)
+            (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
-        ownVersions = null;
         var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
+        OwnVersions(session, scope).Request = user;
         if (hookRun.LeftOut || scope.ImportsLeftOut) LeftOut(session);
         RulesNotRead(session);
         if(queueIndex >= 0) { session.PendingInput.RemoveAt(queueIndex); session.Live?.SteerTaken(followUp!.Text); }
@@ -693,7 +697,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (action.Tool == null)
                 {
                     // §12: a Stop hook may send the model back to work with its reason, at most three times a request.
-                    if(await hookRun.Stop(action.Message,cancellation) is {} keepGoing){session.Messages.Add(new("user",keepGoing));Save();continue;}
+                    string? keepGoing;
+                    using(hookRun.Any?OwnVersions(session,scope).Work():null)keepGoing=await hookRun.Stop(action.Message,cancellation);
+                    if(keepGoing!=null){session.Messages.Add(new("user",keepGoing));Save();continue;}
                     // agent-loop.md §7: a message the user sent while the model finished is answered before the run ends.
                     if(TakeSteering(session)){Save();continue;}
                     // design-live.md §1, §2: frames written and not looked at since, then Build it's Compare, each given once.

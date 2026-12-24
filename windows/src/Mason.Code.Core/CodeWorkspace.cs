@@ -225,6 +225,8 @@ public sealed class CodeWorkspace
         var bytes = Utf8.GetBytes(content); if (bytes.Length > FileLimit || content.Any(c => char.IsControl(c) && c is not ('\t' or '\r' or '\n' or '\f'))) throw new InvalidDataException("Edits require UTF-8 text up to 2 MiB without unexpected control characters.");
         return bom ? new byte[] { 239, 187, 191 }.Concat(bytes).ToArray() : bytes;
     }
+    /// <summary>The bytes of a text that was read from a file, whatever it holds.</summary>
+    internal static byte[] TextBytes(string text, bool bom) => [.. bom ? new byte[] { 239, 187, 191 } : [], .. Encoding.UTF8.GetBytes(text)];
     public CodeFile Edit(string relative, string expected, string oldText, string newText, Action<CodeFile, string> beforeWrite)
         => ApplyEdits(relative, expected, [new(oldText, newText)], beforeWrite);
     public CodeFile ApplyEdits(string relative, string expected, IReadOnlyList<CodeReplacement> edits, Action<CodeFile, string> beforeWrite,Action<CodeFile,string>? onCommit=null)

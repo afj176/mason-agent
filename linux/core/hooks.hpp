@@ -31,6 +31,8 @@ std::vector<Command> load(const std::string& project, const std::string& home);
 std::vector<Command> parse(const std::string& text, const std::string& source, bool project);
 /// Whether a hook's matcher covers a tool name: empty and "*" match all; otherwise a regular expression or names split by |.
 bool matches(const std::string& matcher, const std::string& tool);
+/// Whether one of the commands runs for this event and subject.
+bool any(const std::vector<Command>& commands, const std::string& event, const std::string& subject);
 /// Runs the commands for `event` whose matcher covers `subject` (the tool name, for tool events), in `project`, with
 /// `input` (the event's JSON; hook_event_name, cwd and session_id are added). Stop ends the one that runs and throws Cancelled.
 Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id, const CancelToken& cancel = nullptr);

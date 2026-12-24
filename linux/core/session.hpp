@@ -126,8 +126,8 @@ struct FileChange {
     /// (docs/design/review-fixes.md §2). Sessions of Mason 2.38 and earlier don't say so.
     bool noted = false;
     /// Set when someone else wrote the file between two of the request's steps: what it was then, as text or by its name
-    /// in the blob store (neither: there was no file). In the lists the change begins there, so "Undo file" never goes
-    /// past what the user wrote (docs/design/review-fixes.md §2).
+    /// in the blob store (neither: there was no file). The change begins there, so nothing that takes it back goes past
+    /// what the user wrote (docs/design/review-fixes.md §2).
     struct Version {
         std::optional<std::string> text;
         std::string blob = "";
@@ -141,7 +141,11 @@ struct FileChange {
     /// before_blob of a file whose earlier version could not be read from Git. No blob has this name.
     static constexpr const char* kLost = "lost";
     bool lost() const { return before_blob == kLost; }
-    bool opaque() const { return !before_blob.empty() || !after_blob.empty(); }
+    /// The text the change begins with.
+    const std::optional<std::string>& from() const { return since ? since->text : before; }
+    bool opaque() const { return !(since ? since->blob : before_blob).empty() || !after_blob.empty(); }
+    /// Whether the change begins at a file the user saved while the request ran.
+    bool from_saved() const { return since && (since->text || !since->blob.empty()) && (since->text != before || since->blob != before_blob); }
     bool created() const { return !before && before_blob.empty(); }
     bool deleted() const { return after_missing; }
     /// Whether this change left the file as this version: its text, or its name in the blob store; neither is no file.

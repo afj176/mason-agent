@@ -53,7 +53,7 @@ std::optional<std::string> after(const FileChange& change, const BlobStore& blob
     return change.after_missing ? std::nullopt : version(change.after, change.after_blob, blobs, readable);
 }
 
-std::optional<std::string> listed_from(const FileChange& change, const BlobStore& blobs, bool& readable) {
+std::optional<std::string> begins(const FileChange& change, const BlobStore& blobs, bool& readable) {
     return change.since ? version(change.since->text, change.since->blob, blobs, readable) : before(change, blobs, readable);
 }
 
@@ -70,11 +70,12 @@ std::vector<Step> steps(const Workspace& workspace, const Turn& turn, const Blob
     std::vector<Step> found;
     for (const FileChange& change : turn.changes) {
         Step step{change.path};
-        step.from = before(change, blobs, step.readable);
+        step.from = begins(change, blobs, step.readable);
         step.to = after(change, blobs, step.readable);
         step.runs = change.executable;
+        step.saved = !redo && change.from_saved();
         if (!redo) std::swap(step.from, step.to);
-        if (!redo || change.lost()) step.why = why_not(workspace, turn, change);
+        if (!change.since && (!redo || change.lost())) step.why = why_not(workspace, turn, change);
         found.push_back(std::move(step));
     }
     if (!redo) {
@@ -192,6 +193,7 @@ Moved move(const Workspace& workspace, const std::vector<Step>& steps) {
     for (size_t i = 0; i < steps.size(); i++) {
         if (ends[i] == End::Kept) moved.kept.push_back({steps[i].path, why[i]});
         else (ends[i] == End::Done ? moved.done : ends[i] == End::Same ? moved.same : moved.conflicts).push_back(steps[i].path);
+        if (ends[i] == End::Done && steps[i].saved) moved.saved.push_back(steps[i].path);
     }
     return moved;
 }
@@ -208,6 +210,16 @@ std::string words(const Reasons& kept) {
     std::string text;
     for (size_t i = 0; i < kept.size() && i < 5; i++) text += (i > 0 ? ", " : "") + kept[i].first + " (" + kept[i].second + ")";
     return text + (kept.size() > 5 ? " and " + std::to_string(kept.size() - 5) + " more" : "");
+}
+
+std::string saved_words(const std::vector<std::string>& paths) {
+    if (paths.empty()) return "";
+    std::vector<std::string> named;
+    for (size_t i = 0; i < paths.size() && i < 3; i++) named.push_back(fs::path(paths[i]).filename().string());
+    if (paths.size() > 3) named.push_back(std::to_string(paths.size() - 3) + " more");
+    const std::string last = named.back();
+    named.pop_back();
+    return (named.empty() ? "" : join(named, ", ") + " and ") + last + " went back to the version" + (paths.size() == 1 ? "" : "s") + " you saved during the run.";
 }
 
 }  // namespace mason::put_back

@@ -51,6 +51,7 @@ struct File {
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
     std::string turn;     ///< The latest request that changed it.
     std::string began;    ///< The request the change begins with.
+    bool saved = false;   ///< It begins at a version the user saved while that request ran.
     bool outside = false; ///< Not one of the session's changes: a file Git shows as not committed.
 };
 /// The session's changed files in the order they were first changed. `home` reads large and binary files' contents.
@@ -77,6 +78,7 @@ struct Outcome {
     std::vector<std::string> done, conflicts;
     std::string message;
     std::vector<std::pair<std::string, std::string>> kept = {};
+    std::vector<std::string> saved = {};  ///< Of `done`, those that went back to a version the user saved during the run.
     bool ok() const { return conflicts.empty() && kept.empty(); }
 };
 /// Marks a file's change decided; nothing on disk changes.
