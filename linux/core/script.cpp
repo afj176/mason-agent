@@ -276,7 +276,8 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             } else {
                 const std::string extension = fs::path(path).extension().string();
                 const std::optional<LanguageServer> server = language_servers::server_for(extension.empty() ? "" : extension.substr(1), data_home(), workspace.root());
-                if (!server) throw Error("No language server for " + (extension.empty() ? std::string("this file") : extension + " files") + " was found on this computer.");
+                const std::string unread = server ? "" : language_servers::problem();
+                if (!server) throw Error("No language server for " + (extension.empty() ? std::string("this file") : extension + " files") + " was found on this computer." + (unread.empty() ? "" : " " + unread));
                 // A language server may run the project's build, and a script has nobody to ask, so it only runs sandboxed.
                 if (!shell::sandbox_available()) throw Error(server->name + " is only started inside the sandbox here, and the sandbox is unavailable.");
                 report = language_servers::query(workspace, *server, path, line, column, mode, true, cancel);
@@ -374,7 +375,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                             left_out = true;
                             std::cerr << trust::kLeftOut << std::endl;
                         }
-                        if (change.kind == AgentEvent::Kind::Check && change.state == kNoteState && starts_with(change.text, workflows::kLeftOut)) std::cerr << change.text << std::endl;
+                        if (change.kind == AgentEvent::Kind::Check && change.state == kNoteState && (starts_with(change.text, workflows::kLeftOut) || starts_with(change.text, language_servers::kNamedServers))) std::cerr << change.text << std::endl;
                         if (change.kind != AgentEvent::Kind::ActivityFinished) return;
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
                     }, data_home());

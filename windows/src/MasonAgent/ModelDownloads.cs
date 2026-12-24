@@ -69,6 +69,8 @@ public sealed class ModelDownloads : IAsyncDisposable
     string stopState = "Paused";
     Task worker = Task.CompletedTask;
     bool stopping;
+    /// <summary>Only one Mason at a time looks after the downloads, and another one does.</summary>
+    public sealed class DownloadsElsewhereException(Exception why):IOException("Another Mason window or terminal is looking after downloads. Use that one, or close it and open Mason again.",why);
     /// <summary>Says that the saved list could not be read, and under which name it is kept. Null when it could.</summary>
     public string? Lost { get; }
     /// <summary>How a second passes, and where the bytes go: tests put their own in.</summary>
@@ -79,7 +81,8 @@ public sealed class ModelDownloads : IAsyncDisposable
     public ModelDownloads(string dataRoot, HubClient hub, IEnumerable<string>? cacheRoots = null)
     {
         this.hub = hub; Directory.CreateDirectory(dataRoot);
-        ownership = new FileStream(Path.Combine(dataRoot,"downloads.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+        try{ownership = new FileStream(Path.Combine(dataRoot,"downloads.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
+        catch(IOException e)when((e.HResult&0xFFFF)is 32 or 33){throw new DownloadsElsewhereException(e);} // open in another program
         statePath = Path.Combine(dataRoot,"model-downloads.json");
         caches=(cacheRoots??[]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         try
@@ -98,7 +101,8 @@ public sealed class ModelDownloads : IAsyncDisposable
             // A finished download whose model was deleted since is not a download problem: the queue forgets it.
             // (Earlier releases turned it into "Needs attention" with Retry, so those records are forgotten too.)
             jobs.RemoveAll(Deleted);
-            Persist();
+            try{Persist();}
+            catch(Exception e)when(e is IOException or UnauthorizedAccessException){throw new IOException("the list of downloads can't be saved: "+Path.GetFileName(statePath)+".",e);}
         }
         catch { ownership.Dispose(); throw; }
     }

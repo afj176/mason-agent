@@ -549,7 +549,8 @@ extension Agent {
             guard let path = text("path"), let line = number("line"), let column = number("column"), let mode = text("mode") else { throw MasonError("inspect_symbol needs a path, a line, a column and a mode.") }
             let kind = LanguageServers.kind(of: path)
             if !SymbolService.python.contains(kind), !SymbolService.script.contains(kind) {
-                guard let server = LanguageServers.server(for: kind, in: workspace) else {
+                guard let server = LanguageServers.server(for: kind, home: settingsHome, in: workspace) else {
+                    sayServersUnread(&session)
                     throw MasonError("No language server for .\(kind) files was found on this computer. Use find_symbol with a name for text matches.")
                 }
                 // A language server reads the project and may run its build, so it is started the way a command is.

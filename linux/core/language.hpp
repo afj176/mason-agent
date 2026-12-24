@@ -131,6 +131,11 @@ fs::path folder(const fs::path& home = data_home());
 /// folder and `MASON_LANGUAGE_SERVERS` can name one for any extension, as JSON such as {"zig": ["/opt/zls/zls"]}.
 /// Here and below, a program that came with `project` is not taken for an installed one (programs.hpp).
 std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home = data_home(), const std::string& project = "");
+/// How such a line begins: a script reads it on stderr, apart from the answers.
+inline constexpr const char* kNamedServers = "The list of language servers";
+/// What to say when `language-servers.json` or an entry in it can't be read: "The list of language servers could not be
+/// read: language-servers.json." Empty when all of it can, or there is none.
+std::string problem(const fs::path& home = data_home());
 /// True when some language server is installed, so the tool is worth offering.
 bool available(const std::string& project = "");
 

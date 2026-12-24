@@ -75,7 +75,7 @@ public sealed partial class MainWindow : Window
         // The update check still runs once a day; the update card at the foot of the sidebar shows what it finds.
         _ = CheckForUpdates();
         pages["Code"] = BuildCodeWorkspace();
-        pages["Chat"] = BuildChatWorkspace();
+        pages["Chat"] = BuildChatPage();
         var endpoints = BuildAiConnections();
         pages["Models and connections"] = BuildModels(endpoints);
         pages["Settings"] = BuildSettingsPage();
@@ -163,7 +163,7 @@ public sealed partial class MainWindow : Window
         bool changed = currentRoute != name;
         string from = currentRoute;
         currentRoute = name; if (changed) pageShown = Environment.TickCount64;
-        if(name == "Chat") refreshNativeChatProfiles?.Invoke();
+        if(name == "Chat") { if(changed) openChatLibrary?.Invoke(); refreshNativeChatProfiles?.Invoke(); }
         if(name == "Settings" && changed) { refreshChanges?.Invoke(); refreshWebSearch?.Invoke(); refreshComputerSection?.Invoke(); refreshUpdates?.Invoke(); }
         if(name == "Models and connections") ModelsChanged?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;

@@ -227,6 +227,8 @@ struct LanguagesPane: View {
     @EnvironmentObject var model: AppModel
     @State private var everything = false
     @State private var rows: [LanguageRow] = []
+    /// Why the user's own list of servers can't be read.
+    @State private var unread: String?
     @State private var installing: String?
 
     struct LanguageRow: Identifiable {
@@ -242,6 +244,7 @@ struct LanguagesPane: View {
     var body: some View {
         Form {
             Section {
+                if let unread { UnreadFile(unread) }
                 if workspace != nil { Toggle("Show every language, not only this project's", isOn: $everything) }
                 if rows.isEmpty { Text("No file in this project is in a language Mason knows a server for").foregroundStyle(.secondary) }
                 ForEach(rows) { row in
@@ -263,6 +266,7 @@ struct LanguagesPane: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack { if LanguageServers.problem(home: home) != unread { load() } }
         .onChange(of: everything) { _, _ in load() }
     }
 
@@ -276,6 +280,7 @@ struct LanguagesPane: View {
             made.append(LanguageRow(id: language.key, name: language.name, text: said.text, canInstall: said.canInstall))
         }
         rows = made
+        unread = LanguageServers.problem(home: home)
     }
 
     func install(_ row: LanguageRow) {

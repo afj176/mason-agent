@@ -10591,6 +10591,7 @@ static void test_small_model_harness() {
 #include "notes_in_a_copy_tests.inc"
 #include "terminal_lines_tests.inc"
 #include "workflow_file_tests.inc"
+#include "named_servers_tests.inc"
 #include "host_question_tests.inc"
 #include "stop_question_tests.inc"
 
@@ -10636,6 +10637,8 @@ int main(int argc, char** argv) {
         {"excluded content under another name", test_linked_names},
         {"undo: a waiting summary stays", test_waiting_summary},
         {"background runs: the project's notes", test_notes_in_a_copy},
+        {"workflows: a file that can't be read", test_workflow_file},
+        {"language servers: a list that can't be read", test_named_servers},
         {"terminal: /export with a name and a word", test_export_line},
         {"terminal: the session after another one", test_session_after_another},
         {"sandbox: Git's own files, listed", test_sandbox_git_files}, {"sandbox: Git's own files, kept", test_sandbox_git_commands},

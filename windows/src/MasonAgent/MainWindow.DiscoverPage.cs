@@ -129,7 +129,7 @@ public sealed partial class MainWindow
         if (m.Build is not { } repo || fit.Variant is not { } v) return null;
         if (fit.Place == DiscoverPlace.NeedsAccess) { var access = Bold("Needs access", () => _ = HubCredentials(), main, height); Accessible(access, "Needs access. " + name); return access; }
         var job = JobFor(repo.Id, v); string text = job == null ? "Get, " + ModelsPage.Size(v.Bytes) : job.State == "Ready in library" ? "On this computer" : ModelsPage.QueueCell(job) ?? "Downloading";
-        var get = Bold(text, async () => { if (modelDownloads == null) await Notice("Download", downloadsProblem ?? "Downloads aren’t available."); else GetModel(repo, v); }, main && job == null, height, job == null ? "\uE896" : "");
+        var get = Bold(text, async () => { if (!DownloadsReady()) await Notice("Download", downloadsProblem ?? "Downloads aren’t available."); else GetModel(repo, v); }, main && job == null, height, job == null ? "\uE896" : "");
         get.IsEnabled = job == null; Accessible(get, text + ". " + name); return get;
     }
     string AboutLine(DiscoverModel m, bool licence = false, bool released = false)

@@ -835,7 +835,8 @@ void MainWindow::refresh_add_tools() {
         const auto [said, can_install] = language_servers::described(entry, home, project);
         languages.push_back({&entry, language_servers::state(entry, home, project), said, can_install});
     }
-    std::string print = add_tools_scripts_ ? "scripts|" : "|";
+    const std::string unread = home.empty() ? "" : language_servers::problem(home);
+    std::string print = (add_tools_scripts_ ? "scripts|" : "|") + unread + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
     for (const Shown& item : languages) print += item.said + (item.can_install ? "1" : "0") + item.state.installed.value_or("") + "|";
     if (print == add_tools_shown_) return;
@@ -861,6 +862,7 @@ void MainWindow::refresh_add_tools() {
     };
     clear(*languages_list_);
     AdwPreferencesGroup* project_group = pref_group(*languages_list_, "In this project");
+    if (!unread.empty()) pref_row(project_group, unread, home.string());
     // TypeScript and JavaScript are read by the compiler that ships with Mason.
     if (add_tools_scripts_) pref_row(project_group, "TypeScript and JavaScript", "Built in");
     for (const Shown& item : languages) {

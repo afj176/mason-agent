@@ -160,11 +160,19 @@ extension Agent {
 
     /// The same about the project's workflows, which a run goes on without (docs/design/review-fixes.md §7).
     func sayWorkflowsUnread(_ session: inout Session, _ workspace: Workspace) {
-        guard !saidWorkflowsUnread, helperScope == nil, let last = session.turns.indices.last, let words = ProjectWorkflows.unread(workspace),
-              session.turns[last].rulesUnread?.contains(words) != true else { return }
-        saidWorkflowsUnread = true
+        if !saidWorkflowsUnread { saidWorkflowsUnread = say(unread: ProjectWorkflows.unread(workspace), &session) }
+    }
+
+    /// The same about the language servers the user named, in a run that looks for one (docs/design/review-fixes.md §26).
+    func sayServersUnread(_ session: inout Session) {
+        if !saidServersUnread { saidServersUnread = say(unread: LanguageServers.problem(home: settingsHome), &session) }
+    }
+
+    private func say(unread words: String?, _ session: inout Session) -> Bool {
+        guard helperScope == nil, let words, let last = session.turns.indices.last, session.turns[last].rulesUnread?.contains(words) != true else { return false }
         session.turns[last].rulesUnread = [session.turns[last].rulesUnread, words].compactMap { $0 }.joined(separator: "\n")
         emit(.rulesUnread(words))
+        return true
     }
 
     /// What they say about a question. A refusal is kept for the step and for the model.

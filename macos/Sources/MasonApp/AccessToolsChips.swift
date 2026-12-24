@@ -773,6 +773,8 @@ struct AddLanguageSection: View {
     @EnvironmentObject var model: AppModel
     @State private var project: [AddTools.LanguageRow] = []
     @State private var all: [AddTools.LanguageRow] = []
+    /// Why the user's own list of servers can't be read.
+    @State private var unread: String?
     @State private var filter = ""
     @State private var installing: String?
 
@@ -782,6 +784,7 @@ struct AddLanguageSection: View {
         Form {
             Section {
                 AddToolsIntro(id: "languages")
+                if let unread { UnreadFile(unread) }
             }
             Section {
                 if project.isEmpty { Text("None yet").foregroundStyle(.secondary) }
@@ -801,6 +804,7 @@ struct AddLanguageSection: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack { if LanguageServers.problem(home: model.dataHome) != unread { load() } }
     }
 
     @ViewBuilder
@@ -825,6 +829,7 @@ struct AddLanguageSection: View {
         let lists = AddTools.languages(workspace: workspace, home: model.dataHome)
         project = lists.project
         all = lists.all
+        unread = LanguageServers.problem(home: model.dataHome)
     }
 
     func install(_ row: AddTools.LanguageRow) {

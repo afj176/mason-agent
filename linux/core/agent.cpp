@@ -676,7 +676,10 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (!symbols::handles(*path)) {
             const std::string kind = language_servers::kind_of(*path);
             const std::optional<LanguageServer> server = language_servers::server_for(kind, data_home(), workspace.root());
-            if (!server) throw Error("No language server for " + (kind.empty() ? std::string("such") : "." + kind) + " files was found on this computer. Use navigate_code for text matches.");
+            if (!server) {
+                say_unread(session, language_servers::problem());
+                throw Error("No language server for " + (kind.empty() ? std::string("such") : "." + kind) + " files was found on this computer. Use navigate_code for text matches.");
+            }
             // A language server reads the project and may run its build, so it is started the way a command is.
             if (read_only) throw Error(access_tools::kPlanLanguageServers);
             if (!sandboxed && !(language_answers_.count(server->name) && language_answers_[server->name])) {
@@ -4185,6 +4188,7 @@ std::string Agent::language_note(const std::string& path, const Workspace& works
     const Workspace copy = workspace;
     if (script.count(kind)) return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
     const std::optional<LanguageServer> server = language_servers::server_for(kind, rules_home_, workspace.root());
+    say_unread(session, language_servers::problem(rules_home_));
     if (!server) {
         if (kind == "py" || kind == "pyi") return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
         const Language* language = language_servers::language_for(kind);

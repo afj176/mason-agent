@@ -58,7 +58,7 @@ public sealed partial class MainWindow
             modelsOpened = true; modelsView = view; modelsSeen = ""; SetHead();
             modelsScroll?.ChangeView(null, 0, null, true);
         }
-        if (view == ModelsView.Discover) ReadDay();
+        DownloadsReady(); if (view == ModelsView.Discover) ReadDay();
         bool whole = view == ModelsView.Connections;
         if (modelsScroll != null)
         {
@@ -596,7 +596,7 @@ public sealed partial class MainWindow
     /// <summary>Searches Hugging Face and picks, for each result, the file that fits this PC best. A quant in the text ("q5_k_m") asks for that file.</summary>
     async Task SearchHub(string query)
     {
-        if (modelHub == null || query.Length < 2 || query == hubQuery && hubProblem.Length == 0) return;
+        if (!DownloadsReady() || modelHub == null || query.Length < 2 || query == hubQuery && hubProblem.Length == 0) return;
         hubSearch?.Cancel(); var ct = new CancellationTokenSource(TimeSpan.FromSeconds(60)); hubSearch = ct; hubQuery = query; hubRows = null; hubProblem = ""; refreshPicker?.Invoke();
         try
         {

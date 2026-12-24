@@ -25,10 +25,10 @@ internal sealed partial class Interactive
             if (downloadQueue.Lost is { } lost && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + lost));
             return downloadQueue;
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             downloadHub?.Dispose(); downloadHub = null;
-            if (!quiet) Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files), or close the app and try again."));
+            if (!quiet) Term.Line(Term.Paint(Term.Yellow, e is ModelDownloads.DownloadsElsewhereException ? "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files), or close the app and try again." : "  Downloads aren't available: " + e.Message));
             return null;
         }
     }

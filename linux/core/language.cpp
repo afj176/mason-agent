@@ -12,6 +12,7 @@
 
 #include "navigation.hpp"
 #include "programs.hpp"
+#include "saved_file.hpp"
 #include "shell.hpp"
 
 namespace mason {
@@ -136,24 +137,27 @@ std::string find_program(const std::string& name, const fs::path& home, const st
     return programs::find(name, project, {own + "/bin", own + "/npm/node_modules/.bin", user + "/.cargo/bin", user + "/go/bin", user + "/.dotnet/tools", user + "/.local/bin", "/usr/local/bin", "/usr/bin"});
 }
 
+fs::path named_servers(const fs::path& home) { return home / "language-servers.json"; }
+
+/// Adds the commands such a list names, by extension. False when an entry is no command; that one is left out.
+bool take_servers(const json& list, std::map<std::string, std::vector<std::string>>& all) {
+    if (!list.is_object()) return false;
+    bool right = true;
+    for (const auto& [kind, command] : list.items()) {
+        if (!command.is_array() || command.empty() || !std::all_of(command.begin(), command.end(), [](const json& part) { return part.is_string(); })) {
+            right = false;
+            continue;
+        }
+        all[kind] = command.get<std::vector<std::string>>();
+    }
+    return right;
+}
+
 /// Servers the user names themselves, by extension. The variable wins over the file.
 std::map<std::string, std::vector<std::string>> overrides(const fs::path& home) {
     std::map<std::string, std::vector<std::string>> all;
-    const auto take = [&](const std::string& text) {
-        const json object = json::parse(text, nullptr, false);
-        if (!object.is_object()) return;
-        for (const auto& [kind, command] : object.items()) {
-            if (!command.is_array() || command.empty()) continue;
-            std::vector<std::string> parts;
-            for (const json& part : command) parts.push_back(part.is_string() ? part.get<std::string>() : "");
-            all[kind] = parts;
-        }
-    };
-    std::error_code failure;
-    if (fs::exists(home / "language-servers.json", failure)) {
-        try { take(read_file(home / "language-servers.json")); } catch (const std::exception&) {}
-    }
-    if (const char* named = std::getenv("MASON_LANGUAGE_SERVERS"); named && *named) take(named);
+    take_servers(saved_file::read_or_nothing(named_servers(home), saved_file::object), all);
+    if (const char* named = std::getenv("MASON_LANGUAGE_SERVERS"); named && *named) take_servers(outside_json(named), all);
     return all;
 }
 
@@ -315,6 +319,14 @@ const Language* language_for(const std::string& kind) {
 }
 
 fs::path folder(const fs::path& home) { return home / "language-servers"; }
+
+std::string problem(const fs::path& home) {
+    return saved_file::problem(named_servers(home), language_servers::kNamedServers, [](const json& saved) {
+        std::map<std::string, std::vector<std::string>> named;
+        if (!take_servers(saved_file::object(saved), named)) throw Error("An entry is no command.");
+        return named;
+    });
+}
 
 std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home, const std::string& project) {
     const Language* entry = language_for(kind);
@@ -527,8 +539,9 @@ std::string command(const std::string& rest, const Workspace* workspace, const f
         lines.push_back(std::string("TypeScript and JavaScript  ·  ") + (symbols::available(project) ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)"));
     }
     for (const auto& [kind, named] : overrides(home)) lines.push_back("." + kind + " files  ·  " + join(named, " ") + ", named by you");
-    if (lines.empty()) return "No file in this project is in a language Mason knows a server for. /languages all lists them.";
-    return join(lines, "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.");
+    const std::string unread = problem(home).empty() ? "" : "\n" + problem(home);
+    if (lines.empty()) return "No file in this project is in a language Mason knows a server for. /languages all lists them." + unread;
+    return join(lines, "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.") + unread;
 }
 
 }  // namespace language_servers

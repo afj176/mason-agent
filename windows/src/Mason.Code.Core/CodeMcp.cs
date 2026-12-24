@@ -19,7 +19,14 @@ public sealed record McpRegistration(string Name,string Endpoint,string[] Tools,
 }
 internal static partial class CodeMcp
 {
-    internal static McpRegistration[] Read(string root) => ReadDirect(root).Concat(CodeBundles.Enabled(root).SelectMany(b=>b.Servers.Where(s=>s.Enabled).Select(s=>s with {Name=b.Name+"/"+s.Name}))).ToArray();
+    internal static McpRegistration[] Read(string root) => ReadDirect(root).Concat(OfExtensions(root)).ToArray();
+    static McpRegistration[] OfExtensions(string root) => CodeBundles.Enabled(root).SelectMany(b=>b.Servers.Where(s=>s.Enabled).Select(s=>s with {Name=b.Name+"/"+s.Name})).ToArray();
+    /// <summary>The servers a run or a chat offers. A saved list that can't be read hides only the servers in it.</summary>
+    internal static McpRegistration[] Usable(string root)
+    {
+        try{return Read(root);}
+        catch(Exception e) when(CodeSavedFile.Failed(e)){return OfExtensions(root);}
+    }
     static McpRegistration[] ReadDirect(string root)
     {
         var path=Path.Combine(root,"mcp-servers.json");
@@ -168,6 +175,8 @@ public static class CodeMcpRegistry
     }
     /// <summary>The servers in use: switched-on registrations and the switched-on servers of enabled bundles.</summary>
     public static McpRegistration[] Active(string root)=>CodeMcp.Read(root);
+    /// <summary>The same without the ones that can't be read now.</summary>
+    public static McpRegistration[] Usable(string root)=>CodeMcp.Usable(root);
     /// <summary>Calls one allowed tool with JSON object arguments. The caller has asked the user first.</summary>
     public static Task<CodeToolResult> Call(McpRegistration server,string tool,JsonElement arguments,CancellationToken ct,string? home=null)=>CodeMcp.Call(server,tool,arguments,ct,home);
     public static void Validate(McpRegistration server)=>CodeMcp.Validate(server);

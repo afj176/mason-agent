@@ -48,7 +48,16 @@ static class LanguageChecks
         // A server the user names in their own file is used for that extension, known to Mason or not.
         File.WriteAllText(Path.Combine(home, "language-servers.json"), JsonSerializer.Serialize(new Dictionary<string, string[]> { ["klingon"] = [python, fake] }));
         check(CodeLanguageServers.Server("klingon", home, workspace)?.LanguageId == "klingon" && (await CodeLanguageServers.Command("", scope, home, default)).Contains(".klingon files"), "a server named in language-servers.json is used for its extension");
+        // One that can't be read is named where the languages are listed, and what is right in it still counts.
+        const string unread = "The list of language servers could not be read: language-servers.json.";
+        File.WriteAllText(Path.Combine(home, "language-servers.json"), "{\"klingon\": " + JsonSerializer.Serialize(new[] { python, fake }) + ", \"zig\": 5}");
+        check(CodeLanguageServers.Problem(home) == unread && CodeLanguageServers.Server("klingon", home, workspace) != null && (await CodeLanguageServers.Command("", scope, home, default)).EndsWith("\n" + unread), "a list with a wrong entry is named, and its other entries count");
+        File.WriteAllText(Path.Combine(home, "language-servers.json"), "{\"klingon\": ");
+        check(CodeLanguageServers.Problem(home) == unread && CodeLanguageServers.Server("klingon", home, workspace) == null, "a list that is cut off is named");
+        File.WriteAllText(Path.Combine(home, "language-servers.json"), "");
+        check(CodeLanguageServers.Problem(home) == null, "an empty file counts as none");
         File.Delete(Path.Combine(home, "language-servers.json"));
+        check(CodeLanguageServers.Problem(home) == null, "without a list there is nothing to name");
 
         const string bad = "int total(int a, int b) {\n    return a + b;\n}\nint main() { return total(1, count); }\n", good = "int total(int a, int b) {\n    return a + b;\n}\nint main() { return total(1, 2); }\n";
         Environment.SetEnvironmentVariable("MASON_LANGUAGE_SERVERS", JsonSerializer.Serialize(new Dictionary<string, string[]> { ["c"] = [python, fake] }));

@@ -377,6 +377,8 @@ public final class Agent {
     var saidRulesUnread = false
     /// Set once the user was told that the project's workflows can't be read.
     var saidWorkflowsUnread = false
+    /// Set once the user was told that the language servers they named can't be read.
+    var saidServersUnread = false
     /// This request's hooks (harness-parity §12): the user's, and the project's once allowed.
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.

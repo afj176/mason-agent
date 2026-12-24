@@ -627,7 +627,8 @@ void SettingsPage::refresh() {
 
     // A list that can't be read says so in its place (docs/design/review-fixes.md §26).
     const std::string unread_policy = workspace.empty() ? "" : policies::problem(home, rules_of);
-    const std::string unread_computer = computer::Settings::problem(home), unread_hosts = network_settings::chat_hosts_problem(home), unread_projects = network_settings::projects_problem(home), unread_internet = network_settings::computer_problem(home), unread_remote = remote_servers_problem(home), unread_generation = generation::problem(home);
+    const std::string unread_computer = computer::Settings::problem(home), unread_hosts = network_settings::chat_hosts_problem(home), unread_projects = network_settings::projects_problem(home), unread_internet = network_settings::computer_problem(home), unread_remote = remote_servers_problem(home), unread_generation = generation::problem(home),
+                      unread_languages = language_servers::problem(home);
     std::string unread_trials, unread_draft;
     const std::optional<ProjectPolicy> policy = workspace.empty() || !unread_policy.empty() ? std::nullopt : policies::load(home, rules_of, true);
     const std::string network_mode = network_settings::mode(home);
@@ -683,7 +684,7 @@ void SettingsPage::refresh() {
     for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + mcp::variable_names(server) + "|";
     for (const auto& [name, offered] : c.mcp_offered) print += name + std::to_string(offered.size()) + "|";
     for (const Schedule& schedule : all_schedules) print += schedule.id + (schedule.enabled ? "1" : "0") + schedule.last_outcome + std::to_string(schedule.last_run) + "|";
-    print += unreadable_schedules + unread_policy + unread_computer + unread_hosts + unread_projects + unread_internet + unread_remote + unread_generation + unread_trials + unread_draft + "|";
+    print += unreadable_schedules + unread_policy + unread_computer + unread_hosts + unread_projects + unread_internet + unread_remote + unread_generation + unread_languages + unread_trials + unread_draft + "|";
     const std::vector<RemoteServer> remote = remote_servers(home);
     for (const RemoteServer& server : remote) print += "r:" + server.url + (server.key.empty() ? "|" : "k|");
     const computer::Settings computer_use = c.computer_settings();
@@ -1123,6 +1124,7 @@ void SettingsPage::refresh() {
     if (every_language) {
         for (const Language& entry : language_servers::known()) languages.push_back(&entry);
     }
+    unread(language_group, unread_languages);
     for (const Language* language : languages) {
         const LanguageState found = language_servers::state(*language, home, workspace);
         const auto [said, can_install] = language_servers::described(*language, home, workspace);

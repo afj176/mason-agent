@@ -222,17 +222,19 @@ public sealed partial class MainWindow
         var bundles = new ListView { MaxHeight = 220, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(bundles, "Installed extensions");
         var bundleInfo = new TextBlock { Style = Token("MasonMono"), MaxLines = 14, TextTrimming = TextTrimming.CharacterEllipsis };
-        InstalledBundle[] packages = [];
+        InstalledBundle[] packages = []; (string Name, string Line)[] damaged = [];
         Button toggle = null!, uninstall = null!;
         void Refresh()
         {
-            try { packages = CodeBundles.List(Store.Root); } catch (Exception e) { fail(e); packages = []; }
-            bundles.ItemsSource = packages.Length == 0 ? new[] { "No extensions installed yet." } : packages.Select(b => b.Package.Name + " " + b.Package.Version + " · " + (b.Enabled ? "Enabled" : "Disabled")).ToArray();
-            bundles.IsEnabled = packages.Length > 0;
-            toggle.IsEnabled = uninstall.IsEnabled = packages.Length > 0;
+            try { packages = CodeBundles.List(Store.Root); damaged = CodeBundles.Damaged(Store.Root); } catch (Exception e) { fail(e); packages = []; damaged = []; }
+            int count = packages.Length + damaged.Length;
+            bundles.ItemsSource = count == 0 ? new[] { "No extensions installed yet." } : packages.Select(b => b.Package.Name + " " + b.Package.Version + " · " + (b.Enabled ? "Enabled" : "Disabled")).Concat(damaged.Select(b => b.Line)).ToArray();
+            bundles.IsEnabled = count > 0;
+            toggle.IsEnabled = uninstall.IsEnabled = count > 0;
             bundleInfo.Text = "";
         }
-        bundles.SelectionChanged += (_, _) => { if (bundles.SelectedIndex >= 0 && bundles.SelectedIndex < packages.Length) bundleInfo.Text = JsonSerializer.Serialize(packages[bundles.SelectedIndex].Package, new JsonSerializerOptions { WriteIndented = true }); };
+        // One that can't be read can only be uninstalled, or installed again.
+        bundles.SelectionChanged += (_, _) => { toggle.IsEnabled = bundles.SelectedIndex < packages.Length; if (bundles.SelectedIndex >= 0) bundleInfo.Text = bundles.SelectedIndex >= packages.Length ? "" : JsonSerializer.Serialize(packages[bundles.SelectedIndex].Package, new JsonSerializerOptions { WriteIndented = true }); };
         Button choose = null!;
         choose = IconButton("\uE8B5", "Choose extension…", async (_, _) =>
         {
@@ -257,11 +259,11 @@ public sealed partial class MainWindow
         toggle = Button("Enable or disable", (_, _) => { try { if (bundles.SelectedIndex < 0 || bundles.SelectedIndex >= packages.Length) return; var b = packages[bundles.SelectedIndex]; CodeBundles.Save(Store.Root, b.Package, !b.Enabled); Refresh(); } catch (Exception e) { fail(e); } });
         uninstall = Button("Uninstall", (_, _) =>
         {
-            if (bundles.SelectedIndex < 0 || bundles.SelectedIndex >= packages.Length) return;
-            var b = packages[bundles.SelectedIndex];
+            int at = bundles.SelectedIndex; if (at < 0 || at >= packages.Length + damaged.Length) return;
+            var name = at < packages.Length ? packages[at].Package.Name : damaged[at - packages.Length].Name;
             var confirm = Fluent.Acrylic(new Flyout());
-            confirm.Content = Stack(new TextBlock { Text = "Uninstall " + b.Package.Name + "?", Style = Token("MasonBodyStrong") },
-                Row(Button("Uninstall", (_, _) => { try { CodeBundles.Remove(Store.Root, b.Package.Name); Refresh(); say("Uninstalled " + b.Package.Name + ".", InfoBarSeverity.Success); } catch (Exception e) { fail(e); } confirm.Hide(); }, true), Button("Cancel", (_, _) => confirm.Hide())));
+            confirm.Content = Stack(new TextBlock { Text = "Uninstall " + name + "?", Style = Token("MasonBodyStrong") },
+                Row(Button("Uninstall", (_, _) => { try { CodeBundles.Remove(Store.Root, name); Refresh(); say("Uninstalled " + name + ".", InfoBarSeverity.Success); } catch (Exception e) { fail(e); } confirm.Hide(); }, true), Button("Cancel", (_, _) => confirm.Hide())));
             confirm.ShowAt(uninstall);
         });
         Refresh();
@@ -274,8 +276,7 @@ public sealed partial class MainWindow
     /// (Chat) only the full list shows.</summary>
     StackPanel LanguagesSection(CodeWorkspace? scope, Action<string, InfoBarSeverity> say, Action<Exception> fail, CancellationToken cancellation)
     {
-        var mine = new StackPanel { Spacing = 4 };
-        var others = new StackPanel { Spacing = 4 };
+        StackPanel mine = new() { Spacing = 4 }, others = new() { Spacing = 4 }, unread = new();
         var filter = new TextBox { PlaceholderText = "Find a language", Width = 220, HorizontalAlignment = HorizontalAlignment.Left };
         AutomationProperties.SetName(filter, "Find a language");
         FrameworkElement Card(CodeLanguage language)
@@ -299,6 +300,7 @@ public sealed partial class MainWindow
         void Render()
         {
             mine.Children.Clear();
+            unread.Children.Clear(); if (CodeLanguageServers.Problem(Store.Root) is { } problem) unread.Children.Add(UnreadSettings(problem));
             try
             {
                 if (scope != null)
@@ -326,6 +328,7 @@ public sealed partial class MainWindow
         filter.TextChanged += (_, _) => RenderOthers();
         Render();
         var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(unread);
         if (scope != null) { panel.Children.Add(new TextBlock { Text = "In this project", Style = Token("MasonBodyStrong") }); panel.Children.Add(mine); }
         panel.Children.Add(new TextBlock { Text = "All languages", Style = Token("MasonBodyStrong"), Margin = new Thickness(0, scope == null ? 0 : 12, 0, 0) });
         panel.Children.Add(filter); panel.Children.Add(others);

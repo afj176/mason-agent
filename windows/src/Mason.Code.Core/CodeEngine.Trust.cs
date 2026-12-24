@@ -24,13 +24,12 @@ public sealed partial class CodeEngine
         store.Save(session); Changed();
     }
 
-    bool workflowsNotReadSaid;
-    /// <summary>A run goes on without workflows that can't be read, and says once which file is wrong and why
-    /// (docs/design/review-fixes.md §7).</summary>
-    void WorkflowsNotRead(CodeSession session, string problem)
+    readonly HashSet<string> notReadSaid = [];
+    /// <summary>A run goes on without workflows or language servers of the user's own that can't be read, and says once which
+    /// file is wrong (docs/design/review-fixes.md §7, §26).</summary>
+    void NotRead(CodeSession session, string? problem)
     {
-        if (workflowsNotReadSaid || session.HelperParent != null) return;
-        workflowsNotReadSaid = true;
+        if (problem == null || session.HelperParent != null || !notReadSaid.Add(problem)) return;
         session.Activities.Add(new CodeActivity { Tool = CodeApprovalRules.UnreadTool, State = "Completed", Result = problem });
         store.Save(session); Changed();
     }

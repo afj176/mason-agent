@@ -82,7 +82,7 @@ static class ScheduleChecks
         // A list that can't be read is never written over: what it holds would be lost.
         var good = File.ReadAllText(file); const string words = "The list of schedules could not be read: schedules.json.";
         string Told(string command) { try { return CodeSchedules.Command(command, profile, shop, (Guid.NewGuid(), "stand-in"), now); } catch (Exception error) { return error.Message; } }
-        foreach (var bad in (string[])[good[..(good.Length / 2)], "{}", "[null]"])
+        foreach (var bad in (string[])[good[..(good.Length / 2)], "{}", "[{\"Id\":5}]"])
         {
             File.WriteAllText(file, bad);
             check(Told("") == words && Said(() => CodeSchedules.Shown(profile, shop)) == words && CodeSchedules.Load(profile).Count == 0 &&

@@ -120,12 +120,27 @@ public enum LanguageServers {
     /// Servers the user names themselves, by extension: `language-servers.json` in Mason's data folder and the
     /// `MASON_LANGUAGE_SERVERS` variable, each as JSON such as {"zig": ["/opt/zls/zls"]}. The variable wins.
     static func overrides(home: URL) -> [String: [String]] {
-        var all: [String: [String]] = [:]
-        if let data = try? Data(contentsOf: home.appendingPathComponent("language-servers.json")), let object = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] { all = object }
-        if let text = ProcessInfo.processInfo.environment["MASON_LANGUAGE_SERVERS"], let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: [String]] {
-            for (kind, command) in object { all[kind] = command }
-        }
+        var all = (try? Data(contentsOf: ownList(home))).map(commands) ?? [:]
+        if let text = ProcessInfo.processInfo.environment["MASON_LANGUAGE_SERVERS"] { all.merge(commands(Data(text.utf8))) { $1 } }
         return all
+    }
+    private static func ownList(_ home: URL) -> URL { home.appendingPathComponent("language-servers.json") }
+
+    /// The commands in such a list. An entry that is none is left out.
+    private static func commands(_ list: Data) -> [String: [String]] {
+        let entries = (try? JSONSerialization.jsonObject(with: list)) as? [String: Any] ?? [:]
+        return entries.compactMapValues { $0 as? [String] }.filter { !$0.value.isEmpty }
+    }
+
+    /// What to say when the user's own list, or an entry in it, can't be read; nil when all of it can be, or when there is
+    /// none (docs/design/review-fixes.md §26). What is right in it still counts.
+    public static func problem(home: URL = DataHome.url) -> String? {
+        let list = SavedFile(url: ownList(home), what: "The list of language servers") { data in
+            let entries = try JSONSerialization.jsonObject(with: data) as? [String: Any], right = commands(data)
+            guard let entries, entries.count == right.count else { throw MasonError("An entry is no command.") }
+            return right
+        }
+        return list.problem
     }
 
     /// The language server for a file of this kind, when one is installed.
@@ -434,8 +449,9 @@ public enum LanguageServers {
                 if scripts { lines.append("TypeScript and JavaScript  ·  " + (SymbolService.helper(for: "ts", in: workspace) != nil ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)")) }
             }
             for (kind, command) in overrides(home: home).sorted(by: { $0.key < $1.key }) { lines.append(".\(kind) files  ·  \(command.joined(separator: " ")), named by you") }
-            if lines.isEmpty { return "No file in this project is in a language Mason knows a server for. /languages all lists them." }
-            return lines.joined(separator: "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.")
+            let unread = problem(home: home).map { "\n" + $0 } ?? ""
+            if lines.isEmpty { return "No file in this project is in a language Mason knows a server for. /languages all lists them." + unread }
+            return lines.joined(separator: "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.") + unread
         default: throw MasonError("Use /languages, /languages all or /languages install NAME.")
         }
     }
@@ -839,7 +855,8 @@ extension Agent {
         if SymbolService.script.contains(kind) {
             return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
         }
-        guard let server = LanguageServers.server(for: kind, in: workspace) else {
+        sayServersUnread(&session)
+        guard let server = LanguageServers.server(for: kind, home: settingsHome, in: workspace) else {
             if SymbolService.python.contains(kind) {
                 return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
             }

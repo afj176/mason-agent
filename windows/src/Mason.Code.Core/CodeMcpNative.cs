@@ -55,7 +55,7 @@ public static partial class CodeMcpNative
     public static async Task<string[]> Offered(string home, CodeSession session, CancellationToken ct)
     {
         McpRegistration[] servers;
-        try { servers = CodeMcp.Read(home); } catch (Exception e) when (e is IOException or InvalidDataException or JsonException or UnauthorizedAccessException) { return []; }
+        try { servers = CodeMcp.Usable(home); } catch (Exception e) when (e is IOException or InvalidDataException or JsonException or UnauthorizedAccessException) { return []; }
         if (servers.Length == 0) return [];
         try { if (CodeProjectPolicy.Load(home, session.Workspace)?.DisabledTools.Contains("mcp_call", StringComparer.Ordinal) == true) return []; }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException) { }
@@ -102,7 +102,7 @@ public static partial class CodeMcpNative
         (McpRegistration Server, McpToolInfo Tool) found;
         lock (offered) if (!offered.TryGetValue(name, out found)) return null;
         McpRegistration[] servers;
-        try { servers = CodeMcp.Read(home); } catch (Exception e) when (e is IOException or InvalidDataException or JsonException) { return null; }
+        try { servers = CodeMcp.Usable(home); } catch (Exception e) when (e is IOException or InvalidDataException or JsonException) { return null; }
         var current = servers.FirstOrDefault(s => s.Name == found.Server.Name);
         return current != null && current.Tools.Contains(found.Tool.Name, StringComparer.Ordinal) && StartApproved(current, home) ? (current, found.Tool) : null;
     }

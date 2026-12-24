@@ -61,7 +61,7 @@ public static class ChatTools
     }
     static McpRegistration[] Servers(string root)
     {
-        try { return CodeMcpRegistry.Active(root).Where(s => s.Tools.Length > 0).ToArray(); }
+        try { return CodeMcpRegistry.Usable(root).Where(s => s.Tools.Length > 0).ToArray(); }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException) { return []; }
     }
 

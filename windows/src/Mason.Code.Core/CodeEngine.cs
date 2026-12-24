@@ -504,7 +504,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         try
         {
             var workflows = services.Workflows.Workflows.Values;
-            if (services.WorkflowsProblem is { } unread) WorkflowsNotRead(session, unread);
+            NotRead(session, services.WorkflowsProblem);
             // A check that can't be read isn't waived, so nothing is committed by itself.
             verificationRequired = session.Mode == "build" && session.EditScope == null &&
                 (services.WorkflowsProblem != null || workflows.Any(wf => wf.BeforeVerify) || (workflows.Any(wf => wf.Events?.Contains("beforeVerify") == true)
@@ -1767,6 +1767,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             var kind=CodeLanguageServers.Kind(path);var languages=services.Languages;
             if(CodeLanguageServers.Script(kind))return (null,null,c=>CodeLanguageServers.BuiltInErrors(scope,path,c));
             var server=CodeLanguageServers.Server(kind,store.SettingsRoot,scope.Root);
+            NotRead(session,CodeLanguageServers.Problem(store.SettingsRoot));
             if(server==null)
             {
                 if(kind is "py" or "pyi")return (null,null,c=>CodeLanguageServers.BuiltInErrors(scope,path,c));

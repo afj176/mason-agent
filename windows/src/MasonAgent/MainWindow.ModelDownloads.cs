@@ -27,8 +27,16 @@ public sealed partial class MainWindow
         .Select(j => new DownloadedFolder(j.Repository, j.Folder, j.Format, j.PipelineTag, j.Tags))
         .Concat(ModelDownloadFolders.Completed(Store.Root)).DistinctBy(d => d.Folder, StringComparer.OrdinalIgnoreCase).ToArray();
 
+    /// <summary>Whether this window has its downloads. When it couldn't get them, it tries again each time they are wanted, so
+    /// nothing needs a restart once the cause is gone (docs/design/review-fixes.md §26).</summary>
+    bool DownloadsReady()
+    {
+        if (modelDownloads == null && downloadsPreview == null) StartDownloads();
+        return modelDownloads != null;
+    }
     void StartDownloads()
     {
+        downloadsProblem = null;
         try { downloadSettings = Store.Read<DownloadSettings>("model-download-settings.json") ?? downloadSettings; }
         catch (IOException error) { downloadsProblem = "Downloads aren't available: " + error.Message; return; }
         try
@@ -41,7 +49,7 @@ public sealed partial class MainWindow
         catch (Exception error)
         {
             modelHub?.Dispose(); modelHub = null;
-            downloadsProblem = error is IOException ? "Another Mason window or terminal is looking after downloads. Use that one, or close it and open Mason again." : "Downloads aren't available: " + error.Message;
+            downloadsProblem = error is ModelDownloads.DownloadsElsewhereException ? error.Message : "Downloads aren't available: " + error.Message;
         }
     }
 

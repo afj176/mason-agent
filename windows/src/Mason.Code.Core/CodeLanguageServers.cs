@@ -153,6 +153,21 @@ public static class CodeLanguageServers
     }
 
     /// <summary>Servers the user names themselves, by extension: language-servers.json in Mason's data folder and MASON_LANGUAGE_SERVERS, each as JSON such as {"zig": ["C:\\tools\\zls.exe"]}. The variable wins.</summary>
+    static string OwnList(string home) => Path.Combine(home, "language-servers.json");
+
+    /// <summary>The line that says the user's own list can't be read, or null (docs/design/review-fixes.md §26). What is right
+    /// in it still counts.</summary>
+    public static string? Problem(string home)
+    {
+        const string what = "The list of language servers";
+        try
+        {
+            var list = CodeSavedFile.Read<Dictionary<string, string?[]?>>(OwnList(home), what);
+            return list == null || list.Values.All(c => c is { Length: > 0 } && c.All(w => w != null)) ? null : what + " could not be read: " + Path.GetFileName(OwnList(home)) + ".";
+        }
+        catch (IOException e) { return e.Message; }
+    }
+
     static Dictionary<string, string[]> Overrides(string home)
     {
         var all = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
@@ -164,10 +179,10 @@ public static class CodeLanguageServers
                 foreach (var (kind, value) in map)
                     if (value is JsonArray parts && parts.Count > 0 && parts.All(p => p is JsonValue v && v.TryGetValue<string>(out _))) all[kind] = parts.Select(p => p!.GetValue<string>()).ToArray();
             }
-            catch (JsonException) { }
+            // One name twice is no JSON object either.
+            catch (Exception e) when (e is JsonException or ArgumentException) { }
         }
-        var file = Path.Combine(home, "language-servers.json");
-        try { if (File.Exists(file) && new FileInfo(file).Length < 1_000_000) Take(File.ReadAllText(file)); } catch (IOException) { }
+        try { if (CodeSavedFile.Text(OwnList(home)) is { Length: < 1_000_000 } list) Take(list); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         if (Environment.GetEnvironmentVariable("MASON_LANGUAGE_SERVERS") is { Length: > 0 } named) Take(named);
         return all;
     }
@@ -461,8 +476,9 @@ public static class CodeLanguageServers
             if (scripts) lines.Add("TypeScript and JavaScript  ·  the TypeScript compiler that ships with Mason");
         }
         foreach (var (kind, command) in Overrides(home).OrderBy(p => p.Key, StringComparer.Ordinal)) lines.Add("." + kind + " files  ·  " + string.Join(" ", command) + ", named by you");
-        if (lines.Count == 0) return "No file in this project is in a language Mason knows a server for. /languages all lists them.";
-        return string.Join("\n", lines) + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.");
+        var unread = Problem(home) is { } problem ? "\n" + problem : "";
+        if (lines.Count == 0) return "No file in this project is in a language Mason knows a server for. /languages all lists them." + unread;
+        return string.Join("\n", lines) + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.") + unread;
     }
 
     internal static bool BuiltIn(string kind) => Scripts.Contains(kind) || kind is "py" or "pyi";

@@ -26,6 +26,27 @@ public sealed partial class MainWindow
         public Visibility SectionVisibility => Section.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         public override string ToString() => Title;
     }
+    /// <summary>Opens Chat with its saved chats when they could not be read before; null once it has them.</summary>
+    Action? openChatLibrary;
+    /// <summary>The Chat page. While the saved chats can't be read it says so. It opens with them as soon as they can be read,
+    /// without a restart (docs/design/review-fixes.md §26).</summary>
+    FrameworkElement BuildChatPage()
+    {
+        var place = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
+        void Open()
+        {
+            var page = BuildChatWorkspace();
+            if (nativeChatLibrary != null) openChatLibrary = null;
+            else
+            {
+                var again = Button("Try again", (_, _) => openChatLibrary?.Invoke()); again.HorizontalAlignment = HorizontalAlignment.Center;
+                page = Stack(page, again); page.VerticalAlignment = VerticalAlignment.Center;
+            }
+            place.Content = page;
+        }
+        openChatLibrary = () => { Open(); RefreshSidebar(); };
+        Open(); return place;
+    }
     FrameworkElement BuildChatWorkspace()
     {
         try { nativeChatLibrary = new ChatLibrary(Store.Root); }
