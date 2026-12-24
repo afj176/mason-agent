@@ -199,7 +199,7 @@ public static class CodeTurnRewind
             session.Helpers.RemoveAll(h => !kept.Contains(h.ActivityId));
             session.Checkpoints.RemoveAll(c => c.ThroughMessages > session.Messages.Count);
             session.Turns.RemoveRange(index, session.Turns.Count - index);
-            session.Ending = null; session.RepeatStop = null; session.SuggestedNote = null; session.PendingInput.Clear();
+            session.Ending = null; session.RepeatStop = null; session.SuggestedNote = null; session.Ask = null; session.PendingInput.Clear();
             session.Draft = turn.Text;
         }
         else if (files)

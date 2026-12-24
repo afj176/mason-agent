@@ -144,6 +144,7 @@ public enum Rewind {
             session.decisions = session.decisions?.filter { !removed.contains($0.turn) }
             if session.decisions?.isEmpty == true { session.decisions = nil }
             if let turn = session.suggestedNote?.turn, removed.contains(turn) { session.suggestedNote = nil }
+            session.ask = nil
             session.ending = nil
             session.repeatStop = nil
             session.state = "Ready"

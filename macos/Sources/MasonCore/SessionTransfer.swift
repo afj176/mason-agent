@@ -40,7 +40,10 @@ public enum SessionTransfer {
         if restoreFiles {
             while let latest = source.nextToUndo(), latest >= index {
                 guard let result = try Agent.undoLatest(&source, store: store) else { break }
-                restored += result.restored; skipped += result.skipped; left += result.left
+                // Several requests may have changed the same file: it counts once.
+                for path in result.restored where !restored.contains(path) { restored.append(path) }
+                for path in result.skipped where !skipped.contains(path) { skipped.append(path) }
+                for file in result.left where !left.contains(where: { $0.path == file.path }) { left.append(file) }
                 saved = saved.filter { !result.restored.contains($0) } + result.saved
             }
         }

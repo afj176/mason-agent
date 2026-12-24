@@ -217,7 +217,9 @@ final class RewindTests: XCTestCase {
     func testFilesOnlyKeepsTheConversation() async throws {
         var (base, folder, store, session) = try await fixture()
         defer { try? FileManager.default.removeItem(at: base) }
+        session.ask = OpenAsk(question: "Which colour?", options: ["Red", "Blue"])
         let result = try Rewind.apply(&session, turn: 1, choice: .files, store: store)
+        XCTAssertNotNil(session.ask, "the conversation stays, and its question with it")
         XCTAssertEqual(read(folder, "a.txt"), "one\n")
         XCTAssertNil(read(folder, "b.txt"))
         XCTAssertEqual(session.turns.count, 3)
@@ -228,7 +230,9 @@ final class RewindTests: XCTestCase {
     func testConversationOnlyKeepsTheFiles() async throws {
         var (base, folder, store, session) = try await fixture()
         defer { try? FileManager.default.removeItem(at: base) }
+        session.ask = OpenAsk(question: "Which colour?", options: ["Red", "Blue"])
         let result = try Rewind.apply(&session, turn: 2, choice: .conversation, store: store)
+        XCTAssertNil(session.ask, "the question leaves with the request it was asked in")
         XCTAssertEqual(read(folder, "a.txt"), "three\n")
         XCTAssertEqual(read(folder, "b.txt"), "two\nlines\n")
         XCTAssertEqual(session.turns.map(\.request), ["Change a", "Make b"])

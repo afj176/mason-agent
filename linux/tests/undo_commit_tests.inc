@@ -642,6 +642,13 @@ static void test_work_between_requests() {
                name + ": Rewind to before the first request keeps the user's work and names the file: " + said.message);
     }
 
+    // The question before a rewind names files as they are called, also those that begin with a dot.
+    Repository dots(false);
+    dots.ask({call("write_file", {{"path", ".gitignore"}, {"content", "out/\n"}}), call("write_file", {{"path", "docs/.order"}, {"content", "a\n"}})});
+    std::string names;
+    for (const keep::RewindFile& file : keep::rewind_plan(dots.session, dots.box.home, 0).value_or(keep::RewindPlan{}).files) names += file.path + " ";
+    expect(names == ".gitignore docs/.order ", "names that begin with a dot: " + names);
+
     // A rewind and a fork over two requests: what the user did between them stays, the rest goes back.
     for (const bool fork : {false, true}) {
         const std::string name = fork ? "a fork with the files" : "a rewind";
@@ -661,6 +668,7 @@ static void test_work_between_requests() {
             const SessionFork made = transfer::fork(p.session, p.store, 0, true);
             named = made.skipped;
             words = made.session.detail;
+            expect(words.find(" Files put back: 2; changed since and left alone: ") != std::string::npos && p.session.turns[0].undone && p.session.turns[1].undone, "each file counts once, and the session it came from can redo them: " + words);
         } else {
             const keep::Outcome said = keep::rewind(p.session, p.box.home, 0, keep::Rewind::Files);
             named = said.conflicts;

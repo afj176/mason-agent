@@ -126,6 +126,15 @@ static class RewindForkChecks
         string shown = string.Join(", ", CodeChangeDecisions.Listed(rows.Session).Select(c => c.Path + " " + (c.Restored ? "undone" : "changed")));
         check(shown == "a.txt changed, b.txt undone", "the list of changed files follows a rewind: " + shown);
 
+        // A question of the model's leaves with the request it was asked in, so a number typed next answers nothing.
+        var asks = new Project(store, root, "asks", git: false); asks.Write("a.txt", "zero\n");
+        await asks.Do("Request one", null, Edit("a.txt", "zero", "one"));
+        asks.Session.Ask = new CodeAsk { Text = "Which colour?", Options = ["Red", "Blue"] };
+        CodeTurnRewind.Apply(store, asks.Session, asks.Request.Id, RewindScope.Files);
+        bool open = CodeAsks.Pick(asks.Session.Ask, "2") != null;
+        CodeTurnRewind.Apply(store, asks.Session, asks.Request.Id, RewindScope.Conversation);
+        check(open && asks.Session.Turns.Count == 0 && asks.Session.Ask == null && store.Find(asks.Session.Id)?.Ask == null, "a question leaves with its request when the conversation is rewound, and stays when only the files are");
+
         // Asked for the files of a message without an undo point, a fork says so.
         var none = new Project(store, root, "no-undo-point", git: false); none.Write("a.txt", "zero\n");
         await none.Do("Request one", null, Edit("a.txt", "zero", "one")); none.Request.SnapshotBefore = null;

@@ -833,6 +833,7 @@ std::string drop_turns(Session& session, size_t turn, size_t at) {
     session.ending.reset();
     session.repeat_stop.reset();
     session.suggested_note.clear();
+    session.ask.reset();
     session.prompt_tokens = 0;
     session.state = "Ready";
     session.detail.clear();

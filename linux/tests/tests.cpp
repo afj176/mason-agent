@@ -7450,7 +7450,9 @@ static void test_rewind() {
         Sandbox box;
         SessionStore store(box.home);
         Session session = three_turns(store, box);
+        session.ask = OpenAsk{"question", "Which colour?", {"Red", "Blue"}};
         const keep::Outcome done = keep::rewind(session, box.home, 1, keep::Rewind::Files);
+        CHECK(session.ask.has_value());
         CHECK(done.ok() && done.message == "Put back 3 files.");
         CHECK(box.read("index.html") == "<h1>Hi</h1>\n" && box.read("style.css") == "a{}\n" && !fs::exists(box.project / "notes.md"));
         CHECK(session.turns.size() == 3 && session.messages.size() == 7 && session.activities.size() == 3);
@@ -7462,7 +7464,10 @@ static void test_rewind() {
         Sandbox box;
         SessionStore store(box.home);
         Session session = three_turns(store, box);
+        session.ask = OpenAsk{"question", "Which colour?", {"Red", "Blue"}};
         const keep::Outcome done = keep::rewind(session, box.home, 1, keep::Rewind::Conversation);
+        // The question leaves with the request it was asked in.
+        CHECK(!session.ask);
         CHECK(done.message == "Rewound the conversation to before “Make the slider bigger”. The files are as they were.");
         CHECK(box.read("index.html") == "<h1>Hi</h1>\n<input>\n" && box.read("style.css") == "a{color:green}\n" && fs::exists(box.project / "notes.md"));
         CHECK(session.turns.size() == 1 && session.turns[0].request == "Build the site");

@@ -1,6 +1,8 @@
 #include "transfer.hpp"
 
 #include "agent.hpp"
+#include "keep.hpp"
+#include "put_back.hpp"
 #include "sanitized.hpp"
 #include "turn_places.hpp"
 
@@ -20,18 +22,12 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
     SessionFork made;
     made.request = turn.request;
     if (restore_files) {
-        while (true) {
-            size_t latest = source.turns.size();
-            for (size_t i = source.turns.size(); i-- > 0;) {
-                if (source.turns[i].touched_files() && !source.turns[i].undone) { latest = i; break; }
-            }
-            if (latest == source.turns.size() || latest < index) break;
-            const std::optional<UndoResult> result = Agent::undo_latest(source, store);
-            if (!result) break;
-            made.restored.insert(made.restored.end(), result->restored.begin(), result->restored.end());
-            made.skipped.insert(made.skipped.end(), result->skipped.begin(), result->skipped.end());
-            if (!result->kept.empty()) made.kept += (made.kept.empty() ? "" : ", ") + result->kept;
-        }
+        // As "Rewind to here" takes them back: what the user changed since stays and is named (docs/design/review-fixes.md §2).
+        const keep::Outcome back = keep::rewind(source, store.home(), index, keep::Rewind::Files);
+        store.save(source);
+        made.restored = back.done;
+        made.skipped = back.conflicts;
+        made.kept = put_back::words(back.kept);
     }
     Session copy = store.create(source.workspace, auto_or_full(source.permission) ? Permission::ReviewEdits : source.permission);
     copy.title = (utf8_length(source.title) > 46 ? utf8_prefix(source.title, 46) + "…" : source.title) + " · fork";

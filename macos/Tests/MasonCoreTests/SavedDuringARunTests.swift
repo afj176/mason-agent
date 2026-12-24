@@ -117,20 +117,21 @@ final class SavedDuringARunTests: XCTestCase {
     /// The request before it finds your version, so it leaves the file and names it, as for what you change between two.
     func testGoingBackSeveralRequests() async throws {
         for way in ["Rewind", "a fork"] {
-            let project = try await project([read, edit("a.txt", "one", "ONE")]), yours = "ONE\nTWO\nmine\n"
-            await run([read, edit("a.txt", "two", "TWO"), read, edit("a.txt", "mine", "mine too")], in: project, saves: [3: { try $0.write("a.txt", yours) }])
-            XCTAssertEqual(Rewind.plan(project.session, turn: 0)?.files, [RewindPlan.File(path: "a.txt", added: 1, removed: 1)], "the window counts the lines that go back")
+            let project = try await project([read, edit("a.txt", "one", "ONE"), shell("echo 1 >> b.txt")], first: { try $0.write("b.txt", "bee\n") }), yours = "ONE\nTWO\nmine\n"
+            await run([read, edit("a.txt", "two", "TWO"), read, edit("a.txt", "mine", "mine too"), shell("echo 2 >> b.txt")], in: project, saves: [3: { try $0.write("a.txt", yours) }])
+            XCTAssertEqual(Rewind.plan(project.session, turn: 0)?.files, [RewindPlan.File(path: "a.txt", added: 1, removed: 1), RewindPlan.File(path: "b.txt", added: 0, removed: 2)], "the window counts the lines that go back")
             if way == "Rewind" {
                 let result = try Rewind.apply(&project.session, turn: 0, choice: .files, store: project.store)
-                XCTAssertEqual(result.skipped, ["a.txt"]); XCTAssertEqual(Rewind.summary(result, choice: .files), said + " " + Keeping.conflictWords(["a.txt"]))
+                XCTAssertEqual(result.skipped, ["a.txt"])
+                XCTAssertEqual(Rewind.summary(result, choice: .files), "Put back 2 files. a.txt went back to the version you saved during the run. " + Keeping.conflictWords(["a.txt"]))
             } else {
                 let fork = try SessionTransfer.fork(&project.session, store: project.store, turn: 0, restoreFiles: true)
                 XCTAssertEqual(fork.skipped, ["a.txt"])
-                XCTAssertTrue(fork.session.detail.hasSuffix(" Files put back: 1; changed since and left alone: a.txt. a.txt went back to the version you saved during the run."), fork.session.detail)
+                XCTAssertTrue(fork.session.detail.hasSuffix(" Files put back: 2; changed since and left alone: a.txt. a.txt went back to the version you saved during the run."), fork.session.detail)
             }
-            assertSame(project.read("a.txt"), yours, way)
+            assertSame(project.read("a.txt"), yours, way); assertSame(project.read("b.txt"), "bee\n", way)
             for _ in 1...2 { _ = try Agent.undoLatest(&project.session, store: project.store, redo: true) }
-            assertSame(project.read("a.txt"), "ONE\nTWO\nmine too\n", way + ", and Redo ends where the second request did")
+            assertSame(project.read("a.txt"), "ONE\nTWO\nmine too\n", way + ", and Redo ends where the second request did"); assertSame(project.read("b.txt"), "bee\n1\n2\n", way)
         }
     }
 
