@@ -1169,6 +1169,8 @@ public final class Agent {
             // past the same failure, or cannot name a path inside the project, is stuck.
             var failures: [Failure] = [], rejectedPaths = 0
             var stuck: String?
+            // A request that was stopped while a hook looked at it has its place in the thread by now, and ends here.
+            try Task.checkCancellation()
             // With hooks on, the project's afterPlan workflows run before any work.
             if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: &session).failure {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
@@ -1346,6 +1348,7 @@ public final class Agent {
                     // A Stop hook may send the model back to work, with its reason (at most three times a request).
                     if !hooks.isEmpty, stopBlocks < 3 {
                         let stop = await askHooks("Stop", input: ["stop_hook_active": stopBlocks > 0, "last_assistant_message": reply.text], workspace: workspace, session: &session)
+                        try Task.checkCancellation()
                         if stop.deny {
                             stopBlocks += 1
                             caught("hook", "A Stop hook asked the model to keep going.", session: &session)
@@ -1850,6 +1853,7 @@ public final class Agent {
             hookAllows = false; hookDenied = false; hookContext = ""
             if !hooks.isEmpty {
                 let before = await askHooks("PreToolUse", given.name, input: ["tool_name": given.name, "tool_input": arguments], workspace: workspace, session: &session)
+                try Task.checkCancellation()
                 if before.deny {
                     hookDenied = true
                     return finish(.denied, "A PreToolUse hook refused this call" + (before.reason.isEmpty ? "." : ": " + before.reason))
@@ -2175,6 +2179,7 @@ public final class Agent {
         if !hooks.isEmpty {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
                                 project: URL(fileURLWithPath: session.workspace), sessionId: session.id.uuidString)
+            if Task.isCancelled { return false }
         }
         session.state = "Awaiting review"
         persist(session)

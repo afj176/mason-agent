@@ -459,6 +459,8 @@ private:
     std::vector<FollowUp> inbox_;
     bool accepting_ = false;
     CancelToken turn_cancel_;
+    /// The stop of the request in progress.
+    CancelToken stop_token();
     /// Set when the request in progress was stopped because it reached the time limit, not by the user.
     std::atomic<bool> timed_out_{false};
     /// Milliseconds this request spent waiting for the user (approvals), which the time limit does not count.

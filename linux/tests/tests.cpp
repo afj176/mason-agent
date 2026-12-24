@@ -10537,6 +10537,7 @@ static void test_small_model_harness() {
 #include "stream_end_tests.inc"
 #include "written_value_tests.inc"
 #include "deep_json_tests.inc"
+#include "hook_limit_tests.inc"
 #include "command_folder_tests.inc"
 #include "exec_settings_tests.inc"
 #include "copy_choices_tests.inc"
@@ -10634,6 +10635,7 @@ int main(int argc, char** argv) {
         {"odd replies: how a stream ends", test_stream_ends},
         {"calls as text: values that are text", test_written_values},
         {"JSON that nests too deep", test_deep_json},
+        {"hooks: their limit and Stop", test_hooks_end_in_time},
         {"a command's own folder", test_command_folder},
         {"mason exec: your settings", test_settings_in_exec},
         {"a background run's copy: the project's choices", test_choices_in_a_copy},

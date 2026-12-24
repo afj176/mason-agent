@@ -32,8 +32,8 @@ std::vector<Command> parse(const std::string& text, const std::string& source, b
 /// Whether a hook's matcher covers a tool name: empty and "*" match all; otherwise a regular expression or names split by |.
 bool matches(const std::string& matcher, const std::string& tool);
 /// Runs the commands for `event` whose matcher covers `subject` (the tool name, for tool events), in `project`, with
-/// `input` (the event's JSON; hook_event_name, cwd and session_id are added).
-Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id);
+/// `input` (the event's JSON; hook_event_name, cwd and session_id are added). Stop ends the one that runs and throws Cancelled.
+Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id, const CancelToken& cancel = nullptr);
 /// A stable key for the project's hook commands, so approving them once covers them until they change.
 std::string fingerprint(const std::vector<Command>& commands);
 

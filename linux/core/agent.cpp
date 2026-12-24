@@ -1011,6 +1011,11 @@ void Agent::take_steering(Session& session) {
     forget_answers();
 }
 
+CancelToken Agent::stop_token() {
+    std::lock_guard<std::mutex> guard(inbox_lock_);
+    return turn_cancel_;
+}
+
 void Agent::forget_answers() {
     run_answers_.clear();
     if (network_) network_->forget_declined();
@@ -1596,12 +1601,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     std::string prepared = customization::prepare(rules_home_, session, input);
     if (!request_context.empty()) prepared = "[Context for this request]\n" + request_context + "\n[Request]\n" + prepared;
-    if (!hooks_.empty()) {
+    if (!hooks_.empty()) try {
         if (session.turns.empty()) {
-            const hooks::Outcome started = hooks::run(hooks_, "SessionStart", "", {{"source", "startup"}}, workspace->root(), session.id);
+            const hooks::Outcome started = hooks::run(hooks_, "SessionStart", "", {{"source", "startup"}}, workspace->root(), session.id, cancel);
             if (!started.context.empty()) prepared = "[From the SessionStart hook:]\n" + started.context + "\n\n" + prepared;
         }
-        const hooks::Outcome submitted = hooks::run(hooks_, "UserPromptSubmit", "", {{"prompt", input}}, workspace->root(), session.id);
+        const hooks::Outcome submitted = hooks::run(hooks_, "UserPromptSubmit", "", {{"prompt", input}}, workspace->root(), session.id, cancel);
         if (submitted.deny) {
             session.state = "Stopped";
             session.detail = "A UserPromptSubmit hook refused this request" + (submitted.reason.empty() ? std::string(".") : ": " + submitted.reason);
@@ -1610,6 +1615,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             return;
         }
         if (!submitted.context.empty()) prepared += "\n\n[From the UserPromptSubmit hook:]\n" + submitted.context;
+    } catch (const Cancelled&) {
+        // The request still gets its place in the thread; the first step ends it.
     }
     // The files the user referenced (@path in a request) go with it, read as they are now.
     if (depth_ == 0 && !session.references.empty()) {
@@ -1928,7 +1935,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 // A Stop hook may send the model back to work, with its reason (at most three times a request).
                 if (!hooks_.empty() && stop_blocks_ < 3) {
-                    const hooks::Outcome stop = hooks::run(hooks_, "Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, workspace->root(), session.id);
+                    const hooks::Outcome stop = hooks::run(hooks_, "Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, workspace->root(), session.id, cancel);
                     if (stop.deny) {
                         stop_blocks_++;
                         note(session, "hook", "A Stop hook asked the model to keep going.");
@@ -2121,11 +2128,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 // small-model-harness.md §2: the model's copy is sized to its window; the activity keeps what it kept.
                 std::string result = result_budget::fit(call.name, perform(call, *workspace, session, cancel), window_);
                 if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
-                if (!hooks_.empty() && !hook_denied_) {
+                if (!hooks_.empty() && !hook_denied_) try {
                     const json given = json::parse(call.arguments, nullptr, false);
-                    const hooks::Outcome after = hooks::run(hooks_, "PostToolUse", call.name, {{"tool_name", call.name}, {"tool_input", given.is_object() ? given : json::object()}, {"tool_response", utf8_prefix(result, 32000)}}, workspace->root(), session.id);
+                    const hooks::Outcome after = hooks::run(hooks_, "PostToolUse", call.name, {{"tool_name", call.name}, {"tool_input", given.is_object() ? given : json::object()}, {"tool_response", utf8_prefix(result, 32000)}}, workspace->root(), session.id, cancel);
                     if (after.deny) result += "\n[A PostToolUse hook flagged this: " + after.reason + "]";
                     if (!after.context.empty()) result += "\n[From the PostToolUse hook:] " + after.context;
+                } catch (const Cancelled&) {
+                    // The call was made, so its result is kept; the next step ends the run.
                 }
                 // The first time the model works in a folder with its own AGENTS.md or CLAUDE.md, those come with the result.
                 {
@@ -2603,7 +2612,7 @@ bool Agent::allowed(const ApprovalRequest& given, Session& session) {
     // Within one run the answer to exactly this question is remembered (agent-loop.md §12): a refusal always, an approval
     // when nobody is watching, so a retry is not asked about again.
     if (const std::optional<bool> known = run_answers_.given(request)) return *known;
-    if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id);
+    if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id, stop_token());
     session.state = "Awaiting review";
     store_.save(session);
     const bool answer = ask(request);
@@ -3187,7 +3196,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
         // PreToolUse hooks may refuse the call, allow it without asking, or add context.
         if (!hooks_.empty()) {
-            const hooks::Outcome before = hooks::run(hooks_, "PreToolUse", call.name, {{"tool_name", call.name}, {"tool_input", arguments}}, workspace.root(), session.id);
+            const hooks::Outcome before = hooks::run(hooks_, "PreToolUse", call.name, {{"tool_name", call.name}, {"tool_input", arguments}}, workspace.root(), session.id, cancel);
             if (before.deny) {
                 last_refused_ = true;
                 hook_denied_ = true;
