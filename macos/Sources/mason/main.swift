@@ -127,7 +127,10 @@ final class CLI: ModelSelection {
         Trust.firstStart()
         // A script operation prints JSON Lines and exits; everything else opens the interactive session.
         if let first = arguments.first, ScriptOperations.names.contains(first) {
-            return await ScriptOperations.run(arguments) { print($0); if fflush(stdout) != 0, errno == EPIPE { BrokenPipe.end() } }
+            let code = await ScriptOperations.run(arguments) { print($0); if fflush(stdout) != 0, errno == EPIPE { BrokenPipe.end() } }
+            // A run can have started the user's MCP servers.
+            await Mcp.stopAll()
+            return code
         }
         var index = 0
         while index < arguments.count {

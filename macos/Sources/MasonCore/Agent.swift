@@ -361,7 +361,7 @@ public final class Agent {
     }
     /// The user's home, where ~/.mason/AGENTS.md, ~/.mason/hooks.json and ~/.claude live. Tests give their own.
     public var userHome = URL(fileURLWithPath: NSHomeDirectory())
-    /// The data folder with the user's trusted folders and saved rules; nil is the one the session is kept in.
+    /// Mason's data folder, with what the user trusts and set up. Nil is the one the session is kept in.
     public var trustHome: URL?
     /// Whether this request's folder is trusted (docs/design/review-fixes.md §4). Without that, the parts of the project
     /// that act by themselves are left out.
@@ -571,10 +571,10 @@ public final class Agent {
 
     /// In Auto with "ask when needed" on, the relay for this request; otherwise commands have no network.
     func relay(_ session: Session) -> NetworkRelay? {
-        guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: home) else { return nil }
+        guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: settingsHome) else { return nil }
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
-            let home = rulesHome, project = session.listedProject
+            let home = settingsHome, project = session.listedProject
             network = try? NetworkRelay(approve: { [weak self] host in
                 let rules = ApprovalRules(home: home, workspace: project)
                 // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
@@ -690,9 +690,9 @@ public final class Agent {
     /// Mason's tools and, with MCP servers registered, the mcp_* tools and each allowed tool as a native function: what
     /// the model is offered. A stdio server is only started for its schemas once the user let Mason start it.
     func offeredTools() async -> [ToolSpec] {
-        let servers = Mcp.enabled(home: home)
+        let servers = Mcp.enabled(home: settingsHome)
         guard !servers.isEmpty else { return Agent.tools }
-        let native = await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
+        let native = await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: settingsHome) })
         return Agent.tools + Agent.mcpTools + native.map { Mcp.spec($0.server, $0.tool) }
     }
 
@@ -744,7 +744,7 @@ public final class Agent {
         // The built-in skills whose test this request matches (harness-like-codex-claude.md §2).
         if !skills.isEmpty { parts.append(BuiltinSkills.context(skills).trimmingCharacters(in: .newlines)) }
         if let plan = session.milestones, !plan.isEmpty { parts.append(Milestones.context(workspace, plan: plan)) }
-        if let notes = ProjectNotes.context(home: home, workspace: workspace) { parts.append(notes) }
+        if let notes = ProjectNotes.context(home: settingsHome, workspace: workspace) { parts.append(notes) }
         if let plan = session.planSteps, !plan.isEmpty { parts.append("Your plan so far (update it with update_plan):\n" + PlanStep.text(plan)) }
         return "[Context for this request]\n" + parts.joined(separator: "\n\n") + "\n[End of context]\n\n"
     }
@@ -951,8 +951,8 @@ public final class Agent {
         // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
         // begins (docs/design/review-fixes.md §26).
         do {
-            policy = try Policies.read(home: home, workspace: workspace.root.path)
-            _ = try ProjectNotes.saved(home: home, workspace: workspace.root.path).read()
+            policy = try Policies.read(home: settingsHome, workspace: workspace.root.path)
+            _ = try ProjectNotes.saved(home: settingsHome, workspace: workspace.root.path).read()
         } catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
         // Pin the required checks before the first tool runs. Removing or changing a gate cannot waive it.
         func gates() -> [String: ProjectWorkflows.Workflow]? {
@@ -978,22 +978,22 @@ public final class Agent {
         let designMarked = session.designNext == true
         session.designNext = nil
         if session.title == "New session" { session.title = input.count > 55 ? String(input.prefix(55)) + "…" : input }
-        let servers = Mcp.enabled(home: home)
+        let servers = Mcp.enabled(home: settingsHome)
         trusted = trusts(session)
         imports = Imports(project: workspace.root.path, trusted: trusted, home: userHome.path)
         // Each allowed MCP tool is also a native function with the server's own schema (harness-parity §11).
         // A stdio server is started for its schemas only when the user already let Mason start it (harness-parity §11).
-        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
+        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: settingsHome) })
         mcpNative = [:]
         for item in native { mcpNative[Mcp.nativeName(item.server.name, item.tool.name)] = item }
-        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: present != nil, home: home, aboutPage: Agent.aboutAPage(input, session: session))
-            + (helperScope == nil ? Agent.computerTools(for: session, home: home, available: computerDesktop != nil) : []) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: home)
+        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: present != nil, home: settingsHome, aboutPage: Agent.aboutAPage(input, session: session))
+            + (helperScope == nil ? Agent.computerTools(for: session, home: home, available: computerDesktop != nil) : []) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: settingsHome)
         // A tool the user's policy switches off is not offered at all.
         // A helper does its one task: it cannot start a helper, ask the user, suggest notes or show things in the app.
         let helperless: Set<String> = helperScope == nil ? [] : ["delegate_task", "ask_user", "request_access", "suggest_note", "open_file", "open_preview"]
         let off = Set((policy?.disabledTools ?? []).map(Agent.offeredName))
         let allowed = everything.filter { !off.contains($0.name) && !helperless.contains($0.name) }
-        let skills = Skills.list(workspace, home: home)
+        let skills = Skills.list(workspace, home: settingsHome)
         // Specialised tools are loaded a group at a time, so the model is not sent every definition with every
         // step. A group the prompt already points the model at starts loaded.
         enabledGroups = []
@@ -1030,11 +1030,11 @@ public final class Agent {
             if !trusted, found.contains(where: \.project) { found.removeAll { $0.project }; leftOut = true }
             let listed = found.filter(\.project).map { $0.event + ($0.matcher.isEmpty ? "" : " (\($0.matcher))") + ": " + $0.command }
             if !listed.isEmpty {
-                let fingerprint = Hooks.fingerprint(found), dataHome = store.folder.deletingLastPathComponent()
-                if !Hooks.approved(workspace.root.path, fingerprint: fingerprint, home: dataHome) {
+                let fingerprint = Hooks.fingerprint(found)
+                if !Hooks.approved(workspace.root.path, fingerprint: fingerprint, home: settingsHome) {
                     let detail = "The project's hook files ask Mason to run these commands with your account, at every access level:\n" + listed.joined(separator: "\n")
                     if await self.allowed(ApprovalRequest(tool: "hooks", title: "Run this project's hooks", detail: detail, subject: "hooks:" + fingerprint), session: &session) {
-                        Hooks.approve(workspace.root.path, fingerprint: fingerprint, home: dataHome)
+                        Hooks.approve(workspace.root.path, fingerprint: fingerprint, home: home)
                     } else {
                         found.removeAll { $0.project }
                     }
@@ -1058,7 +1058,7 @@ public final class Agent {
                 session.pendingNote = nil
             }
         } else {
-            let prepared = Customization.prepare(home: home, session: session, input: input)
+            let prepared = Customization.prepare(home: settingsHome, session: session, input: input)
             // Files named with @path join the session's references; their contents go with the request, which is unchanged.
             let files = helperScope == nil || input.contains("@") ? (try? workspace.files(limit: 5000).paths) ?? [] : []
             if input.contains("@") { FileMentions.attach(&session, request: input, files: files) }
@@ -1358,7 +1358,7 @@ public final class Agent {
                     // and the differences are the run's check, given once.
                     if helperScope == nil, !compared, !session.askOnly, let named = DesignCompare.builtFrame(input), BrowserCheck.findBrowser() != nil {
                         compared = true
-                        let state = DesignState.load(workspace, home: home)
+                        let state = DesignState.load(workspace, home: settingsHome)
                         let changed = session.turns.last?.changes.filter { !$0.deleted }.map(\.path) ?? []
                         if let frame = state.find(named), let page = DesignCompare.page(answer: reply.text, changes: changed, frame: frame.path, root: state.root) {
                             emit(.check(DesignWords.compareHeader(frame.name, page: DesignCompare.route(page))))
@@ -2039,7 +2039,7 @@ public final class Agent {
                 let running = activity.id, tell = emit
                 let show: @Sendable (Data) -> Void = { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }
                 var sandboxNote: String?, ranOutside = false
-                do { result = try await Shell.run(runnable, in: workspace, sandboxed: sandboxed, timeout: limit, network: through, project: session.listedProject, home: home, onOutput: show) }
+                do { result = try await Shell.run(runnable, in: workspace, sandboxed: sandboxed, timeout: limit, network: through, project: session.listedProject, home: settingsHome, journal: home, onOutput: show) }
                 catch {
                     // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                     guard sandboxed, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -2078,8 +2078,8 @@ public final class Agent {
                 return finish(result.timedOut ? .failed : .completed, output)
             case "mcp_tools", "mcp_resources", "mcp_read", "mcp_call":
                 // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.
-                guard let name = text("server"), let server = Mcp.enabled(home: home).first(where: { $0.name == name }) else {
-                    throw MasonError("No MCP server named \(text("server") ?? "") is registered. Registered: " + Mcp.enabled(home: home).map(\.name).joined(separator: ", "))
+                guard let name = text("server"), let server = Mcp.enabled(home: settingsHome).first(where: { $0.name == name }) else {
+                    throw MasonError("No MCP server named \(text("server") ?? "") is registered. Registered: " + Mcp.enabled(home: settingsHome).map(\.name).joined(separator: ", "))
                 }
                 if !(await mcpHostAllowed(server, session: &session)) {
                     return finish(.denied, "The user did not allow \(server.remoteHost ?? ""). Do not retry it; ask what they want instead.")
@@ -2093,7 +2093,7 @@ public final class Agent {
                     }
                     Mcp.rememberStart(server, home: home)
                     emit(.status("Calling \(server.name) / \(tool)"))
-                    let result = try await Mcp.call(server, tool: tool, arguments: parsed, home: home)
+                    let result = try await Mcp.call(server, tool: tool, arguments: parsed, home: settingsHome)
                     return finish(result.failed ? .failed : .completed, result.text)
                 }
                 let uri = text("uri")
@@ -2107,7 +2107,7 @@ public final class Agent {
                     Mcp.rememberStart(server, home: home)
                 }
                 let operation: Mcp.Operation = call.name == "mcp_read" ? .read(uri: uri ?? "") : call.name == "mcp_resources" ? .resources(all: false) : .tools(all: false)
-                return finish(.completed, try await Mcp.request(server, operation, home: home))
+                return finish(.completed, try await Mcp.request(server, operation, home: settingsHome))
             case _ where call.name.hasPrefix("mcp__"):
                 guard let native = mcpNative[call.name] else { throw MasonError("\(call.name) is not an MCP tool Mason may call now.") }
                 if !(await mcpHostAllowed(native.server, session: &session)) {
@@ -2120,7 +2120,7 @@ public final class Agent {
                     return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                 }
                 emit(.status("Calling \(native.server.name) / \(native.tool.name)"))
-                let result = try await Mcp.call(native.server, tool: native.tool.name, arguments: given, home: home)
+                let result = try await Mcp.call(native.server, tool: native.tool.name, arguments: given, home: settingsHome)
                 return finish(result.failed ? .failed : .completed, result.text)
             default:
                 if let (state, result) = try await performExtra(call, arguments: arguments, in: workspace, session: &session) { return finish(state, result) }
@@ -2167,7 +2167,7 @@ public final class Agent {
         var question = request
         question.offer = rules.offer
         // While it waits in line, a rule saved on the card before it can answer.
-        let project = session.listedProject, workspace = session.workspace, home = rulesHome, settled = SettledByRule()
+        let project = session.listedProject, workspace = session.workspace, home = settingsHome, settled = SettledByRule()
         question.settled = { settled.answer(ApprovalRules(home: home, workspace: project).judge(request, project: workspace)) }
         let answer = await waitingForUser { [question] in await approve(question) }
         session.state = "Running"

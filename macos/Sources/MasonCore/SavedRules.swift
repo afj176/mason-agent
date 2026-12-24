@@ -142,11 +142,13 @@ extension PatchPlan {
 
 /// The saved rules in a run. A rule that refuses holds at every access level, also where nothing is asked.
 extension Agent {
-    /// The data folder with the saved rules. `mason exec` keeps its session in a journal of its own.
-    var rulesHome: URL { trustHome ?? home }
+    /// Mason's data folder, with everything the user set up. `mason exec` reads it there too, and keeps what it writes in
+    /// `home`, a journal of its own. Only a renewed sign-in of an MCP server goes back to where it came from: the old one
+    /// may no longer work.
+    var settingsHome: URL { trustHome ?? home }
 
     /// The rules of the project a session belongs to: a background run works in a copy of it, and a helper beside it.
-    func savedRules(_ session: Session) -> ApprovalRules { ApprovalRules(home: rulesHome, workspace: session.listedProject) }
+    func savedRules(_ session: Session) -> ApprovalRules { ApprovalRules(home: settingsHome, workspace: session.listedProject) }
 
     /// Tells the user, once in a run, that the rules can't be read: those that refuse don't hold then.
     func sayRulesUnread(_ session: inout Session) {

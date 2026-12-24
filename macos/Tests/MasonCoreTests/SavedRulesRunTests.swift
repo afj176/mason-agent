@@ -433,16 +433,62 @@ final class SavedRulesRunTests: XCTestCase {
         XCTAssertEqual(live.items.first?.text, "Said.")
     }
 
-    /// `mason exec` keeps its session in a journal of its own, and follows the rules saved for the project.
+    // MARK: mason exec, which keeps its session in a journal of its own
+
+    private func exec(_ session: Session, _ level: String, _ prompt: String, _ model: ScriptedModel, journal: String = UUID().uuidString) async -> (steps: [[String: Any]], asked: [String?], said: [String]) {
+        var lines: [String] = [], said: [String] = []
+        _ = await ScriptOperations.run(["exec", "--workspace", session.workspace, "--profile", area.appendingPathComponent(journal).path, "--prompt", prompt, level],
+                                       home: home, model: model, warn: { said.append($0) }) { lines.append($0) }
+        let events = lines.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+        func all(_ type: String) -> [[String: Any]] { events.filter { $0["type"] as? String == type }.compactMap { $0["data"] as? [String: Any] } }
+        return (all("tool.result"), all("approval.required").map { $0["tool"] as? String }, said)
+    }
+
+    /// The servers, tool switches, notes, skills and commands the user set up count there too, and so does a yes to the
+    /// project's hooks. Nothing is written beside them.
+    func testAScriptedRunUsesWhatTheUserSetUp() async throws {
+        let session = try fresh("set-up", .workspaceEdits), workspace = try Workspace(path: session.workspace), files = FileManager.default
+        for (path, text) in [(".mason/skills/deploy/SKILL.md", "---\ndescription: How to deploy it\n---\nPush.\n"),
+                             (".mason/hooks.json", #"{"hooks": {"PreToolUse": [{"matcher": "never", "hooks": [{"type": "command", "command": "true"}]}]}}"#)] { try workspace.write(path, text) }
+        Trust.trust(session.workspace, home: home)
+        let plain = ScriptedModel([ModelReply(text: "Done.")])
+        var seen = await exec(session, "--edits", "/greet Ada", plain)
+        XCTAssertEqual(seen.asked, ["hooks"])
+        XCTAssertEqual(plain.seenTools.first?.contains("write_file"), true)
+        XCTAssertEqual(plain.seen.first?.first?.content.contains("How to deploy it"), true)
+
+        let python = try XCTUnwrap(MasonCoreTests.python, "python3 is needed for the MCP test server")
+        let server = McpServer(name: "test", tools: ["echo"], executable: python, arguments: [MasonCoreTests.testServer, "stdio"])
+        try Mcp.save([server], home: home)
+        Mcp.rememberStart(server, home: home)
+        try save(session, Rule(tool: "mcp_call", prefix: "test/"), Rule(tool: "mcp_tools", prefix: "test"))
+        try Policies.update(home: home, workspace: workspace) { $0.disabledTools = ["write_file"]; $0.disabledSkills = ["deploy"] }
+        try ProjectNotes.add("Keep the lines short.", workspace: workspace, home: home)
+        try files.createDirectory(at: home.appendingPathComponent("commands"), withIntermediateDirectories: true)
+        try "Say hello to $ARGUMENTS.\n".write(to: home.appendingPathComponent("commands/greet.md"), atomically: true, encoding: .utf8)
+        Hooks.approve(workspace.root.path, fingerprint: Hooks.fingerprint(Hooks.load(project: workspace.root, home: area)), home: home)
+        func kept() throws -> [String: Data] {
+            Dictionary(uniqueKeysWithValues: try files.subpathsOfDirectory(atPath: home.path).map { ($0, files.contents(atPath: home.appendingPathComponent($0).path) ?? Data()) })
+        }
+        let before = try kept(), model = ScriptedModel([tool("mcp__test__echo", #"{"text": "x"}"#), call("mcp_tools", ["server": "test"]), ModelReply(text: "Done.")])
+        seen = await exec(session, "--edits", "/greet Ada", model, journal: "journal")
+        await Mcp.stopAll()
+        XCTAssertEqual(seen.steps.map { $0["state"] as? String }, ["completed", "completed"], "\(seen.steps)")
+        XCTAssertEqual(seen.asked, [])
+        XCTAssertEqual(model.seenTools.first.map { [$0.contains("mcp__test__echo"), $0.contains("write_file")] }, [true, false])
+        XCTAssertEqual(model.seen.first?.first?.content.contains("How to deploy it"), false)
+        let request = model.seen.first?.last?.content ?? ""
+        XCTAssertTrue(request.contains("Keep the lines short.") && request.contains("Say hello to Ada."), request)
+        let after = try kept()
+        XCTAssertEqual(Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }.sorted(), [])
+        XCTAssertTrue(files.fileExists(atPath: area.appendingPathComponent("journal/mcp-started.json").path), "that the server was started is noted in the journal")
+    }
+
+    /// And the rules saved for the project.
     func testAScriptedRunFollowsTheRulesOfItsProject() async throws {
         let session = try fresh("scripted", .workspaceEdits)
-        func exec(_ level: String, _ replies: ModelReply...) async -> (steps: [[String: Any]], asked: Int, said: [String]) {
-            var lines: [String] = [], said: [String] = []
-            _ = await ScriptOperations.run(["exec", "--workspace", session.workspace, "--profile", area.appendingPathComponent("journal-" + UUID().uuidString).path, "--prompt", "Do it.", level],
-                                           home: home, model: ScriptedModel(replies + [ModelReply(text: "Done.")]), warn: { said.append($0) }) { lines.append($0) }
-            let events = lines.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
-            func all(_ type: String) -> [[String: Any]] { events.filter { $0["type"] as? String == type }.compactMap { $0["data"] as? [String: Any] } }
-            return (all("tool.result"), all("approval.required").count, said)
+        func exec(_ level: String, _ replies: ModelReply...) async -> (steps: [[String: Any]], asked: [String?], said: [String]) {
+            await self.exec(session, level, "Do it.", ScriptedModel(replies + [ModelReply(text: "Done.")]))
         }
         try save(session, Rule(tool: "run_command", prefix: "git status", deny: true), Rule(tool: EditRules.tool, prefix: "secrets/", deny: true), Rule(tool: "run_command", prefix: "git --version"))
         var seen = await exec("--auto", call("run_command", ["command": "git status"]), edit("secrets/key.txt"))
@@ -452,7 +498,18 @@ final class SavedRulesRunTests: XCTestCase {
         XCTAssertTrue(seen.said.isEmpty, "\(seen.said)")
         seen = await exec("--edits", call("run_command", ["command": "git --version"]))
         XCTAssertEqual(seen.steps.map { $0["state"] as? String }, ["completed"], "\(seen.steps)")
-        XCTAssertEqual(seen.asked, 0)
+        XCTAssertEqual(seen.asked, [])
+
+        // The internet too: this computer's setting, and the project's own.
+        seen = await exec("--auto", call("web_fetch", ["url": "https://good.example/"]))
+        XCTAssertEqual(seen.asked, ["network"])
+        try NetworkSettings.setComputer("off", home: home)
+        seen = await exec("--auto", call("web_fetch", ["url": "https://good.example/"]))
+        XCTAssertEqual(seen.steps.map { $0["state"] as? String }, ["failed"], "\(seen.steps)")
+        XCTAssertEqual(seen.asked, [])
+        try NetworkSettings.setProject("ask", home: home, workspace: session.listedProject)
+        seen = await exec("--auto", call("web_fetch", ["url": "https://good.example/"]))
+        XCTAssertEqual(seen.asked, ["network"])
 
         let file = try write("[", session)
         for level in ["--plan", "--auto"] {

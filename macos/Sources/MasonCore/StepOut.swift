@@ -268,19 +268,19 @@ extension Agent {
     /// sandbox was not the cause.
     func resolveSandboxBlock(_ command: String, output: String, result failed: CommandResult? = nil, workspace: Workspace, timeout: TimeInterval = Shell.defaultTimeout,
                              session: inout Session, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> (result: CommandResult?, outside: Bool, note: String)? {
-        guard let block = SandboxBlock.find(failed, output: output, workspace: workspace.root.path, data: home.path) else { return nil }
-        let internetOff = !NetworkSettings.asks(session, home: home)
+        guard let block = SandboxBlock.find(failed, output: output, workspace: workspace.root.path, data: settingsHome.path) else { return nil }
+        let internetOff = !NetworkSettings.asks(session, home: settingsHome)
         let picked = await askSandbox(block.question(command: command, internetOff: internetOff, keepsHosts: !savedRules(session).isUnreadable), session: &session)
         try Task.checkCancellation()
         func again() async throws -> CommandResult {
             emit(.status("Running sandboxed command"))
-            return try await Shell.run(command, in: workspace, sandboxed: true, timeout: timeout, network: relay(session), project: session.listedProject, home: home, onOutput: onOutput)
+            return try await Shell.run(command, in: workspace, sandboxed: true, timeout: timeout, network: relay(session), project: session.listedProject, home: settingsHome, journal: home, onOutput: onOutput)
         }
         func internetOn() {
             // The project's commands may now reach the internet (this session's and later ones'); each new host is
             // asked about through the relay unless the project allows it.
             session.network = "ask"
-            try? NetworkSettings.setProject("ask", home: home, workspace: session.listedProject)
+            try? NetworkSettings.setProject("ask", home: settingsHome, workspace: session.listedProject)
             network?.stop(); network = nil
         }
         if picked == SandboxBlock.runOutside {
@@ -299,7 +299,7 @@ extension Agent {
             return (try await again(), false, "\(host) allowed for this project's commands; it is listed in Settings › Tools under Internet.")
         }
         if case .write(_, let folder?) = block, picked == SandboxBlock.allowWriting(folder) {
-            try SandboxSettings.allowWriting(folder, home: home, workspace: session.listedProject)
+            try SandboxSettings.allowWriting(folder, home: settingsHome, workspace: session.listedProject)
             return (try await again(), false, "Writing to \(SandboxPaths.shown(folder)) allowed for this project's commands; it is listed in Settings and /sandbox.")
         }
         return (nil, false, SandboxBlock.keptNote)

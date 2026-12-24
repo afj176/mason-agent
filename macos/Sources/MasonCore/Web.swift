@@ -306,11 +306,11 @@ extension Agent {
     /// The reader for this request, asking the user about each new host unless the project always allows it.
     func webReader(_ session: Session) -> WebReader {
         if let web { return web }
-        let ask = approve, rulesHome = rulesHome, workspace = session.listedProject, remembered = runAnswers
+        let ask = approve, settingsHome = settingsHome, workspace = session.listedProject, remembered = runAnswers
         // Full access opens any site without asking (board A).
         let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { [weak self] host in
-            let rules = ApprovalRules(home: rulesHome, workspace: workspace)
+            let rules = ApprovalRules(home: settingsHome, workspace: workspace)
             if let said = rules.site(host) { return said }
             if full { return true }
             // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
@@ -319,18 +319,18 @@ extension Agent {
             var request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                           detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
                                           subject: host, offer: rules.offer(host))
-            request.settled = { ApprovalRules(home: rulesHome, workspace: workspace).site(host) }
+            request.settled = { ApprovalRules(home: settingsHome, workspace: workspace).site(host) }
             let answer = await self?.waitingForUser { [request] in await ask(request) } ?? false
             if !answer { remembered[key] = false }
             return answer
-        }, transport: webTransport, resolve: webResolve, home: home)
+        }, transport: webTransport, resolve: webResolve, home: settingsHome)
         web = made
         return made
     }
 
     func performWeb(_ call: ToolCall, arguments: [String: Any], session: inout Session) async throws -> (Activity.State, String)? {
         guard call.name == "web_fetch" || call.name == "web_search" else { return nil }
-        guard NetworkSettings.webAllowed(session, home: home) else { throw MasonError("The internet is off for this session (/network). Tell the user what you would look up instead.") }
+        guard NetworkSettings.webAllowed(session, home: settingsHome) else { throw MasonError("The internet is off for this session (/network). Tell the user what you would look up instead.") }
         let reader = webReader(session)
         if AccessLevel.of(session) == .full { allowedNote = AccessLevel.allowedByFull }
         do {

@@ -64,7 +64,7 @@ public enum ProjectCommand {
 
 extension Agent {
     /// Whether the user trusts the session's folder.
-    func trusts(_ session: Session) -> Bool { Trust.trusted(session.workspace, home: trustHome ?? home) }
+    func trusts(_ session: Session) -> Bool { Trust.trusted(session.workspace, home: settingsHome) }
 
     /// Tells the user, once, that a run nobody was asked about went on without parts of the project.
     func sayLeftOut(_ session: inout Session) {

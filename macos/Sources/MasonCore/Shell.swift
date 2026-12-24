@@ -46,6 +46,17 @@ public struct SandboxPolicy {
         self.workspace = workspace; self.scratch = scratch; self.temporary = temporary; self.caches = caches; self.relay = relay; self.tag = tag
     }
 
+    /// Takes over what the user chose for the project and for this computer. The folder with those choices is hidden from
+    /// the run, and so is the one its session is kept in: `mason exec` has one of its own.
+    mutating func take(_ choices: ProjectSandbox, home: URL, journal: URL? = nil) {
+        writable = choices.writable.map(SandboxPaths.absolute)
+        unreadable = choices.unreadable.map(SandboxPaths.absolute)
+        localServers = choices.localServers
+        blockHomeReads = SandboxSettings.blockHomeReads(home: home)
+        data = realPath(home.path)
+        if let journal, realPath(journal.path) != data { unreadable.append(realPath(journal.path)) }
+    }
+
     /// Every folder the run may write.
     public var roots: [String] {
         var all = [workspace, scratch]
@@ -264,9 +275,9 @@ public enum Shell {
     /// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
     /// `folder`, when given, is where the command starts (a folder inside the project); otherwise the project root.
     /// `project` is the project whose sandbox choices apply (a worktree's project, say); the workspace's own folder
-    /// otherwise. `home` is Mason's data folder those choices are kept in.
+    /// otherwise. `home` is Mason's data folder those choices are kept in, and `journal` the folder the session is kept in.
     public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, folder: URL? = nil, input: FileHandle? = nil, network: NetworkRelay? = nil,
-                           project: String? = nil, home: URL? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
+                           project: String? = nil, home: URL? = nil, journal: URL? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
         defer { try? input?.close() }
         guard !command.isEmpty, command.utf8.count <= 8000, !command.contains("\0") else { throw MasonError("Use a shell command of 1–8,000 characters.") }
         if sandboxed, !sandboxAvailable { throw MasonError("The macOS sandbox is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.") }
@@ -289,11 +300,7 @@ public enum Shell {
             let tag = "mason-" + UUID().uuidString.prefix(12).lowercased()
             var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,
                                        caches: SandboxProfile.userCaches, relay: network?.port, tag: tag)
-            policy.writable = choices.writable.map(SandboxPaths.absolute)
-            policy.unreadable = choices.unreadable.map(SandboxPaths.absolute)
-            policy.localServers = choices.localServers
-            policy.blockHomeReads = SandboxSettings.blockHomeReads(home: dataHome)
-            policy.data = realPath(dataHome.path)
+            policy.take(choices, home: dataHome, journal: journal)
             process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
             process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
             process.environment = environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)

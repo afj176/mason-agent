@@ -515,7 +515,7 @@ extension Agent {
         case "suggest_note":
             guard !noteSuggested else { throw MasonError("Only one note can be suggested per request.") }
             let suggested = (text("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.root.path, home: home) { throw MasonError(problem) }
+            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.root.path, home: settingsHome) { throw MasonError(problem) }
             noteSuggested = true
             session.suggestedNote = NoteSuggestion(text: suggested, turn: session.turns.last?.id)
             return (.completed, "Shown to the user, who decides whether to keep it. Continue with the request.")
@@ -748,7 +748,7 @@ extension Agent {
             var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
             var sandboxNote: String?, ranOutside = false
-            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: home) }
+            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: settingsHome, journal: home) }
             catch {
                 // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                 guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -798,10 +798,10 @@ extension Agent {
             return (.completed, try jobs.send(id, text: line, eof: eof))
 
         case "read_documentation":
-            return (.completed, Bundles.read(text("query") ?? "", home: home, workspace: workspace))
+            return (.completed, Bundles.read(text("query") ?? "", home: settingsHome, workspace: workspace))
 
         case "read_skill":
-            return (.completed, try Skills.read(text("name") ?? "", workspace: workspace, home: home))
+            return (.completed, try Skills.read(text("name") ?? "", workspace: workspace, home: settingsHome))
 
         default:
             return nil

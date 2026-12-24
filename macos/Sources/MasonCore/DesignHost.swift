@@ -14,7 +14,7 @@ extension Agent {
         }
         guard let workspace = try? Workspace(path: session.workspace) else { fail("The project folder \(session.workspace) is no longer available."); return }
         if session.askOnly || session.permission == .readOnly { fail(AccessLevel.needsChanges("Variants")); return }
-        let state = DesignState.load(workspace, home: home)
+        let state = DesignState.load(workspace, home: settingsHome)
         guard let picked = state.find(frame) else { fail("\(frame) is not a frame in design/."); return }
         let original = picked.variantOf.flatMap { state.frame($0) } ?? picked
         let way = direction.trimmingCharacters(in: .whitespacesAndNewlines)
