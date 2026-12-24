@@ -4279,8 +4279,8 @@ public:
             needs_choice = found.multiple;
             if (needs_choice) term::line(paint(term::yellow, choose_running));
         }
-        if (resume && !store_.conversations().empty()) conversation_ = store_.conversations().front();
-        else fresh();
+        // A chat of its own: one in the list that has no message yet may be open in another Mason.
+        if (resume) conversation_ = store_.latest().value_or(ChatConversation());
         term::line();
         term::line("  " + paint(std::string(term::bold) + term::accent, "Mason Chat") + paint(term::dim, "  ·  not tied to a project: no files, no commands"));
         term::line("  " + paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, needs_choice ? "choose with /model" : "none running")) + paint(term::dim, "  ·  /help for commands"));
@@ -4340,14 +4340,6 @@ private:
             }
             return std::nullopt;
         }
-    }
-
-    /// A new conversation, or the newest one when it has not been used yet, as the app does.
-    void fresh() {
-        for (const ChatConversation& item : store_.conversations()) {
-            if (item.messages.size() <= 1) { conversation_ = item; return; }
-        }
-        conversation_ = store_.create();
     }
 
     ChatTools tools() const {
@@ -4518,7 +4510,7 @@ private:
             return true;
         }
         if (name == "/new") {
-            fresh();
+            conversation_ = ChatConversation();
             attachments_.clear();
             term::line(paint(term::dim, "  New chat."));
             return true;
@@ -4561,7 +4553,7 @@ private:
             return true;
         }
         if (name == "/thinking" || name == "/reasoning") {
-            if (thinking_command(conversation_.reasoning, rest, endpoint, endpoint_name)) store_.save(conversation_);
+            if (thinking_command(conversation_.reasoning, rest, endpoint, endpoint_name)) store_.save_setting(conversation_);
             return true;
         }
         if (name == "/roles" || name == "/role") { term::line(std::string("  ") + model_words::kOneModel); return true; }
@@ -4571,7 +4563,7 @@ private:
             const auto [on, said] = compaction::auto_text(asked.substr(4), conversation_.automatic_compaction, true);
             if (on != conversation_.automatic_compaction) {
                 conversation_.automatic_compaction = on;
-                store_.save(conversation_);
+                store_.save_setting(conversation_);
             }
             term::line("  " + said);
             return true;
@@ -4582,7 +4574,7 @@ private:
                 const std::string verb = to_lower(words[0]);
                 if ((verb != "on" && verb != "off") || words.size() != 2) throw Error("Use /tools on|off web|skills|mcp.");
                 chat::set_tool(conversation_, words[1], verb == "on");
-                store_.save(conversation_);
+                store_.save_setting(conversation_);
             }
             for (const std::string& line : split(chat::describe_tools(conversation_, tools()), '\n')) term::line("  " + line);
             return true;

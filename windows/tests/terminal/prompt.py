@@ -69,13 +69,16 @@ def main(cli, area):
         (home / "update-check.json").write_text(json.dumps({"Enabled": False}))
         return home, project
 
+    def start(home, project, *arguments):
+        env = {**os.environ, "MASON_DATA_HOME": str(home), "NO_COLOR": "1"}
+        command = [str(cli), *arguments, "--endpoint", f"http://127.0.0.1:{server.server_port}", "--model", "stand-in"]
+        return subprocess.Popen(command, cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
     def mason(home, project, lines, replies=()):
         """What mason prints for these lines at its prompt."""
         Model.replies = list(replies)
-        env = {**os.environ, "MASON_DATA_HOME": str(home), "NO_COLOR": "1"}
-        command = [str(cli), "--workspace", str(project), "--endpoint", f"http://127.0.0.1:{server.server_port}", "--model", "stand-in", "--trust", "--auto"]
-        ran = subprocess.run(command, cwd=project, env=env, input="\n".join([*lines, "/exit", ""]).encode(), capture_output=True, timeout=120)
-        return ran.stdout.decode("utf-8", "replace")
+        said, _ = start(home, project, "--workspace", str(project), "--trust", "--auto").communicate("\n".join([*lines, "/exit", ""]).encode(), timeout=120)
+        return said.decode("utf-8", "replace")
 
     def check(passed, name, said):
         print(("PASS " if passed else "FAIL ") + name)
@@ -87,6 +90,19 @@ def main(cli, area):
         home, project = place("answers")
         said = mason(home, project, ["one", "two", "three"], [f"This is answer number {n}." for n in (1, 2, 3)])
         check([said.count(f"This is answer number {n}.") for n in (1, 2, 3)] == [1, 1, 1], "every answer is printed once", said)
+
+        # Two chats at once: both are open before either is written in.
+        home, project = place("chats")
+        chats = []
+        for _ in range(2):
+            chats.append(start(home, project, "chat"))
+            for line in chats[-1].stdout:
+                if b"Mason Chat" in line:
+                    break
+        said = [chat.communicate(f"To the {name}\n/exit\n".encode(), timeout=120)[0].decode("utf-8", "replace") for name, chat in zip(("first", "second"), chats)]
+        saved = json.loads((home / "chat-library.json").read_text(encoding="utf-8"))["Conversations"]
+        asked = sorted([turn["Text"] for turn in chat["Turns"] if turn["Role"] == "user"] for chat in saved)
+        check(asked == [["To the first"], ["To the second"]], "two mason chats at once each keep their own messages", f"{asked}\n" + "\n".join(said))
     finally:
         server.shutdown()
     if failed:

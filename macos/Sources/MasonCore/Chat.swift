@@ -172,6 +172,12 @@ public final class ChatStore {
         if let index = list.firstIndex(where: { $0.id == copy.id }) { list[index] = copy } else { list.insert(copy, at: 0) }
     }
 
+    /// Saves a changed setting of a chat. A chat of its own for `mason chat` is saved with its first message
+    /// (docs/design/review-fixes.md §14), so until then its settings wait too.
+    public func saveSetting(_ conversation: ChatConversation) throws {
+        if conversation.messages.count > 1 { try save(conversation) }
+    }
+
     public func delete(_ id: UUID) {
         lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))

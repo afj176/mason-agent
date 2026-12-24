@@ -10529,6 +10529,7 @@ static void test_small_model_harness() {
 #include "apply_run_tests.inc"
 #include "trust_tests.inc"
 #include "typing_tests.inc"
+#include "chat_start_tests.inc"
 #include "sandbox_git_tests.inc"
 #include "stand_in_tests.inc"
 #include "own_programs_tests.inc"
@@ -10573,6 +10574,7 @@ int main(int argc, char** argv) {
         {"saved files: what the user entered", test_saved_by_the_user}, {"saved files: lists that can't be read", test_unreadable_lists_say_so}, {"saved files: a policy and notes that can't be read", test_unreadable_policy},
         {"saved files: what Mason remembers", test_saved_by_mason}, {"saved files: an Always that can't be saved", test_always_that_cannot_be_saved}, {"saved files: reading and changing", test_saved_file_helper},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
+        {"chat: mason chat has a chat of its own", test_chat_of_its_own},
         {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},
         {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},
         {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},

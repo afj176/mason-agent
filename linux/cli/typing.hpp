@@ -174,7 +174,7 @@ inline std::vector<std::string> rows_of(const std::string& prompt, const std::st
 
 /// What is typed for the next message. There is one terminal, so there is one.
 inline Text message;
-inline const std::string later = "for your next message", sends = "Enter sends";
+inline const std::string later = "for your next message";
 /// It on the status line, with a word about where it goes.
 inline std::string message_line(const std::string& note = later) {
     if (message.empty()) return "";

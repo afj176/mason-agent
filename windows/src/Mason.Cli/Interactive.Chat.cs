@@ -74,7 +74,7 @@ internal sealed partial class Interactive
             conversation = library.State.Conversations.Where(c => c.Turns.Count > 0).OrderByDescending(c => c.Updated).FirstOrDefault();
             if (conversation == null) Term.Line(Term.Paint(Term.Dim, "  There is no earlier chat to continue; starting a new one."));
         }
-        if (conversation == null) { conversation = library.New(); SaveChats(); }
+        if (conversation == null) conversation = ChatLibrary.Own();
         else library.State.Selected = conversation.Id;
         if (profile == null) await SelectModel(null, quiet: true);
         Term.Line();
@@ -128,7 +128,7 @@ internal sealed partial class Interactive
                 Term.Line(); Term.Line(Term.Paint(Term.Dim, "  While Mason answers: Esc or Ctrl+C stops it. Approvals take one key: y once, a always, n no."));
                 return true;
             case "/new":
-                conversation = library.New(profile?.Id); SaveChats();
+                conversation = ChatLibrary.Own(profile?.Id);
                 Term.Line(Term.Paint(Term.Dim, "  New conversation."));
                 return true;
             case "/resume":
@@ -234,6 +234,7 @@ internal sealed partial class Interactive
             (server, prepared) = await preparing;
         }
         catch { Term.Status(""); Term.Cursor(true); run = null; throw; }
+        library.Keep(chat);
         if (prepared.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
         if (prepared.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + prepared.Notice));
         if (!ChatTools.Supported(server) && ChatTools.Offered(host, chat.Tools).Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + ChatTools.Unsupported + " This message is sent without tools."));

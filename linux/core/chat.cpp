@@ -243,6 +243,12 @@ std::vector<ChatConversation> ChatStore::all() const {
     return conversations_;
 }
 
+std::optional<ChatConversation> ChatStore::latest() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    const auto found = std::find_if(conversations_.begin(), conversations_.end(), [](const ChatConversation& item) { return item.messages.size() > 1; });
+    return found == conversations_.end() ? std::nullopt : std::optional<ChatConversation>(*found);
+}
+
 ChatConversation ChatStore::create() {
     ChatConversation conversation;
     save(conversation);

@@ -60,7 +60,8 @@ final class ChatCLI: ModelSelection {
                 guard let latest = store.conversations.first(where: { $0.messages.count > 1 }) else { throw MasonError("No saved chat to resume.") }
                 conversation = latest
             } else {
-                conversation = try store.conversations.first(where: { $0.messages.count <= 1 }) ?? store.create()
+                // A chat of its own: one in the list that has no message yet may be open in another Mason.
+                conversation = ChatConversation()
             }
             let chat = ChatCLI(store: store, conversation: conversation)
             await chat.resolveModel(startup: true)
@@ -138,7 +139,7 @@ final class ChatCLI: ModelSelection {
         case "/exit", "/quit": return false
         case "/help", "/?": help()
         case "/new":
-            conversation = try store.conversations.first(where: { $0.messages.count <= 1 }) ?? store.create()
+            conversation = ChatConversation()
             attachments = []
             Term.line(Term.paint(Term.dim, "  New chat."))
         case "/resume":
@@ -173,18 +174,18 @@ final class ChatCLI: ModelSelection {
             guard !rest.isEmpty else { Term.line(ThinkingLevel(saved: conversation.reasoning).line(code: false)); break }
             guard let level = ThinkingLevel(typed: rest) else { throw MasonError("Use /thinking \(ThinkingLevel.choices).") }
             conversation.reasoning = level.saved
-            try store.save(conversation)
+            try store.saveSetting(conversation)
             Term.line(level.line(code: false))
         case "/compact":
             guard rest.lowercased() == "auto" || rest.lowercased().hasPrefix("auto ") else { throw MasonError("Use /compact auto on or /compact auto off.") }
             let said = try Compaction.autoText(String(rest.dropFirst(4)).trimmingCharacters(in: .whitespaces), current: conversation.compactsAutomatically, chat: true)
-            if said.on != conversation.compactsAutomatically { conversation.automaticCompaction = said.on; try store.save(conversation) }
+            if said.on != conversation.compactsAutomatically { conversation.automaticCompaction = said.on; try store.saveSetting(conversation) }
             Term.line("  " + said.text)
         case "/tools":
             let words = rest.lowercased().split(separator: " ").map(String.init)
             if words.count == 2, ["on", "off"].contains(words[0]) {
                 try Chat.setTools(&conversation, kind: words[1], on: words[0] == "on")
-                try store.save(conversation)
+                try store.saveSetting(conversation)
             } else if !words.isEmpty { throw MasonError("Use /tools, or /tools on|off web|skills|mcp.") }
             showTools()
         case "/model": try await chooseModel(rest)

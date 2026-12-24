@@ -89,6 +89,11 @@ public:
     void reload();
     ChatConversation create();
     void save(ChatConversation& conversation);
+    /// Saves a changed setting of a chat. A chat of its own for mason chat is saved with its first message
+    /// (docs/design/review-fixes.md §14), so until then its settings wait too.
+    void save_setting(ChatConversation& conversation) { if (conversation.messages.size() > 1) save(conversation); }
+    /// The newest chat with a message in it, which mason chat --resume goes on with.
+    std::optional<ChatConversation> latest() const;
     void remove(const std::string& id);
 
 private:

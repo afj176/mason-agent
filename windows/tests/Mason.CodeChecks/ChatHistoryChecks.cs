@@ -58,6 +58,20 @@ static class ChatHistoryChecks
         using (var app = new ChatLibrary(damaged)) { app.New().Draft = "new"; app.Save(); }
         using (var app = new ChatLibrary(damaged)) check(app.State.Conversations.Single().Draft == "new" && app.UnreadNotice == "3 chats could not be read: no name, no name, no name", "a list full of rubbish still takes a new chat: " + app.UnreadNotice);
 
+        // Two mason chats at once (§14), and the app with an empty chat open.
+        var both = Directory.CreateDirectory(Path.Combine(area, "both")).FullName; path = Path.Combine(both, "chat-library.json");
+        using (var app = new ChatLibrary(both)) { app.New(); app.Save(); }
+        using (ChatLibrary one = new(both), two = new(both))
+        {
+            ChatConversation first = ChatLibrary.Own(), second = ChatLibrary.Own();
+            one.Save(); two.Save();
+            check(JsonNode.Parse(File.ReadAllText(path))!["Conversations"]!.AsArray().Count == 1, "a mason chat nobody has written in isn't saved");
+            foreach (var (library, chat, text) in new[] { (one, first, "To the first"), (two, second, "To the second"), (one, first, "Again to the first") })
+            { library.Keep(chat); chat.Turns.Add(new ChatTurn { Text = text }); library.Save(); }
+        }
+        using (var app = new ChatLibrary(both))
+            check(string.Join(" | ", app.State.Conversations.Select(c => string.Join(", ", c.Turns.Select(t => t.Text))).Order(StringComparer.Ordinal)) == " | To the first, Again to the first | To the second", "two mason chats at once each keep their own messages, and the app its empty chat");
+
         // Two chats with one id: the second is not mixed up with the first, and neither is lost.
         var twice = Directory.CreateDirectory(Path.Combine(area, "twice")).FullName; path = Path.Combine(twice, "chat-library.json");
         using (var app = new ChatLibrary(twice)) { app.State.Conversations.Add(new ChatConversation { Title = "First" }); app.State.Conversations.Add(new ChatConversation { Title = "Second" }); app.Save(); }

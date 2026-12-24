@@ -312,6 +312,16 @@ public sealed class ChatLibrary : IDisposable
         var conversation = new ChatConversation { ProfileId = profile };
         State.Conversations.Add(conversation); State.Selected = conversation.Id; return conversation;
     }
+    /// <summary>A chat of its own for mason chat, saved with its first message (docs/design/review-fixes.md §14). A chat in
+    /// the library that nobody has written in yet may be open in another program.</summary>
+    public static ChatConversation Own(Guid? profile = null) => new() { ProfileId = profile };
+    /// <summary>Takes a chat into the library with its first message.</summary>
+    public void Keep(ChatConversation conversation)
+    {
+        if (State.Conversations.Contains(conversation)) return;
+        if (State.Conversations.Count >= 200) throw new InvalidOperationException("Export and delete an old conversation before adding more than 200.");
+        State.Conversations.Add(conversation); State.Selected = conversation.Id;
+    }
     public string FilePath(ChatAttachment attachment)
     {
         if (attachment.Extension is not (".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".pdf")) throw new InvalidDataException("Unsupported stored attachment.");
