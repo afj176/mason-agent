@@ -90,9 +90,7 @@ internal static class CodeOwnGit
     static OwnGitResult Start(string root, string[] programs, IEnumerable<string> args, byte[]? input, string? index, GitUse use, int seconds, long limit, CancellationToken ct, string? probe)
     {
         ct.ThrowIfCancellationRequested();
-        string git;
-        try { git = CodeCommand.ResolveExecutable("git", root); }
-        catch (ArgumentException) { throw new FileNotFoundException("Git is not installed, or not on PATH."); }
+        var git = CodePrograms.Find("git.exe", root) ?? throw new FileNotFoundException("Git is not installed, or not on PATH.");
         var settings = new ProcessStartInfo(git) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8 };
         foreach (var arg in Fixed.Concat(args)) settings.ArgumentList.Add(arg);

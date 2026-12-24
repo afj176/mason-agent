@@ -120,22 +120,13 @@ public static class CodeDocuments
         }
     }
 
-    /// <summary>pdftotext.exe on PATH; null when it is not installed.</summary>
-    internal static string? PdfToText() => pdftotext.Value;
-    static readonly Lazy<string?> pdftotext = new(() =>
-    {
-        foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            try { var candidate = Path.Combine(folder.Trim('"'), "pdftotext.exe"); if (File.Exists(candidate)) return candidate; }
-            catch (ArgumentException) { }
-        }
-        return null;
-    });
+    /// <summary>pdftotext.exe on PATH, but not one of the project's own; null when it is not installed.</summary>
+    internal static string? PdfToText(string? project) => CodePrograms.Known("pdftotext.exe", project);
 
     /// <summary>A PDF's text, page by page with pdftotext when it is installed, otherwise from Mason's own reader.</summary>
-    public static async Task<string> PdfText(string file, CancellationToken ct)
+    public static async Task<string> PdfText(string file, string? project, CancellationToken ct)
     {
-        if (PdfToText() is { } tool)
+        if (PdfToText(project) is { } tool)
         {
             var start = new ProcessStartInfo(tool) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, StandardOutputEncoding = new UTF8Encoding(false) };
             foreach (var argument in new[] { "-layout", "-q", "-enc", "UTF-8", file, "-" }) start.ArgumentList.Add(argument);

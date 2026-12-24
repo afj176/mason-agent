@@ -198,7 +198,7 @@ public enum AppUpdate {
     /// The shell that swaps the app: it waits for the given process to end (a minute at most), moves the running app
     /// into the updates folder, moves the new one into its place (putting the old one back if that fails), and reopens
     /// it with `open -n` when asked. Arguments: process id (or empty), new app, app, relaunch (1 or 0), keep folder.
-    public static let swapScript = "pid=\"$1\"; new=\"$2\"; app=\"$3\"; relaunch=\"$4\"; keep=\"$5\"; trap '' HUP; if [ -n \"$pid\" ]; then n=0; while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; fi; mkdir -p \"$keep\" || exit 1; name=$(basename \"$app\"); status=1; if mv \"$app\" \"$keep/$name\"; then if mv \"$new\" \"$app\"; then status=0; else mv \"$keep/$name\" \"$app\"; fi; fi; if [ \"$relaunch\" = 1 ]; then open -n \"$app\"; fi; exit $status"
+    public static let swapScript = "PATH=/usr/bin:/bin; pid=\"$1\"; new=\"$2\"; app=\"$3\"; relaunch=\"$4\"; keep=\"$5\"; trap '' HUP; if [ -n \"$pid\" ]; then n=0; while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; fi; mkdir -p \"$keep\" || exit 1; name=$(basename \"$app\"); status=1; if mv \"$app\" \"$keep/$name\"; then if mv \"$new\" \"$app\"; then status=0; else mv \"$keep/$name\" \"$app\"; fi; fi; if [ \"$relaunch\" = 1 ]; then open -n \"$app\"; fi; exit $status"
 
     /// Puts a prepared update in place. With `waitFor` (the app's own process id) the swap waits in the background for
     /// the app to quit and reopens it when `relaunch` is set; without it (the command line) the swap happens now.

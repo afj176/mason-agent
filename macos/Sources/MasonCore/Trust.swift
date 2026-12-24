@@ -126,7 +126,7 @@ public enum Trust {
     }
 
     /// The top folder of a drive: the folder it is in belongs to another one.
-    private static func isDrive(_ path: String) -> Bool {
+    static func isDrive(_ path: String) -> Bool {
         var folder = stat(), parent = stat()
         return stat(path, &folder) == 0 && stat(URL(fileURLWithPath: path).deletingLastPathComponent().path, &parent) == 0 && folder.st_dev != parent.st_dev
     }

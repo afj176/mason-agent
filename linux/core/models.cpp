@@ -24,6 +24,7 @@
 #include "engine_devices.hpp"
 #include "model_card.hpp"
 #include "model_memory.hpp"
+#include "programs.hpp"
 #include "saved_prompts.hpp"
 #include "shell.hpp"
 #include "rx.hpp"
@@ -405,6 +406,8 @@ std::vector<LocalModel> look_for_models(const fs::path& home, const std::vector<
 
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit, bool errors, const CancelToken& cancel) {
     if (arguments.empty()) return "";
+    const std::string program = arguments[0].find('/') == std::string::npos ? programs::find(arguments[0]) : arguments[0];
+    if (program.empty()) return "";
     std::vector<char*> argv;
     for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
@@ -422,7 +425,7 @@ std::string program_output(const std::vector<std::string>& arguments, std::chron
         }
         dup2(ends[1], 1);
         if (errors) dup2(ends[1], 2);
-        execvp(argv[0], argv.data());
+        execv(program.c_str(), argv.data());
         _exit(127);
     }
     close(ends[1]);
@@ -591,12 +594,7 @@ std::string find() {
     for (const fs::path& build : managed_builds()) {
         if (const std::string server = server_in(build); !server.empty()) return server;
     }
-    const char* search = std::getenv("PATH");
-    for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
-        const std::string candidate = folder + "/llama-server";
-        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    return "";
+    return programs::find("llama-server");
 }
 
 bool vulkan_loader() {
@@ -1455,16 +1453,10 @@ fs::path script_folder() {
     return {};
 }
 
-std::string python() {
-    std::vector<std::string> candidates;
-    if (const char* named = std::getenv("MASON_PYTHON"); named && *named) candidates.push_back(named);
-    if (const std::string chosen = Preferences::load().python; !chosen.empty()) candidates.push_back(chosen);
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin", ':', false)) candidates.push_back(folder + "/python3");
-    for (const std::string& candidate : candidates) {
-        if (executable(candidate)) return candidate;
-    }
-    return "";
+std::string python(const std::string& project) {
+    if (const char* named = std::getenv("MASON_PYTHON"); named && *named && executable(named)) return named;
+    if (const std::string chosen = Preferences::load().python; !chosen.empty() && executable(chosen)) return chosen;
+    return programs::find("python3", project, {"/usr/local/bin", "/usr/bin"});
 }
 
 std::string device(bool cpu_only) {

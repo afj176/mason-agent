@@ -90,7 +90,7 @@ public struct ChatAttachment: Equatable {
         }
         if kind == "pdf" || kind == "docx" {
             guard size.intValue <= ChatAttachment.maxDocumentBytes else { throw MasonError("\(name) is larger than 20 MiB.") }
-            let text = (kind == "pdf" ? try ChatAttachment.pdfText(file) : ChatAttachment.wordText(xml: try ChatAttachment.output(of: ["unzip", "-p", file.path, "word/document.xml"], missing: "Reading a Word document needs the unzip program.")))
+            let text = (kind == "pdf" ? try ChatAttachment.pdfText(file) : ChatAttachment.wordText(xml: try ChatAttachment.output(of: ["/usr/bin/unzip", "-p", file.path, "word/document.xml"], missing: "Reading a Word document needs the unzip program.")))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw MasonError("No text could be taken from \(name). A scanned document has none; attach a picture of the page for a model that can see.") }
             self.name = name; self.image = nil
@@ -102,11 +102,12 @@ public struct ChatAttachment: Equatable {
         self.name = name; self.content = text; self.image = nil
     }
 
-    /// What a program prints. The program is found on the PATH.
+    /// What a program prints. One that is not named by its full path is looked for like Mason's other programs.
     static func output(of command: [String], missing: String) throws -> String {
+        guard let program = command[0].hasPrefix("/") ? command[0] : OwnPrograms.find(command[0]) else { throw MasonError(missing) }
         let process = Process(), pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = command
+        process.executableURL = URL(fileURLWithPath: program)
+        process.arguments = Array(command.dropFirst())
         process.standardOutput = pipe; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError(missing) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()

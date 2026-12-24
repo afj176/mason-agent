@@ -2,6 +2,7 @@
 
 #include "model.hpp"
 #include "planning.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 
 #include <arpa/inet.h>
@@ -29,11 +30,13 @@ std::mutex& opener_lock() {
 }
 std::function<void(const std::string&)>& opener() {
     static std::function<void(const std::string&)> open = [](const std::string& url) {
+        const std::string program = programs::find("xdg-open");
+        if (program.empty()) return;
         // xdg-open with the address as one argument, no shell.
         const pid_t child = fork();
         if (child == 0) {
             setsid();
-            execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char*>(nullptr));
+            execl(program.c_str(), "xdg-open", url.c_str(), static_cast<char*>(nullptr));
             _exit(127);
         }
         if (child > 0) {

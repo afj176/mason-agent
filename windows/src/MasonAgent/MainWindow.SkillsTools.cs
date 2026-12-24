@@ -16,9 +16,9 @@ public sealed partial class MainWindow
     static void OpenWithDefault(string path)
     {
         try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
-        catch (System.ComponentModel.Win32Exception) { Process.Start(new ProcessStartInfo("notepad.exe", "\"" + path + "\"") { UseShellExecute = true }); }
+        catch (System.ComponentModel.Win32Exception) { Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + path + "\"") { UseShellExecute = true }); }
     }
-    static void ShowInFolder(string path) => Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
+    static void ShowInFolder(string path) => Process.Start(new ProcessStartInfo(CodePrograms.Explorer, "/select,\"" + path + "\"") { UseShellExecute = true });
 
     /// <summary>The Skills section: a card per skill and a New skill… button.</summary>
     (FrameworkElement Actions, StackPanel List) SkillsSection(CodeWorkspace scope, Action<string> say, Action<Exception> fail)

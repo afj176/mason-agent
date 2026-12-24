@@ -51,7 +51,7 @@ struct OwnGit {
         // Where the repository is and what Git reads there is not for whoever started Mason to say.
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS"] { given[name] = nil }
         self.root = root; environment = given
-        guard let found = OwnGit.find("git", path: given["PATH"] ?? "", outside: root) else { throw MasonError("Git is not installed, or not on PATH.") }
+        guard let found = OwnGit.find("git", path: given["PATH"], outside: root) else { throw MasonError("Git is not installed, or not on PATH.") }
         program = found
         let probe = "mason.environment", asked = #"^(mason|filter|hook|gpg|credential)\.|^core\.(hookspath|sshcommand|askpass)$"#
         func read(_ options: [String]) async throws -> Answer {
@@ -112,7 +112,7 @@ struct OwnGit {
     /// Another program that calls Git itself, such as gh: its Git calls run none of the repository's programs either. Nil
     /// when it is not installed.
     func other(_ name: String, _ arguments: [String], seconds: TimeInterval) async throws -> Answer? {
-        guard let found = OwnGit.find(name, path: environment["PATH"] ?? "", outside: root) else { return nil }
+        guard let found = OwnGit.find(name, path: environment["PATH"], outside: root) else { return nil }
         return try await OwnGit.start(found, arguments, in: root, environment: OwnGit.with(plain(.look) + named(.look), in: environment), seconds: seconds)
     }
 
@@ -195,12 +195,9 @@ struct OwnGit {
 
     // MARK: starting
 
-    /// A program by its name on PATH. A folder named by a relative path, and anything that lies in the project, is not looked at.
-    static func find(_ name: String, path: String, outside root: URL) -> String? {
-        let project = realPath(root.path)
-        return path.split(separator: ":").lazy.map { $0 + "/" + name }.first {
-            $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) && !realPath($0).hasPrefix(project + "/")
-        }
+    /// A program by its name on PATH, never one that came with the project (`OwnPrograms`).
+    private static func find(_ name: String, path: String?, outside root: URL) -> String? {
+        OwnPrograms.find(name, in: (path ?? "").split(separator: ":").map(String.init), notFrom: ProjectFolders([root.path]))
     }
 
     /// Settings for Git in an environment. The ones the user's own environment gives this way stay; these come after them,

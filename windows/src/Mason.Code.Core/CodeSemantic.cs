@@ -13,7 +13,7 @@ public static class CodeSemantic
         string[] extensions=python?[".py",".pyi"]:[".ts",".tsx",".js",".jsx",".mts",".cts"];
         if(!extensions.Contains(ext))throw new ArgumentException("Select a Python, JavaScript or TypeScript source file.");
         var host=Path.Combine(AppContext.BaseDirectory,"language-tools");
-        string exe=python?CodeCommand.ResolveExecutable("python",scope.Root):Path.Combine(AppContext.BaseDirectory,".playwright","node","win32_x64","node.exe");
+        string exe=python?CodePrograms.Find("python.exe",scope.Root)??throw new FileNotFoundException("Python is not installed, or not on PATH."):Path.Combine(AppContext.BaseDirectory,".playwright","node","win32_x64","node.exe");
         string script=Path.Combine(host,python?"python-symbols.py":"typescript-symbols.cjs");
         // harness-speed §9: the workspace's long-lived helper answers when it can, sent only what changed.
         if(await CodeLanguageHelper.Ask(scope,python,exe,script,host,main,extensions,line,column,mode,ct) is {} answer)return answer;

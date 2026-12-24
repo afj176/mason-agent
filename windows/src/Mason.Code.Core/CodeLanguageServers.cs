@@ -84,7 +84,7 @@ public static class CodeLanguageServers
     /// <summary>Where Mason puts the servers it installs.</summary>
     public static string Folder(string home) => Path.Combine(home, "language-servers");
 
-    static IEnumerable<string> SearchFolders(string home, string? workspace)
+    static IEnumerable<string> SearchFolders(string home)
     {
         string own = Folder(home), user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var folders = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
@@ -92,9 +92,9 @@ public static class CodeLanguageServers
         foreach (var folder in folders)
         {
             string full;
-            try { full = Path.GetFullPath(folder); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
-            // A program inside the project is the project's, not the user's choice of server.
-            if (workspace != null && (full + Path.DirectorySeparatorChar).StartsWith(Path.GetFullPath(workspace).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+            // A folder on PATH that isn't named in full would be looked for where Mason was started.
+            if (!Path.IsPathFullyQualified(folder.Trim('"'))) continue;
+            try { full = Path.GetFullPath(folder.Trim('"')); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
             yield return full;
         }
     }
@@ -103,19 +103,20 @@ public static class CodeLanguageServers
     {
         string[] endings = [".exe", ".cmd", ".bat"];
         if (Path.IsPathRooted(name)) return File.Exists(name) ? name : null;
-        foreach (var folder in SearchFolders(home, workspace))
+        foreach (var folder in SearchFolders(home))
             foreach (var ending in endings)
             {
                 var candidate = Path.Combine(folder, Path.HasExtension(name) && ending.Length > 0 && name.EndsWith(ending, StringComparison.OrdinalIgnoreCase) ? name : name + ending);
-                if (File.Exists(candidate)) return candidate;
+                // A program inside the project is the project's, not the user's choice of server.
+                if (File.Exists(candidate) && !CodePrograms.FromProject(candidate, workspace)) return candidate;
             }
         return null;
     }
 
-    static string? Node(string home)
+    static string? Node(string home, string? workspace)
     {
         var bundled = Path.Combine(AppContext.BaseDirectory, ".playwright", "node", "win32_x64", "node.exe");
-        return Find("node", home) ?? (File.Exists(bundled) ? bundled : null);
+        return Find("node", home, workspace) ?? (File.Exists(bundled) ? bundled : null);
     }
 
     /// <summary>The script an npm package installed under Mason's folder runs for a command, so it can be started with node directly.</summary>
@@ -140,11 +141,11 @@ public static class CodeLanguageServers
     }
 
     /// <summary>How a found program is started. A batch file needs the command interpreter; an npm command Mason installed is run with node.</summary>
-    static string[]? Launch(string name, string program, IEnumerable<string> arguments, string home)
+    static string[]? Launch(string name, string program, IEnumerable<string> arguments, string home, string? workspace)
     {
         if (program.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || program.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
         {
-            if (NpmScript(name, home) is { } script && Node(home) is { } node && program.StartsWith(Folder(home), StringComparison.OrdinalIgnoreCase)) return [node, script, .. arguments];
+            if (NpmScript(name, home) is { } script && Node(home, workspace) is { } node && program.StartsWith(Folder(home), StringComparison.OrdinalIgnoreCase)) return [node, script, .. arguments];
             var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
             return File.Exists(shell) ? [shell, "/d", "/c", program, .. arguments] : null;
         }
@@ -176,11 +177,11 @@ public static class CodeLanguageServers
     {
         var entry = Language(kind);
         string id = entry == null ? kind : entry.Others != null && entry.Others.TryGetValue(kind, out var other) ? other : entry.LanguageId;
-        if (Overrides(home).TryGetValue(kind, out var own) && Find(own[0], home, workspace) is { } chosen && Launch(Path.GetFileNameWithoutExtension(chosen), chosen, own.Skip(1), home) is { } named)
+        if (Overrides(home).TryGetValue(kind, out var own) && Find(own[0], home, workspace) is { } chosen && Launch(Path.GetFileNameWithoutExtension(chosen), chosen, own.Skip(1), home, workspace) is { } named)
             return new(Path.GetFileNameWithoutExtension(chosen), named, id);
         if (entry == null) return null;
         foreach (var candidate in entry.Candidates)
-            if (Find(candidate[0], home, workspace) is { } program && Launch(candidate[0], program, candidate.Skip(1), home) is { } command) return new(candidate[0], command, id);
+            if (Find(candidate[0], home, workspace) is { } program && Launch(candidate[0], program, candidate.Skip(1), home, workspace) is { } command) return new(candidate[0], command, id);
         return null;
     }
 
@@ -357,24 +358,24 @@ public static class CodeLanguageServers
     }
 
     /// <summary>One language's state: its server when installed, otherwise how to get one.</summary>
-    public static CodeLanguageState State(CodeLanguage language, string home)
+    public static CodeLanguageState State(CodeLanguage language, string home, string? workspace = null)
     {
-        if (Server(language.Extensions[0], home) is { } server) return new(server.Name, "");
+        if (Server(language.Extensions[0], home, workspace) is { } server) return new(server.Name, "");
         // Python is still checked without a server, by the Jedi that ships with Mason.
         var before = language.Key == "python" ? "syntax errors only, from the Jedi that ships with Mason. For type errors: " : "";
         if (Installer(language, home) is { } plan)
-            return new(null, before + (Find(plan.Needs, home) == null ? "needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + " first, then /languages install " + language.Key : "/languages install " + language.Key + " (uses " + plan.Needs + ")"));
+            return new(null, before + (Find(plan.Needs, home, workspace) == null ? "needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + " first, then /languages install " + language.Key : "/languages install " + language.Key + " (uses " + plan.Needs + ")"));
         return new(null, language.Hint);
     }
 
     /// <summary>The same state in words for a settings row, and whether an Install button belongs beside it.</summary>
-    public static (string Text, bool CanInstall) Described(CodeLanguage language, string home)
+    public static (string Text, bool CanInstall) Described(CodeLanguage language, string home, string? workspace = null)
     {
-        if (Server(language.Extensions[0], home) is { } server) return (server.Name + ", installed", false);
+        if (Server(language.Extensions[0], home, workspace) is { } server) return (server.Name + ", installed", false);
         bool python = language.Key == "python";
         var before = python ? "Checked for syntax errors by the Jedi that ships with Mason. Pyright adds type errors. " : "Not installed. ";
         if (Installer(language, home) is { } plan)
-            return Find(plan.Needs, home) != null ? (python ? before.Trim() : "Not installed", true) : (before + "Installing it needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + " first.", false);
+            return Find(plan.Needs, home, workspace) != null ? (python ? before.Trim() : "Not installed", true) : (before + "Installing it needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + " first.", false);
         return (language.Hint.Length == 0 ? "Not installed" : before + language.Hint, false);
     }
 
@@ -394,14 +395,14 @@ public static class CodeLanguageServers
     }
 
     /// <summary>Installs a language's server with the language's own tool. Nothing is installed without this being called.</summary>
-    public static async Task<string> Install(CodeLanguage language, string home, CancellationToken ct)
+    public static async Task<string> Install(CodeLanguage language, string home, CancellationToken ct, string? workspace = null)
     {
         if (Installer(language, home) is not { } plan) throw new InvalidOperationException("Mason cannot install the " + language.Name + " server itself." + (language.Hint.Length == 0 ? "" : " " + language.Hint));
-        var program = Find(plan.Needs, home) ?? throw new InvalidOperationException("Installing the " + language.Name + " server needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + ", which was not found on this computer.");
+        var program = Find(plan.Needs, home, workspace) ?? throw new InvalidOperationException("Installing the " + language.Name + " server needs " + ToolNames.GetValueOrDefault(plan.Needs, plan.Needs) + ", which was not found on this computer.");
         Directory.CreateDirectory(Path.Combine(Folder(home), "bin"));
-        var command = Launch(plan.Needs, program, plan.Arguments, home) ?? throw new InvalidOperationException("The command interpreter was not found.");
+        var command = Launch(plan.Needs, program, plan.Arguments, home, workspace) ?? throw new InvalidOperationException("The command interpreter was not found.");
         var (status, output) = await Run(command, plan.Environment, TimeSpan.FromMinutes(15), ct);
-        if (status == 0 && Server(language.Extensions[0], home) is { } server) return "Installed " + server.Name + " for " + language.Name + ".";
+        if (status == 0 && Server(language.Extensions[0], home, workspace) is { } server) return "Installed " + server.Name + " for " + language.Name + ".";
         var tail = output.Trim(); if (tail.Length > 1500) tail = tail[^1500..];
         throw new InvalidOperationException("Installing the " + language.Name + " server did not work (" + plan.Needs + " exit " + status + ")." + (tail.Length == 0 ? "" : "\n" + tail));
     }
@@ -443,14 +444,14 @@ public static class CodeLanguageServers
         if (first == "install")
         {
             var language = words.Length == 2 ? Known.FirstOrDefault(l => l.Key.Equals(words[1], StringComparison.OrdinalIgnoreCase) || l.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase)) : null;
-            return await Install(language ?? throw new ArgumentException("Use /languages install NAME, with a name from /languages all."), home, ct);
+            return await Install(language ?? throw new ArgumentException("Use /languages install NAME, with a name from /languages all."), home, ct, scope?.Root);
         }
         if (first is not ("" or "all")) throw new ArgumentException("Use /languages, /languages all or /languages install NAME.");
         bool everything = first == "all" || scope == null;
         var lines = new List<string>();
         foreach (var language in everything ? Known : Present(scope!))
         {
-            var state = State(language, home);
+            var state = State(language, home, scope?.Root);
             lines.Add(language.Name + " [" + language.Key + "]  ·  " + (state.Installed != null ? state.Installed + ", installed" : "not installed: " + state.Action));
         }
         if (!everything)

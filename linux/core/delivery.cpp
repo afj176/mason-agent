@@ -1,6 +1,7 @@
 #include "delivery.hpp"
 
 #include "patch_places.hpp"
+#include "programs.hpp"
 #include "shell.hpp"
 #include "saved_file.hpp"
 #include "rx.hpp"
@@ -33,12 +34,13 @@ struct Removed {
 };
 
 std::string gh(const Workspace& workspace, const std::vector<std::string>& arguments) {
+    const std::string program = programs::find("gh", workspace.root());
+    if (program.empty()) throw Error("The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login");
     const Removed printed{fs::temp_directory_path() / ("mason-gh-" + new_id())};
-    std::string command = "gh";
+    std::string command = shell::quote(program);
     for (const std::string& argument : arguments) command += " " + shell::quote(argument);
     command += " > " + shell::quote(printed.path.string());
     const CommandResult result = shell::run(command, workspace, false, 60);
-    if (result.exit_code == 127) throw Error("The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login");
     if (result.exit_code != 0 || result.timed_out) throw Error("gh " + (arguments.empty() ? std::string() : arguments[0]) + " failed: " + trim(result.output));
     return fs::exists(printed.path) ? trim(read_file(printed.path)) : "";
 }

@@ -67,7 +67,7 @@ public static class CodeDelivery
         string body="## Changes\n\n"+string.Join("\n",paths.Select(p=>"- "+p));
         return new(id,branch,pinned,commit,title.Trim(),body,remote,"mason/review-"+id.ToString("N")[..12],paths);
     }
-    static Task<string> Gh(CodeWorkspace scope,string[] args,CancellationToken ct)=>CodeOwnedHelper.Run(CodeCommand.ResolveExecutable("gh",scope.Root),args,"",scope.Root,ct,60);
+    static Task<string> Gh(CodeWorkspace scope,string[] args,CancellationToken ct)=>CodeOwnedHelper.Run(CodePrograms.Find("gh.exe",scope.Root)??throw new FileNotFoundException("The GitHub command line (gh) is not installed, or not on PATH."),args,"",scope.Root,ct,60);
     public static async Task<string> Publish(CodeWorkspace workspace,DeliveryDraft draft,CancellationToken ct)
     {
         BranchName(draft.Base);BranchName(draft.Branch);

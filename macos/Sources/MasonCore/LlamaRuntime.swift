@@ -29,6 +29,7 @@ public enum LlamaRuntime {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["--version"]
+        OwnPrograms.ready(process)
         process.standardOutput = pipe; process.standardError = pipe; process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
         let deadline = Date().addingTimeInterval(5)
@@ -62,17 +63,16 @@ public enum LlamaRuntime {
     /// The llama-server Mason uses: the one chosen in settings (`/models runtime PATH`, or Choose in the app), else the
     /// newest build Mason installed, else one on this computer.
     public static func find(chosen: String? = Preferences.load().llamaServer) -> String? {
-        if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return chosen }
-        var candidates = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server"]
-        candidates += LoginPath.shared.folders.map { $0 + "/llama-server" }
-        return (managedServers() + candidates).first { FileManager.default.isExecutableFile(atPath: $0) }
+        if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return URL(fileURLWithPath: chosen).path }
+        return managedServers().first { FileManager.default.isExecutableFile(atPath: $0) }
+            ?? OwnPrograms.find("llama-server", in: OwnPrograms.usual + LoginPath.shared.folders)
     }
 
     /// Settings: use this llama-server rather than Mason's own; nil goes back to Mason's.
     public static func choose(_ path: String?) throws {
         var preferences = Preferences.load()
         if let path {
-            let expanded = (path as NSString).expandingTildeInPath
+            let expanded = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).path
             guard FileManager.default.isExecutableFile(atPath: expanded) else { throw MasonError("\(expanded) is not a program.") }
             preferences.llamaServer = expanded
         } else {

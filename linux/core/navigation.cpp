@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "models.hpp"
+#include "programs.hpp"
 #include "shell.hpp"
 #include "rx.hpp"
 
@@ -168,29 +169,19 @@ namespace {
 const std::set<std::string> kPython = {".py", ".pyi"};
 const std::set<std::string> kScript = {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"};
 
-std::string on_path(const std::string& name) {
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        std::error_code failure;
-        if (access(candidate.c_str(), X_OK) == 0 && !fs::is_directory(candidate, failure)) return candidate;
-    }
-    return "";
-}
-
 /// The program and arguments that answer for a file of this kind, or nothing when what it needs is not on this computer.
-std::vector<std::string> helper(const std::string& extension) {
+std::vector<std::string> helper(const std::string& extension, const std::string& project) {
     const fs::path tools = folder();
     std::error_code failure;
     if (tools.empty()) return {};
     if (kPython.count(extension)) {
         // Jedi ships beside the helper; without it there is nothing to ask.
-        const std::string program = transformers::python();
+        const std::string program = transformers::python(project);
         if (program.empty() || !fs::exists(tools / "python" / "jedi", failure)) return {};
         return {program, "-I", "-B", (tools / "python-symbols.py").string()};
     }
     if (kScript.count(extension)) {
-        const std::string node = on_path("node");
+        const std::string node = programs::find("node", project, {"/usr/local/bin", "/usr/bin"});
         if (node.empty() || !fs::exists(tools / "typescript" / "typescript.js", failure)) return {};
         return {node, (tools / "typescript-symbols.cjs").string()};
     }
@@ -274,7 +265,7 @@ fs::path folder() {
     return {};
 }
 
-bool available() { return !helper(".py").empty() || !helper(".ts").empty(); }
+bool available(const std::string& project) { return !helper(".py", project).empty() || !helper(".ts", project).empty(); }
 
 std::string query(const Workspace& workspace, const std::string& path, int line, int column, const std::string& mode, const CancelToken& cancel) {
     if (!(mode == "definitions" || mode == "references" || mode == "diagnostics") || line < 1 || column < 1) throw Error("Use definitions, references or diagnostics and a 1-based line and column.");
@@ -282,7 +273,7 @@ std::string query(const Workspace& workspace, const std::string& path, int line,
     const bool python = kPython.count(extension) > 0;
     if (!python && !kScript.count(extension)) throw Error("inspect_symbol answers for Python, JavaScript and TypeScript files.");
     const std::set<std::string>& family = python ? kPython : kScript;
-    const std::vector<std::string> command = helper(extension);
+    const std::vector<std::string> command = helper(extension, workspace.root());
     if (command.empty()) {
         throw Error(python ? "The Python language service is not available on this computer: it needs python3 and the Jedi that ships with Mason."
                            : "The TypeScript language service is not available on this computer: it needs Node.js (node on the PATH) and the TypeScript that ships with Mason.");

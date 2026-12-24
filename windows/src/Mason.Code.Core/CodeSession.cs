@@ -519,7 +519,7 @@ public sealed partial class CodeStore : IDisposable
         var selectedProject = ProjectForWorkspace(scope.Root);
         var shell=selectedProject?.PreferredShell ?? preferred?.Shell ?? CodeShellKind.Recommended;
         var changes = CodeChangesSettings.Read(SettingsRoot);
-        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = selectedProject?.Internet ?? CodeNetworkSettings.Computer(SettingsRoot),
+        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell,scope.Root), Network = selectedProject?.Internet ?? CodeNetworkSettings.Computer(SettingsRoot),
             ChangesMode = changes.Mode, CommitAfterRun = changes.CommitAfterRun };
         Save(session); Adopt(session);
         var project=AddProject(scope.Root); ActivateProject(project.Id,session.Id); return session;

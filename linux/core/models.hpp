@@ -43,7 +43,8 @@ std::string projector_for(const fs::path& weights);
 
 /// Runs a small helper program and returns what it printed, or nothing when it is missing or fails.
 /// Runs a program to its end and returns what it printed, or nothing when it failed. With a limit it is stopped, with
-/// anything it started, when the time is up or `cancel` is set. `errors` adds what it wrote to its error output.
+/// anything it started, when the time is up or `cancel` is set. `errors` adds what it wrote to its error output. A name
+/// without a folder is looked up as Mason's own programs are (programs.hpp).
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit = std::chrono::milliseconds(0), bool errors = false, const CancelToken& cancel = nullptr);
 
 /// Where new downloads go: Mason's own folder, or the one the user chose.
@@ -212,8 +213,9 @@ int load_percent(const std::string& line);
 namespace transformers {
 /// The folder holding Serve-Transformers.py: beside the program as installed, or `MASON_TRANSFORMERS_DIR`. Empty when missing.
 fs::path script_folder();
-/// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH. Empty when there is none.
-std::string python();
+/// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH that didn't come with
+/// `project`. Empty when there is none.
+std::string python(const std::string& project = "");
 /// Where PyTorch runs the model: an NVIDIA GPU where its driver is installed, else the CPU.
 std::string device(bool cpu_only = false);
 /// True for a folder with a model config, a tokenizer and safetensors weights.

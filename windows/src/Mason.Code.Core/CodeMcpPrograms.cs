@@ -27,11 +27,7 @@ public static class CodeMcpPrograms
         string[] names = HasEnding(name) ? [name] : endings.Select(e => name + e).ToArray();
         if (Path.IsPathFullyQualified(name)) return names.FirstOrDefault(CanStart);
         if (name.IndexOfAny(['/', '\\', ':', '"']) >= 0) return null;
-        var inside = project == null ? null : Path.GetFullPath(project).TrimEnd('\\') + "\\";
-        foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator).Select(f => f.Trim().Trim('"')).Where(Path.IsPathFullyQualified))
-            foreach (var candidate in names.Select(n => Path.GetFullPath(Path.Combine(folder, n))))
-                if ((inside == null || !candidate.StartsWith(inside, StringComparison.OrdinalIgnoreCase)) && File.Exists(candidate)) return candidate;
-        return null;
+        return CodePrograms.OnPath(names).FirstOrDefault(p => !CodePrograms.FromProject(p, project));
     }
 
     /// <summary>The program a person typed, by its full path. One that names a variable is left as typed and looked at when it starts.</summary>

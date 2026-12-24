@@ -90,10 +90,10 @@ public enum McpEnvironment {
         (server.env ?? [:]).sorted { $0.key < $1.key }.map { "\u{1e}" + $0.key + "=" + $0.value }.joined()
     }
 
-    /// What a server program finds in its environment: Mason's own, without the variables that would change what it loads,
-    /// and the registration's.
+    /// What a server program finds in its environment: Mason's own, without the variables that would change what it loads and
+    /// without the project's folders on PATH, and the registration's.
     static func variables(for server: McpServer) -> [String: String] {
-        var variables = own()
+        var variables = OwnPrograms.environment(from: own())
         for name in ["NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME"] { variables.removeValue(forKey: name) }
         // npx looks for node, which lies next to it, on PATH. The folder is not there when Mason was started from the Dock.
         let folder = URL(fileURLWithPath: server.executable ?? "/").deletingLastPathComponent().path, path = variables["PATH"] ?? ""
@@ -116,13 +116,9 @@ public enum McpEnvironment {
         let name = name.trimmingCharacters(in: .whitespaces)
         if name.isEmpty { return nil }
         if name.contains("/") { return canStart(name) ? name : nil }
-        let inside = project.map { $0.standardizedFileURL.path + "/" }
         let folders = (own()["PATH"] ?? "").split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
-        for folder in folders {
-            let program = URL(fileURLWithPath: folder).appendingPathComponent(name).standardizedFileURL.path
-            if canStart(program), inside.map({ program.hasPrefix($0) }) != true { return program }
-        }
-        return nil
+        let found = OwnPrograms.find(name, in: folders, notFrom: project.map { ProjectFolders([$0.path]) } ?? ProjectFolders(nil))
+        return found.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
     }
 
     /// The program a person typed, by its full path; throws when it is not there. One that names a variable is left as typed

@@ -457,7 +457,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
                     schema({{"text", {{"type", "string"}, {"minLength", 1}, {"maxLength", 280}}}}, {"text"})});
     // docs/design/harness-like-codex-claude.md §3: one code lookup tool in place of navigate_code, repository_map and
     // inspect_symbol, which are accepted but not offered.
-    list.push_back({"find_symbol", find_symbol_description(symbols::available() || language_servers::available()),
+    list.push_back({"find_symbol", find_symbol_description(symbols::available(workspace.root()) || language_servers::available(workspace.root())),
                     schema({{"name", {{"type", "string"}, {"description", "Optional: the identifier, or a qualified name such as Cart.total."}}},
                             {"path", {{"type", "string"}, {"description", "Optional: a folder to look in, or the file that line is in. Relative to the project; the whole project when left out."}}},
                             {"line", {{"type", "integer"}, {"minimum", 1}, {"description", "Optional: a 1-based line in path where the name is."}}},
@@ -674,7 +674,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (!path || !mode) throw Error("inspect_symbol needs a path, a line, a column and a mode.");
         if (!symbols::handles(*path)) {
             const std::string kind = language_servers::kind_of(*path);
-            const std::optional<LanguageServer> server = language_servers::server_for(kind);
+            const std::optional<LanguageServer> server = language_servers::server_for(kind, data_home(), workspace.root());
             if (!server) throw Error("No language server for " + (kind.empty() ? std::string("such") : "." + kind) + " files was found on this computer. Use navigate_code for text matches.");
             // A language server reads the project and may run its build, so it is started the way a command is.
             if (read_only) throw Error(access_tools::kPlanLanguageServers);
@@ -698,7 +698,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         static const std::map<std::string, std::string> modes = {{"definition", "definitions"}, {"definitions", "definitions"}, {"references", "references"}, {"tests", "tests"}, {"diagnostics", "diagnostics"}};
         const auto mode = modes.find(kind);
         if (mode == modes.end()) throw Error("find_symbol's kind is definition, references, tests or diagnostics.");
-        const bool service = symbols::available() || language_servers::available();
+        const bool service = symbols::available(workspace.root()) || language_servers::available(workspace.root());
         json asked = json::object();
         ToolCall inner = call;
         if (mode->second == "diagnostics" || (line && path && mode->second != "tests" && service)) {
@@ -3334,7 +3334,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                     pending_image_names_.push_back(*path);
                     return finish("completed", *path + " is an image; it follows as a picture.");
                 }
-                std::string content = kind == "pdf" ? documents::pdf_text(workspace.resolve(*path).string(), cancel) : documents::notebook_text(*bytes);
+                std::string content = kind == "pdf" ? documents::pdf_text(workspace.resolve(*path).string(), workspace.root(), cancel) : documents::notebook_text(*bytes);
                 const std::optional<int> offset = whole_number(arguments, "offset"), limit = whole_number(arguments, "limit");
                 std::vector<std::string> lines = split(content, '\n');
                 const size_t first = static_cast<size_t>(std::max(1, offset.value_or(1)));
@@ -4148,7 +4148,7 @@ std::string Agent::language_note(const std::string& path, const Workspace& works
     static const std::set<std::string> script = {"ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"};
     const Workspace copy = workspace;
     if (script.count(kind)) return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
-    const std::optional<LanguageServer> server = language_servers::server_for(kind, rules_home_);
+    const std::optional<LanguageServer> server = language_servers::server_for(kind, rules_home_, workspace.root());
     if (!server) {
         if (kind == "py" || kind == "pyi") return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
         const Language* language = language_servers::language_for(kind);

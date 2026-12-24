@@ -21,7 +21,7 @@ extension AppModel {
         case "/generation":
             let defaults: Generation.Defaults = rest.isEmpty ? await generationDefaults() : Generation.Defaults()
             return (try Generation.command(rest, endpoint: endpoint, defaults: defaults, home: home), nil)
-        case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace(path: $0.workspace) }, home: home), nil)
+        case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace($0) }, home: home), nil)
         default: break
         }
         guard let session, let workspace = try? Workspace(session) else { throw MasonError("Open a project first.") }
@@ -237,7 +237,7 @@ struct LanguagesPane: View {
     }
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Form {
@@ -272,7 +272,7 @@ struct LanguagesPane: View {
         if !everything, let workspace { listed = LanguageServers.present(in: workspace) }
         var made: [LanguageRow] = []
         for language in listed {
-            let said = LanguageServers.described(language, home: home)
+            let said = LanguageServers.described(language, home: home, in: workspace)
             made.append(LanguageRow(id: language.key, name: language.name, text: said.text, canInstall: said.canInstall))
         }
         rows = made

@@ -1,6 +1,7 @@
 #include "workspace.hpp"
 #include "edits.hpp"
 #include "ignore.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 
 #include <fcntl.h>
@@ -230,18 +231,7 @@ FileListing Workspace::files(const std::string& under, size_t limit, const std::
     return listing;
 }
 
-bool Workspace::ripgrep_available() {
-    static const bool found = [] {
-        const char* path = std::getenv("PATH");
-        for (const std::string& folder : split(path ? path : "", ':', false)) {
-            if (::access((fs::path(folder) / "rg").c_str(), X_OK) == 0) return true;
-        }
-        return false;
-    }();
-    return found;
-}
-
-std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const {
+std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const std::string& program, const Grep& query, const std::vector<std::string>& paths) const {
     std::map<std::string, std::set<int>> found;
     // In batches of files, so a large project stays within the argument limit. Run directly, without a shell.
     for (size_t from = 0; from < paths.size(); from += 400) {
@@ -262,7 +252,7 @@ std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& quer
             const int null = ::open("/dev/null", O_WRONLY);
             if (null >= 0) ::dup2(null, 2);
             if (::chdir(root_.c_str()) != 0) ::_exit(126);
-            ::execvp("rg", argv.data());
+            ::execv(program.c_str(), argv.data());
             ::_exit(127);
         }
         ::close(out[1]);
@@ -317,7 +307,7 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
     // docs/design/harness-parity.md §7: ripgrep finds the matching lines when it is installed. It is handed exactly the
     // files the ignore rules leave, so both ways search the same files and give the same result.
     std::optional<std::map<std::string, std::set<int>>> found_by_rg;
-    if (use_ripgrep && ripgrep_available()) found_by_rg = ripgrep_matches(query, paths);
+    if (const std::string program = use_ripgrep ? programs::find("rg", root_) : ""; !program.empty()) found_by_rg = ripgrep_matches(program, query, paths);
     std::vector<GrepLine> out;
     size_t seen = 0;
     for (const std::string& path : paths) {

@@ -91,8 +91,9 @@ internal sealed partial class Interactive
         if (editor == null || !Term.Interactive) return false;
         try
         {
-            // Through cmd, so an editor given with its own options ("code --wait") works. /s keeps the quoting as written.
-            var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /s /c \"" + editor + " \"" + path + "\"\"") { UseShellExecute = false };
+            // Through cmd, so an editor given with its own options ("code --wait") works. /s keeps the quoting as written. It starts
+            // in your home folder, because cmd looks for a bare name where it is started first, and that would be the project.
+            var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /s /c \"" + editor + " \"" + path + "\"\"") { UseShellExecute = false, WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
             Term.Line(Term.Paint(Term.Dim, "  Opening it in " + editor + "…"));
             using var process = System.Diagnostics.Process.Start(start);
             process?.WaitForExit();

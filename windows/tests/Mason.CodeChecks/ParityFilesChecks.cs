@@ -169,7 +169,7 @@ static class ParityFilesChecks
         check(Search(new { query = "total", path = "src", glob = "*.ts" }) == "src/b.ts:1: const totals = [1, 2];\nsrc/b.ts:2: export function total() {}" && Search(new { pattern = "Total", path = "notes.md" }) == "notes.md:3: Total: 3",
             "path (a folder or one file) and glob narrow the search; query is still read");
         check(Error(() => Search(new { pattern = "x", output_mode = "all" })) == "output_mode is lines, files or count.", "an unknown output_mode is refused with the Linux wording");
-        var rg = CodeRepositorySearch.Ripgrep();
+        var rg = CodeRepositorySearch.Ripgrep(null);
         if (rg != null)
         {
             bool same = BothWays(() => Search(new { pattern = "total" }), out _) && BothWays(() => Search(new { pattern = @"to\w+", regex = true, context = 2 }), out _) &&
@@ -209,7 +209,7 @@ static class ParityFilesChecks
               docs.Messages.IndexOf(pictures[0]) > docs.Messages.FindLastIndex(m => m.Content.Contains("\"tool_result\":\"read_file\"") && m.Content.Contains("Cell 1")),
             "read_file returns an image as a picture after the response's results when the model declares vision");
         check(reads[1].Result.Contains("[Cell 1 · markdown]") && reads[1].Result.Contains("print(1 + 1)") && reads[1].Result.Contains("[Output]") && reads[1].Result.Contains("ValueError: bad"), "a notebook comes back as text with its cells and outputs");
-        check(reads[2].State == "Completed" && reads[2].Result.Contains("Hello from a PDF"), "a PDF comes back as text (" + (CodeDocuments.PdfToText() ?? "Mason's own PDF reader") + "): " + reads[2].Result);
+        check(reads[2].State == "Completed" && reads[2].Result.Contains("Hello from a PDF"), "a PDF comes back as text (" + (CodeDocuments.PdfToText(null) ?? "Mason's own PDF reader") + "): " + reads[2].Result);
         check(CodeDocuments.BuiltInText(Pdf("Built in reader")).Contains("Built in reader"), "Mason's own PDF reader finds the text of a compressed page");
         var blind = Fresh("documents-blind", new());
         File.WriteAllBytes(Path.Combine(blind.Workspace, "dot.png"), png);

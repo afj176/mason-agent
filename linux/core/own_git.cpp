@@ -1,5 +1,7 @@
 #include "own_git.hpp"
 
+#include "programs.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -101,6 +103,8 @@ Result start(const std::string& root, const std::vector<std::string>& arguments,
         for (const char* setting : kPlainDiffs) line.insert(line.end(), {"-c", setting});
     }
     line.insert(line.end(), arguments.begin(), arguments.end());
+    const std::string program = programs::find("git", root);
+    if (program.empty()) throw Error("Git is not installed, or not on PATH.");
     const std::vector<std::string> values = surroundings(settings, call);
     std::vector<char*> argv = pointers(line), environment = pointers(values);
 
@@ -134,10 +138,10 @@ Result start(const std::string& root, const std::vector<std::string>& arguments,
     posix_spawnattr_setsigdefault(&attributes, &ordinary);
     posix_spawnattr_setflags(&attributes, static_cast<short>(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
     pid_t child = -1;
-    const int refused = posix_spawnp(&child, "git", &actions, &attributes, argv.data(), environment.data());
+    const int refused = posix_spawn(&child, program.c_str(), &actions, &attributes, argv.data(), environment.data());
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
-    if (refused != 0) throw Error(refused == ENOENT ? "Git is not installed, or not on PATH." : std::string("Git could not start: ") + std::strerror(refused));
+    if (refused != 0) throw Error(std::string("Git could not start: ") + std::strerror(refused));
     output_end.close();
     error_end.close();
     input_end.close();

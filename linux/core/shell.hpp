@@ -42,7 +42,8 @@ private:
 /// The shell commands run in: bash, else sh.
 std::string path();
 /// Path of bubblewrap (bwrap), which provides the Auto sandbox, or empty when it is missing or cannot create a sandbox here.
-std::string sandbox_tool();
+/// Not one that came with `project`.
+std::string sandbox_tool(const std::string& project = "");
 bool sandbox_available();
 /// The bubblewrap arguments for Auto (docs/design/sandbox.md, built by sandbox::arguments): the whole system read-only,
 /// the project, the cache root, a private /tmp and the project's writable folders writable, protected project paths

@@ -1,5 +1,7 @@
 #include "mcp_environment.hpp"
 
+#include "programs.hpp"
+
 #include <algorithm>
 #include <unistd.h>
 
@@ -104,13 +106,8 @@ std::optional<std::string> find_program(const std::string& given, const std::str
     const std::string name = trim(given);
     if (name.empty()) return std::nullopt;
     if (name.find('/') != std::string::npos) return can_start(name) ? std::optional(name) : std::nullopt;
-    const std::string inside = project.empty() ? "" : (fs::path(project).lexically_normal() / "").string();
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(path ? path : "", ':', false)) {
-        const fs::path program = (fs::path(folder) / name).lexically_normal();
-        if (can_start(program) && (inside.empty() || !starts_with(program.string(), inside))) return program.string();
-    }
-    return std::nullopt;
+    const std::string program = programs::find(name, project);
+    return program.empty() ? std::nullopt : std::optional(program);
 }
 
 std::string require_program(const std::string& name) {

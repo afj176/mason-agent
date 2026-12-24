@@ -25,6 +25,7 @@ static class TrustChecks
             await BeforeACheck(Folder(area, "workflows"), check);
             Milestone(Folder(area, "milestone"), check);
             await Compare(Folder(area, "compare"), check);
+            OwnPrograms(Folder(area, "programs"), check);
         }
         finally { CodeInstructions.Home = priorHome; CodeHooks.Runner = priorRunner; }
     }
@@ -36,6 +37,39 @@ static class TrustChecks
         using var made = Process.Start(new ProcessStartInfo("cmd.exe") { ArgumentList = { "/d", "/c", "mklink", "/J", link, target }, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
         made.WaitForExit();
         if (made.ExitCode != 0) throw new IOException("The junction " + link + " could not be made.");
+    }
+
+    /// <summary>What Mason starts for itself never comes out of the project, however PATH leads there.</summary>
+    static void OwnPrograms(string area, Action<bool, string> check)
+    {
+        string repository = Folder(area, "site"), project = Folder(repository, "app"), planted = Folder(project, "node_modules", ".bin"), above = Folder(repository, "tools"), mine = Folder(area, "programs"), alias = Path.Combine(area, "alias");
+        Folder(repository, ".git"); Junction(alias, planted);
+        var any = Path.Combine(Environment.SystemDirectory, "where.exe");
+        foreach (var folder in new[] { planted, above, mine }) foreach (var name in new[] { "tool.exe", "rg.exe", "pdftotext.exe", "node.exe", "git.exe", "llama-server.exe", "npx.exe" }) File.Copy(any, Path.Combine(folder, name));
+        string real = Path.Combine(mine, "tool.exe"), path = Environment.GetEnvironmentVariable("PATH") ?? "", started = Environment.CurrentDirectory;
+        string Named(string folder) => Path.Combine(folder, "tool.exe");
+        try
+        {
+            string? Search(string? where, params string[] folders) { Environment.SetEnvironmentVariable("PATH", string.Join(Path.PathSeparator, folders)); return CodePrograms.Find("tool.exe", where); }
+            check(Search(project, planted, mine) == real && Search(project, planted) == null && Search(null, planted) == Named(planted), "programs: one in the project is passed over, and there is none when PATH leads nowhere else");
+            check(Search(project, alias, mine) == real, "programs: a link on PATH that leads into the project is passed over");
+            check(Search(project, above, mine) == real && Search(above, planted, mine) == real, "programs: the repository around the project counts as well");
+            var copy = Folder(area, "data", "worktrees", "task"); File.WriteAllText(Path.Combine(copy, ".git"), "gitdir: " + Path.Combine(repository, ".git", "worktrees", "task").Replace('\\', '/') + "\n");
+            check(Search(copy, planted, mine) == real, "programs: a worktree passes over those of the folder it was made from");
+            Environment.CurrentDirectory = project;
+            check(Search(null, Path.Combine("node_modules", ".bin"), mine) == real, "programs: a folder on PATH that isn't named in full is passed over");
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), drive = Path.GetPathRoot(area)!;
+            check(!CodePrograms.FromProject(Path.Combine(home, "scoop", "shims", "rg.exe"), home) && !CodePrograms.FromProject(Path.Combine(drive, "tools", "rg.exe"), drive) && CodePrograms.FromProject(Path.Combine(home, "work", "rg.exe"), Path.Combine(home, "work")),
+                "programs: your own are found also when Mason works in your home folder or on a whole drive");
+
+            Search(project, planted, mine);
+            check(CodeLanguageServers.Find("node", Folder(area, "data"), project) == Path.Combine(mine, "node.exe") && CodeMcpPrograms.Find("npx", project) == Path.Combine(mine, "npx.exe") && CodeDocuments.PdfToText(project) == Path.Combine(mine, "pdftotext.exe"), "programs: language servers, imported MCP servers and PDFs go by it");
+            File.WriteAllText(Path.Combine(project, "notes.txt"), "the needle is here\n"); Search(project, planted);
+            using (var search = new CodeRepositorySearch(new CodeWorkspace(project))) check(search.Search(new("needle"), default) == "notes.txt:1: the needle is here", "programs: a search doesn't start the project's own rg");
+            (string LlamaServer, string Python) Server(string? chosen) => Mason.RuntimeDiscovery.Find(n => n == "PATH" ? planted + Path.PathSeparator + mine : n == "MASON_LLAMA_SERVER" ? chosen : null, area, area, File.Exists, p => CodePrograms.FromProject(p, project));
+            check(Server(null).LlamaServer == Path.Combine(mine, "llama-server.exe") && Server(Path.Combine(planted, "llama-server.exe")).LlamaServer == Path.Combine(planted, "llama-server.exe"), "programs: a model server on PATH isn't taken from the project, one you named is");
+        }
+        finally { Environment.CurrentDirectory = started; Environment.SetEnvironmentVariable("PATH", path); }
     }
 
     // ── the list of trusted folders ──────────────────────────────────────────────────────────────────────

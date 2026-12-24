@@ -18,14 +18,13 @@ public enum TransformersRuntime {
         return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Serve-Transformers.py").path) }
     }
 
-    /// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH.
-    public static func python() -> String? {
+    /// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH that is not the project's.
+    public static func python(for workspace: Workspace? = nil) -> String? {
         var candidates: [String] = []
         if let named = ProcessInfo.processInfo.environment["MASON_PYTHON"], !named.isEmpty { candidates.append(named) }
         if let chosen = Preferences.load().python, !chosen.isEmpty { candidates.append(chosen) }
-        let path = LoginPath.shared.path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
-        candidates += path.split(separator: ":").map { $0 + "/python3" }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        let chosen = candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        return chosen.map { URL(fileURLWithPath: $0).path } ?? OwnPrograms.find("python3", for: workspace)
     }
 
     /// Where PyTorch runs the model: Apple's GPU on Apple silicon, an NVIDIA GPU where its driver is installed, else the CPU.
@@ -84,6 +83,7 @@ public enum TransformersRuntime {
         let arguments = command(model, python: python, script: script, alias: "check", device: device(cpuOnly: cpuOnly), port: 18399, context: MemoryFit.transformersContext(ModelMemory.read(model)), manifest: manifest, checkOnly: true)
         process.executableURL = URL(fileURLWithPath: arguments[0])
         process.arguments = Array(arguments.dropFirst())
+        OwnPrograms.ready(process, from: await LoginPath.shared.readyEnvironment())
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         try process.run()
         let deadline = Date().addingTimeInterval(120)

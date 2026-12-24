@@ -38,19 +38,6 @@ std::vector<std::string> leading(const std::string& record, size_t many) {
     return parts;
 }
 
-/// The checkout's Git folder. A linked worktree's .git is a file that names it.
-fs::path folder(const std::string& root) {
-    const fs::path git = fs::path(root) / ".git";
-    std::error_code failure;
-    if (fs::is_regular_file(git, failure)) {
-        try {
-            if (const std::string link = trim(read_file(git)); starts_with(link, "gitdir:")) return (fs::path(root) / trim(link.substr(7))).lexically_normal();
-        } catch (const std::exception&) {
-        }
-    }
-    return git;
-}
-
 /// Where Git LFS keeps an original in this repository. It is there only when it was downloaded or added here.
 fs::path lfs_original(const std::string& root, const std::string& hash) {
     fs::path git = folder(root);
@@ -177,6 +164,18 @@ const char* const kRuns = "100755";
 const char* const kModule = "160000";
 
 }  // namespace
+
+fs::path folder(const std::string& root) {
+    const fs::path git = fs::path(root) / ".git";
+    std::error_code failure;
+    if (fs::is_regular_file(git, failure)) {
+        try {
+            if (const std::string link = trim(read_file(git)); starts_with(link, "gitdir:")) return (fs::path(root) / trim(link.substr(7))).lexically_normal();
+        } catch (const std::exception&) {
+        }
+    }
+    return git;
+}
 
 bool is_repository(const std::string& root) {
     std::error_code failure;

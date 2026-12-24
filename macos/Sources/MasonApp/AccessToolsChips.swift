@@ -547,7 +547,7 @@ struct AddSkillSection: View {
     @EnvironmentObject var model: AppModel
     @State private var creating = false
 
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -776,7 +776,7 @@ struct AddLanguageSection: View {
     @State private var filter = ""
     @State private var installing: String?
 
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Form {

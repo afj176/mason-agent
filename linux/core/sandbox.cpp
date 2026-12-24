@@ -1,6 +1,7 @@
 #include "sandbox.hpp"
 
 #include "agent.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 #include "sandbox_worktree.hpp"
 
@@ -131,15 +132,6 @@ int kernel_at_least(int major, int minor) {
     int have_major = 0, have_minor = 0;
     std::sscanf(name.release, "%d.%d", &have_major, &have_minor);
     return have_major > major || (have_major == major && have_minor >= minor);
-}
-
-std::string find_bwrap() {
-    const char* search = std::getenv("PATH");
-    for (const std::string& folder : split(search ? search : "/usr/bin:/bin", ':', false)) {
-        const std::string candidate = folder + "/bwrap";
-        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    return "";
 }
 
 /// Runs a program quietly and returns its exit code (or -1), with its output when asked.
@@ -507,7 +499,7 @@ std::vector<std::string> inner_command(const Policy& policy, const std::string& 
 bool overlay_supported() {
     static const bool supported = [] {
         if (!kernel_at_least(5, 11)) return false;
-        const std::string tool = find_bwrap();
+        const std::string tool = programs::find("bwrap");
         std::string help;
         if (tool.empty() || quiet({tool, "--help"}, &help) < 0 || help.find("--overlay-src") == std::string::npos) return false;
         const fs::path base = fs::temp_directory_path() / ("mason-overlay-check-" + new_id().substr(0, 10));

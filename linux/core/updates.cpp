@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "model.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 #include "saved_file.hpp"
 
@@ -117,14 +118,7 @@ std::pair<int, std::string> run(const std::vector<std::string>& arguments, const
 }
 
 /// A program on the PATH (or in the usual folders), or empty.
-std::string program_named(const std::string& name) {
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin:/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    return "";
-}
+std::string program_named(const std::string& name) { return programs::find(name, "", {"/usr/local/bin", "/usr/bin", "/bin"}); }
 
 std::string last_line(const std::string& output) {
     std::vector<std::string> lines = split(output, '\n', false);

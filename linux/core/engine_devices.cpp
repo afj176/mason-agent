@@ -1,4 +1,5 @@
 #include "engine_devices.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 
 #include <algorithm>
@@ -15,15 +16,9 @@ namespace {
 constexpr double kMiB = 1048576.0;
 constexpr std::chrono::seconds kFresh{15}, kLimit{15};
 
-/// A program on the PATH or in the usual folder, looked up once: without it, no program is started for a reading.
-bool has_nvidia_smi() {
-    static const bool found = [] {
-        const char* search = std::getenv("PATH");
-        for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
-            if (::access((folder + "/nvidia-smi").c_str(), X_OK) == 0) return true;
-        }
-        return ::access("/usr/bin/nvidia-smi", X_OK) == 0;
-    }();
+/// Looked up once: without it, no program is started for a reading.
+const std::string& nvidia_smi() {
+    static const std::string found = programs::find("nvidia-smi", "", {"/usr/bin"});
     return found;
 }
 
@@ -219,7 +214,7 @@ std::vector<MemoryReading> parse_nvidia(const std::string& output) {
 
 SystemGraphics read_system(const fs::path& drm_root) {
     SystemGraphics system;
-    if (has_nvidia_smi()) system.nvidia = parse_nvidia(program_output({"nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"}, std::chrono::seconds(3)));
+    if (!nvidia_smi().empty()) system.nvidia = parse_nvidia(program_output({nvidia_smi(), "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"}, std::chrono::seconds(3)));
     system.listed = gpu::read_drm(drm_root, true);
     system.vulkan_loader = llama::vulkan_loader();
     try {

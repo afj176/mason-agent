@@ -279,10 +279,10 @@ public enum Shell {
         "$1" -c "$2" <&5 >&3 2>&4 3>&- 4>&- 5<&- &
         child=$!
         exec 5<&-
-        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; sleep 0.2; done ) >/dev/null 2>&1 3>&- 4>&- &
+        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; /bin/sleep 0.2; done ) >/dev/null 2>&1 3>&- 4>&- &
         wait $child
         code=$?
-        for moment in 1 2 3 4 5; do kill -0 -$child || exit $code; sleep 0.1; done
+        for moment in 1 2 3 4 5; do kill -0 -$child || exit $code; /bin/sleep 0.1; done
         kill -9 -$child
         exit $code
         """

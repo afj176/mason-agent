@@ -4,6 +4,7 @@
 #include "computer.hpp"
 #include "design_board.hpp"
 #include "numbers.hpp"
+#include "programs.hpp"
 #include "rx.hpp"
 #include "saved_file.hpp"
 #include "transfer.hpp"
@@ -1536,19 +1537,12 @@ std::vector<std::string> open_arguments(const std::string& session_file, const s
 }
 
 std::string app_program() {
-    std::vector<std::string> candidates;
     // MASON_AGENT names the one program to use, when it is set.
     if (const char* named = std::getenv("MASON_AGENT"); named && *named) return access(named, X_OK) == 0 ? std::string(named) : std::string();
     std::error_code failure;
     const fs::path self = fs::read_symlink("/proc/self/exe", failure);
-    if (!failure) candidates.push_back((self.parent_path() / "mason-agent").string());
-    if (const char* path = std::getenv("PATH")) {
-        for (const std::string& folder : split(path, ':', false)) candidates.push_back(folder + "/mason-agent");
-    }
-    for (const std::string& candidate : candidates) {
-        if (access(candidate.c_str(), X_OK) == 0 && !fs::is_directory(candidate, failure)) return candidate;
-    }
-    return "";
+    if (const fs::path beside = self.parent_path() / "mason-agent"; !failure && access(beside.c_str(), X_OK) == 0 && !fs::is_directory(beside, failure)) return beside.string();
+    return programs::find("mason-agent");
 }
 
 std::string hand_off(SessionStore& store, Session& session, const std::string& frame_name) {

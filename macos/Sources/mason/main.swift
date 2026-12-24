@@ -160,6 +160,7 @@ final class CLI: ModelSelection {
             }
             guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
             let workspace = try Workspace(path: values["workspace"] ?? FileManager.default.currentDirectoryPath)
+            OwnPrograms.workedIn = workspace.root.path
             guard enter(workspace.root.path, home: DataHome.url, yes: flags.contains("trust")) else { return 0 }
             // The index is read first; only the session in use is read from its file (harness-speed.md §9).
             let store = try SessionStore(lazily: true)
@@ -1781,7 +1782,7 @@ final class CLI: ModelSelection {
         case "python":
             var preferences = Preferences.load()
             if !argument.isEmpty {
-                let path = (argument as NSString).expandingTildeInPath
+                let path = URL(fileURLWithPath: (argument as NSString).expandingTildeInPath).path
                 guard FileManager.default.isExecutableFile(atPath: path) else { throw MasonError("\(path) is not a program.") }
                 preferences.python = path; try preferences.save()
             }

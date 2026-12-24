@@ -5,6 +5,7 @@
 
 #include "mcp.hpp"
 #include "numbers.hpp"
+#include "programs.hpp"
 #include "saved_file.hpp"
 #include "shell.hpp"
 #include "tool_failure.hpp"
@@ -150,9 +151,10 @@ std::string base64(const std::string& bytes) {
     return text;
 }
 
-/// What a program prints, up to 32 MiB. The program is found on the PATH.
-std::string output_of(const std::string& command, const std::string& missing) {
-    FILE* stream = popen((command + " 2>/dev/null").c_str(), "r");
+/// What a program prints, up to 32 MiB. The arguments are as a shell reads them.
+std::string output_of(const std::string& name, const std::string& arguments, const std::string& missing) {
+    const std::string program = programs::find(name);
+    FILE* stream = program.empty() ? nullptr : popen((shell::quote(program) + " " + arguments + " 2>/dev/null").c_str(), "r");
     if (!stream) throw Error(missing);
     std::string text;
     char buffer[8192];
@@ -191,8 +193,8 @@ ChatAttachment ChatAttachment::from_file(const fs::path& file) {
     }
     if (kind == ".pdf" || kind == ".docx") {
         if (size > kMaxDocumentBytes) throw Error(name + " is larger than 20 MiB.");
-        std::string text = kind == ".pdf" ? output_of("pdftotext -layout " + shell::quote(file.string()) + " -", "Reading a PDF needs the pdftotext program (poppler-utils).")
-                                          : word_text(output_of("unzip -p " + shell::quote(file.string()) + " word/document.xml", "Reading a Word document needs the unzip program."));
+        std::string text = kind == ".pdf" ? output_of("pdftotext", "-layout " + shell::quote(file.string()) + " -", "Reading a PDF needs the pdftotext program (poppler-utils).")
+                                          : word_text(output_of("unzip", "-p " + shell::quote(file.string()) + " word/document.xml", "Reading a Word document needs the unzip program."));
         if (!is_valid_utf8(text)) {
             for (char& c : text) {
                 if (static_cast<unsigned char>(c) >= 0x80) c = '?';

@@ -112,14 +112,9 @@ public enum LanguageServers {
         return folders
     }
 
-    static func find(_ name: String, home: URL = DataHome.url) -> String? {
+    static func find(_ name: String, home: URL = DataHome.url, in workspace: Workspace? = nil) -> String? {
         if name.contains("/") { return FileManager.default.isExecutableFile(atPath: name) ? name : nil }
-        for folder in searchFolders(home: home) {
-            let candidate = folder + "/" + name
-            var directory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: candidate, isDirectory: &directory), !directory.boolValue, FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        return nil
+        return OwnPrograms.find(name, in: searchFolders(home: home), for: workspace)
     }
 
     /// Servers the user names themselves, by extension: `language-servers.json` in Mason's data folder and the
@@ -134,15 +129,16 @@ public enum LanguageServers {
     }
 
     /// The language server for a file of this kind, when one is installed.
-    public static func server(for kind: String, home: URL = DataHome.url) -> Server? {
+    public static func server(for kind: String, home: URL = DataHome.url, in workspace: Workspace? = nil) -> Server? {
         let entry = language(for: kind)
         let id = entry?.others[kind] ?? entry?.languageId ?? kind
-        if let named = overrides(home: home)[kind], let first = named.first, let program = find(first, home: home) {
-            return Server(name: URL(fileURLWithPath: program).lastPathComponent, command: [program] + named.dropFirst(), languageId: id)
+        if let named = overrides(home: home)[kind], let first = named.first, let program = find(first, home: home, in: workspace), let command = OwnPrograms.command(program, for: workspace) {
+            return Server(name: URL(fileURLWithPath: program).lastPathComponent, command: command + named.dropFirst(), languageId: id)
         }
         guard let entry else { return nil }
         for candidate in entry.candidates {
-            if let program = find(candidate[0], home: home) { return Server(name: candidate[0], command: [program] + candidate.dropFirst(), languageId: id) }
+            guard let program = find(candidate[0], home: home, in: workspace), let command = OwnPrograms.command(program, for: workspace) else { continue }
+            return Server(name: candidate[0], command: command + candidate.dropFirst(), languageId: id)
         }
         return nil
     }
@@ -332,29 +328,27 @@ public enum LanguageServers {
     static let toolNames = ["npm": "Node.js (npm)", "go": "Go", "dotnet": "the .NET SDK", "rustup": "rustup", "gem": "Ruby (gem)"]
 
     /// Installs a language's server with the language's own tool. Nothing is installed without this being called.
-    public static func install(_ language: Language, home: URL = DataHome.url) async throws -> String {
+    public static func install(_ language: Language, home: URL = DataHome.url, in workspace: Workspace? = nil) async throws -> String {
         guard let plan = installer(language, home: home) else {
             if case .hint(let text) = language.install { throw MasonError("Mason cannot install the \(language.name) server itself. \(text)") }
             throw MasonError("Mason cannot install the \(language.name) server itself.")
         }
-        guard let program = find(plan.needs, home: home) else {
+        guard let program = find(plan.needs, home: home, in: workspace) else {
             throw MasonError("Installing the \(language.name) server needs \(toolNames[plan.needs] ?? plan.needs), which was not found on this computer.")
         }
         try FileManager.default.createDirectory(at: folder(home: home).appendingPathComponent("bin"), withIntermediateDirectories: true)
-        let result = await runProgram([program] + plan.arguments, environment: plan.environment, timeout: 900)
-        if let server = server(for: language.extensions[0], home: home), result.status == 0 { return "Installed \(server.name) for \(language.name)." }
+        let result = await runProgram([program] + plan.arguments, environment: plan.environment, for: workspace, timeout: 900)
+        if let server = server(for: language.extensions[0], home: home, in: workspace), result.status == 0 { return "Installed \(server.name) for \(language.name)." }
         let tail = String(result.output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(1500))
         throw MasonError("Installing the \(language.name) server did not work (\(plan.needs) exit \(result.status))." + (tail.isEmpty ? "" : "\n" + tail))
     }
 
     /// Runs a program with this account, outside the sandbox, and returns what it printed.
-    static func runProgram(_ arguments: [String], environment: [String: String], timeout: TimeInterval) async -> (status: Int32, output: String) {
+    static func runProgram(_ arguments: [String], environment: [String: String], for workspace: Workspace? = nil, timeout: TimeInterval) async -> (status: Int32, output: String) {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: arguments[0])
         process.arguments = Array(arguments.dropFirst())
-        var all = await LoginPath.shared.readyEnvironment()
-        for (name, value) in environment { all[name] = value }
-        process.environment = all
+        OwnPrograms.ready(process, for: workspace, from: await LoginPath.shared.readyEnvironment().merging(environment) { $1 })
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
@@ -384,24 +378,24 @@ public enum LanguageServers {
         """
 
     /// One language's state: its server when installed, otherwise how to get one.
-    public static func state(_ language: Language, home: URL = DataHome.url) -> (installed: String?, action: String) {
-        if let server = server(for: language.extensions[0], home: home) { return (server.name, "") }
+    public static func state(_ language: Language, home: URL = DataHome.url, in workspace: Workspace? = nil) -> (installed: String?, action: String) {
+        if let server = server(for: language.extensions[0], home: home, in: workspace) { return (server.name, "") }
         // Python is still checked without a server, by the Jedi that ships with Mason.
         let before = language.key == "python" ? "syntax errors only, from the Jedi that ships with Mason. For type errors: " : ""
         if let plan = installer(language, home: home) {
             let tool = toolNames[plan.needs] ?? plan.needs
-            return (nil, before + (find(plan.needs, home: home) == nil ? "needs \(tool) first, then /languages install \(language.key)" : "/languages install \(language.key) (uses \(plan.needs))"))
+            return (nil, before + (find(plan.needs, home: home, in: workspace) == nil ? "needs \(tool) first, then /languages install \(language.key)" : "/languages install \(language.key) (uses \(plan.needs))"))
         }
         if case .hint(let text) = language.install { return (nil, text) }
         return (nil, "")
     }
 
     /// The same state in words for a settings row, and whether an Install button belongs beside it.
-    public static func described(_ language: Language, home: URL = DataHome.url) -> (text: String, canInstall: Bool) {
-        if let server = server(for: language.extensions[0], home: home) { return ("\(server.name), installed", false) }
+    public static func described(_ language: Language, home: URL = DataHome.url, in workspace: Workspace? = nil) -> (text: String, canInstall: Bool) {
+        if let server = server(for: language.extensions[0], home: home, in: workspace) { return ("\(server.name), installed", false) }
         let before = language.key == "python" ? "Checked for syntax errors by the Jedi that ships with Mason. Pyright adds type errors. " : "Not installed. "
         if let plan = installer(language, home: home) {
-            if find(plan.needs, home: home) != nil { return (language.key == "python" ? before.trimmingCharacters(in: .whitespaces) : "Not installed", true) }
+            if find(plan.needs, home: home, in: workspace) != nil { return (language.key == "python" ? before.trimmingCharacters(in: .whitespaces) : "Not installed", true) }
             return (before + "Installing it needs \(toolNames[plan.needs] ?? plan.needs) first.", false)
         }
         if case .hint(let text) = language.install { return (before + text, false) }
@@ -424,20 +418,20 @@ public enum LanguageServers {
             guard words.count == 2, let language = known.first(where: { $0.key == words[1].lowercased() || $0.name.lowercased() == words[1].lowercased() }) else {
                 throw MasonError("Use /languages install NAME, with a name from /languages all.")
             }
-            return try await install(language, home: home)
+            return try await install(language, home: home, in: workspace)
         case "", "all":
             let everything = words.first == "all" || workspace == nil
             let listed = everything ? known : present(in: workspace!)
             var lines: [String] = []
             for language in listed {
-                let state = state(language, home: home)
+                let state = state(language, home: home, in: workspace)
                 var line = "\(language.name) [\(language.key)]  ·  "
                 line += state.installed.map { "\($0), installed" } ?? ("not installed: " + state.action)
                 lines.append(line)
             }
             if !everything {
                 let scripts = workspace.map { present(scripts: $0) } ?? false
-                if scripts { lines.append("TypeScript and JavaScript  ·  " + (SymbolService.helper(for: "ts") != nil ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)")) }
+                if scripts { lines.append("TypeScript and JavaScript  ·  " + (SymbolService.helper(for: "ts", in: workspace) != nil ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)")) }
             }
             for (kind, command) in overrides(home: home).sorted(by: { $0.key < $1.key }) { lines.append(".\(kind) files  ·  \(command.joined(separator: " ")), named by you") }
             if lines.isEmpty { return "No file in this project is in a language Mason knows a server for. /languages all lists them." }
@@ -845,7 +839,7 @@ extension Agent {
         if SymbolService.script.contains(kind) {
             return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
         }
-        guard let server = LanguageServers.server(for: kind) else {
+        guard let server = LanguageServers.server(for: kind, in: workspace) else {
             if SymbolService.python.contains(kind) {
                 return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
             }

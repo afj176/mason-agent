@@ -540,11 +540,11 @@ public enum AddTools {
     public static let allLanguagesTitle = "All languages"
     public static let findLanguage = "Find a language"
 
-    static func languageRow(_ language: LanguageServers.Language, home: URL) -> LanguageRow {
-        if let server = LanguageServers.server(for: language.extensions[0], home: home) {
+    static func languageRow(_ language: LanguageServers.Language, home: URL, in workspace: Workspace?) -> LanguageRow {
+        if let server = LanguageServers.server(for: language.extensions[0], home: home, in: workspace) {
             return LanguageRow(id: language.key, name: language.name, state: "Installed · " + server.name, canInstall: false, hint: "")
         }
-        let said = LanguageServers.described(language, home: home)
+        let said = LanguageServers.described(language, home: home, in: workspace)
         return LanguageRow(id: language.key, name: language.name, state: "", canInstall: said.canInstall, hint: said.canInstall ? "" : said.text)
     }
 
@@ -552,12 +552,12 @@ public enum AddTools {
     /// project has scripts), then every other language in the catalogue. A language in the first is not repeated.
     public static func languages(workspace: Workspace?, home: URL = DataHome.url) -> (project: [LanguageRow], all: [LanguageRow]) {
         let present = workspace.map { LanguageServers.present(in: $0) } ?? []
-        var project = present.map { languageRow($0, home: home) }
+        var project = present.map { languageRow($0, home: home, in: workspace) }
         if let workspace, LanguageServers.present(scripts: workspace) {
             project.append(LanguageRow(id: "typescript", name: "TypeScript and JavaScript", state: "Built in", canInstall: false, hint: ""))
         }
         let listed = Set(present.map(\.key))
-        let all = LanguageServers.known.filter { !listed.contains($0.key) }.map { languageRow($0, home: home) }
+        let all = LanguageServers.known.filter { !listed.contains($0.key) }.map { languageRow($0, home: home, in: workspace) }
         return (project, all)
     }
 

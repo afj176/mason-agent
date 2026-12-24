@@ -47,6 +47,7 @@
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
 #include "preview.hpp"
+#include "programs.hpp"
 #include "network.hpp"
 #include "bundles.hpp"
 #include "browse.hpp"
@@ -9864,7 +9865,7 @@ static void test_harness_parity_gaps() {
         queries[2].regex = true;
         queries[3].pattern = "needle";
         queries[3].glob = "*.cpp";
-        if (Workspace::ripgrep_available()) {
+        if (!programs::find("rg").empty()) {
             for (const Workspace::Grep& query : queries) {
                 Workspace::use_ripgrep = true;
                 const std::string with = render(query);

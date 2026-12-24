@@ -1702,7 +1702,7 @@ public sealed partial class MainWindow
         shells.SelectionChanged += (_, _) =>
         {
             if (updating || session == null || codeOperation != null) return;
-            var kind = shellKinds[Math.Max(0, shells.SelectedIndex)]; var executable = CodeShells.Find(kind);
+            var kind = shellKinds[Math.Max(0, shells.SelectedIndex)]; var executable = CodeShells.Find(kind, session.Workspace);
             if (kind != CodeShellKind.Direct && executable == null)
             {
                 state.Text = CodeShells.Name(kind) + " was not found. Install it or choose another shell; the previous selection is retained.";

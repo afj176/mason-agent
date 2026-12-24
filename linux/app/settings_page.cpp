@@ -1120,8 +1120,8 @@ void SettingsPage::refresh() {
         for (const Language& entry : language_servers::known()) languages.push_back(&entry);
     }
     for (const Language* language : languages) {
-        const LanguageState found = language_servers::state(*language, home);
-        const auto [said, can_install] = language_servers::described(*language, home);
+        const LanguageState found = language_servers::state(*language, home, workspace);
+        const auto [said, can_install] = language_servers::described(*language, home, workspace);
         // With no project open every language is listed, so only the ones that can be acted on are shown.
         if (every_language && !found.installed && !can_install) continue;
         AdwActionRow* line = row(language_group, language->name, said);

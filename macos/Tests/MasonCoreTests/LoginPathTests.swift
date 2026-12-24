@@ -160,7 +160,7 @@ final class LoginPathTests: XCTestCase {
         let installer = await LanguageServers.runProgram(["/bin/sh", "-c", "mason-test-tool"], environment: [:], timeout: 20)
         XCTAssertEqual(installer.output, "found it\n")
         XCTAssertEqual(LanguageServers.find("mason-test-tool", home: folder), folder.path + "/tools/mason-test-tool")
-        XCTAssertEqual(SymbolService.onPath("mason-test-tool"), folder.path + "/tools/mason-test-tool")
+        XCTAssertEqual(OwnPrograms.find("mason-test-tool"), folder.path + "/tools/mason-test-tool")
         // A project of its own: a server's program inside the project is passed over.
         let project = folder.appendingPathComponent("project")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)

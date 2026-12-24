@@ -53,6 +53,7 @@ core_sources = files(
   'core/trust.cpp', 'core/imports.cpp', 'core/project_command.cpp', 'core/sandbox_git.cpp',
   'core/chat_context.cpp',
   'core/saved_file.cpp',
+  'core/programs.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
 core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define])

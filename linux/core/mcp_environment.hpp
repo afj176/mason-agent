@@ -25,8 +25,8 @@ void validate_environment(const McpServer& server);
 /// servers had variables still hold.
 std::string environment_key(const McpServer& server);
 
-/// The full path of a program: as given, or for a bare name such as npx the first one on PATH. Programs inside `project`
-/// are passed over. Nothing when there is none Mason can start.
+/// The full path of a program: as given, or for a bare name such as npx the first one on PATH that didn't come with
+/// `project` (programs.hpp). Nothing when there is none Mason can start.
 std::optional<std::string> find_program(const std::string& name, const std::string& project = "");
 /// The program a person typed, by its full path; throws Error when it is not there. One that names a variable is left as
 /// typed and looked at when it starts.

@@ -830,9 +830,10 @@ void MainWindow::refresh_add_tools() {
         bool can_install;
     };
     std::vector<Shown> languages;
+    const std::string project = controller_.session() ? controller_.session()->workspace : "";
     for (const Language& entry : language_servers::known()) {
-        const auto [said, can_install] = language_servers::described(entry, home);
-        languages.push_back({&entry, language_servers::state(entry, home), said, can_install});
+        const auto [said, can_install] = language_servers::described(entry, home, project);
+        languages.push_back({&entry, language_servers::state(entry, home, project), said, can_install});
     }
     std::string print = add_tools_scripts_ ? "scripts|" : "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";

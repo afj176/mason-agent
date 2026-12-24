@@ -274,7 +274,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                 report = symbols::query(workspace, path, line, column, mode, cancel);
             } else {
                 const std::string extension = fs::path(path).extension().string();
-                const std::optional<LanguageServer> server = language_servers::server_for(extension.empty() ? "" : extension.substr(1));
+                const std::optional<LanguageServer> server = language_servers::server_for(extension.empty() ? "" : extension.substr(1), data_home(), workspace.root());
                 if (!server) throw Error("No language server for " + (extension.empty() ? std::string("this file") : extension + " files") + " was found on this computer.");
                 // A language server may run the project's build, and a script has nobody to ask, so it only runs sandboxed.
                 if (!shell::sandbox_available()) throw Error(server->name + " is only started inside the sandbox here, and the sandbox is unavailable.");

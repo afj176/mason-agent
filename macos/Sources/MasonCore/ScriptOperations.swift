@@ -176,6 +176,7 @@ public enum ScriptOperations {
             }
             if operation == "exec", values["workspace"] == nil { values["workspace"] = FileManager.default.currentDirectoryPath }
             let workspace = try Workspace(path: try get("workspace"))
+            OwnPrograms.workedIn = workspace.root.path
             switch operation {
             case "map":
                 let query = try get("query")
@@ -261,7 +262,7 @@ public enum ScriptOperations {
                 if SymbolService.python.contains(kind) || SymbolService.script.contains(kind) {
                     report = try await SymbolService.query(workspace, path: path, line: line, column: column, mode: mode)
                 } else {
-                    guard let server = LanguageServers.server(for: kind) else { throw MasonError("No language server for .\(kind) files was found on this computer.") }
+                    guard let server = LanguageServers.server(for: kind, in: workspace) else { throw MasonError("No language server for .\(kind) files was found on this computer.") }
                     // A language server may run the project's build, and a script has nobody to ask, so it only runs sandboxed.
                     guard Shell.sandboxAvailable else { throw MasonError("\(server.name) is only started inside the sandbox here, and the sandbox is unavailable.") }
                     report = try await LanguageServers.query(workspace, server: server, path: path, line: line, column: column, mode: mode, sandboxed: true)

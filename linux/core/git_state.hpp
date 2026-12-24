@@ -8,6 +8,8 @@ namespace mason::git_state {
 
 /// True when the project folder holds .git (a folder, or the file a linked worktree has).
 bool is_repository(const std::string& root);
+/// The checkout's Git folder. A linked worktree's .git is a file that names it.
+fs::path folder(const std::string& root);
 
 /// One file that differs from HEAD, relative to the project. `base` is Git's name for HEAD's version of it, empty when
 /// HEAD does not have the file. `link`: what HEAD has there is a link, so that version is no file's content. `runs`: HEAD's

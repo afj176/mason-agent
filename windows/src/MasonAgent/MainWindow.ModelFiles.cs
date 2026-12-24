@@ -119,7 +119,7 @@ public sealed partial class MainWindow
         try
         {
             if (!select) Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo("explorer.exe", select ? "/select,\"" + path + "\"" : "\"" + path + "\"") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(CodePrograms.Explorer, select ? "/select,\"" + path + "\"" : "\"" + path + "\"") { UseShellExecute = true });
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException) { status.Text = "Couldn't open File Explorer: " + e.Message; }
     }

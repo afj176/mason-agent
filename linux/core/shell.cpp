@@ -1,6 +1,7 @@
 #include "shell.hpp"
 
 #include "network.hpp"
+#include "programs.hpp"
 #include "sandbox.hpp"
 #include "sandbox_worktree.hpp"
 
@@ -11,6 +12,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -24,15 +27,6 @@ namespace mason::shell {
 namespace {
 
 bool executable(const std::string& file) { return ::access(file.c_str(), X_OK) == 0; }
-
-std::string find_program(const std::string& name) {
-    const char* search = std::getenv("PATH");
-    for (const std::string& folder : split(search ? search : "/usr/bin:/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        if (executable(candidate)) return candidate;
-    }
-    return "";
-}
 
 std::vector<char*> to_argv(const std::vector<std::string>& arguments) {
     std::vector<char*> argv;
@@ -62,23 +56,35 @@ std::string path() {
     return "/bin/sh";
 }
 
-std::string sandbox_tool() {
-    static const std::string found = [] {
-        const std::string tool = find_program("bwrap");
-        if (tool.empty()) return std::string();
-        // Some systems install bubblewrap but forbid unprivileged user namespaces; then it cannot create a sandbox.
-        const pid_t child = fork();
-        if (child == 0) {
-            const int null = open("/dev/null", O_RDWR);
-            dup2(null, 0); dup2(null, 1); dup2(null, 2);
-            execl(tool.c_str(), "bwrap", "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "/bin/true", static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        int status = 0;
-        if (child < 0 || waitpid(child, &status, 0) < 0) return std::string();
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? tool : std::string();
-    }();
-    return found;
+namespace {
+/// Some systems install bubblewrap but forbid unprivileged user namespaces; then it cannot create a sandbox.
+bool makes_a_sandbox(const std::string& tool) {
+    const pid_t child = fork();
+    if (child == 0) {
+        const int null = open("/dev/null", O_RDWR);
+        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        execl(tool.c_str(), "bwrap", "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "/bin/true", static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+}  // namespace
+
+std::string sandbox_tool(const std::string& project) {
+    // Looked up once for a project, and each one found is tried once.
+    static std::mutex lock;
+    static std::map<std::string, std::string> found;
+    static std::map<std::string, bool> tried;
+    std::lock_guard<std::mutex> guard(lock);
+    const auto [tool, first] = found.try_emplace(project);
+    if (!first) return tool->second;
+    const std::string program = programs::find("bwrap", project);
+    if (program.empty()) return "";
+    const auto [works, untried] = tried.try_emplace(program);
+    if (untried) works->second = makes_a_sandbox(program);
+    if (works->second) tool->second = program;
+    return tool->second;
 }
 
 bool sandbox_available() { return !sandbox_tool().empty(); }
@@ -128,7 +134,8 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
     } layer;
     if (sandboxed) {
-        if (!sandbox_available()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
+        const std::string tool = sandbox_tool(workspace.root());
+        if (tool.empty()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
         policy = sandbox::policy_for(workspace.root(), workspace.project());
         if (policy.executable.empty()) throw Error("The sandbox could not find Mason's own program to start the command with. No unrestricted fallback was run.");
         if (network) {
@@ -158,7 +165,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         worktree_settings = std::make_unique<sandbox::WorktreePlaceholder>(workspace.root());
         git_placeholders = std::make_unique<sandbox::GitPlaceholders>(policy.git);
         arguments = sandbox::arguments(policy);
-        arguments.insert(arguments.begin(), sandbox_tool());
+        arguments.insert(arguments.begin(), tool);
         const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
         arguments.insert(arguments.end(), inner.begin(), inner.end());
     } else {

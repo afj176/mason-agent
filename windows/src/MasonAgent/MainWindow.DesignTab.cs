@@ -987,7 +987,7 @@ public sealed partial class MainWindow
         showInFolder.Click += (_, _) =>
         {
             if (showInFolder.Tag is not string file) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + file + "\"") { UseShellExecute = true }); }
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CodePrograms.Explorer, "/select,\"" + file + "\"") { UseShellExecute = true }); }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { host.Say(e.Message); }
         };
         exportFlyout.Opening += (_, _) => { exportOpen = true; saved = null; RenderExport(); RenderHint(); };

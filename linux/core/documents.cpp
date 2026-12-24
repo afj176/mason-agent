@@ -1,5 +1,7 @@
 #include "documents.hpp"
 
+#include "programs.hpp"
+
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -49,8 +51,10 @@ std::string data_url(const std::string& path, const std::string& bytes) {
     return "data:image/" + ext + ";base64," + base64(bytes);
 }
 
-std::string pdf_text(const std::string& file, const CancelToken& cancel) {
+std::string pdf_text(const std::string& file, const std::string& project, const CancelToken& cancel) {
     check_cancel(cancel);
+    const std::string program = programs::find("pdftotext", project);
+    if (program.empty()) throw Error("Reading a PDF needs pdftotext (the poppler-utils package), which is not installed.");
     // pdftotext (poppler-utils) writes the text to stdout; run directly, without a shell.
     int out[2];
     if (pipe(out) != 0) throw Error("The PDF could not be read.");
@@ -59,7 +63,7 @@ std::string pdf_text(const std::string& file, const CancelToken& cancel) {
         dup2(out[1], 1);
         close(out[0]);
         close(out[1]);
-        execlp("pdftotext", "pdftotext", "-layout", "-q", file.c_str(), "-", static_cast<char*>(nullptr));
+        execl(program.c_str(), "pdftotext", "-layout", "-q", file.c_str(), "-", static_cast<char*>(nullptr));
         _exit(127);
     }
     close(out[1]);
@@ -72,8 +76,7 @@ std::string pdf_text(const std::string& file, const CancelToken& cancel) {
     close(out[0]);
     int status = 0;
     if (child > 0) waitpid(child, &status, 0);
-    if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) == 127) throw Error("Reading a PDF needs pdftotext (the poppler-utils package), which is not installed.");
-    if (WEXITSTATUS(status) != 0) throw Error("pdftotext could not read this PDF.");
+    if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) throw Error("pdftotext could not read this PDF.");
     if (!is_valid_utf8(text)) {
         for (char& c : text) {
             if (static_cast<unsigned char>(c) >= 0x80) c = '?';

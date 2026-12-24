@@ -116,7 +116,7 @@ public sealed partial class MainWindow
             {
                 var path = scope == null ? Path.Combine(Store.Root, "skills") : Path.Combine(scope.Root, ".mason", "skills");
                 Directory.CreateDirectory(path);
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CodePrograms.Explorer, "\"" + path + "\"") { UseShellExecute = true });
             }
             catch (Exception e) { fail(e); }
         });
@@ -278,14 +278,14 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(filter, "Find a language");
         FrameworkElement Card(CodeLanguage language)
         {
-            var state = CodeLanguageServers.State(language, Store.Root);
-            var (described, canInstall) = CodeLanguageServers.Described(language, Store.Root);
+            var state = CodeLanguageServers.State(language, Store.Root, scope?.Root);
+            var (described, canInstall) = CodeLanguageServers.Described(language, Store.Root, scope?.Root);
             if (state.Installed != null) return SettingsCard("", language.Name, "Installed · " + state.Installed);
             if (!canInstall) return SettingsCard("", language.Name, described);
             var install = Button("Install", async (sender, _) =>
             {
                 var pressed = (Button)sender; pressed.IsEnabled = false;
-                try { say("Installing the " + language.Name + " server. This can take a few minutes.", InfoBarSeverity.Informational); say(await Task.Run(() => CodeLanguageServers.Install(language, Store.Root, cancellation)), InfoBarSeverity.Success); }
+                try { say("Installing the " + language.Name + " server. This can take a few minutes.", InfoBarSeverity.Informational); say(await Task.Run(() => CodeLanguageServers.Install(language, Store.Root, cancellation, scope?.Root)), InfoBarSeverity.Success); }
                 catch (Exception e) when (e is InvalidOperationException or IOException or OperationCanceledException) { fail(e); }
                 Render();
             });

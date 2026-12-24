@@ -462,7 +462,7 @@ final class HarnessParityTests: XCTestCase {
     }
 
     func testRipgrepGivesTheSameResultsWhenInstalled() throws {
-        try XCTSkipIf(Ripgrep.path == nil, "ripgrep is not installed here")
+        try XCTSkipIf(Ripgrep.path() == nil, "ripgrep is not installed here")
         try write("a.txt", "one\ntwo needle\n")
         try write("b.txt", "nothing\n")
         let workspace = try Workspace(path: folder.path)

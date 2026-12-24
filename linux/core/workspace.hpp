@@ -83,10 +83,9 @@ public:
     std::vector<GrepLine> grep(const Grep& query, size_t* matched_lines = nullptr) const;
     /// Whether search uses ripgrep when `rg` is on PATH; tests switch it off to compare.
     static inline bool use_ripgrep = true;
-    static bool ripgrep_available();
 
 private:
-    std::map<std::string, std::set<int>> ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const;
+    std::map<std::string, std::set<int>> ripgrep_matches(const std::string& program, const Grep& query, const std::vector<std::string>& paths) const;
     std::string root_, project_;
     /// The folder as it was given, when that differs from the real one (a link to it).
     std::string given_;

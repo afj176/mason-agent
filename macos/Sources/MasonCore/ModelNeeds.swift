@@ -159,6 +159,7 @@ public enum ModelNeeds {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        OwnPrograms.ready(process, from: await LoginPath.shared.readyEnvironment())
         process.qualityOfService = .utility
         process.standardOutput = handle; process.standardError = handle; process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
