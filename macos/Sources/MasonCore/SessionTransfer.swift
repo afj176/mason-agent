@@ -71,14 +71,15 @@ public enum SessionTransfer {
         return Fork(session: fork, request: turn.request, restored: restored, skipped: skipped, left: left)
     }
 
-    /// What was typed after /export: a file's name, which can have spaces in it, and "sanitized" as the last word. Nil when
-    /// no file is named.
+    /// What was typed after /export: a file's name, which can have spaces in it, and "sanitized" as the last or the first
+    /// word. Nil when no file is named.
     public static func exportWords(_ typed: String) -> (name: String, sanitized: Bool)? {
-        let name = typed.trimmingCharacters(in: .whitespaces)
-        guard let last = name.split(whereSeparator: \.isWhitespace).last else { return nil }
-        guard last.lowercased() == "sanitized" else { return (name, false) }
-        let rest = name.dropLast(last.count).trimmingCharacters(in: .whitespaces)
-        return rest.isEmpty ? nil : (rest, true)
+        let name = typed.trimmingCharacters(in: .whitespaces), words = name.split(whereSeparator: \.isWhitespace)
+        guard let first = words.first, let last = words.last else { return nil }
+        let rest: Substring
+        if last.lowercased() == "sanitized" { rest = name.dropLast(last.count) } else if first.lowercased() == "sanitized" { rest = name.dropFirst(first.count) } else { return (name, false) }
+        let file = rest.trimmingCharacters(in: .whitespaces)
+        return file.isEmpty ? nil : (file, true)
     }
 
     /// The session as a file. With `sanitize` it is `SanitizedCopy`.

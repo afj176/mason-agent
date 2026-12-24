@@ -20,9 +20,24 @@ static class SanitizedExportChecks
 
     public static void Run(string root, Action<bool, string> check)
     {
+        Words(check);
         Texts(check);
         Copies(root, check);
         Speed(check);
+    }
+
+    /// <summary>The word counts before and after a name, and a name with spaces stays whole: with a part of it lost, the whole
+    /// session could be saved where a sanitized copy was asked for.</summary>
+    static void Words(Action<bool, string> check)
+    {
+        (string Typed, string Name, bool Sanitized)[] lines =
+        [
+            ("session.json", "session.json", false), ("session.json sanitized", "session.json", true), ("My chat of today.json", "My chat of today.json", false),
+            ("  ~/My chat.json   Sanitized ", "~/My chat.json", true), ("sanitized My chat.json", "My chat.json", true), ("\"C:\\My notes\\a b.json\" sanitized", "C:\\My notes\\a b.json", true),
+            ("my sanitized chat.json", "my sanitized chat.json", false), ("sanitized.json", "sanitized.json", false), ("sanitized", "", true), ("", "", false),
+        ];
+        var wrong = lines.Where(l => CodeSessionTransfer.ExportWords(l.Typed) != (l.Name, l.Sanitized)).Select(l => l.Typed).ToArray();
+        check(wrong.Length == 0, "/export takes the file's name and the word \"sanitized\" apart" + (wrong.Length == 0 ? "" : ": " + string.Join(" / ", wrong)));
     }
 
     static void Texts(Action<bool, string> check)

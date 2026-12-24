@@ -1879,10 +1879,9 @@ private:
             return true;
         }
         if (name == "/export") {
-            const std::vector<std::string> words = split(rest, ' ', false);
-            if (words.empty()) throw Error("Use /export FILE, or /export FILE sanitized.");
-            const bool sanitize = words.size() > 1 && to_lower(words[1]) == "sanitized";
-            const fs::path file = fs::absolute(starts_with(words[0], "~/") ? fs::path(home_dir()) / words[0].substr(2) : fs::path(words[0]));
+            const auto [name_given, sanitize] = transfer::export_line(rest);
+            if (name_given.empty()) throw Error("Use /export FILE, or /export FILE sanitized.");
+            const fs::path file = fs::absolute(starts_with(name_given, "~/") ? fs::path(home_dir()) / name_given.substr(2) : fs::path(name_given));
             write_file_atomic(file, transfer::export_session(session_, sanitize));
             term::line(std::string("  Saved ") + (sanitize ? "a sanitized copy of " : "") + "this session to " + file.string());
             term::line(paint(term::dim, std::string("  ") + (sanitize ? sanitized::kSanitized : sanitized::kWhole)));

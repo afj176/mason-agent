@@ -53,6 +53,16 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
     return made;
 }
 
+ExportLine export_line(const std::string& typed) {
+    const std::string line = trim(typed);
+    const auto asks = [](const std::string& word) { return to_lower(word) == "sanitized"; };
+    const size_t first = line.find_first_of(" \t"), last = line.find_last_of(" \t");
+    if (first == std::string::npos) return {asks(line) ? "" : line, asks(line)};
+    if (asks(line.substr(last + 1))) return {trim(line.substr(0, last)), true};
+    if (asks(line.substr(0, first))) return {trim(line.substr(first)), true};
+    return {line, false};
+}
+
 std::string export_session(const Session& session, bool sanitize) {
     Session copy = sanitize ? sanitized::copy(session) : session;
     copy.pending_input.clear();

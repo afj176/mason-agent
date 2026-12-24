@@ -122,10 +122,8 @@ internal sealed partial class Interactive
 
     void Export(string rest)
     {
-        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-        bool sanitized = words.RemoveAll(w => w.Equals("sanitized", StringComparison.OrdinalIgnoreCase)) > 0;
-        if (words.Count > 1) throw new ArgumentException("Use /export FILE, or /export FILE sanitized.");
-        var name = words.Count == 1 ? words[0] : "mason-session-" + session.Id.ToString("N")[..8] + (sanitized ? "-sanitized" : "") + ".json";
+        var (name, sanitized) = CodeSessionTransfer.ExportWords(rest);
+        if (name.Length == 0) name = "mason-session-" + session.Id.ToString("N")[..8] + (sanitized ? "-sanitized" : "") + ".json";
         var file = Path.GetFullPath(Environment.ExpandEnvironmentVariables(name.StartsWith("~\\") || name.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), name[2..]) : name));
         var temp = file + ".tmp";
         File.WriteAllText(temp, CodeSessionTransfer.Export(session, sanitized));

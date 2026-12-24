@@ -10635,6 +10635,8 @@ int main(int argc, char** argv) {
         {"Mason's own programs: which are found", test_own_programs_found}, {"Mason's own programs: which are started", test_own_programs_used},
         {"excluded content under another name", test_linked_names},
         {"undo: a waiting summary stays", test_waiting_summary},
+        {"background runs: the project's notes", test_notes_in_a_copy},
+        {"terminal: /export with a name and a word", test_export_line},
         {"sandbox: Git's own files, listed", test_sandbox_git_files}, {"sandbox: Git's own files, kept", test_sandbox_git_commands},
         {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},
         {"one program per session: commands that leave it alone", test_commands_that_leave_a_session_alone},

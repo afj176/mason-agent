@@ -43,6 +43,18 @@ public static class CodeSessionTransfer
         return (fork, files);
     }
 
+    /// <summary>What was typed after /export: a file's name, which may have spaces in it or stand in quotes, and "sanitized" as
+    /// the last or the first word. The name is empty when none was typed.</summary>
+    public static (string Name, bool Sanitized) ExportWords(string typed)
+    {
+        var line = typed.Trim(); bool sanitized = true; int first = line.IndexOfAny([' ', '\t']), last = line.LastIndexOfAny([' ', '\t']);
+        if (Asks(line[(last + 1)..])) line = last < 0 ? "" : line[..last];
+        else if (first > 0 && Asks(line[..first])) line = line[first..];
+        else sanitized = false;
+        return (line.Trim().Trim('"').Trim(), sanitized);
+        static bool Asks(string word) => word.Equals("sanitized", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>The session as a file. With <paramref name="sanitize"/> it is <see cref="CodeSanitizedCopy"/>.</summary>
     public static string Export(CodeSession session, bool sanitize)
     {
