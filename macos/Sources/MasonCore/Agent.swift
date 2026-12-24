@@ -2229,7 +2229,7 @@ public final class Agent {
             if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch), files: planned.map(\.key)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
-            try stillAsShown(planned.map { ($0.path, $0.before) }, workspace: workspace, session: &session)
+            try stillAsShown(planned.filter { !$0.isRenamed }.map { ($0.path, $0.before) }, workspace: workspace, session: &session)
         }
         let said = try writePatch(planned, workspace: workspace, session: &session)
         var notes = ""

@@ -11,6 +11,8 @@ struct PatchPlan {
         var after: String?
         /// Where the file comes from, when it moves here.
         var movedFrom: String?
+        /// It only gets other capitals in its name, and the disk opens it under both names.
+        var isRenamed = false
 
         /// What the question calls it: "Edit src/a.txt".
         var title: String {
@@ -32,9 +34,11 @@ struct PatchPlan {
         if files.isEmpty { throw MasonError("The patch changes nothing.") }
         for file in files where (file.after?.utf8.count ?? 0) > Workspace.maxFileBytes { throw MasonError("\(file.path) would be larger than 2 MiB. Nothing was changed.") }
         // A file that moves is written at its new place before it goes from the old one, so it is never nowhere. Only what
-        // stands where a folder has to be goes first.
+        // stands where a folder has to be, or has the new name in other capitals, goes first.
         let written = files.filter { $0.after != nil }, gone = files.filter { $0.after == nil }
-        let inTheWay = gone.filter { file in written.contains { $0.key.hasPrefix(file.key + "/") } }.map(\.key)
+        let inTheWay = gone.filter { file in
+            written.contains { $0.key.hasPrefix(file.key + "/") || $0.key.lowercased() == file.key.lowercased() }
+        }.map(\.key)
         files = gone.filter { inTheWay.contains($0.key) } + written + gone.filter { !inTheWay.contains($0.key) }
     }
 
@@ -68,11 +72,23 @@ struct PatchPlan {
             }
             guard let to = op.moveTo, case let key = Agent.scopePath(to, workspace: workspace), key != files[at].key else { files[at].after = after; return }
             _ = try workspace.resolve(to)
+            if workspace.isSame(files[at].key, inOtherCapitals: key) { files.append(Planned(key: key, path: to, before: nil, after: nil, isRenamed: true)) }
             // The place may be one that an earlier section left empty.
             guard files.first(where: { $0.key == key }).map({ $0.after == nil }) ?? !workspace.exists(to) else { throw MasonError("\(to) already exists. Nothing was changed.") }
             let moved = try open(to, workspace: workspace, seen: &seen)
             files[at].after = nil; files[moved].after = after; files[moved].movedFrom = files[at].movedFrom ?? op.path
         }
+    }
+}
+
+extension Workspace {
+    /// Whether another name is this file's own in other capitals. Most Mac disks open a file under any mix of them, and only
+    /// its folder tells which name it has.
+    func isSame(_ path: String, inOtherCapitals other: String) -> Bool {
+        let folder = (path as NSString).deletingLastPathComponent, name = (other as NSString).lastPathComponent
+        guard path.lowercased() == other.lowercased(), folder == (other as NSString).deletingLastPathComponent, exists(other) else { return false }
+        let names = (try? resolve(other)).flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.deletingLastPathComponent().path) }
+        return names?.contains(name) == false
     }
 }
 
