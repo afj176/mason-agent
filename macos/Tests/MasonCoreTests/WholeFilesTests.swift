@@ -55,14 +55,27 @@ final class WholeFilesTests: XCTestCase {
     }
 
     func testWhereAChangeMayGo() {
-        func fits(_ hunks: String, _ text: String) -> Bool { PatchPlaces.fits(Data(("diff --git a/f b/f\n--- a/f\n+++ b/f\n" + hunks).utf8)) { Data(text.utf8) } }
+        func apply(_ hunks: String, _ text: String, asFound: Bool = false) -> String? {
+            PatchPlaces.applied(Data(("diff --git a/f b/f\n--- a/f\n+++ b/f\n" + hunks).utf8), to: Data(text.utf8), asFound: asFound).map { String(decoding: $0, as: UTF8.self) }
+        }
         let change = "@@ -2,3 +2,3 @@\n a\n-b\n+B\n c\n"
-        XCTAssertTrue(fits(change, "x\na\nb\nc\na\nb\nc\n"), "where the run made it, although the lines are there twice")
-        XCTAssertTrue(fits(change, "new\nx\na\nb\nc\n"), "elsewhere, when it is the only place"); XCTAssertTrue(fits(change, "x\r\na\r\nb\r\nc\r\n"), "with other line endings")
-        XCTAssertFalse(fits(change, "new\nx\na\nb\nc\na\nb\nc\n"), "not when there are two"); XCTAssertFalse(fits(change, "x\na\nc\n"), "nor when a line is gone")
+        assertSame(apply(change, "x\na\nb\nc\na\nb\nc\n", asFound: true), "x\na\nB\nc\na\nb\nc\n", "where the run made it, although the lines are there twice")
+        XCTAssertNil(apply(change, "x\na\nb\nc\na\nb\nc\n"), "not in a file that changed since: it could be the other place")
+        assertSame(apply(change, "new\nx\na\nb\nc\n"), "new\nx\na\nB\nc\n", "elsewhere, when it is the only place")
+        XCTAssertNil(apply(change, "new\nx\na\nb\nc\n", asFound: true)); XCTAssertNil(apply(change, "x\na\nc\n"), "nor when a line is gone")
         let two = "@@ -1 +1 @@\n-one\n+ONE\n@@ -9 +9 @@\n-nine\n+NINE\n"
-        XCTAssertTrue(fits(two, "zero\none\nnine\n")); XCTAssertFalse(fits(two, "nine\none\n"), "two changes that traded places"); XCTAssertFalse(fits(two, "one\n"), "one of two")
-        XCTAssertTrue(fits("@@ -0,0 +1 @@\n+first\n", ""), "an empty file"); XCTAssertFalse(fits("@@ -0,0 +1 @@\n+first\n", "mine\n"), "that is not empty any more")
-        XCTAssertFalse(PatchPlaces.fits(Data(("--- a/f\n+++ b/f\n" + change).utf8)) { nil }, "a file that is gone")
+        assertSame(apply(two, "zero\none\nnine\n"), "zero\nONE\nNINE\n", "two changes"); XCTAssertNil(apply(two, "nine\none\n"), "two changes that traded places"); XCTAssertNil(apply(two, "one\n"), "one of two")
+        assertSame(apply("@@ -0,0 +1 @@\n+first\n", "", asFound: true), "first\n", "an empty file"); XCTAssertNil(apply("@@ -0,0 +1 @@\n+first\n", "mine\n"), "that is not empty any more")
+        XCTAssertNil(apply("GIT binary patch\n", "x\n"))
+    }
+
+    /// The lines around a change stay as they are, and a new one ends as they do.
+    func testLineEndingsAroundAChange() {
+        func apply(_ rows: String, _ text: String) -> String? { PatchPlaces.applied(Data(("@@ -1,3 +1,3 @@\n" + rows).utf8), to: Data(text.utf8), asFound: false).map { String(decoding: $0, as: UTF8.self) } }
+        assertSame(apply(" a\n-b\n+B\n+new\n c\n", "a\r\nb\r\nc\r\nd\r\n"), "a\r\nB\r\nnew\r\nc\r\nd\r\n", "in a file whose endings the repository keeps another way")
+        assertSame(apply(" a\r\n-b\n+B\n+new\r\n c\n", "0\na\r\nb\nc\n"), "0\na\r\nB\nnew\r\nc\n", "as the run wrote them, where both are used")
+        assertSame(apply(" a\n-b\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n", "0\na\nb"), "0\na\nb\nc", "a last line without one")
+        XCTAssertNil(apply(" a\n-b\n\\ No newline at end of file\n+B\n\\ No newline at end of file\n", "a\nb\nmine\n"), "which is not the last one any more")
+        assertSame(apply(" a\n-x\u{0C}y\rz\n+X\n\n", "\u{FEFF}0\na\nx\u{0C}y\rz\n\n"), "\u{FEFF}0\na\nX\n\n", "only a line feed ends a line, and a blank one may come without its space")
     }
 }

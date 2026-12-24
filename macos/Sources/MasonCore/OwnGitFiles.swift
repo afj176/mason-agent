@@ -96,6 +96,8 @@ extension OwnGit {
         return found
     }
 
+    func isFiltered(_ path: String) async throws -> Bool { try await !filters([path]).isEmpty }
+
     /// The filter each of these files goes through, for the ones that have one.
     private func filters(_ paths: [String]) async throws -> [String: String] {
         let configured = Set(programs.filter { $0.hasPrefix("filter.") }.map { String($0.dropFirst("filter.".count)) })
@@ -138,15 +140,45 @@ extension OwnGit {
         return found
     }
 
+    /// What a commit or a tree holds under a name.
+    struct Held: Equatable {
+        let mode: String, id: String
+        /// A file with content of its own: no link and no submodule.
+        var isPlain: Bool { mode.hasPrefix("100") }
+    }
+
+    /// A file that is not the same in two trees, with what each of them holds; nil where there is none.
+    struct Changed {
+        let path: String
+        let began: Held?, ended: Held?
+        var isPlain: Bool { began?.isPlain != false && ended?.isPlain != false }
+    }
+
+    func changed(from began: String, to ended: String) async throws -> [Changed] {
+        // ":100644 100755 ID ID M", then the name.
+        let said = try await names(["diff-tree", "-r", "-z", "--raw", "--no-renames", began, ended])
+        return stride(from: 0, to: said.count - 1, by: 2).compactMap { (at: Int) -> Changed? in
+            let words = said[at].dropFirst().split(separator: " ").map(String.init)
+            guard words.count == 5 else { return nil }
+            func held(_ mode: String, _ id: String) -> Held? { mode == "000000" ? nil : Held(mode: mode, id: id) }
+            return Changed(path: said[at + 1], began: held(words[0], words[2]), ended: held(words[1], words[3]))
+        }
+    }
+
+    /// Whether a file is still what a commit holds under its name. Git compares them by the rules it stored the file by: the
+    /// folder may keep its line endings another way. Whether the file may be run is another matter.
+    func isStill(_ held: Held, at path: String) async throws -> Bool {
+        let index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-index-" + UUID().uuidString).path
+        defer { for file in [index, index + ".lock"] { try? FileManager.default.removeItem(atPath: file) } }
+        let said = try await run(["-c", "core.fileMode=false", "update-index", "--add", "--cacheinfo", held.mode + "," + held.id + "," + path, "--refresh"], index: index)
+        return said.code == 0
+    }
+
     /// These files as the last commit has them, with the line endings of the folder; one that it does not have is left out. A
     /// Git LFS file is its pointer there.
-    func atHead(_ paths: [String]) async throws -> [String: Data] { try await versions(paths, in: "HEAD", asCheckedOut: true) }
-    /// These files as a commit holds them.
-    func stored(_ paths: [String], in revision: String) async throws -> [String: Data] { try await versions(paths, in: revision, asCheckedOut: false) }
-
-    private func versions(_ paths: [String], in revision: String, asCheckedOut: Bool) async throws -> [String: Data] {
+    func atHead(_ paths: [String]) async throws -> [String: Data] {
         var found: [String: Data] = [:]
-        let kept = try await contents(paths.map { (revision + ":" + $0, $0) }, largest: Snapshot.maxFileBytes, asCheckedOut: asCheckedOut)
+        let kept = try await contents(paths.map { ("HEAD:" + $0, $0) }, largest: Snapshot.maxFileBytes, asCheckedOut: true)
         for (path, content) in zip(paths, kept) { found[path] = content }
         return found
     }

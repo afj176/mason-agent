@@ -481,16 +481,9 @@ public enum BackgroundTasks {
         var files: [BackgroundFile] = []
         let now = try await Experiments.changedNow(fork)
         for path in now.paths {
-            let diff = String(decoding: try await Experiments.fileDiff(fork, now, path: path), as: UTF8.self)
-            var added = 0, removed = 0, hunks = 0
-            for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-                if line.hasPrefix("@@ ") { hunks += 1 }
-                else if line.hasPrefix("+"), !line.hasPrefix("+++") { added += 1 }
-                else if line.hasPrefix("-"), !line.hasPrefix("---") { removed += 1 }
-            }
+            let diff = try await Experiments.fileDiff(fork, now, path: path), counts = PatchPlaces.counts(diff)
             // A new, deleted or binary file is one piece, as an experiment's hunks are.
-            if hunks == 0 || diff.contains("\nnew file mode ") || diff.contains("\ndeleted file mode ") || diff.contains("\nold mode ") { hunks = 1 }
-            files.append(BackgroundFile(path: path, added: added, removed: removed, hunks: hunks))
+            files.append(BackgroundFile(path: path, added: counts.added, removed: counts.removed, hunks: PatchPlaces.isOnePiece(diff) ? 1 : counts.hunks))
         }
         return files
     }
@@ -500,14 +493,16 @@ public enum BackgroundTasks {
     public static func apply(_ task: BackgroundTask, paths: [String]? = nil, home: URL = DataHome.url) async throws -> (applied: [String], refused: [String]) {
         guard !(try status(task.id, home: home)).active else { throw MasonError("This run is still working. Wait until it is done, or stop it.") }
         let fork = try experiment(task)
-        let now = try await Experiments.changedNow(fork)
-        let chosen = paths ?? now.paths
-        var applied: [String] = [], refused: [String] = []
-        for path in chosen {
-            guard now.paths.contains(path) else { refused.append(path + ": not changed by this run"); continue }
-            do { try await Experiments.applyFile(fork, path: path, now: now); applied.append(path) }
-            catch { refused.append((error as? MasonError)?.description ?? path) }
+        let now = try await Experiments.changedNow(fork), parent = try await OwnGit(Workspace(path: fork.parent).root)
+        let chosen = paths ?? now.paths, known = Set(now.paths), gone = Set(now.files.filter { $0.ended == nil }.map(\.path))
+        var reasons: [String: String] = [:]
+        // What is gone makes room first: for a file in a folder's place, and for a name that changed only its letter case.
+        for path in chosen.filter({ gone.contains($0) }) + chosen.filter({ !gone.contains($0) }) {
+            guard known.contains(path) else { reasons[path] = path + ": not changed by this run"; continue }
+            do { try await Experiments.applyFile(fork, path: path, now: now, to: parent) }
+            catch { reasons[path] = (error as? MasonError)?.description ?? path }
         }
+        let applied = chosen.filter { reasons[$0] == nil }, refused = chosen.compactMap { reasons[$0] }
         var outcome = outcome(task.id, home: home)
         outcome.applied = Array(Set(outcome.applied + applied)).sorted()
         saveOutcome(outcome, task.id, home: home)

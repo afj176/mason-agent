@@ -76,16 +76,15 @@ public enum Delivery {
         let git = try await OwnGit(workspace.root), index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-delivery-" + UUID().uuidString).path
         defer { for path in [index, index + ".lock"] { try? FileManager.default.removeItem(atPath: path) } }
         try await git.ask(["read-tree", pinned], index: index)
-        // Hunks of one file share its header, so the file's later hunks are added without theirs.
-        var combined = Data(), paths: [String] = []
+        // Hunks of one file share its header, so it comes once.
+        var combined = Data(), paths: [String] = [], moved = 0
         for patch in patches {
-            if paths.last == patch.path {
-                guard let at = PatchPlaces.starts(patch.hunk.bytes).first else { throw MasonError("A hunk of \(patch.path) could not be combined with the others.") }
-                combined += patch.hunk.bytes[at...]
-            } else {
-                combined += patch.hunk.bytes
-                paths.append(patch.path)
-            }
+            let bytes = patch.hunk.bytes, isFirst = paths.last != patch.path
+            if isFirst { paths.append(patch.path); moved = 0 }
+            if PatchPlaces.isOnePiece(bytes) { combined += bytes; continue }
+            guard let start = PatchPlaces.starts(bytes).first, let placed = PatchPlaces.placed(bytes, moved: &moved) else { throw MasonError("A hunk of \(patch.path) could not be combined with the others.") }
+            if isFirst { combined += bytes[..<start] }
+            combined += placed
         }
         try await git.ask(["apply", "--cached", "--whitespace=nowarn", "-"], input: combined, index: index)
         let tree = try await git.line(["write-tree"], index: index)

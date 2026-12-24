@@ -58,6 +58,8 @@ struct Difference {
 /// Git can't tell: a commit is gone.
 std::optional<std::vector<Difference>> differences(const std::string& root, const std::string& before, const std::string& after);
 
+/// Whether a file goes through a filter that is set up: the folder and the repository then hold different content for it.
+bool filtered(const std::string& root, const std::string& path);
 /// Of these files, the Git LFS ones, with the original each has in a commit (or, for "", in the index).
 std::vector<std::pair<std::string, Version>> pointed(const std::string& root, const std::string& revision, const std::vector<std::string>& paths, const CancelToken& cancel = nullptr);
 /// Whether a file in the folder, or this content of one, is what a Git LFS pointer names.

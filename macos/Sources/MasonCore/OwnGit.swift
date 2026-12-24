@@ -99,7 +99,6 @@ struct OwnGit {
     func line(_ arguments: [String], options: [String] = [], index: String? = nil, use: GitUse = .look) async throws -> String {
         try await ask(arguments, options: options, index: index, use: use).text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    func bytes(_ arguments: [String]) async throws -> Data { try await ask(arguments).output }
     /// The names in an answer that -z ends with a NUL each, so every one comes as it is.
     func names(_ arguments: [String], options: [String] = [], index: String? = nil) async throws -> [String] {
         try await ask(arguments, options: options, index: index).text.components(separatedBy: "\0").filter { !$0.isEmpty }
@@ -133,7 +132,7 @@ struct OwnGit {
     /// Whether a file, or a link, is there: a folder in a file's place is not the file.
     static func isFile(_ url: URL) -> Bool { let found = kind(url); return found == .typeRegular || found == .typeSymbolicLink }
     static func isRegular(_ url: URL) -> Bool { kind(url) == .typeRegular }
-    private static func kind(_ url: URL) -> FileAttributeType? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType }
+    static func kind(_ url: URL) -> FileAttributeType? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType }
 
     // MARK: what is switched off
 

@@ -456,13 +456,24 @@ Applied apply(const std::string& id, const std::vector<std::string>& paths, cons
         if (std::find(changed.begin(), changed.end(), path) == changed.end()) throw Error("The run did not change " + path + ".");
     }
     std::vector<std::string> done = applied(id, home);
+    // Files that go come first, so a file can take the place of a folder and a folder that of a file.
+    std::map<std::string, std::string> left;
+    for (const bool gone : {true, false}) {
+        for (const std::string& path : wanted) {
+            std::error_code ignored;
+            if (gone == fs::is_regular_file(fs::symlink_status(fs::path(experiment.path) / path, ignored))) continue;
+            try {
+                experiments::apply_file(experiment, path);
+            } catch (const std::exception& error) {
+                const std::string why = error.what();
+                left[path] = starts_with(why, path) ? why : path + " · " + why;
+            }
+        }
+    }
     Applied now;
     for (const std::string& path : wanted) {
-        try {
-            experiments::apply_file(experiment, path);
-        } catch (const std::exception& error) {
-            const std::string why = error.what();
-            now.left.push_back(starts_with(why, path) ? why : path + " · " + why);
+        if (left.count(path)) {
+            now.left.push_back(left[path]);
             continue;
         }
         now.done.push_back(path);

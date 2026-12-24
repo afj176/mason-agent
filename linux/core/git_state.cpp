@@ -348,6 +348,8 @@ std::optional<std::vector<Difference>> differences(const std::string& root, cons
     return found;
 }
 
+bool filtered(const std::string& root, const std::string& path) { return !filters(root, own_git::programs(root), {path}, nullptr).empty(); }
+
 std::vector<std::pair<std::string, Version>> pointed(const std::string& root, const std::string& revision, const std::vector<std::string>& paths, const CancelToken& cancel) {
     std::vector<std::pair<std::string, Version>> found;
     if (paths.empty()) return found;

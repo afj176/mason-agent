@@ -4,6 +4,7 @@
 #include "shell.hpp"
 #include "rx.hpp"
 
+#include <fstream>
 #include <set>
 
 namespace mason::experiments {
@@ -185,7 +186,10 @@ std::string whole_diff(const Experiment& experiment, const std::string& path, ow
     for (const std::string& part : split(path, '/')) outside = outside || part == "..";
     if (outside || path.empty()) throw Error("Name a file inside the experiment.");
     const std::string tree = snapshot(fork, use);
-    return git(fork, {"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", experiment.revision, tree, "--", path});
+    const std::string diff = git(fork, {"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", experiment.revision, tree, "--", path});
+    // When a file takes a folder's place, or a folder a file's, Git goes on with what is in the folder.
+    const size_t next = diff.find("\ndiff --git ");
+    return next == std::string::npos ? diff : diff.substr(0, next + 1);
 }
 }  // namespace
 
@@ -230,9 +234,58 @@ void apply(const Experiment& experiment, const std::string& path, const std::str
     git(parent, {"apply", "--whitespace=nowarn", "-"}, {.input = chosen->patch});
 }
 
+namespace {
+
+/// Takes one file of the experiment over byte for byte, whatever its encoding, when the project does not have it or still
+/// has it as the experiment found it. False when it changed in the project, or is no plain file: then the patch has to tell
+/// whether the changes fit.
+bool take_over(const Experiment& experiment, const Workspace& fork, const Workspace& parent, const std::string& path, const std::string& diff) {
+    const fs::path source = fs::path(fork.root()) / path, target = fs::path(parent.root()) / path;
+    std::error_code failure;
+    const auto is = [&](const fs::path& file, fs::file_type type) { return fs::symlink_status(file, failure).type() == type; };
+    // Nothing is read or written by way of a link to a folder.
+    const auto plain = [&](const fs::path& file) {
+        return (is(file, fs::file_type::regular) || is(file, fs::file_type::directory) || is(file, fs::file_type::not_found)) && fs::weakly_canonical(file.parent_path(), failure) == file.parent_path();
+    };
+    // What it was: "100644 blob ID<tab>path". A folder or a link was no file.
+    const std::string listed = git(fork, {"ls-tree", "-z", "--full-tree", experiment.revision, "--", path});
+    std::vector<std::string> was = split(listed.substr(0, listed.find('\t')), ' ');
+    if (was.size() != 3 || was[1] != "blob") was = {"", "", ""};
+    if (was[0] == "120000" || !plain(source) || !plain(target)) return false;
+    const bool made = is(source, fs::file_type::regular);
+    if (is(target, fs::file_type::directory)) {
+        // The file is gone already, or the folder that was here has to make room for it.
+        if (!made) return true;
+        if (!fs::is_empty(target, failure) || !fs::remove(target, failure)) throw Error(path + " · a folder with other files is in its place, so nothing was changed.");
+    }
+    const bool there = is(target, fs::file_type::regular);
+    if ((made && !std::ifstream(source)) || (there && !std::ifstream(target))) throw Error(path + " can't be read, so nothing was changed.");
+    const bool same = made == there && (!made || (fs::file_size(source) == fs::file_size(target) && read_file(source) == read_file(target)));
+    // Compared the way Git compares, so other line endings alone are no change.
+    if (!same && there && (was[2].empty() || trim(git(parent, {"hash-object", "--path=" + path, "--", path})) != was[2])) return false;
+    if (!same && !made) {
+        if (!fs::remove(target, failure)) throw Error(path + " could not be deleted.");
+        // The folders it leaves empty go with it, as Git does it.
+        for (fs::path folder = target.parent_path(); folder != fs::path(parent.root()) && fs::is_empty(folder, failure) && fs::remove(folder, failure);) folder = folder.parent_path();
+    } else if (!same) {
+        fs::create_directories(target.parent_path(), failure);
+        if (!git_state::copy_into(source, target)) throw Error(path + " could not be written.");
+    }
+    // The file keeps the project's mode, unless the experiment made it runnable or no longer so.
+    const bool runs = diff.find("\nnew mode 100755\n") != std::string::npos;
+    if (runs || diff.find("\nnew mode 100644\n") != std::string::npos) {
+        fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, runs ? fs::perm_options::add : fs::perm_options::remove, failure);
+        if (failure) throw Error(path + " could not be written.");
+    }
+    return true;
+}
+
+}  // namespace
+
 void apply_file(const Experiment& experiment, const std::string& path) {
     const Workspace fork(experiment.path), parent(experiment.parent);
-    const Error differs(path + " changed in the project since, so its changes do not fit and nothing was changed.");
+    const std::string left = ", so its changes do not fit and nothing was changed.";
+    const Error differs(path + " changed in the project since" + left);
     // A Git LFS file is copied as it is: the repository holds only a pointer to it, and that is no text a patch could change.
     for (const auto& [name, began] : git_state::pointed(fork.root(), experiment.revision, {path})) {
         const fs::path source = fork.resolve(path), target = parent.resolve(path);
@@ -243,9 +296,12 @@ void apply_file(const Experiment& experiment, const std::string& path) {
     }
     const std::string diff = whole_diff(experiment, path);
     if (diff.empty()) throw Error(path + " has no changes to apply.");
+    if (take_over(experiment, fork, parent, path, diff)) return;
     try {
         git(parent, {"apply", "--check", "--whitespace=nowarn", "-"}, {.input = diff});
     } catch (const Error&) {
+        // The folder's file is not what the repository holds then, whether or not it changed.
+        if (git_state::filtered(parent.root(), path)) throw Error(path + " goes through a Git filter" + left);
         throw differs;
     }
     git(parent, {"apply", "--whitespace=nowarn", "-"}, {.input = diff});

@@ -381,8 +381,8 @@ internal sealed partial class Interactive
             var hunks = await CodeExperiment.Hunks(fork, item.Experiment!, path, CancellationToken.None);
             var chosen = wanted.Equals("all", StringComparison.OrdinalIgnoreCase) ? hunks : hunks.Where(h => h.Id.StartsWith(wanted, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (chosen.Length == 0 || !wanted.Equals("all", StringComparison.OrdinalIgnoreCase) && chosen.Length != 1) throw new ArgumentException("No hunk " + wanted + " in " + path + ". /experiment diff " + item.Title + " " + path + " lists them.");
-            // Applying a hunk changes the parent file, which shifts the hunks after it, so each is found again by its id.
-            foreach (var hunk in chosen) await CodeExperiment.Apply(fork, item.Experiment!, path, hunk.Id, CancellationToken.None);
+            if (wanted.Equals("all", StringComparison.OrdinalIgnoreCase)) await CodeExperiment.ApplyFile(fork, item.Experiment!, path, CancellationToken.None);
+            else await CodeExperiment.Apply(fork, item.Experiment!, path, chosen[0].Id, CancellationToken.None);
             Lines("Applied " + chosen.Length + (chosen.Length == 1 ? " hunk" : " hunks") + " of " + path + " to this project.");
             return;
         }

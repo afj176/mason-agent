@@ -294,8 +294,8 @@ public static partial class CodeBackground
         return files.ToArray();
     }
 
-    /// <summary>B5: copies the chosen files' changes from the worktree into the project, hunk by hunk. Returns one line per
-    /// file: "Applied PATH" or "Not applied: PATH · why".</summary>
+    /// <summary>B5: copies the chosen files' changes from the worktree into the project. A file is written only when all its
+    /// changes fit (review-fixes.md §24). Returns one line per file: "Applied PATH" or "Not applied: PATH · why".</summary>
     public static async Task<string[]> Apply(LocalTaskSpec spec, IEnumerable<string> paths, CancellationToken ct)
     {
         if (spec.Origin is not { } origin || spec.Branch == null) throw new InvalidOperationException("This run edited the project folder directly, so there is nothing to apply.");
@@ -305,11 +305,10 @@ public static partial class CodeBackground
         {
             try
             {
-                var hunks = await CodeExperiment.Hunks(fork, origin, path, ct);
-                foreach (var hunk in hunks) await CodeExperiment.Apply(fork, origin, path, hunk.Id, ct);
+                await CodeExperiment.ApplyFile(fork, origin, path, ct);
                 results.Add("Applied " + path);
             }
-            catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { results.Add("Not applied: " + path + " · " + e.Message.Split('\n')[0]); }
+            catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { results.Add("Not applied: " + (e.Message.StartsWith(path, StringComparison.Ordinal) ? "" : path + " · ") + e.Message.Split('\n')[0]); }
         }
         return results.ToArray();
     }

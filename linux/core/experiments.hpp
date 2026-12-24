@@ -57,7 +57,8 @@ std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::strin
 /// index is left alone. The id is refused when the experiment has changed since the hunk was read.
 void apply(const Experiment& experiment, const std::string& path, const std::string& id);
 /// Applies everything the experiment changed in one file, or nothing: the file is written only when every change in it
-/// fits (docs/design/review-fixes.md §24). Otherwise it throws, naming the file.
+/// fits (docs/design/review-fixes.md §24). One the project does not have, or still has as the experiment found it, is taken
+/// over byte for byte. Otherwise it throws, naming the file.
 void apply_file(const Experiment& experiment, const std::string& path);
 
 /// The /experiment command, shared by the command line and the app. Returns what to tell the user.

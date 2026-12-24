@@ -21,6 +21,10 @@ namespace mason::own_git {
 namespace {
 
 const char* const kProbe = "mason.environment";
+/// Git's settings for diffs and patches as nobody changed them. Mason reads its own diffs and applies them again, so the
+/// user's settings must not give them another form (docs/design/review-fixes.md §24).
+const char* const kPlainDiffs[] = {"diff.noprefix=false", "diff.mnemonicPrefix=false", "diff.srcPrefix=a/", "diff.dstPrefix=b/", "diff.context=3", "diff.interHunkContext=0",
+                                   "diff.suppressBlankEmpty=false", "diff.relative=false", "diff.orderFile=/dev/null", "apply.ignoreWhitespace=no"};
 using Settings = std::vector<std::pair<std::string, std::string>>;
 
 struct Descriptor {
@@ -69,7 +73,7 @@ std::vector<std::string> surroundings(const Settings& settings, const Call& call
         const std::string entry = *item;
         if (const size_t cut = entry.find('='); cut != std::string::npos) values[entry.substr(0, cut)] = entry.substr(cut + 1);
     }
-    for (const char* name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS"}) values.erase(name);
+    for (const char* name : {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS"}) values.erase(name);
     if (!call.index.empty()) values["GIT_INDEX_FILE"] = call.index;
     size_t count = 0;
     if (const std::string given = values.count("GIT_CONFIG_COUNT") ? values["GIT_CONFIG_COUNT"] : ""; !given.empty() && given.size() < 6 && given.find_first_not_of("0123456789") == std::string::npos) count = std::stoul(given);
@@ -94,6 +98,7 @@ Result start(const std::string& root, const std::vector<std::string>& arguments,
     // A commit's hooks inherit what is set here, so theirs is only what concerns the commit.
     if (call.use != Use::Commit) {
         for (const char* option : {"--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "-c", "core.quotepath=false"}) line.push_back(option);
+        for (const char* setting : kPlainDiffs) line.insert(line.end(), {"-c", setting});
     }
     line.insert(line.end(), arguments.begin(), arguments.end());
     const std::vector<std::string> values = surroundings(settings, call);

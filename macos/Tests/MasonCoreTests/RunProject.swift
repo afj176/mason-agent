@@ -67,12 +67,14 @@ final class RunProject {
     func read(_ path: String) -> String? { FileManager.default.contents(atPath: at(path).path).map { String(decoding: $0, as: UTF8.self) } }
 
     /// Every file outside .git, with what is in it.
-    func files() throws -> [String: Data] {
+    func files() throws -> [String: Data] { try RunProject.files(in: root) }
+    static func files(in root: URL) throws -> [String: Data] {
         var all: [String: Data] = [:]
         for name in try FileManager.default.subpathsOfDirectory(atPath: root.path) where name != ".git" && !name.hasPrefix(".git/") {
             var folder: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: at(name).path, isDirectory: &folder), !folder.boolValue else { continue }
-            all[name] = FileManager.default.contents(atPath: at(name).path) ?? Data("unreadable".utf8)
+            let file = root.appendingPathComponent(name).path
+            guard FileManager.default.fileExists(atPath: file, isDirectory: &folder), !folder.boolValue else { continue }
+            all[name] = FileManager.default.contents(atPath: file) ?? Data("unreadable".utf8)
         }
         return all
     }
