@@ -631,7 +631,7 @@ internal sealed partial class Interactive
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
         else if (detail.Length > 0) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
-        if (CodeContinue.Offered(session)) Explain(CodeContinue.Hint);
+        if (CodeContinue.HintFor(session) is { } goesOn) Explain(goesOn);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
         ShowAsk(session.Ask);
     }
@@ -841,9 +841,9 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  " + (session.Detail.Length > 0 ? session.Detail : "Compacted.")));
                 return true;
             case "/queue": return null;
-            // The same request, resumed with a fresh step budget (harness-speed §8), through the normal send path.
+            // The same request, from where it stopped (harness-speed §8), through the normal send path.
             case CodeContinue.Command:
-                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  Nothing is paused at the step limit.")); return true; }
+                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  There is no paused request to continue.")); return true; }
                 await Send(CodeContinue.Request, resume: true);
                 return true;
             // How many steps a request takes before it pauses, shared with Settings › General in the app. harness-like-codex-claude.md
@@ -967,7 +967,7 @@ internal sealed partial class Interactive
             ("/agent [name|none]", "Use a custom agent from .mason/agents"),
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
             ("/queue", "Resume input queued before a stop"),
-            ("/continue", "Resume a request paused at the step limit with a fresh step budget"),
+            ("/continue", "Continue the last request from where it stopped"),
             ("/steps [N|off]", "Pause each request after N steps (1 to 500); off, the default, means no limit"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),

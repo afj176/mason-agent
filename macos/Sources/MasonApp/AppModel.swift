@@ -1113,7 +1113,8 @@ final class AppModel: ObservableObject {
         questionsChanged()
     }
 
-    /// Goes on with a request paused at its step or time limit, with a fresh budget (harness-speed.md §8).
+    /// Goes on with a paused request from where it stopped: at a limit, with a fresh budget (harness-speed.md §8), when the
+    /// model server dropped, or when the model sent no answer.
     func continueRequest() {
         guard !running, let current = editable(), Agent.continuable(current) else { return }
         submit("/continue")

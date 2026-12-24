@@ -982,9 +982,9 @@ final class CLI: ModelSelection {
                 if let words = store.unreadableWords { Term.line(Term.paint(Term.yellow, "  " + words)) }
             }
         case "/continue":
-            // A request paused at its step or time limit goes on with a fresh budget (harness-speed.md §8).
+            // A paused request goes on from where it stopped (harness-speed.md §8).
             if Agent.continuable(session) { await send("/continue") }
-            else { Term.line(Term.paint(Term.dim, "  Nothing to continue: the last request was not paused at its step or time limit.")) }
+            else { Term.line(Term.paint(Term.dim, "  There is no paused request to continue.")) }
         case "/steps":
             // No step limit by default; Esc stops a request (harness-like-codex-claude.md §1).
             if rest.isEmpty {
@@ -1365,7 +1365,7 @@ final class CLI: ModelSelection {
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
-            ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
+            ("/continue", "Continue the last request from where it stopped"),
             ("/steps [N|off]", "A step limit for a request (1 to 500); none by default"),
             ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
             ("/thinking auto|off|low|medium|high", "How much the model thinks in this session; Auto thinks to plan and skips it on small steps. /reasoning does the same"),

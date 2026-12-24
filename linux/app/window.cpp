@@ -224,8 +224,9 @@ Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const 
     card->append(*glyph);
     card->append(*text);
     if (resumable_ending(ending.code)) {
-        // Continue resumes the same request with a fresh step budget (docs/design/harness-speed.md §8).
+        // Continue goes on with a paused request from where it stopped (docs/design/harness-speed.md §8).
         auto* go_on = Gtk::make_managed<Gtk::Button>("Continue");
+        go_on->set_tooltip_text("Continue this request from where it stopped");
         go_on->add_css_class("suggested-action");
         go_on->set_valign(Gtk::Align::CENTER);
         go_on->signal_clicked().connect(resume);

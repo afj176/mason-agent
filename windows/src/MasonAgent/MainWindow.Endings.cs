@@ -61,7 +61,7 @@ public sealed partial class MainWindow
         {
             var go = new Button { Content = CodeContinue.Button, Style = (Style)Application.Current.Resources["AccentButtonStyle"], Margin = new Thickness(0, 6, 0, 0) };
             go.Click += (_, _) => { go.IsEnabled = false; resume(); };
-            AutomationProperties.SetName(go, CodeContinue.Button + " with a fresh step budget");
+            AutomationProperties.SetName(go, CodeContinue.Name);
             words.Children.Add(go);
         }
         var grid = new Grid { ColumnSpacing = 12 };

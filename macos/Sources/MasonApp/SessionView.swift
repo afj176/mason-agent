@@ -39,7 +39,7 @@ struct EndingCard: View {
                     Button("Continue") { model.continueRequest() }
                         .buttonStyle(ShellButtonStyle(primary: true, size: 13))
                         .disabled(model.running)
-                        .help("Go on with this request with a fresh budget")
+                        .help("Continue this request from where it stopped")
                 }
                 if ending.kept > 0 {
                     HStack(spacing: 6) {

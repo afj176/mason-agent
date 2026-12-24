@@ -1675,7 +1675,7 @@ private:
         }
         if (name == "/status") { status(); return true; }
         if (name == Agent::kContinue) {
-            // Resumes the request paused at its step or time limit, with a fresh step budget (the app's Continue).
+            // Goes on with a paused request from where it stopped (the app's Continue).
             if (!session_.ending || !resumable_ending(session_.ending->code)) {
                 term::line(paint(term::dim, "  There is no paused request to continue."));
                 return true;
@@ -2306,7 +2306,7 @@ private:
             {"/compact", "Replace the conversation so far with a summary to free context"},
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
-            {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
+            {"/continue", "Continue the last request from where it stopped"},
             {"/steps [1-500|off]", "Show or set the step limit for one request (none unless you choose)"},
             {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
             {"/thinking auto|off|low|medium|high", "How much the model thinks in this session. /reasoning does the same"},

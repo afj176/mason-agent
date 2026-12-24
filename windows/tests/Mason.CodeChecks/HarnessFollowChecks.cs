@@ -45,8 +45,15 @@ static class HarnessFollowChecks
         bool Offered(string code, string state = "Stopped") { paused.State = state; paused.Ending = new(code, 0); return CodeContinue.Offered(paused) == CodeEngine.CanContinue(paused) && CodeContinue.Offered(paused); }
         check(Offered(CodeRunEnding.StepLimit) && Offered(CodeRunEnding.TimeLimit) && Offered(CodeRunEnding.Stopped), "Continue shows for a step limit, a time limit and a stop, as the engine allows");
         check(!Offered(CodeRunEnding.StepLimit, "Running") && !Offered(CodeRunEnding.StepLimit, "Awaiting review") && !CodeContinue.Offered(null), "Continue never shows while a run is going");
+        // The terminal names /continue once after each of these endings, and speaks of a step budget at none of them.
+        foreach (var code in new[] { CodeRunEnding.StepLimit, CodeRunEnding.TimeLimit, CodeRunEnding.Stopped, CodeRunEnding.ModelDropped, CodeRunEnding.EmptyReply })
+        {
+            check(Offered(code), "Continue shows after " + code);
+            var said = CodeRunEnding.Hint(code) + "\n" + CodeContinue.HintFor(paused);
+            check(said.Split(CodeContinue.Command).Length == 2 && !said.Contains("budget"), "the terminal says once how to go on after " + code);
+        }
         paused.State = "Completed"; paused.Ending = new(CodeRunEnding.Done, 0);
-        check(!CodeContinue.Offered(paused) && CodeContinue.Request == CodeEngine.ContinueRequest, "a finished request offers no Continue; the words are the engine's");
+        check(!CodeContinue.Offered(paused) && CodeContinue.HintFor(paused) == null && CodeContinue.Request == CodeEngine.ContinueRequest, "a finished request offers no Continue; the words are the engine's");
 
         // harness-like-codex-claude.md §1 step limit: shared by Settings › General and /steps; none by default, 1 to 500 when set.
         var data = Path.Combine(root, "data"); Directory.CreateDirectory(data);

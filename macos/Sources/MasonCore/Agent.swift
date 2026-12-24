@@ -281,7 +281,7 @@ public final class Agent {
     }
     /// "/continue": the pause card's Continue, and the command line's.
     public static func isContinue(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/continue" }
-    /// Whether a session's latest request paused at its step or time limit and can go on with a fresh budget.
+    /// Whether a session's latest request paused and can go on from where it stopped.
     public static func continuable(_ session: Session) -> Bool {
         // A model server that kept dropping the step pauses too (harness-parity §2), and so does a model that sent no
         // answer: Continue asks it again.
