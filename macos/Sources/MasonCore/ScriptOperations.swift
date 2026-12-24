@@ -108,10 +108,10 @@ public enum ScriptOperations {
     /// `home` is Mason's data folder. `model` replaces the endpoint in tests. `warn` receives what goes to stderr, and
     /// `write` each line.
     public static func run(_ arguments: [String], home: URL = DataHome.url, model: ChatModel? = nil,
-                           warn: @escaping (String) -> Void = { try? FileHandle.standardError.write(contentsOf: Data(($0 + "\n").utf8)) }, write: @escaping (String) -> Void) async -> Int32 {
+                           warn: @escaping (String) -> Void = { try? FileHandle.standardError.write(contentsOf: Data((Visible.text($0) + "\n").utf8)) }, write: @escaping (String) -> Void) async -> Int32 {
         func event(_ type: String, _ data: [String: Any]) {
             guard let encoded = try? JSONSerialization.data(withJSONObject: ["type": type, "data": data], options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
-            write(String(decoding: encoded, as: UTF8.self))
+            write(Visible.json(String(decoding: encoded, as: UTF8.self)))
         }
         do {
             guard let operation = arguments.first, names.contains(operation) else { throw MasonError("Unknown operation.") }

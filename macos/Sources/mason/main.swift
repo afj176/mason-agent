@@ -148,7 +148,7 @@ final class CLI: ModelSelection {
                 var any = false
                 for schedule in Schedules.due(try Schedules.read(home: home)) {
                     guard let outcome = await Schedules.run(schedule, home: home, program: ScriptOperations.ownProgram, whenDue: true).outcome else { continue }  // the app has this one
-                    print("\(schedule.name) in \(schedule.workspace): \(outcome)")
+                    print(Visible.text("\(schedule.name) in \(schedule.workspace): \(outcome)"))
                     any = true
                 }
                 if !any { print("No schedule is due.") }
@@ -358,7 +358,7 @@ final class CLI: ModelSelection {
         Term.line()
         for family in ThemeFamilies.all {
             let current = family == Term.theme
-            let swatch = Term.styled ? "\u{1B}[38;2;\(Term.rgb(family.dark.accent))m■\(Term.reset) \u{1B}[38;2;\(Term.rgb(family.light.accent))m■\(Term.reset)" : ""
+            let swatch = Term.styled ? Term.paint(Term.colour(family.dark.accent), "■") + " " + Term.paint(Term.colour(family.light.accent), "■") : ""
             let marker = current ? Term.paint(Term.accent + Term.bold, "›") : " "
             Term.line("  \(marker) \(swatch) \(family.slug.padding(toLength: 12, withPad: " ", startingAt: 0))" + (current ? Term.paint(Term.dim, "current") : ""))
         }
@@ -671,12 +671,12 @@ final class CLI: ModelSelection {
         }
         // The same words the row had while it ran, now with how it ended.
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
-        let subject = activity.subject.components(separatedBy: .newlines).joined(separator: " ")
+        let subject = Visible.text(activity.subject).components(separatedBy: .newlines).joined(separator: " ")
         // A finished frame reads `Drew home.html` (design-live.md §0).
         let words = LiveWords.finished(activity.tool, subject: subject, state: activity.state) ?? LiveWords.tool(activity.tool, subject: subject, lines: written)
         out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
         guard activity.state != .skipped, ["run_shell", "run_command"].contains(activity.tool) || activity.state == .failed else { return out }
-        let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let lines = Visible.lines(activity.result).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let limit = activity.state == .failed ? 10 : 6
         if lines.count > limit { out.append(Term.paint(Term.dim, "    │ … \(lines.count - limit) earlier lines")) }
         for line in lines.suffix(limit) { out.append(Term.paint(Term.dim, "    │ " + Term.clip(line, Term.width - 8))) }
@@ -715,9 +715,9 @@ final class CLI: ModelSelection {
             for change in changes.prefix(30) {
                 let mark = Term.paint(Term.accent, change.deleted ? "D" : change.created ? "A" : "M")
                 let source = change.byCommand == true ? Term.paint(Term.dim, "  by a command") : ""
-                if change.isOpaque { Term.line("  \(mark) \(change.path)  \(Term.paint(Term.dim, "binary or large file"))\(source)"); continue }
+                if change.isOpaque { Term.line("  \(mark) \(Visible.line(change.path))  \(Term.paint(Term.dim, "binary or large file"))\(source)"); continue }
                 let counts = Diff.counts(before: change.before, after: change.deleted ? "" : change.after)
-                Term.line("  \(mark) \(change.path)  \(Term.paint(Term.green, "+\(counts.added)")) \(Term.paint(Term.red, "−\(counts.removed)"))\(source)")
+                Term.line("  \(mark) \(Visible.line(change.path))  \(Term.paint(Term.green, "+\(counts.added)")) \(Term.paint(Term.red, "−\(counts.removed)"))\(source)")
             }
             Term.line(Term.paint(Term.dim, session.changes == .review ? "  /diff shows the changes · /keep FILE|all · /undo FILE|all · /undo puts the whole run back" : "  /diff shows the changes · /undo puts the whole run back"))
         }
@@ -1597,7 +1597,7 @@ final class CLI: ModelSelection {
             Term.line()
             for (index, path) in fileMatches.enumerated() {
                 let mark = marks[path].map { Term.paint(Term.yellow, $0) + " " } ?? ""
-                Term.line(String(index + 1).leftPad(3) + "  " + mark + path)
+                Term.line(String(index + 1).leftPad(3) + "  " + mark + Visible.line(path))
             }
             return
         }
@@ -1607,8 +1607,9 @@ final class CLI: ModelSelection {
         Term.line(Term.paint(Term.dim, "\(count)\(listing.truncated ? "+" : "") file\(count == 1 ? "" : "s") in \(workspace.root.lastPathComponent)"))
         for row in rows.prefix(200) {
             let indent = String(repeating: "  ", count: row.depth + 1)
-            if row.folder { Term.line(indent + Term.paint(Term.dim, row.name)) }
-            else { Term.line(indent + (row.mark.isEmpty ? "" : Term.paint(Term.yellow, row.mark) + " ") + row.name) }
+            let name = Visible.line(row.name)
+            if row.folder { Term.line(indent + Term.paint(Term.dim, name)) }
+            else { Term.line(indent + (row.mark.isEmpty ? "" : Term.paint(Term.yellow, row.mark) + " ") + name) }
         }
         if rows.count > 200 { Term.line(Term.paint(Term.dim, "  … \(rows.count - 200) more. /files TEXT finds a file.")) }
     }
@@ -1620,7 +1621,7 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.yellow, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))); return
         }
         if text.contains("\u{0}") { Term.line(Term.paint(Term.yellow, "  \(path) is a binary file.")); return }
-        var lines = text.components(separatedBy: "\n")
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         if lines.count > 1, lines.last == "" { lines.removeLast() }
         guard start <= lines.count else { Term.line(Term.paint(Term.dim, "  \(path) has \(lines.count) line\(lines.count == 1 ? "" : "s").")); return }
         let end = min(lines.count, start + 199)
@@ -1650,7 +1651,7 @@ final class CLI: ModelSelection {
         for file in files {
             let mark = file.state == .kept ? Term.paint(Term.green, "✓") : file.state == .undone ? Term.paint(Term.red, "↺") : Term.paint(Term.dim, "•")
             let counts = file.state == .undone ? Term.paint(Term.dim, "undone") : file.state == .kept ? Term.paint(Term.dim, "kept") : Term.paint(Term.green, "+\(file.added)") + " " + Term.paint(Term.red, "−\(file.removed)")
-            Term.line("  \(mark) \(file.path)  " + counts)
+            Term.line("  \(mark) \(Visible.line(file.path))  " + counts)
         }
         Term.line(Term.paint(Term.dim, "  " + Keeping.tally(files)))
     }
@@ -1667,11 +1668,11 @@ final class CLI: ModelSelection {
         for path in order {
             guard let change = merged[path] else { continue }
             if change.isOpaque {
-                Term.line(); Term.line("  " + Term.paint(Term.bold, path) + Term.paint(Term.dim, "  binary or large file, \(change.deleted ? "deleted" : change.created ? "created" : "changed")")); continue
+                Term.line(); Term.line("  " + Term.paint(Term.bold, Visible.line(path)) + Term.paint(Term.dim, "  binary or large file, \(change.deleted ? "deleted" : change.created ? "created" : "changed")")); continue
             }
             let rows = Diff.lines(before: change.before, after: change.deleted ? "" : change.after)
             Term.line()
-            Term.line("  " + Term.paint(Term.bold, path) + "  " + Term.paint(Term.green, "+\(rows.filter { $0.kind == .added }.count)") + " " + Term.paint(Term.red, "−\(rows.filter { $0.kind == .removed }.count)") + (change.deleted ? Term.paint(Term.dim, "  deleted") : change.created ? Term.paint(Term.dim, "  new file") : "") + (change.byCommand == true ? Term.paint(Term.dim, "  by a command") : ""))
+            Term.line("  " + Term.paint(Term.bold, Visible.line(path)) + "  " + Term.paint(Term.green, "+\(rows.filter { $0.kind == .added }.count)") + " " + Term.paint(Term.red, "−\(rows.filter { $0.kind == .removed }.count)") + (change.deleted ? Term.paint(Term.dim, "  deleted") : change.created ? Term.paint(Term.dim, "  new file") : "") + (change.byCommand == true ? Term.paint(Term.dim, "  by a command") : ""))
             // Two lines of context around each change, with gaps marked.
             var keep = [Bool](repeating: false, count: rows.count)
             for (index, row) in rows.enumerated() where row.kind != .same { for near in max(0, index - 2)...min(rows.count - 1, index + 2) { keep[near] = true } }

@@ -323,7 +323,7 @@ final class ChatCLI: ModelSelection {
         let bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         Term.line(bar + Term.paint(Term.bold, request.title))
-        for line in request.detail.split(separator: "\n").prefix(20) { Term.line(bar + Term.paint(Term.dim, Term.clip(String(line), Term.width - 6))) }
+        for line in Visible.wrap(request.detail, width: max(20, Term.width - 6)) { Term.line(bar + Term.paint(Term.dim, line)) }
         guard Term.interactive else { Term.line(bar + "Declined: there is no terminal to ask."); return .no }
         let always = request.tool == "network" ? "always for every chat" : "always"
         Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) \(always)   \(Term.paint(Term.accent, "n")) no  › ")

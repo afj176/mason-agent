@@ -14,9 +14,11 @@ enum Term {
     private static let lock = NSLock()
     private static var saved: termios?
 
-    static let reset = "\u{1B}[0m", bold = "\u{1B}[1m", dim = "\u{1B}[2m"
-    static let green = "\u{1B}[38;2;120;200;140m", red = "\u{1B}[38;2;240;120;120m"
-    static let yellow = "\u{1B}[38;2;230;190;110m", cyan = "\u{1B}[38;2;130;190;220m"
+    /// Stands in Mason's own colours for the escape character until they are printed (`shown`).
+    static let mark = String(Visible.mark)
+    static let reset = mark + "[0m", bold = mark + "[1m", dim = mark + "[2m"
+    static let green = mark + "[38;2;120;200;140m", red = mark + "[38;2;240;120;120m"
+    static let yellow = mark + "[38;2;230;190;110m", cyan = mark + "[38;2;130;190;220m"
 
     /// The theme family chosen in Mason Agent's Settings or with `mason theme` (appearance.json), used for the accent colour.
     private(set) static var theme = ThemeFamilies.saved()
@@ -35,11 +37,12 @@ enum Term {
         let c = ThemeFamilies.channels(color)
         return "\(c.red);\(c.green);\(c.blue)"
     }
-    private static func accentStyle(_ family: ThemeFamily) -> String { "\u{1B}[38;2;\(rgb(family.tokens(dark: !lightBackground).accent))m" }
+    private static func accentStyle(_ family: ThemeFamily) -> String { colour(family.tokens(dark: !lightBackground).accent) }
     private static func selectedStyle(_ family: ThemeFamily) -> String {
         let tokens = family.tokens(dark: !lightBackground)
-        return "\u{1B}[48;2;\(rgb(tokens.accent))m\u{1B}[38;2;\(rgb(tokens.onAccent))m\u{1B}[1m"
+        return "\(mark)[48;2;\(rgb(tokens.accent))m" + colour(tokens.onAccent) + bold
     }
+    static func colour(_ value: UInt32) -> String { "\(mark)[38;2;\(rgb(value))m" }
     static func useTheme(_ family: ThemeFamily) {
         theme = family
         accent = accentStyle(family)
@@ -63,9 +66,9 @@ enum Term {
             for x in 0..<PixelBear.size {
                 let upper = cell(top, x), lower = cell(bottom, x)
                 if upper == "......" && lower == "......" { line += reset + " " }
-                else if lower == "......" { line += reset + "\u{1B}[38;2;\(color(upper))m▀" }
-                else if upper == "......" { line += reset + "\u{1B}[38;2;\(color(lower))m▄" }
-                else { line += "\u{1B}[38;2;\(color(upper))m\u{1B}[48;2;\(color(lower))m▀" }
+                else if lower == "......" { line += reset + "\(mark)[38;2;\(color(upper))m▀" }
+                else if upper == "......" { line += reset + "\(mark)[38;2;\(color(lower))m▄" }
+                else { line += "\(mark)[38;2;\(color(upper))m\(mark)[48;2;\(color(lower))m▀" }
             }
             lines.append(line + reset)
         }
@@ -74,18 +77,26 @@ enum Term {
 
     static func paint(_ style: String, _ text: String) -> String { styled && !text.isEmpty ? style + text + reset : text }
 
+    /// What all text goes through on its way out: Mason's colours, and nothing else a terminal acts on
+    /// (docs/design/review-fixes.md §22). The moves of the cursor are added after it.
+    private static func shown(_ text: String) -> String { Visible.print(text) }
+
     static var width: Int {
         var size = winsize()
         return ioctl(1, UInt(TIOCGWINSZ), &size) == 0 && size.ws_col > 0 ? min(max(Int(size.ws_col), 40), 200) : 100
     }
-    static func clip(_ text: String, _ width: Int) -> String { width < 2 || text.count <= width ? text : String(text.prefix(width - 1)) + "…" }
+    /// A line that fits the width, also with its control characters shown as signs.
+    static func clip(_ text: String, _ width: Int) -> String {
+        let text = Visible.text(text)
+        return width < 2 || text.count <= width ? text : String(text.prefix(width - 1)) + "…"
+    }
 
     /// Nobody can read what mason says once a write fails: it ends, as other programs do in `mason … | head`.
     private static func put(_ text: String) {
         do { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) } catch { BrokenPipe.end() }
     }
     /// One line on standard error, for a command that could not be done.
-    static func complain(_ text: String) { try? FileHandle.standardError.write(contentsOf: Data((text + "\n").utf8)) }
+    static func complain(_ text: String) { try? FileHandle.standardError.write(contentsOf: Data((Visible.text(text) + "\n").utf8)) }
     // In raw mode the terminal no longer turns "\n" into a new line at column one, so lines end with "\r\n".
     private static var newline: String { saved == nil ? "\n" : "\r\n" }
 
@@ -113,10 +124,10 @@ enum Term {
         guard !lines.isEmpty || area != live || liveShown != area.count else { return }
         let drawn = tty && (liveShown > 0 || !area.isEmpty)
         var out = drawn ? syncOn + eraseLive() : ""
-        for text in lines { out += text.replacingOccurrences(of: "\n", with: newline) + newline }
+        for text in lines { out += shown(text).replacingOccurrences(of: "\n", with: newline) + newline }
         live = area
         if drawn {
-            out += area.joined(separator: newline)
+            out += area.map(shown).joined(separator: newline)
             liveShown = area.count
             out += syncOff
         }
@@ -131,7 +142,7 @@ enum Term {
         lock.lock(); defer { lock.unlock() }
         let cleared = liveShown > 0 ? syncOn + eraseLive() + syncOff : ""
         live = []
-        put(cleared + text)
+        put(cleared + shown(text))
     }
 
     /// Replaces the live area with one status line; an empty value removes it. Ignored when output is not a terminal.
@@ -230,7 +241,7 @@ enum Term {
     static func screen(_ lines: [String]) {
         lock.lock(); defer { lock.unlock() }
         guard full else { return }
-        put(syncOn + ESC + "[H" + lines.map { $0 + ESC + "[K" }.joined(separator: "\r\n") + ESC + "[J" + syncOff)
+        put(syncOn + ESC + "[H" + lines.map { shown($0) + ESC + "[K" }.joined(separator: "\r\n") + ESC + "[J" + syncOff)
     }
     /// What was typed within a tenth of a second in raw mode; nil when the terminal is gone.
     static func typed() -> [UInt8]? {
@@ -264,25 +275,27 @@ enum Term {
         }
     }
 
-    /// Writes raw text, for drawing that moves the cursor itself.
-    static func emit(_ text: String) {
+    /// Writes text where the cursor is, for output that is not a terminal.
+    static func emit(_ text: String) { draw(shown(text)) }
+    /// Writes what moves the cursor itself.
+    private static func draw(_ text: String) {
         lock.lock(); defer { lock.unlock() }
         put(text)
     }
     /// Replaces the line the cursor is on, without ending it.
-    static func redrawLine(_ text: String) { emit("\r\u{1B}[2K" + text) }
+    static func redrawLine(_ text: String) { draw("\r\u{1B}[2K" + shown(text)) }
     /// Replaces the line the cursor is on and ends it.
-    static func finishLine(_ text: String) { emit("\r\u{1B}[2K" + text + newline) }
+    static func finishLine(_ text: String) { draw("\r\u{1B}[2K" + shown(text) + newline) }
     /// Replaces the `previous` lines just written with `lines`, cursor ending below them.
     static func redraw(_ lines: [String], previous: Int) {
         var text = previous > 0 ? "\u{1B}[\(previous)A\r\u{1B}[J" : ""
-        for line in lines { text += line + newline }
-        emit(text)
+        for line in lines { text += shown(line) + newline }
+        draw(text)
     }
     /// Rewrites one line `up` lines above the cursor and returns to where the cursor was.
     static func rewrite(up: Int, _ text: String) {
         guard up > 0 else { return }
-        emit("\u{1B}[\(up)A\r\u{1B}[2K" + text + "\r\u{1B}[\(up)B")
+        draw("\u{1B}[\(up)A\r\u{1B}[2K" + shown(text) + "\r\u{1B}[\(up)B")
     }
     /// Words wrapped to a width, for text printed under a picker that is redrawn by line count.
     static func wrap(_ text: String, _ width: Int) -> [String] {
@@ -298,7 +311,7 @@ enum Term {
     /// Markdown for a terminal: fenced code, headings, bullets, bold and inline code. Other syntax is left as written.
     static func markdown(_ text: String) -> [String] {
         var code = false
-        return text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { raw in
+        return Visible.text(text).replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { raw in
             let line = String(raw)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") {

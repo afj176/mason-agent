@@ -27,7 +27,9 @@ public enum DiscoverText {
         }
     }
     /// The text without Mason's own colours.
-    static func bare(_ styled: String) -> String { styled.contains("\u{1B}") ? DiscoverRx.replace(styled, "\u{1B}\\[[0-9;]*m", "") : styled }
+    static func bare(_ styled: String) -> String {
+        styled.unicodeScalars.contains { $0 == "\u{1B}" || $0 == Visible.mark } ? DiscoverRx.replace(styled, "[\u{1B}\(Visible.mark)]\\[[0-9;]*m", "") : styled
+    }
     static func columns(_ styled: String) -> Int { bare(styled).unicodeScalars.reduce(0) { $0 + columns($1) } }
     /// Plain text cut to a width.
     static func cut(_ text: String, _ width: Int) -> String {
