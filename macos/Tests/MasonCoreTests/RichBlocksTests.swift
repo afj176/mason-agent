@@ -165,6 +165,7 @@ final class RichBlocksTests: XCTestCase {
         XCTAssertTrue(boxed.last!.hasPrefix("└"))
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("mason-svg-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let chart = MarkdownBlock(kind: .code, text: #"{"kind":"bar","title":"Revenue by month","x":["Jan","Feb"],"series":[{"name":"R","values":[1,2]}]}"#, language: "chart", closed: true)
         XCTAssertEqual(ReplyPrint.save(chart, in: root), "▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month.svg")

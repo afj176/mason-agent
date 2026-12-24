@@ -29,9 +29,11 @@ internal sealed partial class Interactive
     int interrupts;
     readonly Stopwatch warned = new();
 
-    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
+    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.Project = scope.Root; }
     /// <summary>Makes another session current; a background run's session works in its worktree.</summary>
-    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
+    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.Project = scope.Root; }
+    /// <summary>Where the pictures of a run go: in the project, or in Mason's data folder when .mason/out leads out of the project.</summary>
+    string? PicturesFolder() { try { return CodePaths.InMason(scope.Root, "out"); } catch (IOException) { return null; } }
 
     public static string DataHome() => Environment.GetEnvironmentVariable("MASON_DATA_HOME") ??
         (File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.flag")) ? Path.Combine(AppContext.BaseDirectory, "data")
@@ -374,7 +376,7 @@ internal sealed partial class Interactive
             token.Register(() => answer.TrySetCanceled(token));
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
-        }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = Path.Combine(scope.Root, ".mason", "out"), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
+        }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = PicturesFolder(), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
         var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));

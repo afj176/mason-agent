@@ -955,9 +955,9 @@ std::string save_reply_page(const Workspace& workspace, Session& session, const 
 
 std::vector<std::string> save_reply_pictures(const Workspace& workspace, const std::string& answer, int reply) {
     std::vector<std::string> lines;
-    const fs::path out = fs::path(workspace.root()) / ".mason" / "out";
     for (const ReplyBlock& block : reply_blocks(answer)) {
         if (block.language != "svg" || !block.closed) continue;
+        const fs::path out = workspace.resolve(".mason/out");
         std::error_code failure;
         fs::create_directories(out, failure);
         const std::string name = free_name(out, "reply-" + std::to_string(std::max(1, reply)), ".svg");

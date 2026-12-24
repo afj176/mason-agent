@@ -88,10 +88,11 @@ fs::path Workspace::resolve(const std::string& given) const {
         std::any_of(relative.begin(), relative.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         throw InvalidPath("Rejected path \"" + shown(relative) + "\". Use a path relative to the project folder.");
     }
+    const auto excluded = [&] { return InvalidPath("Rejected path \"" + shown(relative) + "\". It is outside the project or addresses excluded content."); };
     fs::path full = root_;
     for (const std::string& part : split(relative, '/', false)) {
         if (part == ".") continue;
-        if (part == ".." || forbidden(part)) throw InvalidPath("Rejected path \"" + shown(relative) + "\". It is outside the project or addresses excluded content.");
+        if (part == ".." || forbidden(part)) throw excluded();
         full /= part;
     }
     // A link inside the project must not lead out of it. For a file that does not exist yet, check its nearest existing parent.
@@ -102,6 +103,8 @@ fs::path Workspace::resolve(const std::string& given) const {
     if (failure || !(real == root_ || starts_with(real, root_ + "/"))) {
         throw InvalidPath("Rejected path \"" + shown(relative) + "\". It follows a link out of the project.");
     }
+    // Nor to excluded content under another name: a repository can bring settings -> .git and example.txt -> .env.
+    if (forbidden_path(real.substr(root_.size()))) throw excluded();
     return full;
 }
 

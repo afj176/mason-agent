@@ -75,14 +75,23 @@ public enum SandboxProfile {
         "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    /// A path, and what is in it, as an expression that takes its last name in any mix of capitals. Nil when it holds
-    /// something the sandbox's expressions don't know.
-    static func inAnyCase(_ path: String) -> String? {
-        guard path.utf8.allSatisfy({ $0 >= 32 && $0 <= 125 && $0 != UInt8(ascii: "\"") }), let slash = path.lastIndex(of: "/") else { return nil }
-        func plain(_ letter: Character) -> String { "\\^.[]$()|*+?{}".contains(letter) ? "\\" + String(letter) : String(letter) }
-        let folder = path[...slash].map(plain).joined()
-        let name = path[slash...].dropFirst().map { $0.isLetter ? "[" + $0.lowercased() + $0.uppercased() + "]" : plain($0) }.joined()
-        return "^" + folder + name + "(/|$)"
+    /// A path, and what is in it, as an expression that takes its last name in any mix of capitals. The sandbox's
+    /// expressions can't spell every letter, as the "ë" in "/Users/zoë": any other piece of a name counts in its place.
+    static func inAnyCase(_ path: String) -> String {
+        let bytes = Array(path.utf8), slash = bytes.lastIndex(of: UInt8(ascii: "/")) ?? 0
+        var expression = "^", spelled = true
+        for (index, byte) in bytes.enumerated() {
+            let letter = Character(UnicodeScalar(byte)), before = spelled
+            spelled = byte >= 32 && byte <= 125 && letter != "\""
+            if !spelled {
+                if before { expression += "[^/]+" }
+            } else if index > slash, letter.isLetter {
+                expression += "[" + letter.lowercased() + letter.uppercased() + "]"
+            } else {
+                expression += "\\^.[]$()|*+?{}".contains(letter) ? "\\" + String(letter) : String(letter)
+            }
+        }
+        return expression + "(/|$)"
     }
 
     /// The per-user temporary folder that macOS programs use even when TMPDIR points elsewhere (mktemp, compilers).
@@ -190,7 +199,7 @@ public enum SandboxProfile {
         var protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
         protected += git.files.filter { !protected.contains($0) }
         // Most Mac disks open a file under any mix of capitals, so one that isn't there can't be made under another either.
-        let missing = protected.filter { !FileManager.default.fileExists(atPath: $0) }.compactMap(inAnyCase)
+        let missing = protected.filter { !FileManager.default.fileExists(atPath: $0) }.map(inAnyCase)
         lines.append("(deny file-write* " + subpaths(protected) + missing.map { " (regex #\"\($0)\")" }.joined() + tag + ")")
         // Renaming the folder above a protected path would carry it away from its rule.
         let above = [policy.workspace + "/.git"] + git.folders.filter { $0 != policy.workspace + "/.git" }

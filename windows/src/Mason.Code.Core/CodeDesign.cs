@@ -332,7 +332,7 @@ public static partial class CodeDesign
         return last.Length == 0 ? folder : char.ToUpperInvariant(last[0]) + last[1..];
     }
 
-    static string ChoiceFile(string workspace) => Path.Combine(workspace, ".mason", "design.json");
+    static string ChoiceFile(string workspace) => CodePaths.InMason(workspace, "design.json");
     /// <summary>The design system picked in the tab for this project (saved in .mason/design.json), or null.</summary>
     public static string? ChosenSystem(string workspace)
     {
@@ -670,10 +670,9 @@ public static partial class CodeDesign
     public static IReadOnlyList<string> SaveSvgBlocks(string workspace, string reply, int replyNumber)
     {
         var saved = new List<string>();
-        var outDir = Path.Combine(workspace, ".mason", "out");
         foreach (var block in Blocks(reply).Where(b => b.Language == "svg" && b.Finished))
         {
-            Directory.CreateDirectory(outDir);
+            var outDir = Directory.CreateDirectory(CodePaths.InMason(workspace, "out")).FullName;
             var name = FreeName(outDir, "reply-" + replyNumber, ".svg");
             File.WriteAllText(Path.Combine(outDir, name), SafeSvg(block.Text));
             saved.Add(".mason/out/" + name);

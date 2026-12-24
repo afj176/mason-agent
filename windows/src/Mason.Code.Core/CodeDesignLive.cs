@@ -288,28 +288,30 @@ public static class DesignVersions
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     static readonly object gate = new();
 
-    public static string FolderOf(string workspace, string frame) =>
-        Path.Combine(workspace, ".mason", "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"));
+    static string FolderOf(string workspace, string frame) => CodePaths.InMason(workspace, "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"));
+    static string FileOf(string workspace, string frame, string file) => CodePaths.InMason(workspace, "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"), file);
+    /// <summary>A name Mason gives a version. The list lies in the project, and what else it names is not Mason's to open or to delete.</summary>
+    static bool IsVersion(string? file) => file != null && Regex.IsMatch(file, @"\A[0-9]{8}-[0-9]{6}-[0-9]{3}-(you|mason)\.(html|svg)\z");
 
     /// <summary>Newest first.</summary>
     public static IReadOnlyList<DesignVersion> List(string workspace, string frame)
     {
-        var index = IndexOf(workspace, frame);
         try
         {
+            var index = IndexOf(workspace, frame);
             if (!File.Exists(index)) return [];
             return NewestFirst(JsonSerializer.Deserialize<List<DesignVersion>>(File.ReadAllText(index)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return []; }
     }
 
-    static string IndexOf(string workspace, string frame) => Path.Combine(FolderOf(workspace, frame), "index.json");
-    static DesignVersion[] NewestFirst(List<DesignVersion>? all) => (all ?? []).OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
+    static string IndexOf(string workspace, string frame) => FileOf(workspace, frame, "index.json");
+    static DesignVersion[] NewestFirst(List<DesignVersion>? all) => (all ?? []).Where(v => IsVersion(v?.File)).OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
 
     public static string Read(string workspace, string frame, string file)
     {
-        if (file.Contains('/') || file.Contains('\\') || file.Contains("..")) throw new ArgumentException("Not a version of " + frame + ".");
-        return File.ReadAllText(Path.Combine(FolderOf(workspace, frame), file));
+        if (!IsVersion(file)) throw new ArgumentException("Not a version of " + frame + ".");
+        return File.ReadAllText(FileOf(workspace, frame, file));
     }
 
     /// <summary>Saves a version (unless it is the same as the newest) and prunes the old ones. Returns it, or null when
@@ -759,7 +761,7 @@ public sealed class DesignProposal
     public static bool Within(string relative) => relative.Equals(File, StringComparison.OrdinalIgnoreCase) || relative.StartsWith(File + "/", StringComparison.OrdinalIgnoreCase);
     public static readonly (string Key, string Heading)[] Groups = [("colours", "Colours"), ("type", "Type"), ("spacing", "Spacing"), ("radius", "Radius and shadow"), ("shadow", "Radius and shadow"), ("components", "Components")];
 
-    public static string PathOf(string workspace) => System.IO.Path.Combine(workspace, ".mason", "design-proposal");
+    static string PathOf(string workspace) => CodePaths.InMason(workspace, "design-proposal");
     // Dropped items per project (the design state is per process; nothing is written until Done).
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> dropped = new(StringComparer.OrdinalIgnoreCase);
 

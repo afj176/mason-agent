@@ -1610,7 +1610,7 @@ std::vector<std::string> write_system(const Workspace& workspace, Session& sessi
     note_change(session, "You kept " + std::to_string(kept.size()) + " of " + std::to_string(items.size()) + " items read from the project and wrote " + join(paths, " and "));
     // The proposal is done with: its folder goes (a fixed path inside the project's .mason/).
     std::error_code failure;
-    fs::remove_all(fs::path(workspace.root()) / kProposalFolder, failure);
+    fs::remove_all(workspace.resolve(kProposalFolder), failure);
     announce(workspace.root(), paths);
     return paths;
 }
@@ -1628,7 +1628,7 @@ void write_proposal_json(const fs::path& folder, const std::vector<Proposal>& it
 void save_proposal(const std::string& project, const std::vector<Proposal>& items, const std::string& name, const std::string& sources) {
     std::vector<Proposal> all = items;
     for (Proposal& item : all) item.kept = true;
-    const fs::path folder = fs::path(project) / kProposalFolder;
+    const fs::path folder = Workspace(project).resolve(kProposalFolder);
     std::error_code failure;
     fs::create_directories(folder, failure);
     write_file_atomic(folder / "DESIGN.md", design_md(name, all));
@@ -1637,11 +1637,10 @@ void save_proposal(const std::string& project, const std::vector<Proposal>& item
 }
 
 void persist_proposal(const std::string& project, const std::vector<Proposal>& items, const std::string& sources) {
-    const fs::path folder = fs::path(project) / kProposalFolder;
     std::error_code failure;
-    if (!fs::is_directory(folder, failure)) return;
     try {
-        write_proposal_json(folder, items, sources);
+        const fs::path folder = Workspace(project).resolve(kProposalFolder);
+        if (fs::is_directory(folder, failure)) write_proposal_json(folder, items, sources);
     } catch (const std::exception&) {
     }
 }
@@ -1778,9 +1777,33 @@ std::string off_system_line(const std::vector<std::string>& found) { return foun
 std::string versions_folder(const std::string& frame) { return ".mason/design-versions/" + replace_all(frame, "/", "__"); }
 
 namespace {
-fs::path versions_path(const std::string& project, const std::string& frame) { return fs::path(project) / versions_folder(frame); }
+/// Where a frame's versions are, or one of the files there. A link that came with the project must not lead Mason out of it.
+fs::path versions_path(const std::string& project, const std::string& frame, const std::string& file = "") {
+    return Workspace(project).resolve(versions_folder(frame) + (file.empty() ? "" : "/" + file));
+}
 
-json read_index(const fs::path& folder) { return saved_file::read_or_nothing(folder / "index.json", saved_file::list); }
+/// A name save_version gives. The list lies in the project, and what else it names is not Mason's to open or to delete.
+bool version_name(const std::string& file) {
+    static const rx::regex form("[0-9]{8}-[0-9]{6}-[0-9]{3}-(you|mason)\\.(html|svg)");
+    return rx::regex_match(file, form);
+}
+
+json own_versions(const json& saved) {
+    json own = json::array();
+    for (const json& item : saved_file::list(saved)) {
+        if (item.is_object() && item.contains("file") && item["file"].is_string() && version_name(item["file"].get<std::string>())) own.push_back(item);
+    }
+    return own;
+}
+
+/// None when the folder leads out of the project, or when there is no project any more.
+json read_index(const std::string& project, const std::string& frame) {
+    try {
+        return saved_file::read_or_nothing(versions_path(project, frame, "index.json"), own_versions);
+    } catch (const std::exception&) {
+        return json::array();
+    }
+}
 
 std::string iso_utc(const timeval& now) {
     std::tm utc{};
@@ -1812,9 +1835,10 @@ std::time_t parse_iso(const std::string& at) {
 std::string save_version(const std::string& project, const std::string& frame, const std::string& content, const std::string& who, const std::string& request) {
     try {
         const fs::path folder = versions_path(project, frame);
-        json index = saved_file::read_or_put_aside(folder / "index.json", saved_file::list);
+        const fs::path list = versions_path(project, frame, "index.json");
+        json index = saved_file::read_or_put_aside(list, own_versions);
         // The newest version already holds this: nothing new to keep.
-        if (!index.empty() && index.back().is_object()) {
+        if (!index.empty()) {
             try {
                 if (read_file(folder / index.back().value("file", "")) == content) return "";
             } catch (const std::exception&) {
@@ -1850,7 +1874,7 @@ std::string save_version(const std::string& project, const std::string& frame, c
             }
             kept.push_back(item);
         }
-        write_file_atomic(folder / "index.json", kept.dump(2));
+        write_file_atomic(list, kept.dump(2));
         return file;
     } catch (const std::exception&) {
         return "";
@@ -1859,8 +1883,7 @@ std::string save_version(const std::string& project, const std::string& frame, c
 
 std::vector<Version> versions(const std::string& project, const std::string& frame) {
     std::vector<Version> out;
-    for (const json& item : read_index(versions_path(project, frame))) {
-        if (!item.is_object()) continue;
+    for (const json& item : read_index(project, frame)) {
         Version version;
         version.file = item.value("file", "");
         version.at = item.value("at", "");
@@ -1874,13 +1897,12 @@ std::vector<Version> versions(const std::string& project, const std::string& fra
 }
 
 std::string version_text(const std::string& project, const std::string& frame, const std::string& file) {
-    if (file.find('/') != std::string::npos || file.find("..") != std::string::npos) throw Error("No such version.");
-    return read_file(versions_path(project, frame) / file);
+    if (!version_name(file)) throw Error("No such version.");
+    return read_file(versions_path(project, frame, file));
 }
 
 void name_version(const std::string& project, const std::string& frame, const std::string& file, const std::string& name) {
-    const fs::path folder = versions_path(project, frame);
-    json index = read_index(folder);
+    json index = read_index(project, frame);
     bool found = false;
     for (json& item : index) {
         if (!item.is_object() || item.value("file", "") != file) continue;
@@ -1889,7 +1911,7 @@ void name_version(const std::string& project, const std::string& frame, const st
         found = true;
     }
     if (!found) throw Error("No such version.");
-    write_file_atomic(folder / "index.json", index.dump(2));
+    write_file_atomic(versions_path(project, frame, "index.json"), index.dump(2));
 }
 
 void restore_version(const Workspace& workspace, Session& session, const std::string& frame, const std::string& file) {

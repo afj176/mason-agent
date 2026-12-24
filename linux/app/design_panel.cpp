@@ -1163,7 +1163,12 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     // No built-in web view: the frame is drawn by the browser into a picture.
     const std::string path = tile.path;
     const std::string workspace = session->workspace;
-    const fs::path picture = fs::path(Workspace(workspace).root()) / ".mason" / "out" / ("tab-" + fs::path(path).stem().string() + ".png");
+    fs::path picture;
+    try {
+        picture = Workspace(workspace).resolve(".mason/out/tab-" + fs::path(path).stem().string() + ".png");
+    } catch (const std::exception&) {
+        return;  // .mason/out is a link that leads out of the project
+    }
     GtkWidget* target = tile.view;
     const int width = tile.page_width, height = tile.page_height;
     std::thread([this, path, workspace, picture, target, width, height, full = tile.full_page, alive = std::weak_ptr<bool>(design_alive_)] {

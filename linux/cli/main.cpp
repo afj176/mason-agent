@@ -1064,7 +1064,7 @@ private:
         const Preferences chosen = Preferences::load();
         agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
         agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
-        agent.set_computer_shots(fs::path(workspace_.root()) / ".mason" / "out");   // computer-use.md §11.4
+        agent.set_computer_shots(pictures_folder());   // computer-use.md §11.4
         std::thread worker([&] {
             // /design variants: the host starts the helpers itself (design-tools.md §4.5).
             if (host_work_) {
@@ -1996,12 +1996,21 @@ private:
         return *frame;
     }
 
+    /// Where the pictures of a run go: in the project, or in Mason's data folder when .mason/out leads out of the project.
+    fs::path pictures_folder() const {
+        try {
+            return workspace_.resolve(".mason/out");
+        } catch (const InvalidPath&) {
+            return {};
+        }
+    }
+
     /// /design compare NAME [PAGE] (design-live.md §2): the frame and the built page, and what differs.
     void design_compare(const design::Snapshot& snapshot, const std::vector<std::string>& words) {
         if (words.size() < 2) throw Error("Use /design compare NAME [PAGE].");
         const design::Frame& frame = frame_named(snapshot, words[1]);
         const std::string page = design::built_page(workspace_, frame, words.size() > 2 ? words[2] : "", design::launch_address(workspace_.root()));
-        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
+        const fs::path out = workspace_.resolve(".mason/out");
         const design::Comparison result = busy<design::Comparison>("Comparing", [&](const auto&, const CancelToken& cancel) { return design::compare(workspace_, frame.path, page, out, cancel); });
         if (!result.error.empty()) {
             term::line("  " + result.error);
@@ -2130,13 +2139,13 @@ private:
         const std::optional<design::FramesCard> card = design::frames_card(turn, snapshot);
         if (!card) return;
         const bool browser = !browser::find().empty();
-        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
         for (const std::string& path : card->paths) {
             const design::Frame* frame = snapshot.find(path);
             if (!frame) continue;
             std::string picture = ".mason/out/" + frame->stem() + ".png";
             if (browser) {
                 try {
+                    const fs::path out = workspace_.resolve(".mason/out");
                     std::error_code failure;
                     fs::create_directories(out, failure);
                     browser::render(workspace_, frame->path, frame->width, frame->height, "", out / (frame->stem() + ".png"));
@@ -2259,7 +2268,7 @@ private:
             if (frames.empty()) throw Error("No frame or deck named " + name + " in " + snapshot.folder + "/. /design lists them.");
             const std::string shown_format = format == "png" && words.size() > 3 && (words[3] == "2x" || words[3] == "2×") ? "png2x" : format;
             const std::vector<design::Saved> saved = busy<std::vector<design::Saved>>("Exporting", [&](const auto&, const CancelToken& cancel) {
-                return design::export_frames(workspace_, frames, shown_format, fs::path(workspace_.root()) / ".mason" / "out", ".mason/out", file_name, cancel);
+                return design::export_frames(workspace_, frames, shown_format, workspace_.resolve(".mason/out"), ".mason/out", file_name, cancel);
             });
             for (const design::Saved& item : saved) term::line("  " + item.line());
             return;

@@ -65,7 +65,7 @@ public enum SandboxSettings {
     /// Lets the project's commands write a folder. The home folder, a drive root, a folder that holds credentials or
     /// Mason's data, and folders whose contents run later (bin folders, launch agents) are refused.
     public static func allowWriting(_ folder: String, home: URL = DataHome.url, workspace: String) throws {
-        let path = SandboxPaths.absolute(folder)
+        let path = SandboxPaths.absolute(folder, in: workspace)
         guard SandboxPaths.writableRootAllowed(path, data: home.path) else {
             throw MasonError("\(SandboxPaths.shown(path)) can't be a writable folder: it is the home folder, a drive root, a system folder, or holds credentials or programs that run later.")
         }
@@ -79,7 +79,7 @@ public enum SandboxSettings {
     public static func forget(_ entry: String, home: URL = DataHome.url, workspace: String) throws -> Bool {
         _ = try saved(home).toChange()
         var choices = project(home: home, workspace: workspace)
-        let path = SandboxPaths.absolute(entry)
+        let path = SandboxPaths.absolute(entry, in: workspace)
         let before = choices
         choices.writable.removeAll { $0 == path || $0 == entry }
         choices.unreadable.removeAll { $0 == path || $0 == entry }
@@ -105,7 +105,7 @@ public enum SandboxSettings {
             try allowWriting(argument, home: home, workspace: workspace)
         case "hide":
             guard !argument.isEmpty else { throw MasonError("Name the path: /sandbox hide <path>") }
-            let path = SandboxPaths.absolute(argument)
+            let path = SandboxPaths.absolute(argument, in: workspace)
             if !choices.unreadable.contains(path) { choices.unreadable.append(path) }
             try save(choices, home: home, workspace: workspace)
         case "pass":
@@ -124,7 +124,7 @@ public enum SandboxSettings {
         default:
             return "/sandbox                  " + help + "\n" +
                 "/sandbox write <folder>   Let this project's commands write a folder outside the project\n" +
-                "/sandbox hide <path>      Hide a path from this project's commands\n" +
+                "/sandbox hide <path>      Hide a path from this project's commands: ~/x, /x or one in the project\n" +
                 "/sandbox pass NAME        Pass a variable whose name looks secret to this project's commands\n" +
                 "/sandbox remove <entry>   Remove a folder, path or variable from the lists\n" +
                 "/sandbox local on|off     Local servers: commands may listen on this computer and reach each other\n" +

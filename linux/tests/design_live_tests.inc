@@ -543,6 +543,45 @@ static void test_design_live_versions() {
     for (const auto& entry : fs::directory_iterator(box.project / ".mason/design-versions/design__home.html")) files += entry.path().filename() != "index.json";
     CHECK(files == 51);
     CHECK_THROWS(design::version_text(workspace.root(), "design/home.html", "../../secret"));
+    // A repository can bring its own list: what it names besides Mason's versions is neither opened nor deleted.
+    {
+        const fs::path outside = box.home / "outside";
+        const std::string there = "20250101-000000-000-you.html", own = ".mason/design-versions/design__own.html/";
+        fs::create_directories(outside / "years");
+        write_file_atomic(outside / "years" / "thesis.txt", "the only copy");
+        write_file_atomic(outside / "notes.txt", "mine");
+        const std::string up = "../../../" + fs::relative(outside, box.project).string() + "/";
+        std::vector<std::string> named = {up + "years", up + "notes.txt", (outside / "notes.txt").string(), up + there};
+        for (int i = 0; i < 51; i++) named.push_back("x" + std::to_string(i) + ".html");
+        named.push_back(there);
+        json list_there = json::array();
+        for (size_t i = 0; i < named.size(); i++) list_there.push_back({{"file", named[i]}, {"at", "2025-01-01T00:00:" + std::string(i < 10 ? "0" : "") + std::to_string(i) + ".000Z"}, {"who", "you"}, {"request", ""}, {"name", nullptr}});
+        box.write(own + there, "theirs");
+        box.write(own + "index.json", list_there.dump());
+        std::vector<design::Version> brought = design::versions(workspace.root(), "design/own.html");
+        CHECK(brought.size() == 1 && brought[0].file == there && design::version_text(workspace.root(), "design/own.html", there) == "theirs");
+        CHECK_THROWS(design::version_text(workspace.root(), "design/own.html", "x0.html"));
+        CHECK(!design::save_version(workspace.root(), "design/own.html", "new", "mason", "New").empty());
+        CHECK(design::versions(workspace.root(), "design/own.html").size() == 2 && json::parse(box.read(own + "index.json")).size() == 2);
+        CHECK(fs::exists(outside / "years" / "thesis.txt") && fs::exists(outside / "notes.txt"));
+        // Where a link leads out of the project, nothing is read or written.
+        fs::create_directory_symlink(outside, box.project / ".mason/design-versions/design__led.html");
+        write_file_atomic(outside / "index.json", list_there.dump());
+        write_file_atomic(outside / there, "a file of the user's");
+        CHECK(design::save_version(workspace.root(), "design/led.html", "new", "mason", "New").empty() && design::versions(workspace.root(), "design/led.html").empty());
+        CHECK_THROWS(design::version_text(workspace.root(), "design/led.html", there));
+        CHECK(std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 4);
+        // Neither is a single file that is such a link, nor a picture saved.
+        fs::create_symlink(outside / "notes.txt", box.project / own / "20250102-000000-000-you.html");
+        CHECK_THROWS(design::version_text(workspace.root(), "design/own.html", "20250102-000000-000-you.html"));
+        fs::create_directory_symlink(outside, box.project / ".mason/out");
+        const std::string picture = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>\n```";
+        CHECK_THROWS(design::save_reply_pictures(workspace, picture, 1));
+        CHECK(design::save_reply_pictures(workspace, "No picture.", 1).empty());
+        CHECK(std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 4);
+        fs::remove(box.project / ".mason/out");
+        fs::remove(box.project / ".mason/design-versions/design__led.html");
+    }
     // Restore: written back as a user change, Undo and the model told, versioned.
     const size_t changes_before = session.turns.back().changes.size();
     design::restore_version(workspace, session, "design/home.html", list.back().file);

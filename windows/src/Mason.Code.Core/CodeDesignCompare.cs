@@ -174,7 +174,7 @@ public static partial class CodeDesignRender
     /// <summary>Saves Compare's two pictures under .mason/out/design/ and returns their paths (for Fix the differences).</summary>
     public static (string Frame, string Built) SaveCompare(string workspace, DesignCompareResult result)
     {
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var stem = CodeDesign.StemOf(result.Frame);
         File.WriteAllBytes(Path.Combine(dir, stem + "-frame.png"), result.FramePng);
@@ -193,7 +193,7 @@ public static partial class CodeDesignRender
             await v.Page.EvaluateAsync("(svg) => { const d = document.createElement('div'); d.innerHTML = svg; document.documentElement.appendChild(d.firstChild); }", svg);
             return await v.Page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
         }, ct);
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var name = CodeDesign.StemOf(frame) + "-drawing.png";
         await File.WriteAllBytesAsync(Path.Combine(dir, name), png, ct);
@@ -221,7 +221,7 @@ public static partial class CodeDesignRender
             await v.Page.WaitForTimeoutAsync(60);
             return (one, await Crop());
         }, ct);
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var stem = CodeDesign.StemOf(frame) + "-adjust-" + number;
         await File.WriteAllBytesAsync(Path.Combine(dir, stem + "-before.png"), before, ct);

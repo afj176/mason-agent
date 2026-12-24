@@ -205,8 +205,8 @@ internal static class Term
     /// <summary>Clips to a display width, counting each UTF-16 unit as one column (sufficient for status and summaries).</summary>
     public static string Clip(string text, int width) => width < 2 || text.Length <= width ? text : text[..(width - 1)] + "…";
 
-    /// <summary>Where charts and diagrams are saved (rich-replies.md §8); the project's .mason/out when unset.</summary>
-    public static string? OutFolder { get; set; }
+    /// <summary>The project whose .mason/out takes charts and diagrams (rich-replies.md §8); the current folder when unset.</summary>
+    public static string? Project { get; set; }
 
     /// <summary>
     /// Renders Markdown for a terminal: fenced code (coloured by language on a terminal), headings, bullet and numbered
@@ -322,12 +322,11 @@ internal static class Term
     /// <summary>Saves an SVG under .mason/out and returns its path as the reader would type it.</summary>
     static string SaveOut(string name, string svg)
     {
-        var folder = OutFolder ?? Path.Combine(Environment.CurrentDirectory, ".mason", "out");
-        Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, (name.Length > 0 ? name : "picture") + ".svg");
+        name = (name.Length > 0 ? name : "picture") + ".svg";
+        var path = Mason.Code.CodePaths.InMason(Project ?? Environment.CurrentDirectory, "out", name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, svg);
-        var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(folder))) ?? folder;
-        return Path.GetRelativePath(root, path).Replace('\\', '/');
+        return ".mason/out/" + name;
     }
 
     static string Inline(string text)

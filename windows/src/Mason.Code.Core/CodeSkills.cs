@@ -91,7 +91,7 @@ public static partial class CodeSkills
     public static string Create(string workspace, string name, string description)
     {
         if (!ValidName(name)) throw new ArgumentException("Use letters, numbers, dots, dashes or underscores for a skill name, starting with a letter or number (up to 48).");
-        var folder = System.IO.Path.Combine(workspace, ".mason", "skills", name);
+        var folder = CodePaths.InMason(workspace, "skills", name);
         var file = System.IO.Path.Combine(folder, "SKILL.md");
         if (Directory.Exists(folder) || File.Exists(file)) throw new IOException("A skill named " + name + " already exists in .mason/skills.");
         description = description.ReplaceLineEndings(" ").Trim();

@@ -5,7 +5,7 @@ import MasonCore
 // Agent, a design system, variants and exports. Pictures and exports go to the project's .mason/out.
 
 extension CLI {
-    var outFolder: URL { workspace.root.appendingPathComponent(".mason/out") }
+    var outFolder: URL { get throws { try workspace.resolve(".mason/out") } }
 
     /// The frames the run just drew, each with its picture saved as .mason/out/{name}.png (nil when none was made).
     func drawnFrames(turnsBefore: Int) async -> [(frame: DesignFrame, picture: String?)] {
@@ -16,9 +16,9 @@ extension CLI {
         for frame in frames {
             let name = DesignExport.stem(frame.path) + ".png"
             var shown: String?
-            if let data = try? await DesignRender.picture(workspace, frame: frame) {
-                try? FileManager.default.createDirectory(at: outFolder, withIntermediateDirectories: true)
-                if (try? data.write(to: outFolder.appendingPathComponent(name), options: .atomic)) != nil { shown = ".mason/out/" + name }
+            if let folder = try? outFolder, let data = try? await DesignRender.picture(workspace, frame: frame) {
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                if (try? data.write(to: folder.appendingPathComponent(name), options: .atomic)) != nil { shown = ".mason/out/" + name }
             }
             drew.append((frame, shown))
         }

@@ -109,7 +109,7 @@ final class SandboxGitTests: XCTestCase {
         XCTAssertTrue(rules.contains { $0.hasPrefix("(deny file-write-unlink (literal \"\(place)/.git\") (literal \"\(place)/inner/.git\")") })
         let links = try XCTUnwrap(rules.first { $0.hasPrefix("(deny file-link (subpath") })
         XCTAssertTrue(links.contains("(subpath \"\(place)/.git/commondir\")"), "nor through a hard link")
-        XCTAssertNil(SandboxProfile.inAnyCase("/Users/zoë/app/.git"), "an expression can't hold it; the path itself still counts")
+        XCTAssertEqual(SandboxProfile.inAnyCase("/Users/zoë/app/.git"), "^/Users/zo[^/]+/app/\\.[gG][iI][tT](/|$)", "an expression can't spell the ë")
     }
 
     func testARefusedGitFileIsSaidAsThat() {

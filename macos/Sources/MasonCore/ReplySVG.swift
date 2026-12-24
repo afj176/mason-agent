@@ -232,14 +232,14 @@ public enum ReplyPrint {
             title = PreviewItem.diagramTitle(diagram).replacingOccurrences(of: "Diagram · ", with: "").replacingOccurrences(of: " → ", with: " ")
         default: return nil
         }
-        let folder = root.appendingPathComponent(".mason/out")
         let base = RichBlocks.slug(title)
         var name = base + ".svg", counter = 2
-        while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path),
-              (try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) != svg {
-            name = "\(base)-\(counter).svg"; counter += 1
-        }
         do {
+            let folder = try Workspace(path: root.path).resolve(".mason/out")
+            while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path),
+                  (try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) != svg {
+                name = "\(base)-\(counter).svg"; counter += 1
+            }
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try Data(svg.utf8).write(to: folder.appendingPathComponent(name), options: .atomic)
         } catch { return "▸ \(what) “\(title)” could not be saved: \(error.localizedDescription)" }

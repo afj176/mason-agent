@@ -822,7 +822,7 @@ public enum DesignInline {
 
     /// The command line's copy of an ```svg block: .mason/out/reply-N.svg (a free name). Returns the path shown.
     public static func saveSVG(_ block: Block, workspace: Workspace) throws -> String {
-        let folder = workspace.root.appendingPathComponent(".mason/out")
+        let folder = try workspace.resolve(".mason/out")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = DesignExport.free("reply-\(block.number).svg", in: folder, mark: "-")
         try still(block.text, complete: true).write(to: file, atomically: true, encoding: .utf8)

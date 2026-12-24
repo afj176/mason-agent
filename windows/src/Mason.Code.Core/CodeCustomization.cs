@@ -38,7 +38,7 @@ public static partial class CodeCustomization
     {
         name = name.Trim();
         if (!System.Text.RegularExpressions.Regex.IsMatch(name, "^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")) throw new ArgumentException("Use letters, numbers, dots, dashes or underscores for the name.");
-        var folder = Path.Combine(workspace, ".mason", agent ? "agents" : "commands");
+        var folder = CodePaths.InMason(workspace, agent ? "agents" : "commands");
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, name + ".md");
         if (File.Exists(path)) throw new IOException(Path.GetFileName(path) + " already exists.");

@@ -31,7 +31,7 @@ static class TrustChecks
 
     static string Folder(params string[] parts) => Directory.CreateDirectory(Path.Combine(parts)).FullName;
     static void Write(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); }
-    static void Junction(string link, string target)
+    internal static void Junction(string link, string target)
     {
         using var made = Process.Start(new ProcessStartInfo("cmd.exe") { ArgumentList = { "/d", "/c", "mklink", "/J", link, target }, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
         made.WaitForExit();

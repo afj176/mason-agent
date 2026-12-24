@@ -531,7 +531,7 @@ final class CLI: ModelSelection {
         // Computer use (board D): the status line says which app Mason is using; screenshots go to .mason/out.
         let using = Box<String?>(nil)
         agent.computerPresence = { using.value = $0 }
-        agent.shotFolder = workspace.root.appendingPathComponent(".mason/out")
+        agent.shotFolder = try? workspace.resolve(".mason/out")
         let task = Task {
             var working = box.value
             // Variants are helpers the host starts on the same model, one per variant (design-tools.md §4.5).

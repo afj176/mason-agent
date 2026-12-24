@@ -19,6 +19,37 @@ static class DesignLiveChecks
 
     const string Page = "<!doctype html><html><head><meta name=\"mason:frame\" content=\"800x600\"><title>Home</title></head><body>\n<header class=\"hero\"><h1>Plan your week</h1>\n<a class=\"cta\" href=\"shop.html\">Shop</a> <a href=\"checkout.html\">Checkout</a></header>\n<footer class=\"footer\">Made with care</footer>\n</body></html>";
 
+    /// <summary>A repository can bring its own list of versions. What it names besides Mason's versions is neither opened nor
+    /// deleted, and a folder that leads out of the project gets nothing.</summary>
+    static void BroughtVersions(string root, Action<bool, string> check)
+    {
+        string project = Path.Combine(root, "brought"), outside = Path.Combine(root, "outside");
+        string versions = Path.Combine(project, ".mason", "design-versions"), own = Path.Combine(versions, "design__own.html");
+        Directory.CreateDirectory(own); Directory.CreateDirectory(Path.Combine(outside, "years"));
+        File.WriteAllText(Path.Combine(outside, "years", "thesis.txt"), "the only copy"); File.WriteAllText(Path.Combine(outside, "notes.txt"), "mine");
+        File.WriteAllText(Path.Combine(own, "20250101-000000-000-you.html"), "theirs");
+        var named = new[] { "../../../../outside/years", "../../../../outside/notes.txt", Path.Combine(outside, "notes.txt"), "../../../../outside/20250101-000000-000-you.html" }
+            .Concat(Enumerable.Range(0, 51).Select(n => "x" + n + ".html")).Append("20250101-000000-000-you.html");
+        File.WriteAllText(Path.Combine(own, "index.json"), JsonSerializer.Serialize(named.Select((file, n) => new { file, at = DateTimeOffset.UnixEpoch.AddDays(n), who = "you", request = "" })));
+        var listed = DesignVersions.List(project, "design/own.html");
+        check(listed.Count == 1 && DesignVersions.Read(project, "design/own.html", listed[0].File) == "theirs", "versions: of a list that came with the project only Mason's own names count (" + listed.Count + ")");
+        bool refused = false;
+        try { DesignVersions.Read(project, "design/own.html", "x0.html"); } catch (ArgumentException) { refused = true; }
+        check(refused && DesignVersions.Save(project, "design/own.html", "new", "mason", "New") != null && DesignVersions.List(project, "design/own.html").Count == 2
+            && File.Exists(Path.Combine(outside, "years", "thesis.txt")) && File.Exists(Path.Combine(outside, "notes.txt")), "versions: saving one deletes nothing that such a list names outside the project");
+
+        TrustChecks.Junction(Path.Combine(versions, "design__led.html"), outside);
+        check(DesignVersions.Save(project, "design/led.html", "new", "mason", "New") == null && DesignVersions.List(project, "design/led.html").Count == 0
+            && Directory.GetFileSystemEntries(outside).Length == 2, "versions: nothing is written where a link leads out of the project");
+        Directory.Delete(Path.Combine(versions, "design__led.html"));
+        TrustChecks.Junction(Path.Combine(project, ".mason", "out"), outside);
+        string? problem = null;
+        try { CodeDesign.SaveSvgBlocks(project, "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>\n```", 1); } catch (IOException e) { problem = e.Message; }
+        check(problem == ".mason/out is a link that leads out of the project, so Mason doesn't use it." && Directory.GetFileSystemEntries(outside).Length == 2
+            && CodeDesign.SaveSvgBlocks(project, "No picture.", 1).Count == 0, "versions: a picture isn't saved through a link either (" + problem + ")");
+        Directory.Delete(Path.Combine(project, ".mason", "out"));
+    }
+
     public static async Task Run(string root, Action<bool, string> check)
     {
         root = Path.Combine(root, "design-live");
@@ -174,6 +205,7 @@ static class DesignLiveChecks
         var kept = DesignVersions.List(workspace, "design/v.html");
         check(kept.Count == 51 && kept.Any(v => v.Name == "The first one") && kept[0].Request == "Step 60", "versions: pruned to the 50 newest, and a named one is never pruned (" + kept.Count + ")");
         check(DesignVersions.Save(workspace, "design/v.html", "v60", "mason", "Again") == null, "versions: content identical to the newest is not saved again");
+        BroughtVersions(root, check);
         var before = File.ReadAllText(Path.Combine(workspace, "design", "home.html"));
         var older = "<!doctype html><p>Older</p>";
         var oldVersion = DesignVersions.Save(workspace, "design/home.html", older, "mason", "Older", DateTimeOffset.UtcNow.AddDays(-1))!;

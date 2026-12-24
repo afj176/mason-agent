@@ -10523,6 +10523,9 @@ static void test_small_model_harness() {
 #include "trust_tests.inc"
 #include "typing_tests.inc"
 #include "sandbox_git_tests.inc"
+#include "stand_in_tests.inc"
+#include "own_programs_tests.inc"
+#include "linked_names_tests.inc"
 #include "chat_shortening_tests.inc"
 #include "saved_file_tests.inc"
 
@@ -10556,6 +10559,10 @@ int main(int argc, char** argv) {
         {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},
         {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},
         {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},
+        {"sandbox: what stands in for missing files, and Git", test_stand_ins_and_git}, {"sandbox: what stands in, and the user's ignore file", test_stand_ins_and_the_users_ignore_file},
+        {"sandbox: what stands in is no repository", test_stand_ins_are_no_repository},
+        {"Mason's own programs: which are found", test_own_programs_found}, {"Mason's own programs: which are started", test_own_programs_used},
+        {"excluded content under another name", test_linked_names},
         {"sandbox: Git's own files, listed", test_sandbox_git_files}, {"sandbox: Git's own files, kept", test_sandbox_git_commands},
         {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},
         {"one program per session: commands that leave it alone", test_commands_that_leave_a_session_alone},

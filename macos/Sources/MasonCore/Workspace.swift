@@ -71,7 +71,7 @@ public struct Workspace {
 
     static func forbidden(_ name: String) -> Bool {
         let lower = name.lowercased()
-        return excludedFolders.contains(name) || lower == ".env" || lower.hasPrefix(".env.") || lower.hasPrefix("id_rsa") || lower.hasPrefix("id_ed25519")
+        return excludedFolders.contains(lower) || lower == ".env" || lower.hasPrefix(".env.") || lower.hasPrefix("id_rsa") || lower.hasPrefix("id_ed25519")
             || secretSuffixes.contains { lower.hasSuffix($0) }
     }
 
@@ -109,9 +109,8 @@ public struct Workspace {
             throw MasonError.rejected("Rejected path \"\(shown)\". Use a path relative to the project folder.")
         }
         let parts = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." }
-        guard !parts.contains(".."), !parts.contains(where: Workspace.forbidden) else {
-            throw MasonError.rejected("Rejected path \"\(shown)\". It is outside the project or addresses excluded content.")
-        }
+        let excluded = MasonError.rejected("Rejected path \"\(shown)\". It is outside the project or addresses excluded content.")
+        guard !parts.contains(".."), !parts.contains(where: Workspace.forbidden) else { throw excluded }
         let url = parts.reduce(root) { $0.appendingPathComponent($1) }
         // A link inside the project must not lead out of it. For a file that does not exist yet, check its nearest existing parent.
         var existing = url
@@ -120,6 +119,9 @@ public struct Workspace {
         guard real == root.path || real.hasPrefix(root.path + "/") else {
             throw MasonError.rejected("Rejected path \"\(shown)\". It follows a link out of the project.")
         }
+        // Nor may it lead to one of the names refused above, as `example.txt` can to `.env` and `settings` to `.git`.
+        let below = real.dropFirst(root.path.count).split(separator: "/").map(String.init)
+        guard !below.contains(where: Workspace.forbidden) else { throw excluded }
         return url
     }
 

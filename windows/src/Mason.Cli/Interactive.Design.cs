@@ -191,7 +191,7 @@ internal sealed partial class Interactive
                     IReadOnlyList<DesignFrame> frames = deck.Length > 0 ? deck : words[1] is "all" or "*" ? state.Frames : [Frame(words[1])];
                     Term.Status("  " + Term.Spinner + " Exporting…");
                     DesignExport done;
-                    try { done = await CodeDesignRender.Export(scope.Root, frames, format, Path.Combine(scope.Root, ".mason", "out"), null, CancellationToken.None); }
+                    try { done = await CodeDesignRender.Export(scope.Root, frames, format, CodePaths.InMason(scope.Root, "out"), null, CancellationToken.None); }
                     finally { Term.Status(""); }
                     foreach (var path in done.Files)
                         Term.Line("  Saved .mason/out/" + Path.GetFileName(path) + (format == "pdf" ? " · " + done.Pages + (done.Pages == 1 ? " page" : " pages") : ""));

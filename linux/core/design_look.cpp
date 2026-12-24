@@ -705,12 +705,18 @@ std::string use_match(const Workspace& workspace, Session& session, const MatchU
 }
 
 namespace {
-fs::path left_file(const std::string& project) { return fs::path(project) / ".mason" / "design-match.json"; }
+fs::path left_file(const std::string& project) { return Workspace(project).resolve(".mason/design-match.json"); }
 constexpr const char* kLeft = "The list of what you left as it is";
 std::vector<std::string> keys_from(const json& saved) { return saved_file::list(saved).get<std::vector<std::string>>(); }
 }  // namespace
 
-std::vector<std::string> left_matches(const std::string& project) { return saved_file::read_or_nothing(left_file(project), keys_from); }
+std::vector<std::string> left_matches(const std::string& project) {
+    try {
+        return saved_file::read_or_nothing(left_file(project), keys_from);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
 
 void leave_match(const std::string& project, const std::string& key) {
     std::vector<std::string> keys = saved_file::to_change(left_file(project), kLeft, keys_from);

@@ -3375,6 +3375,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (!path || !arguments.contains("edits") || !arguments["edits"].is_array() || arguments["edits"].empty() || arguments["edits"].size() > 32) throw Error("edit_file needs a path and 1 to 32 edits.");
             may_change(call.name, {*path}, session);
             if (arguments.contains("old_text") || arguments.contains("new_text")) throw Error("Give edit_file either old_text and new_text, or edits, not both.");
+            workspace.resolve(*path);  // a path Mason doesn't use is refused here
             if (!workspace.exists(*path)) throw Error(*path + " does not exist. Use write_file to create it.");
             for (const json& edit : arguments["edits"]) {
                 if (edit.is_object() && edit.contains("new_text") && edit["new_text"].is_string() && escaped_twice(*path, edit["new_text"].get<std::string>())) throw Error(kEscapedTwiceMessage);
@@ -3432,6 +3433,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const auto path = text("path");
             if (!path) throw Error(call.name + " needs a path.");
             may_change(call.name, {*path}, session);
+            workspace.resolve(*path);  // a path Mason doesn't use is refused here
             std::optional<std::string> before;
             if (workspace.exists(*path)) before = workspace.read(*path);
             // Line breaks the model escaped twice would land as literal "\n" text: refuse, so it sends real ones.

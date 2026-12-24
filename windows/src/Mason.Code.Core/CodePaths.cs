@@ -22,6 +22,14 @@ public static class CodePaths
     internal static bool Within(string folder, string path) => path.Equals(folder, StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>A place in the project's .mason folder, for what Mason writes there on its own. A link that came with the project
+    /// must not lead it to another place (docs/design/review-fixes.md §4). Throws IOException then.</summary>
+    public static string InMason(string project, params string[] parts)
+    {
+        var place = Path.Combine([project, ".mason", .. parts]);
+        return Within(Follow(project), Follow(place)) ? place : throw new IOException(Path.GetRelativePath(project, place).Replace('\\', '/') + " is a link that leads out of the project, so Mason doesn't use it.");
+    }
+
     /// <summary>A path on another computer: \\server\share, or a drive letter that stands for one. Nothing is asked of it.</summary>
     internal static bool OnNetwork(string path)
     {

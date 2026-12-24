@@ -438,6 +438,43 @@ final class DesignLiveTests: XCTestCase {
 
     // MARK: Versions (§5)
 
+    /// A repository can bring its own list of versions. What it names besides Mason's versions is neither opened nor
+    /// deleted, and nothing is read or written where a link leads out of the project.
+    func testAListOfVersionsThatCameWithTheProjectLeadsNowhereElse() throws {
+        let files = FileManager.default, outside = folder.deletingLastPathComponent().appendingPathComponent("outside")
+        func there(_ name: String) -> Bool { files.fileExists(atPath: outside.appendingPathComponent(name).path) }
+        try files.createDirectory(at: outside.appendingPathComponent("years"), withIntermediateDirectories: true)
+        try "the only copy".write(to: outside.appendingPathComponent("years/thesis.txt"), atomically: true, encoding: .utf8)
+        try "mine".write(to: outside.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let own = "20250101-000000-000-you.html", up = "../../../../outside/"
+        let named = [up + "years", up + "notes.txt", outside.appendingPathComponent("notes.txt").path, up + own] + (0..<51).map { "x\($0).html" } + [own]
+        let list = try JSONSerialization.data(withJSONObject: named.enumerated().map { ["file": $1, "at": String(format: "2025-01-01T00:00:%02d.000Z", $0), "who": "you", "request": ""] })
+        try write(".mason/design-versions/design__own.html/" + own, "theirs")
+        try write(".mason/design-versions/design__own.html/index.json", String(decoding: list, as: UTF8.self))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/own.html").map(\.file), [own], "only Mason's own names count")
+        XCTAssertEqual(DesignVersions.content(workspace, frame: "design/own.html", file: own), "theirs")
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/own.html", file: "x0.html"))
+        XCTAssertNotNil(DesignVersions.save(workspace, frame: "design/own.html", content: "new", who: "mason", request: "New"))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/own.html").count, 2)
+        XCTAssertTrue(there("years/thesis.txt") && there("notes.txt"), "nothing outside the project is deleted")
+
+        // The folder of the versions is a link that leads out.
+        try list.write(to: outside.appendingPathComponent("index.json"))
+        try "a file of the user's".write(to: outside.appendingPathComponent(own), atomically: true, encoding: .utf8)
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/design-versions/design__led.html"), withDestinationURL: outside)
+        XCTAssertNil(DesignVersions.save(workspace, frame: "design/led.html", content: "new", who: "mason", request: "New"))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/led.html").count, 0)
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/led.html", file: own))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path).count, 4)
+        // Neither a single file that is such a link, nor a picture saved.
+        let link = "20250102-000000-000-you.html"
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/design-versions/design__own.html/" + link), withDestinationURL: outside.appendingPathComponent("notes.txt"))
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/own.html", file: link))
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/out"), withDestinationURL: outside)
+        XCTAssertThrowsError(try DesignInline.saveSVG(.init(kind: .svg, text: "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>", complete: true, number: 1), workspace: workspace))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path).count, 4)
+    }
+
     func testVersionsAreSavedOnWritePrunedTo50AndRestoredAsAUserChange() async throws {
         var (store, session) = try session()
         let model = ScriptedModel([call("write_file", ["path": "design/home.html", "content": "<h1>One</h1>"]), call("view_design", ["path": "design/home.html"]), ModelReply(text: "Drew it.")])

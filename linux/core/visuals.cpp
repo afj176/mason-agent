@@ -1687,6 +1687,9 @@ std::string save_svg(const Drawing& drawing, const std::string& title, const fs:
     if (drawing.shapes.empty()) { problem = "there was nothing to draw"; return ""; }
     try {
         std::error_code failure;
+        // A link that came with the project must not lead it elsewhere.
+        const std::string inside = (fs::weakly_canonical(root) / "").string();
+        if (!starts_with(fs::weakly_canonical(folder).string(), inside)) { problem = "its folder is a link that leads out of the project"; return ""; }
         fs::create_directories(folder, failure);
         const std::string content = svg(drawing);
         const std::string base = slug(title);
