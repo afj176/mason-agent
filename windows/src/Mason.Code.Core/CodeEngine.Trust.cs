@@ -24,6 +24,17 @@ public sealed partial class CodeEngine
         store.Save(session); Changed();
     }
 
+    bool workflowsNotReadSaid;
+    /// <summary>A run goes on without workflows that can't be read, and says once which file is wrong and why
+    /// (docs/design/review-fixes.md §7).</summary>
+    void WorkflowsNotRead(CodeSession session, string problem)
+    {
+        if (workflowsNotReadSaid || session.HelperParent != null) return;
+        workflowsNotReadSaid = true;
+        session.Activities.Add(new CodeActivity { Tool = CodeApprovalRules.UnreadTool, State = "Completed", Result = problem });
+        store.Save(session); Changed();
+    }
+
     /// <summary>Whether a workflow Mason starts by itself may run, as the note for its row; null when it may not. It is a
     /// command like any other (docs/design/review-fixes.md §4): saved rules answer first, then the access level or the user.</summary>
     async Task<string?> StartsWorkflow(CodeWorkspace scope, CodeSession session, string name, ProjectWorkflow workflow, CodeHookRun? hooks, CancellationToken cancellation)

@@ -55,6 +55,8 @@
 #include "scenes.hpp"
 #include "discover.hpp"
 #include "terminal.hpp"
+#include "trust.hpp"
+#include "trust_question.hpp"
 #include "live.hpp"
 #include "models_view.hpp"
 #include "file_mentions.hpp"
@@ -272,6 +274,7 @@ private:
                     if (say_rules_unread(item)) break;
                     // A compaction is one muted line, as on Windows (small-model-harness.md §6).
                     if (item.state == kNoteState) {
+                        if (item.text == trust::kLeftOut && !term::interactive) { say_left_out(); break; }
                         term::line(paint(term::dim, "  ── " + item.text + " ──"));
                         break;
                     }
@@ -967,7 +970,7 @@ private:
                 term::line(paint(term::dim, "  Nothing was started. /bg help lists the commands."));
                 return;
             }
-            if (!ensure_model(endpoint, endpoint_name, pinned)) return;
+            if (!enter_folder(workspace_.root(), store_.home()) || !ensure_model(endpoint, endpoint_name, pinned)) return;
             auto start = [&](const std::string& git) { say(background::start_command(asked.request, git, workspace_, endpoint, run_permission(), background::own_program(), home)); };
             try {
                 start(asked.git);
@@ -1045,6 +1048,7 @@ private:
     // ---- running a request -------------------------------------------------------------------------------------
 
     void send(const std::string& input) {
+        if (!enter_folder(session_.workspace, store_.home())) return;
         // A model this session loaded that ended by itself is forgotten; another loaded one takes over.
         if (loaded_.drop_ended() && endpoint && !lists_model(*endpoint)) use_loaded();
         if (!ensure_model(endpoint, endpoint_name, pinned)) return;
@@ -1843,7 +1847,7 @@ private:
             return true;
         }
         if (name == "/task" || name == "/tasks") {
-            if (starts_with(to_lower(rest), "start ") && !ensure_model(endpoint, endpoint_name, pinned)) return true;
+            if (starts_with(to_lower(rest), "start ") && (!enter_folder(workspace_.root(), store_.home()) || !ensure_model(endpoint, endpoint_name, pinned))) return true;
             const std::string said = background::command(rest, workspace_, endpoint, auto_or_full(session_.permission) && !session_.ask_only, background::own_program(), store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
@@ -4639,8 +4643,10 @@ private:
 
 const char* const kUsage =
     "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access]\n"
+    "      [--trust]\n"
     "  Opens an interactive session in the current folder. No options are needed: mason uses a model that is\n"
     "  already running, restarts the one you used last, or helps you choose or download one.\n"
+    "  The first time in a folder mason asks whether you trust it; --trust answers that beforehand.\n"
     "  New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works),\n"
     "  --edits at Edit files, --auto at Auto and --full-access at Full access (no asks; deny rules still refuse).\n"
     "  /access changes the level in a session.\n"
@@ -4753,12 +4759,13 @@ int main(int argc, char** argv) {
     }
     // A script operation prints JSON Lines and exits; everything else opens the interactive session.
     if (!arguments.empty() && script::names().count(arguments[0])) {
+        trust::first_start(data_home());
         return script::run(arguments, [](const std::string& line) { std::cout << line << std::endl; });
     }
     std::string workspace_path, endpoint_url, model_id;
     std::optional<Permission> permission;
     bool resume = false;
-    bool run_due = false;
+    bool run_due = false, trusts = false;
     for (size_t i = 0; i < arguments.size(); i++) {
         const std::string& name = arguments[i];
         if (name == "--help" || name == "-h") { std::cout << kUsage << script::kUsage; return 0; }
@@ -4771,6 +4778,7 @@ int main(int argc, char** argv) {
         else if (name == "--plan" || name == "--read-only") permission = Permission::ReadOnly;
         else if (name == "--resume") resume = true;
         else if (name == "--run-due") run_due = true;
+        else if (name == "--trust") trusts = true;
         else if ((name == "--workspace" || name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) {
             (name == "--workspace" ? workspace_path : name == "--endpoint" ? endpoint_url : model_id) = arguments[++i];
         } else {
@@ -4779,6 +4787,8 @@ int main(int argc, char** argv) {
         }
     }
     try {
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        trust::first_start(data_home());
         if (run_due) {
             // For a system timer (cron, systemd): run whatever is due, say what happened, and leave.
             SessionStore store;
@@ -4794,6 +4804,7 @@ int main(int argc, char** argv) {
         }
         if (endpoint_url.empty() != model_id.empty()) throw Error("Use --endpoint and --model together.");
         Workspace workspace(workspace_path.empty() ? fs::current_path().string() : workspace_path);
+        if (!enter_folder(workspace.root(), data_home(), trusts)) return 0;
         // Looking for a running model starts now, beside reading the sessions; the prompt does not wait for a scan.
         std::future<Discovered> discovery;
         if (endpoint_url.empty()) discovery = std::async(std::launch::async, discover_running_model);

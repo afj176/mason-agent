@@ -17,6 +17,7 @@
 #include "documents.hpp"
 #include "json_schema.hpp"
 #include "models.hpp"
+#include "trust.hpp"
 
 #include <unistd.h>
 
@@ -34,7 +35,7 @@ const std::set<std::string>& names() {
 const char* const kUsage =
     "mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]\n"
     "           [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]\n"
-    "           [--max-steps N] [--thinking auto|off|low|medium|high]\n"
+    "           [--max-steps N] [--thinking auto|off|low|medium|high] [--trust]\n"
     "mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE\n"
     "mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]\n"
     "mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]\n"
@@ -42,7 +43,7 @@ const char* const kUsage =
     "mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics\n"
     "mason git-status --workspace PATH\n"
     "mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH\n"
-    "mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here]\n"
+    "mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here] [--trust]\n"
     "mason task-list [--workspace PATH]\n"
     "mason task-show --id TASK_ID\n"
     "mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID\n"
@@ -56,6 +57,8 @@ const char* const kUsage =
     "  asks for a final answer that is JSON following the schema; -o FILE writes the final message to a file; -i attaches an image.\n"
     "  Each exec keeps its own journal, or the one in --profile.\n"
     "  exec has no step limit unless Step limit is set; --max-steps N (1 to 500) sets one for this run.\n"
+    "  In a folder you don't trust yet, exec leaves out the project's workflows, hooks and imports, and says so on stderr\n"
+    "  and as leftOut in run.checks. Open the folder in mason once, or add --trust.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
     "  serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.\n"
@@ -71,11 +74,12 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (arguments.empty() || !names().count(arguments[0])) throw Error("Unknown operation.");
         const std::string& operation = arguments[0];
         std::map<std::string, std::string> values;
-        bool automatic = false, here = false, edits_only = false, fail_on_approval = false;
+        bool automatic = false, here = false, edits_only = false, fail_on_approval = false, trusts = false;
         std::vector<std::string> images;
         std::string positional;
         for (size_t i = 1; i < arguments.size(); i++) {
             if (operation == "exec" && arguments[i] == "--fail-on-approval") { fail_on_approval = true; continue; }
+            if ((operation == "exec" || operation == "task-start") && arguments[i] == "--trust") { trusts = true; continue; }
             if (arguments[i] == "--auto") { automatic = true; continue; }
             if (arguments[i] == "--edits") { edits_only = true; continue; }
             if (arguments[i] == "--plan") continue;
@@ -96,6 +100,9 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             const std::string digits = get(name);
             if (digits.empty() || digits.size() > 9 || digits.find_first_not_of("0123456789") != std::string::npos || std::stoi(digits) < 1) throw Error("--line and --column are numbers from 1.");
             return std::stoi(digits);
+        };
+        const auto trust_folder = [&](const Workspace& folder, const fs::path& home) {
+            if (const std::string note = trusts ? trust::accept(folder.root(), home) : ""; !note.empty()) std::cerr << note << std::endl;
         };
         if (operation.rfind("task-", 0) == 0) {
             const fs::path home = values.count("task-home") ? fs::path(values["task-home"]) : data_home();
@@ -118,6 +125,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                 }
                 const ModelEndpoint endpoint{validated_endpoint(get("endpoint")), get("model"), ""};
                 const Workspace project(get("workspace"));
+                trust_folder(project, home);
                 background::StartOptions options;
                 // A run works in its own worktree; --here, or a project without Git, runs it in the project folder.
                 options.here = here || !background::has_repository(project);
@@ -241,7 +249,9 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             return body ? 0 : 2;
         }
         if (operation == "worktree") {
-            event("worktree.created", {{"path", experiments::create_worktree(workspace, get("destination"), get("branch"))}});
+            const std::string made = experiments::create_worktree(workspace, get("destination"), get("branch"));
+            trust::accept_copy(workspace.root(), made, data_home());
+            event("worktree.created", {{"path", made}});
             return 0;
         }
         if (operation == "git-status") {
@@ -322,6 +332,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             owned = std::make_unique<OpenAIClient>(*chosen);
             model = owned.get();
         }
+        trust_folder(workspace, data_home());
         const Permission level = automatic ? Permission::Auto : edits_only ? Permission::WorkspaceEdits : Permission::ReadOnly;
         SessionStore store(profile);
         std::optional<Session> session;
@@ -347,6 +358,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         event("run.started", {{"id", session->id}, {"workspace", workspace.root()}, {"profile", profile.string()}, {"model", values.count("model") ? values["model"] : ""}, {"mode", automatic ? "build" : edits_only ? "edits" : "ask"}});
         if (const std::string unread = Agent::rules_unread(*session, data_home()); !unread.empty()) std::cerr << unread << std::endl;
         std::atomic<int> approvals_unavailable{0};
+        bool left_out = false;
         Agent agent(store, *model,
                     [&](const ApprovalRequest& request) {
                         ++approvals_unavailable;
@@ -354,6 +366,10 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                         return false;
                     },
                     [&](const AgentEvent& change) {
+                        if (change.kind == AgentEvent::Kind::Check && change.state == kNoteState && change.text == trust::kLeftOut) {
+                            left_out = true;
+                            std::cerr << trust::kLeftOut << std::endl;
+                        }
                         if (change.kind != AgentEvent::Kind::ActivityFinished) return;
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
                     }, data_home());
@@ -409,7 +425,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         std::vector<std::string> paths;
         if (!session->turns.empty()) for (const auto& change : session->turns.back().changes)
             if (change.by_command) paths.push_back(change.path);
-        event("run.checks", {{"approvalsUnavailable", approvals_unavailable.load()}, {"verification", session->verification}, {"paths", paths}});
+        event("run.checks", {{"approvalsUnavailable", approvals_unavailable.load()}, {"verification", session->verification}, {"leftOut", left_out ? json(trust::kLeftOut) : json()}, {"paths", paths}});
         event("run.finished", finished);
         return session->state == "Completed" && follows && (!fail_on_approval || approvals_unavailable == 0) ? 0 : 2;
     } catch (const std::exception& error) {

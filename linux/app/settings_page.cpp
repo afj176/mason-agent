@@ -955,7 +955,7 @@ void SettingsPage::refresh() {
     // ---- project policy ----
     if (session) {
         AdwPreferencesGroup* policy_group = group(content_, "Project policy", "Limits for this project, kept outside it so nothing in the project can change them.");
-        AdwActionRow* hooks = row(policy_group, "Run the project's hooks", "In Auto, workflows marked afterEdit run after each edit, and ones marked beforeVerify must pass before a request may finish.");
+        AdwActionRow* hooks = row(policy_group, "Run the project's hooks", "At Auto and Full access, workflows marked afterEdit run after each edit, and ones marked beforeVerify must pass before a request may finish. Below those, Mason asks before it runs one marked beforeVerify.");
         toggle(hooks, policy && policy->hooks, "Run the project's hooks", [run](bool on) { run("/policy", on ? "hooks on" : "hooks off"); });
         row(policy_group, "Workflows that may run", policy && policy->workflows ? (policy->workflows->empty() ? std::string("None") : join(*policy->workflows, ", ")) : "Any workflow in mason.workflows.json.");
         entry_row(policy_group, "Limit workflows", "test lint    (or: any)", "Set", [run](const std::string& text) { run("/policy", "workflows " + text); });

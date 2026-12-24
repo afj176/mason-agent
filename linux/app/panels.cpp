@@ -415,40 +415,10 @@ void MainWindow::build_website() {
     web_port_.set_width_chars(6);
     web_server_.set_label("Start");
     web_server_.signal_clicked().connect([this] {
-        const Session* session = controller_.session();
-        if (!session) return;
-        if (dev_server_) {
-            dev_server_.reset();
-            web_server_.set_label("Start");
-            web_note_.set_text("Stopped the development server.");
-            return;
-        }
-        const std::string workflow = trim(web_workflow_.get_text()), digits = trim(web_port_.get_text());
-        if (workflow.empty() || digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) {
-            web_note_.set_text("Name the workflow that starts the server, and the port it listens on.");
-            return;
-        }
-        const int port = std::stoi(digits);
-        const std::string folder = session->workspace;
-        web_server_.set_sensitive(false);
-        web_note_.set_text("Starting " + workflow + " with your account, and waiting for port " + digits + "…");
-        std::thread([this, folder, workflow, port] {
-            std::shared_ptr<preview::DevServer> started;
-            std::string problem;
-            try {
-                started = std::make_shared<preview::DevServer>(Workspace(folder), workflow, port);
-            } catch (const std::exception& error) {
-                problem = error.what();
-            }
-            Glib::signal_idle().connect_once([this, started, problem] {
-                web_server_.set_sensitive(true);
-                if (!started) { web_note_.set_text(problem); return; }
-                dev_server_ = started;
-                web_server_.set_label("Stop");
-                web_address_.set_text(started->address());
-                open_address(started->address());
-            });
-        }).detach();
+        if (!dev_server_) { start_server(); return; }
+        dev_server_.reset();
+        web_server_.set_label("Start");
+        web_note_.set_text("Stopped the development server.");
     });
     server_row->append(web_workflow_);
     server_row->append(web_port_);
@@ -512,6 +482,7 @@ void MainWindow::refresh_website() {
         pages_.reset();
         dev_server_.reset();
         web_server_.set_label("Start");
+        close_web_question();
         pages_root_ = session->workspace;
         web_page_.clear();
         picked_.reset();

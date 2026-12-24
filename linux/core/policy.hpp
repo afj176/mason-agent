@@ -19,7 +19,8 @@ struct ProjectPolicy {
     std::vector<std::string> disabled_tools;
     std::optional<std::vector<std::string>> workflows;  ///< The only workflows that may run, or nothing for any.
     std::time_t expires = 0;                            ///< 0 for never.
-    /// Whether workflows marked with events (afterEdit, beforeVerify) run by themselves. They only ever run in Auto, sandboxed.
+    /// Whether workflows marked with events (afterEdit, beforeVerify) run by themselves: in Auto, sandboxed, and at Full access.
+    /// Below those, Mason asks before it runs one marked beforeVerify.
     bool hooks = false;
     /// Skills switched off for this project (disabledSkills): left out of the prompt, and read_skill refuses them.
     std::vector<std::string> disabled_skills = {};

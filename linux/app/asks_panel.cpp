@@ -197,7 +197,7 @@ void MainWindow::asks_pick(int index) {
     const Session* session = controller_.session();
     if (!session || !session->ask || controller_.running) return;
     const std::optional<asks::Picked> picked = asks::pick(*session->ask, index + 1);
-    if (!picked) return;
+    if (!picked || !controller_.trusts(session->workspace, [this, index] { asks_pick(index); })) return;
     // An access answer sets the session's level the same way the access chip does, then continues the request.
     if (picked->level) {
         controller_.set_level(*picked->level);
@@ -209,6 +209,8 @@ void MainWindow::asks_pick(int index) {
 void MainWindow::asks_enter() {
     const std::string typed = asks_entry_.get_text();
     if (!trim(typed).empty()) {
+        const Session* session = controller_.session();
+        if (!session || !controller_.trusts(session->workspace, [this] { asks_enter(); })) return;
         // Typed text is sent as is; the level stays as it is. When it can't be sent it stays in the field.
         if (controller_.send(typed)) asks_entry_.set_text("");
         return;

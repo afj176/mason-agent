@@ -1,26 +1,37 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Mason.Code;
 
 internal sealed record ProjectWorkflow(string Executable,string[] Arguments,string Directory=".",bool BeforeVerify=false,string[]? Events=null);
-internal sealed record ProjectWorkflows(int Version,Dictionary<string,ProjectWorkflow> Workflows)
+internal sealed record ProjectWorkflows(Dictionary<string,ProjectWorkflow> Workflows)
 {
+    const string Name="mason.workflows.json";
+    static readonly JsonSerializerOptions Loose=new(){PropertyNameCaseInsensitive=true};
+    sealed record Manifest(int Version,Dictionary<string,JsonElement>? Workflows);
+    /// <summary>The project's workflows, or words for the user about what is wrong with their file.</summary>
     internal static ProjectWorkflows Load(CodeWorkspace scope)
     {
-        const string path="mason.workflows.json";
-        if(!File.Exists(scope.Resolve(path)))return new(1,[]);
-        var options=new JsonSerializerOptions{PropertyNameCaseInsensitive=true,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
-        var config=JsonSerializer.Deserialize<ProjectWorkflows>(scope.Read(path).Content,options);
-        if(config is not {Version:1,Workflows.Count:<=24})throw new InvalidDataException("Use workflow manifest version 1 with at most 24 workflows.");
-        foreach(var (name,flow) in config.Workflows){
-            if(!Regex.IsMatch(name,@"\A[a-zA-Z][\w-]{0,49}\z")||flow is null||string.IsNullOrWhiteSpace(flow.Executable)||flow.Arguments is not {Length:<=40}||flow.Arguments.Any(a=>a==null||a.Length>4000))
-                throw new InvalidDataException("Invalid named project workflow.");
-            if(flow.Events?.Any(e=>e is not ("afterPlan" or "afterEdit" or "beforeVerify"))==true)throw new InvalidDataException("Unknown project workflow event.");
-            scope.Resolve(flow.Directory,true);
+        if(!File.Exists(scope.Resolve(Name)))return new([]);
+        var text=scope.Read(Name).Content; Manifest? listed;
+        try{using var _=JsonDocument.Parse(text);}
+        catch(JsonException e){throw new InvalidDataException($"Line {(e.LineNumber??0)+1} of {Name} is not valid JSON.");}
+        try{listed=JsonSerializer.Deserialize<Manifest>(text,Loose);}catch(JsonException){listed=null;}
+        if(listed is not {Version:1,Workflows.Count:<=24})throw new InvalidDataException(Name+" must be version 1 with at most 24 workflows.");
+        var found=new Dictionary<string,ProjectWorkflow>();
+        foreach(var (name,written) in listed.Workflows){
+            ProjectWorkflow? flow;
+            try{flow=written.Deserialize<ProjectWorkflow>(Loose);}catch(JsonException){flow=null;}
+            var shown=name.Length>60?name[..60]+"…":name;
+            if(!Regex.IsMatch(name,@"\A[a-zA-Z][\w-]{0,49}\z")||flow is null||string.IsNullOrWhiteSpace(flow.Executable)||flow.Arguments is {Length:>40}||flow.Arguments?.Any(a=>a==null||a.Length>4000)==true)
+                throw new InvalidDataException($"The workflow {shown} in {Name} is not valid.");
+            if(flow.Events?.Any(e=>e is not ("afterPlan" or "afterEdit" or "beforeVerify"))==true)throw new InvalidDataException($"The workflow {shown} in {Name} names an event other than afterPlan, afterEdit or beforeVerify.");
+            flow=flow with{Arguments=flow.Arguments??[],Directory=flow.Directory??"."};
+            try{scope.Resolve(flow.Directory,true);}
+            catch(Exception e)when(e is not OperationCanceledException){throw new InvalidDataException($"The workflow {shown} in {Name} runs in a folder that is not in this project.");}
+            found[name]=flow;
         }
-        return config;
+        return new(found);
     }
 }
 
@@ -41,8 +52,13 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     public HashSet<string> McpHosts {get;}=new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The language servers this request has started.</summary>
     public CodeLanguageSessions Languages {get;}=new();
-    readonly Lazy<ProjectWorkflows> manifest=new(()=>ProjectWorkflows.Load(scope));
-    public ProjectWorkflows Workflows=>manifest.Value;
+    readonly Lazy<(ProjectWorkflows Found,string? Problem)> manifest=new(()=>{
+        try{return (ProjectWorkflows.Load(scope),null);}
+        catch(Exception e)when(e is InvalidDataException or IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException){return (new([]),"This project's workflows were left out. "+e.Message);}
+    });
+    public ProjectWorkflows Workflows=>manifest.Value.Found;
+    /// <summary>Why the project's workflows are left out: their file can't be read (docs/design/review-fixes.md §7).</summary>
+    public string? WorkflowsProblem=>manifest.Value.Problem;
     public string Start(string executable,string[] arguments,string directory)
     {
         if(jobs.Count>=24||jobs.Values.Count(j=>!j.Task.IsCompleted)>=3)throw new InvalidOperationException("Background job limit reached.");
@@ -112,7 +128,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     internal static TimeSpan WorkflowLimit {get;set;}=TimeSpan.FromSeconds(CodeCommand.DefaultTimeoutSeconds);
     public Task<CodeCommandResult> Workflow(string name,CancellationToken ct)
     {
-        if(!Workflows.Workflows.TryGetValue(name,out var flow))throw new ArgumentException("Unknown project workflow.");
+        if(!Workflows.Workflows.TryGetValue(name,out var flow))throw new ArgumentException(WorkflowsProblem??"Unknown project workflow.");
         return CodeCommand.Run(CodeCommand.ResolveExecutable(flow.Executable,scope.Root),flow.Arguments,scope.Resolve(flow.Directory,true),ct,WorkflowLimit);
     }
     public async ValueTask DisposeAsync()

@@ -58,7 +58,7 @@ std::string described(const ProjectPolicy& policy) {
     return "Policy " + policy.name + "\ntools off   " + (policy.disabled_tools.empty() ? std::string("none") : listed(policy.disabled_tools)) +
            (policy.disabled_skills.empty() ? std::string() : "\nskills off  " + listed(policy.disabled_skills)) + "\nworkflows   " +
            (policy.workflows ? (policy.workflows->empty() ? std::string("none may run") : listed(*policy.workflows)) : std::string("any")) + "\nhooks       " +
-           (policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves in Auto" : "off") + "\nexpires     " + when;
+           (policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves at Auto and Full access; below those Mason asks before one marked beforeVerify" : "off") + "\nexpires     " + when;
 }
 
 /// A new policy for the project, with nothing switched off.
@@ -107,7 +107,7 @@ const char* const kUsage =
     "/policy                         This project's policy\n"
     "/policy disable TOOL…           Switch tools off for this project (enable TOOL… switches them back on)\n"
     "/policy workflows NAME…         The only workflows that may run (any: no limit)\n"
-    "/policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, in Auto\n"
+    "/policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, at Auto and Full access\n"
     "/policy expires DAYS            When the policy lapses (never: it stays)\n"
     "/policy name NAME               What the policy is called when it refuses something\n"
     "/policy clear                   Remove the policy";

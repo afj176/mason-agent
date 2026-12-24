@@ -613,7 +613,8 @@ internal sealed partial class Interactive
                 "Completed" => Term.Paint(Term.Green, "✓ Completed"), "Stopped" => Term.Paint(Term.Yellow, "■ Stopped"),
                 "Failed" => Term.Paint(Term.Red, "✗ Failed"), var other => Term.Paint(Term.Yellow, "● " + other)
             };
-        var activities = session.Activities.Skip(firstActivity).ToArray();
+        // What Mason did or said by itself is not a tool call.
+        var activities = session.Activities.Skip(firstActivity).Where(a => CodeLiveLabels.IsTool(a.Tool)).ToArray();
         var facts = new List<string>();
         if (activities.Length > 0) facts.Add(CodeProtocol.ActivitySummary(activities));
         if (ending?.KeptText is { } kept) facts.Add(kept);

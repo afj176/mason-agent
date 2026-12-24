@@ -3,6 +3,7 @@
 #include "git_state.hpp"
 #include "shell.hpp"
 #include "rx.hpp"
+#include "trust.hpp"
 
 #include <fstream>
 #include <set>
@@ -167,6 +168,7 @@ Experiment fork(const Workspace& workspace, const std::string& name, const fs::p
     }
     if (!fs::exists(fs::path(root) / ".git")) throw Error("Experiments need a Git repository, and this project is not one.");
     const Experiment experiment = capture(workspace, name, "mason/" + name, (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string());
+    trust::accept_copy(root, experiment.path, home);
     all.push_back(experiment);
     save(all, home);
     return experiment;

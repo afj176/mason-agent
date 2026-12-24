@@ -9,7 +9,8 @@ public struct ProjectPolicy: Codable, Equatable {
     /// The only workflows that may run, or nil for any.
     public var workflows: [String]?
     public var expires: Date?
-    /// Whether workflows marked with events (afterEdit, beforeVerify) run by themselves. They only ever run in Auto, sandboxed.
+    /// Whether workflows marked with events (afterEdit, beforeVerify) run by themselves: in Auto, sandboxed, and at Full access.
+    /// Below those, Mason asks before it runs one marked beforeVerify.
     public var hooks: Bool
     /// Skills switched off for this project, by name. They are left out of the prompt and read_skill refuses them.
     public var disabledSkills: [String]? = nil
@@ -82,7 +83,7 @@ public enum Policies {
         /policy                         This project's policy
         /policy disable TOOL…           Switch tools off for this project (enable TOOL… switches them back on)
         /policy workflows NAME…         The only workflows that may run (any: no limit)
-        /policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, in Auto
+        /policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, at Auto and Full access
         /policy expires DAYS            When the policy lapses (never: it stays)
         /policy name NAME               What the policy is called when it refuses something
         /policy clear                   Remove the policy
@@ -93,7 +94,7 @@ public enum Policies {
         let tools: String = policy.disabledTools.isEmpty ? "none" : policy.disabledTools.sorted().joined(separator: ", ")
         var workflows = "any"
         if let listed = policy.workflows { workflows = listed.isEmpty ? "none may run" : listed.sorted().joined(separator: ", ") }
-        let hooks: String = policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves in Auto" : "off"
+        let hooks: String = policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves at Auto and Full access; below those Mason asks before one marked beforeVerify" : "off"
         var expires = "never"
         if let date = policy.expires { expires = formatter.string(from: date) + (date <= Date() ? " (lapsed)" : "") }
         let skills: String = (policy.disabledSkills ?? []).isEmpty ? "none" : (policy.disabledSkills ?? []).sorted().joined(separator: ", ")

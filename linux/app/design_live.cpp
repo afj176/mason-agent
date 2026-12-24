@@ -839,7 +839,7 @@ void MainWindow::build_compare_view() {
     auto* fix = live_button(design::kFixDifferences, true);
     fix->set_sensitive(!controller_.running && !comparison->list.empty());
     fix->signal_clicked().connect([this, result = *comparison] {
-        Glib::signal_idle().connect_once([this, result] {
+        Glib::signal_idle().connect_once([this, result] { when_trusted([this, result] {
             // The list, with both pictures, as a new request.
             const auto attached = controller_.draft().pictures;
             controller_.attach_image(result.frame_png.string());
@@ -851,7 +851,7 @@ void MainWindow::build_compare_view() {
             }
             if (controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
             if (design::DesignState* now = controller_.design_state()) now->set_comparison(std::nullopt);
-        });
+        }); });
     });
     buttons->append(*right);
     buttons->append(*fix);
@@ -1129,7 +1129,8 @@ void MainWindow::design_send_adjustments() {
     design::DesignState* state = controller_.design_state();
     if (!state || controller_.running) return;
     const std::vector<design::Adjustment> list = state->adjustments();
-    if (list.empty()) return;
+    const Session* session = controller_.session();
+    if (list.empty() || !session || !controller_.trusts(session->workspace, [this] { design_send_adjustments(); })) return;
     const std::string text = design::adjustments_request(list);
     const auto finish = [this, box = controller_.box()](const std::string& request, const std::string& before_png, const std::string& after_png) {
         // The pictures take a moment. When another session is in view by then, or a request runs, the adjustments wait here.

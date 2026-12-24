@@ -173,13 +173,19 @@ std::optional<std::string> fetch(int port, const std::string& path) {
     return reply.substr(head + 4);
 }
 
-DevServer::DevServer(const Workspace& workspace, const std::string& workflow, int port, const CancelToken& cancel) : port_(port) {
-    if (port < 1024 || port > 65535) throw Error("Use a port from 1024 to 65535.");
+static std::string command_of(const Workspace& workspace, const std::string& workflow) {
     const auto known = workflows::load(workspace);
     const auto found = known.find(workflow);
     if (found == known.end()) throw Error("No workflow named " + workflow + " in mason.workflows.json.");
+    return workflows::command_line(found->second);
+}
+
+DevServer::DevServer(const Workspace& workspace, const std::string& workflow, int port, const CancelToken& cancel) : DevServer(workspace, workflow, command_of(workspace, workflow), port, cancel) {}
+
+DevServer::DevServer(const Workspace& workspace, const std::string& workflow, const std::string& command, int port, const CancelToken& cancel) : port_(port) {
+    if (port < 1024 || port > 65535) throw Error("Use a port from 1024 to 65535.");
     if (listening(port)) throw Error("Something is already listening on port " + std::to_string(port) + ". Stop it, or choose another port.");
-    id_ = jobs_.start(workflows::command_line(found->second), workspace, false);
+    id_ = jobs_.start(command, workspace, false);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
     while (!listening(port)) {
         const std::string state = jobs_.observe(id_, false, 0);

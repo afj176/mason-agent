@@ -28,6 +28,8 @@
 #include "step_out.hpp"
 #include "session_lock.hpp"
 #include "visible.hpp"
+#include "trust.hpp"
+#include "project_command.hpp"
 
 #include <gio/gio.h>
 #include <fstream>
@@ -47,6 +49,8 @@ constexpr const char* kOpenThere = "This session is open in another Mason. Close
 Controller::Controller() {
     dispatcher_.connect(sigc::mem_fun(*this, &Controller::drain));
     try {
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        trust::first_start(data_home());
         store_ = std::make_unique<SessionStore>();
         // The list from the session index: each session is read whole when it is opened (session()).
         sessions_ = store_->listing();
@@ -718,6 +722,7 @@ void Controller::keep_design_variant(const std::string& original, const std::str
 }
 
 void Controller::run_design_variants(const std::string& frame, int count, const std::string& direction) {
+    if (!session() || !trusts(session()->workspace, [this, frame, count, direction] { run_design_variants(frame, count, direction); })) return;
     submit(design::variants_request(frame, count, direction),
            [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); });
 }
@@ -866,7 +871,13 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
     const auto found = std::find_if(current->milestones.begin(), current->milestones.end(), [&](const Milestone& item) { return item.id == id; });
     if (found == current->milestones.end()) return;
     const bool automatic = current->permission == Permission::Auto;
-    const bool allowed = auto_or_full(current->permission) || ApprovalRules(store_->home(), current->listed_under()).allows("run_workflow", "workflow " + found->workflow);
+    bool allowed = false;
+    try {
+        allowed = project_command::may_check(found->workflow, Workspace(current->workspace), *current, store_->home());
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return;
+    }
     if (plan_thread_.joinable()) plan_thread_.join();
     milestone_busy = id;
     plan_cancel_ = make_cancel();
@@ -923,7 +934,7 @@ void Controller::new_session(const std::string& folder) {
     if (!store_) return;
     const Session* current = session();
     const std::string path = !folder.empty() ? folder : current ? current->workspace : "";
-    if (path.empty()) return;
+    if (path.empty() || !trusts(path, [this, path] { new_session(path); })) return;
     try {
         const Workspace workspace(path);
         // Reuse an untouched session rather than collecting empty ones; one that another mason has open is left to it, and
@@ -979,7 +990,13 @@ void Controller::remove_session(const std::string& id) {
     }
     drafts.forget(id);
     held.forget(id);
-    sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; }), sessions_.end());
+    const auto gone = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (gone != sessions_.end()) {
+        const std::string project = gone->listed_under();
+        sessions_.erase(gone);
+        // With its last session a project leaves the list, and Mason asks again when it comes back.
+        if (std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.listed_under() == project; })) trust::forget(project, home());
+    }
     if (selection == id) selection = sessions_.empty() ? "" : sessions_.front().id;
     changed.emit();
 }
@@ -1184,6 +1201,7 @@ bool Controller::send(const std::string& text) {
     const Session* current = session();
     // Comments pinned to lines are a request of their own, with or without typed text.
     if (busy_elsewhere() || running || !current || !store_ || (input.empty() && current->comments.empty())) return false;
+    if (!trusts(current->workspace, [this, text] { send(text); })) return false;
     // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
     const std::string lowered = to_lower(input);
     if (lowered == "/compact") { compact(); return true; }
@@ -1909,12 +1927,45 @@ void Controller::run_due_schedules(const std::string& only) {
     });
 }
 
+bool Controller::trusts(const std::string& folder, std::function<void()> then, std::function<void()> kept) {
+    // A folder that isn't there has nothing to trust: what it is for says that it is missing.
+    std::error_code failure;
+    if (trust::trusted(folder, home()) || !fs::is_directory(folder, failure)) return true;
+    // One question at a time.
+    if (trust_then_) {
+        if (kept) kept();
+        return false;
+    }
+    trust_folder_ = trust::project_of(folder, home());
+    trust_then_ = std::move(then);
+    trust_kept_ = std::move(kept);
+    trust_question.emit(trust_folder_);
+    return false;
+}
+
+void Controller::answer_trust(bool yes) {
+    if (!trust_then_) return;
+    const auto then = std::exchange(trust_then_, nullptr), kept = std::exchange(trust_kept_, nullptr);
+    if (!yes) {
+        if (kept) kept();
+        return;
+    }
+    if (const std::string note = trust::accept(trust_folder_, home()); !note.empty()) notice.emit(note);
+    then();
+}
+
 std::string Controller::mason_program() const { return (fs::path(background::own_program()).parent_path() / "mason").string(); }
 
 bool Controller::run_in_background(const std::string& text, const std::string& git) {
     const Session* current = session();
     const std::string input = trim(text);
     if (!current || !store_ || input.empty()) return false;
+    // After a no the request is in the message box: the field it was typed in may be empty by now.
+    const auto kept = [this, input, from = box()] {
+        drafts.put_back(from, {input});
+        draft_suggested.emit();
+    };
+    if (!trusts(current->workspace, [this, text, git] { run_in_background(text, git); }, kept)) return false;
     if (!endpoint) {
         no_model.emit();
         return false;

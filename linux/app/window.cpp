@@ -520,11 +520,12 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gtk_accessible_update_property(GTK_ACCESSIBLE(background_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Run in the background", -1);
     background_.signal_clicked().connect([this] {
         const std::string text = draft_.get_buffer()->get_text();
-        if (trim(text).empty() || !controller_.run_in_background(text)) return;
+        if (trim(text).empty() || !trusted_to_send(background_) || !controller_.run_in_background(text)) return;
         clear_draft(box_shown_);
         if (notes_open()) open_notes(false);
     });
     controller_.git_question.connect([this](const std::string& text) { ask_git(text); });
+    controller_.trust_question.connect([this](const std::string& folder) { ask_trust(folder); });
     send_.add_css_class("suggested-action");
     send_.signal_clicked().connect([this] {
         const std::string text = draft_.get_buffer()->get_text();
@@ -541,7 +542,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             }
             return;
         }
-        if (!controller_.elsewhere.empty() || controller_.busy_elsewhere()) return;
+        if (!controller_.elsewhere.empty() || controller_.busy_elsewhere() || !trusted_to_send(send_)) return;
         // design-live.md §6 and §7: the start panel's choices and the drawing on a frame go with the message. One that
         // can't be sent stays in the box, with them.
         const std::string box = box_shown_, whole = design_compose(text);
@@ -1533,10 +1534,7 @@ void MainWindow::open_project() {
     dialog->set_accept_label("Open Project");
     dialog->select_folder(*Glib::wrap(GTK_WINDOW(window_)), [this, dialog](const Glib::RefPtr<Gio::AsyncResult>& result) {
         try {
-            if (const auto folder = dialog->select_folder_finish(result)) {
-                controller_.pick_project(folder->get_path());
-                adw_view_stack_set_visible_child_name(stack_, "code");
-            }
+            if (const auto folder = dialog->select_folder_finish(result)) open_folder(folder->get_path());
         } catch (const Glib::Error&) {
             // The dialog was dismissed.
         }
@@ -1749,6 +1747,7 @@ void MainWindow::new_session_here() {
         open_project();
         return;
     }
+    if (!controller_.trusts(project, [this] { new_session_here(); })) return;
     show_center("code");
     controller_.new_session(project);
     draft_.grab_focus();

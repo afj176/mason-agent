@@ -222,6 +222,14 @@ public:
     /// A system notification for something that happened while the window was in the background.
     sigc::signal<void(const std::string& title, const std::string& body)> notification;
 
+    // ---- trusting a folder (docs/design/review-fixes.md §4) ----
+    /// True when the user trusts the folder. Else the window asks and nothing goes on: `then` runs after a yes, `kept`
+    /// after a no.
+    bool trusts(const std::string& folder, std::function<void()> then, std::function<void()> kept = nullptr);
+    /// The window asks about this folder and answers with answer_trust.
+    sigc::signal<void(const std::string& folder)> trust_question;
+    void answer_trust(bool yes);
+
     // ---- background runs ----
     /// Starts a request as a background run, in its own worktree. `git` answers what a project without Git asks:
     /// "" asks (through git_question), "init" initialises a repository, "here" runs in the project folder.
@@ -724,6 +732,9 @@ private:
 
     std::unique_ptr<DiscoverState> discover_;
     std::unique_ptr<SessionStore> store_;
+    /// The folder the user is being asked about, and what goes on after the answer.
+    std::string trust_folder_;
+    std::function<void()> trust_then_, trust_kept_;
     std::unique_ptr<OpenSessions> open_;
     std::string looked_at_;
     /// Opens the session in view and leaves the others; `say` emits `changed` when that changes what the window shows.

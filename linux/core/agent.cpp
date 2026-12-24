@@ -28,6 +28,7 @@
 #include "file_mentions.hpp"
 #include "ignore.hpp"
 #include "put_back.hpp"
+#include "project_command.hpp"
 #include "turn_places.hpp"
 #include "sandbox.hpp"
 #include "saved_file.hpp"
@@ -853,9 +854,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             title = "Run the workflow " + name + ": " + command;
             subject = "workflow " + name;
             // An allow rule for a workflow names the workflow. A deny rule for a command also stops one that runs it.
-            std::vector<std::string> words = {found->second.executable};
-            words.insert(words.end(), found->second.arguments.begin(), found->second.arguments.end());
-            may_run(call.name, saved_rules::Command::program(words, workspace.root(), workspace.root() + "/" + found->second.directory), session);
+            may_run(call.name, project_command::read(found->second, workspace.root()), session);
         } else if (call.name == "run_command") {
             const std::string program = text("program").value_or("");
             if (program.empty() || program.find('\0') != std::string::npos) throw Error("run_command needs a program.");
@@ -1474,8 +1473,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     // AGENTS.md / CLAUDE.md, from the user's own file down to the project (docs/design/harness-parity.md §4). Deeper
     // folders' files join the first time the model works there.
-    instructions_seen_.clear();
-    if (const std::string layered = instructions::context(workspace->root(), home_dir(), &instructions_seen_); !layered.empty()) prompt += "\n\n" + layered;
+    trusted_ = trusts(session);
+    imports_ = Imports(workspace->root(), trusted_);
+    if (const std::string layered = instructions::context(workspace->root(), imports_); !layered.empty()) prompt += "\n\n" + layered;
+    bool left_out = imports_.left_out();
     // The system message stays the same for the whole session (docs/design/agent-loop.md §3), so a follow-up only
     // processes its new message. What changes per request (notes, the plan, milestones, an attached window) goes at the
     // start of that request's user message instead.
@@ -1541,6 +1542,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     hooks_.clear();
     if (depth_ == 0) {
         std::vector<hooks::Command> found = hooks::load(workspace->root(), home_dir());
+        if (!trusted_ && std::erase_if(found, [](const hooks::Command& hook) { return hook.project; }) > 0) left_out = true;
         std::string listed;
         for (const hooks::Command& hook : found) {
             if (hook.project) listed += hook.event + (hook.matcher.empty() ? "" : " (" + hook.matcher + ")") + ": " + hook.command + "\n";
@@ -1630,6 +1632,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     turn.started = now_iso();
     session.turns.push_back(std::move(turn));
     }
+    if (left_out) say_left_out(session);
     session.state = "Running";
     session.detail.clear();
     store_.save(session);
@@ -2121,8 +2124,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         }
                     }
                     for (const std::string& path : paths) {
-                        if (const std::string more = instructions::for_path(workspace->root(), path, instructions_seen_); !more.empty()) result += "\n" + more;
+                        if (const std::string more = instructions::for_path(workspace->root(), path, imports_); !more.empty()) result += "\n" + more;
                     }
+                    if (imports_.left_out()) say_left_out(session);
                 }
                 // What the language checks of earlier edits found, worked out while the model chose this call.
                 if (!pending_checks_.empty()) {
@@ -2342,11 +2346,18 @@ void Agent::close_open_calls(Session& session) {
 
 std::string Agent::run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel, bool* ran_all) {
     if (ran_all) *ran_all = false;
-    if (!policy_ || !policy_->hooks || !auto_or_full(session.permission) || session.ask_only || (hooks_need_sandbox_ && !shell::sandbox_available())) return "";
+    const bool asks = event == "beforeVerify" && depth_ == 0 && !session.turns.empty() && !session.turns.back().changes.empty();
+    const bool sandboxed = hooks_need_sandbox_ && session.permission == Permission::Auto;
+    if (!policy_ || !policy_->hooks || session.permission == Permission::ReadOnly || session.ask_only || !(auto_or_full(session.permission) || asks) || (sandboxed && !shell::sandbox_available())) return "";
     std::map<std::string, ProjectWorkflow> found;
     try {
         found = workflows::load(workspace);
     } catch (const std::exception&) {
+        return "";
+    }
+    std::erase_if(found, [&](const auto& item) { return std::find(item.second.events.begin(), item.second.events.end(), event) == item.second.events.end(); });
+    if (!trusted_ && !found.empty()) {
+        say_left_out(session);
         return "";
     }
     bool ran = false, skipped = false;
@@ -2368,23 +2379,26 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
         }
     } record{*this, workspace, session, before};
     for (const auto& [name, workflow] : found) {
-        if (std::find(workflow.events.begin(), workflow.events.end(), event) == workflow.events.end()) continue;
-        if (!before && !session.turns.empty()) {
-            try {
-                before = snapshot::capture(workspace, snapshot_);
-            } catch (const std::exception&) {
-            }
-        }
         try {
             policy_->check("run_workflow", name);
         } catch (const Error&) {
             skipped = true;
             continue;
         }
+        if (!may_start(name, workflow, session)) {
+            skipped = true;
+            continue;
+        }
+        if (!before && !session.turns.empty()) {
+            try {
+                before = snapshot::capture(workspace, snapshot_);
+            } catch (const std::exception&) {
+            }
+        }
         ran = true;
         emit_({AgentEvent::Kind::Status, "Running the " + name + " hook", {}});
         try {
-            const CommandResult result = shell::run(workflows::command_line(workflow), workspace, hooks_need_sandbox_, 120, cancel);
+            const CommandResult result = shell::run(workflows::command_line(workflow), workspace, sandboxed, 120, cancel);
             if (result.exit_code != 0 || result.timed_out) {
                 failures += (failures.empty() ? "" : "\n") + ("The hook " + name + " (" + event + ") failed with exit " + std::to_string(result.exit_code) + ":\n" + (utf8_length(result.output) > 1500 ? utf8_suffix(result.output, 1500) : result.output));
             }

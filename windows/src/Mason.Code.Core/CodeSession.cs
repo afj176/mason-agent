@@ -916,7 +916,7 @@ public static class CodeProtocol
         if (failures > 0) parts.Add($"{failures} " + (failures == 1 ? "failed/declined attempt" : "failed/declined attempts"));
         if (items.Count(a => a.State == "Skipped") is > 0 and var skipped) parts.Add($"{skipped} " + (skipped == 1 ? "repeat skipped" : "repeats skipped"));
         if (items.Any(a => a.State == "Outcome unknown")) parts.Add("Unknown outcome · inspect activity");
-        return string.Join(" · ", parts.Count == 0 ? new[] { $"{items.Length} tool calls" } : parts);
+        return string.Join(" · ", parts.Count == 0 ? new[] { $"{items.Length} tool " + (items.Length == 1 ? "call" : "calls") } : parts);
     }
     // LCS on bounded middle regions; large replacements use an explicit coarse hunk.
     public static IEnumerable<CodeDiffLine> Diff(string? before, string after)

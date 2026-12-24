@@ -214,6 +214,7 @@ private:
     void refresh_composer();
     void refresh_changes();
     void open_project();
+    void open_folder(const std::string& folder);
     /// The search box over sessions, projects, files, commands and chats (Ctrl+K), and going to what was chosen.
     void show_palette();
     void open_palette_item(const PaletteItem& item);
@@ -501,6 +502,12 @@ private:
     void ask_git(const std::string& text);
     /// The question before something that can't be taken back, such as deleting a session.
     void ask_first(const Controller::Question& question);
+    /// trust_question.cpp: whether the user trusts a folder, before Mason works in it.
+    void ask_trust(const std::string& folder);
+    /// False when the session's folder has to be asked about first: the text stays in the box, and a yes presses `button`.
+    bool trusted_to_send(Gtk::Button& button);
+    /// Runs `work` now, or once the user has said that the session's folder is trusted.
+    void when_trusted(const std::function<void()>& work);
     /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
     sigc::connection background_timer_;
     Gtk::Label waiting_;
@@ -580,6 +587,11 @@ private:
     std::string pages_root_;  ///< The project the page server is for.
     std::string web_page_;    ///< The project page shown, or empty for a server's address.
     std::shared_ptr<preview::DevServer> dev_server_;
+    /// The question for the command that starts the server (trust_question.cpp), while it is open.
+    Gtk::Widget* web_question_ = nullptr;
+    void close_web_question();
+    void start_server();
+    void run_server(const std::string& folder, const std::string& workflow, const std::string& command, int port);
     std::optional<PreviewPick> picked_;
     void build_website();
     void refresh_website();

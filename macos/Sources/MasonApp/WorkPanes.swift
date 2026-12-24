@@ -108,7 +108,7 @@ struct ProjectPane: View {
                 } header: {
                     Text("Project policy")
                 } footer: {
-                    Text("Limits for this project, kept outside it so nothing in the project can change them. Switch tools on or off under Tools, and skills under Agents. With hooks on, in Auto, workflows marked afterEdit run after each edit and ones marked beforeVerify must pass before a request may finish.")
+                    Text("Limits for this project, kept outside it so nothing in the project can change them. Switch tools on or off under Tools, and skills under Agents. With hooks on, at Auto and Full access, workflows marked afterEdit run after each edit and ones marked beforeVerify must pass before a request may finish. Below those, Mason asks before it runs one marked beforeVerify.")
                 }
 
                 Section {

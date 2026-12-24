@@ -50,12 +50,13 @@ core_sources = files(
   'core/message_box.cpp',
   'core/background_command.cpp',
   'core/saved_prompts.cpp',
+  'core/trust.cpp', 'core/imports.cpp', 'core/project_command.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
 core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib], cpp_args: core_args + [version_define])
 core_dep = declare_dependency(link_with: core, include_directories: include_directories('core'), dependencies: [curl, json, threads, atspi, gobject, x11, xtst, xrandr, gio, pixbuf, zlib])
 
-executable('mason', files('cli/main.cpp', 'cli/discover.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
+executable('mason', files('cli/main.cpp', 'cli/discover.cpp', 'cli/trust_question.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
 
 # The Python program that serves Transformers weights, and the list of architectures it accepts.
 install_data('../windows/scripts/Serve-Transformers.py', '../windows/scripts/ModelAdapters.json', install_dir: get_option('datadir') / 'mason-agent' / 'transformers')

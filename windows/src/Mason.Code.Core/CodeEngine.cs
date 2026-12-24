@@ -482,8 +482,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         try
         {
             var workflows = services.Workflows.Workflows.Values;
+            if (services.WorkflowsProblem is { } unread) WorkflowsNotRead(session, unread);
+            // A check that can't be read isn't waived, so nothing is committed by itself.
             verificationRequired = session.Mode == "build" && session.EditScope == null &&
-                (workflows.Any(wf => wf.BeforeVerify) || (workflows.Any(wf => wf.Events?.Contains("beforeVerify") == true)
+                (services.WorkflowsProblem != null || workflows.Any(wf => wf.BeforeVerify) || (workflows.Any(wf => wf.Events?.Contains("beforeVerify") == true)
                     && CodeProjectPolicy.Load(store.SettingsRoot, scope.Root)?.EnableHooks == true));
             if (verificationRequired) session.Verification = "Project verification not run";
             if (verificationRequired && session.Permission != CodePermission.ReadOnly && !scope.Trusted) LeftOut(session);
@@ -1038,7 +1040,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         {
             // The ones around the work are switched on for Auto. One before a check is a command at every level but Plan.
             if(phase!="beforeVerify" && session.Permission < CodePermission.Auto)return false;
-            var policy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root); bool all=true;
+            var policy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root); bool all=services.WorkflowsProblem==null;
             foreach(var (name,wf) in services.Workflows.Workflows){
                 bool legacy=phase=="beforeVerify" && wf.BeforeVerify;
                 if(!legacy && (policy?.EnableHooks!=true || wf.Events?.Contains(phase)!=true))continue;

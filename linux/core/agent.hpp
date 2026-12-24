@@ -20,6 +20,7 @@
 #include "saved_rules.hpp"
 #include "tools.hpp"
 #include "hooks.hpp"
+#include "imports.hpp"
 #include "model.hpp"
 #include "run_answers.hpp"
 #include "shell.hpp"
@@ -236,7 +237,7 @@ public:
     static std::string rules_unread(const Session& session, const fs::path& rules_home);
 
     /// `approve` and `emit` are called on the thread that calls `run`. `rules_home` is the data folder with what the user
-    /// chose for the project (saved rules, sandbox, internet), when the session is kept in another one.
+    /// chose for the project (saved rules, trust, sandbox, internet), when the session is kept in another one.
     Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
 
     static const std::vector<ToolSpec>& tools();
@@ -395,8 +396,9 @@ private:
     /// The project's policy, read when a request starts.
     std::optional<ProjectPolicy> policy_;
     bool hooks_need_sandbox_ = true;
-    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
-    /// Returns what failed, or an empty string.
+    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on: in Auto in the sandbox, at
+    /// Full access outside it, as the commands there. Below those the ones before a check are asked about, once the
+    /// request changed something to check. Returns what failed, or an empty string.
     std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel, bool* ran_all = nullptr);
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     std::unique_ptr<NetworkRelay> network_;
@@ -434,7 +436,14 @@ private:
     design::LookRule look_rule_;
     /// §2: a Build it request's compare was given to the model (once a request).
     bool compared_ = false;
-    std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
+    Imports imports_;  // the AGENTS.md / CLAUDE.md files this request was given, and what those may bring in
+    // docs/design/review-fixes.md §4 (project_command.cpp). In a folder the user hasn't trusted, the parts of the project
+    // that act by themselves are left out, which each request says once.
+    bool trusted_ = false;
+    bool trusts(const Session& session) const;
+    void say_left_out(Session& session);
+    /// Whether a workflow the project starts by itself may run now: a saved rule, the access level or the user says.
+    bool may_start(const std::string& name, const ProjectWorkflow& workflow, Session& session);
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<computer::Driver> computer_;
     fs::path computer_shots_;

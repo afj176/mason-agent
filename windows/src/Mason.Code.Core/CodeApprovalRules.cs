@@ -25,7 +25,8 @@ public static class CodeApprovalRules
 {
     const int MaxRules = 200;
     const string What = "This project's saved rules";
-    /// <summary>The line of a run whose rules can't be read, and what follows from it (docs/design/review-fixes.md §1).</summary>
+    /// <summary>The line of a run that names a file it can't read, the rules' or the workflows' (docs/design/review-fixes.md §1
+    /// and §7), and what follows for the rules.</summary>
     public const string UnreadTool = "saved_rules_not_read", Unheld = "Rules that refuse don't apply until it is put right.";
     static string Key(string workspace) => CodeProtocol.Hash(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)).ToLowerInvariant()));
     /// <summary>The folder with every project's rules.</summary>

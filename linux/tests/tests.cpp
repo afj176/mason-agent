@@ -28,6 +28,7 @@
 #include "../cli/terminal.hpp"
 #include "keep.hpp"
 #include "session_lock.hpp"
+#include "trust.hpp"
 #include "visuals.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
@@ -1896,6 +1897,7 @@ static void test_extra_tools() {
         const Workspace workspace(box.project.string());
         box.write("mason.workflows.json", R"J({"version": 1, "workflows": {"lint": {"executable": "sh", "arguments": ["-c", "! grep -q TODO calc.py"], "events": ["afterEdit"]}, "gate": {"executable": "sh", "arguments": ["-c", "grep -q 'a + b' calc.py"], "beforeVerify": true}, "deploy": {"executable": "sh", "arguments": ["-c", "touch deployed"]}}})J");
         CHECK(workflows::load(workspace)["gate"].events == std::vector<std::string>{"beforeVerify"});
+        trust::accept(workspace.root(), box.home);
         CHECK(policies::command("", workspace, box.home).find("no policy") != std::string::npos);
         policies::command("disable run_shell start_job", workspace, box.home);
         policies::command("workflows lint gate", workspace, box.home);
@@ -2111,6 +2113,7 @@ static void test_extra_tools() {
         Sandbox box;
         box.write("mason.workflows.json", R"J({"version": 1, "workflows": {"note": {"executable": "sh", "arguments": ["-c", "echo planned >> plan.log; exit 1"], "events": ["afterPlan"]}}})J");
         const Workspace workspace(box.project.string());
+        trust::accept(workspace.root(), box.home);
         // afterPlan runs once, before the model is asked, and its failure is told to the model.
         policies::command("hooks on", workspace, box.home);
         SessionStore store(box.home);
@@ -2459,7 +2462,8 @@ static void test_planning() {
         const std::vector<Session> saved = SessionStore(box.home).sessions();
         CHECK(saved.front().milestones.size() == 1 && saved.front().milestones[0].title == "Docs");
 
-        // The typed form.
+        // The typed form, in a folder the user trusts.
+        trust::accept(workspace.root(), box.home);
         Session typed = store.create(workspace.root(), Permission::ReviewEdits);
         box.write("mason.workflows.json", R"({"version": 1, "workflows": {"tests": {"executable": "sh", "arguments": ["-c", "true"]}}})");
         CHECK(milestones::command("add Add works | calc.py | workflow tests | decision Use plus", workspace, typed, box.home) == "Added milestone 1: Add works");
@@ -6807,6 +6811,7 @@ static void test_keep_and_undo() {
         CHECK(log.output.find("Add hello.txt") != std::string::npos && log.output.find("hello.txt") != std::string::npos);
         CHECK(!committing.turns.back().started.empty() && !committing.turns.back().finished.empty());
         const Workspace project(repo.project.string());
+        trust::accept(project.root(), repo.home);
         policies::command("hooks on", project, repo.home);
         for (const auto& [command, expected] : std::vector<std::pair<std::string, std::string>>{
                  {"exit 1", "failed"}, {"touch side.txt", "stale or incomplete"}, {"true", "passed"}}) {
@@ -9554,14 +9559,14 @@ static void test_harness_parity() {
         const fs::path home = box.base / "userhome";
         fs::create_directories(home / ".mason");
         std::ofstream(home / ".mason" / "AGENTS.md") << "User rule: be brief.\n";
-        std::set<std::string> seen;
-        const std::string context = instructions::context(box.project.string(), home.string(), &seen);
+        Imports imports(box.project.string(), true, home.string());
+        const std::string context = instructions::context(box.project.string(), imports);
         CHECK(context.find("User rule") != std::string::npos && context.find("Root rule") != std::string::npos && context.find("Style: short names") != std::string::npos && context.find("Local: my machine") != std::string::npos);
         CHECK(context.find("User rule") < context.find("Root rule") && context.find("Lib rule") == std::string::npos);
-        const std::string deeper = instructions::for_path(box.project.string(), "lib/x.cpp", seen);
-        CHECK(deeper.find("Lib rule") != std::string::npos && instructions::for_path(box.project.string(), "lib/x.cpp", seen).empty());
+        const std::string deeper = instructions::for_path(box.project.string(), "lib/x.cpp", imports);
+        CHECK(deeper.find("Lib rule") != std::string::npos && instructions::for_path(box.project.string(), "lib/x.cpp", imports).empty());
         box.write("big/AGENTS.md", std::string(instructions::kFileLimit + 100, 'a'));
-        CHECK(instructions::read_with_imports(box.project / "big" / "AGENTS.md").find("was clipped") != std::string::npos);
+        CHECK(instructions::for_path(box.project.string(), "big", imports).find("was clipped") != std::string::npos);
     }
     // §6 apply_patch: add, update with context, delete, move; nothing written unless all applies; undo.
     {
@@ -9624,6 +9629,7 @@ static void test_harness_parity() {
         SessionStore store(box.home);
         Session session = store.create(Workspace(box.project.string()).root());
         session.permission = Permission::Auto;
+        trust::accept(session.workspace, box.home);
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "ls"}}), say("Done."), say("Tests run, done.")};
         std::vector<ApprovalRequest> asked;
@@ -9928,6 +9934,7 @@ static void test_agent_loop() {
         Sandbox box;
         const Workspace workspace(box.project.string());
         box.write("mason.workflows.json", R"J({"version": 1, "workflows": {"gate": {"executable": "sh", "arguments": ["-c", "grep -q 'a + b' calc.py"], "beforeVerify": true}}})J");
+        trust::accept(workspace.root(), box.home);
         policies::command("workflows gate", workspace, box.home);
         policies::command("hooks on", workspace, box.home);
         SessionStore store(box.home);
@@ -10498,6 +10505,7 @@ static void test_small_model_harness() {
 #include "own_git_tests.inc"
 #include "edit_apply_tests.inc"
 #include "apply_run_tests.inc"
+#include "trust_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10518,6 +10526,8 @@ int main(int argc, char** argv) {
         {"computer use: two sessions of one Mason", test_two_sessions_of_one_mason}, {"computer use: Esc and two programs", test_escape_goes_with_the_computer},
         {"saved files: a damaged session", test_damaged_session},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
+        {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},
+        {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},
         {"one program per session: the lock", test_session_lock}, {"one program per session: the newest free one", test_session_newest_free}, {"one program per session: the app's window", test_session_window}, {"one program per session: named ones", test_session_named_elsewhere},
         {"one program per session: commands that leave it alone", test_commands_that_leave_a_session_alone},
         {"rewind and fork: the request's place", test_turn_places}, {"rewind and fork: a shortened conversation", test_turn_places_shortened}, {"rewind and fork: sessions without places", test_turn_places_of_old_sessions},

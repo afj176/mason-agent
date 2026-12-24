@@ -43,6 +43,8 @@ class DevServer {
 public:
     /// Starts the workflow and waits until something answers on the port.
     DevServer(const Workspace& workspace, const std::string& workflow, int port, const CancelToken& cancel = nullptr);
+    /// The same with the workflow's command line as the user saw it: its file may say something else by now.
+    DevServer(const Workspace& workspace, const std::string& workflow, const std::string& command, int port, const CancelToken& cancel = nullptr);
     std::string address() const { return "http://127.0.0.1:" + std::to_string(port_) + "/"; }
     std::string output();
 

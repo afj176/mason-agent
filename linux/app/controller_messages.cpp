@@ -14,6 +14,7 @@ void Controller::pick_project(const std::string& folder) {
     } catch (const std::exception&) {
         // Making the session says what is wrong with the folder.
     }
+    if (!trusts(folder, [this, folder] { pick_project(folder); })) return;
     new_session(folder);
     if (!fresh) return;
     drafts.move(from, box());
