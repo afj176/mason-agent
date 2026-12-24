@@ -151,7 +151,7 @@ public static class CodeSchedules
 
     /// <summary>The CLI's /schedule: list, add, on, off and remove, with the same wording on every platform.
     /// <paramref name="connection"/> is the saved connection the session uses; a new schedule runs with it.</summary>
-    public static string Command(string arguments, string root, string workspace, (Guid Id, string Model)? connection, DateTimeOffset now)
+    public static string Command(string arguments, string root, string workspace, (Guid Id, string Model)? connection, DateTimeOffset now, string? noConnection = null)
     {
         int separator = arguments.IndexOf(" -- ", StringComparison.Ordinal);
         string head = separator < 0 ? arguments : arguments[..separator], prompt = separator < 0 ? "" : arguments[(separator + 4)..].Trim();
@@ -179,7 +179,7 @@ public static class CodeSchedules
         {
             if (separator < 0 || words.Length < 4 || prompt.Length == 0) throw new ArgumentException("Use:\n" + Usage);
             if (!Enum.TryParse<ScheduleCadence>(words[2], true, out var cadence) || !Enum.IsDefined(cadence)) throw new ArgumentException("Use:\n" + Usage);
-            if (connection is not { } used) throw new ArgumentException("A schedule uses the model this session uses. Choose one with /model first.");
+            if (connection is not { } used) throw new ArgumentException(noConnection ?? "A schedule uses the model this session uses. Choose one with /model first.");
             int at = 3; var day = DayOfWeek.Monday;
             if (cadence == ScheduleCadence.Weekly)
             {

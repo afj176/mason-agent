@@ -111,6 +111,13 @@ def main(cli, area):
         saved = [(c["Name"], c["Endpoint"], c["Model"]) for c in json.loads((home / "ai-connections.json").read_text(encoding="utf-8"))]
         check(saved == [(name, server_url, name) for name in ("stand-in", "other-model")] and f" 1  ● stand-in  {server_url}" in said and "Already saved: stand-in" in said and "Nothing answered at http://127.0.0.1:9/. Nothing was saved." in said,
               "a server is added with its model, and /model lists it", f"{saved}\n{said}")
+
+        # A schedule finds its model among the saved connections, so it takes no other.
+        home, project = place("schedule")
+        add = "/schedule add Morning daily 09:00 -- Look at the project"
+        said = mason(home, project, [add, "/schedule", f"/models connections add {server_url}", add, "/schedule"])
+        refused, _, taken = said.partition("Saved stand-in")
+        check("A schedule can't use stand-in at " + server_url in refused and "No schedules." in refused and "Scheduled Morning: " in taken and "not run yet" in taken, "a schedule is added only with a saved connection", said)
     finally:
         server.shutdown()
     if failed:

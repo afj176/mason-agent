@@ -156,15 +156,25 @@ internal sealed partial class Interactive
             return;
         }
         if (rest.Trim().Equals("help", StringComparison.OrdinalIgnoreCase)) { Lines(CodeSchedules.Usage + "\nUse /schedule run NAME to start one now."); return; }
-        if (profile == null && rest.TrimStart().StartsWith("add", StringComparison.OrdinalIgnoreCase)) await SelectModel(null, quiet: true);
-        Lines(CodeSchedules.Command(rest, host, scope.Root, profile is { } used ? (used.Id, used.Model) : null, DateTimeOffset.Now));
+        string? why = null; AiEndpointProfile? used = null;
+        if (rest.TrimStart().StartsWith("add", StringComparison.OrdinalIgnoreCase))
+        {
+            if (profile == null) await SelectModel(null, quiet: true);
+            // A schedule finds its model among the saved connections, long after this mason has ended. One that was given by its
+            // address may be among them too.
+            var saved = SavedConnections(host);
+            if (profile is { } asked && (used = saved.Find(p => p.Id == asked.Id) ?? saved.Find(p => p.Model == asked.Model && p.Endpoint.TrimEnd('/').Equals(asked.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))) == null)
+                why = InUse != null ? "A schedule can't use " + asked.DisplayName + ": it runs only as long as this mason. Load it in the Mason app, or choose a server of your own with /model."
+                    : "A schedule can't use " + asked.DisplayName + " at " + asked.Endpoint + ": it isn't a saved connection. Save it with /models connections add " + asked.Endpoint + " " + asked.Model + ".";
+        }
+        Lines(CodeSchedules.Command(rest, host, scope.Root, used == null ? null : (used.Id, used.Model), DateTimeOffset.Now, why));
     }
+    static List<AiEndpointProfile> SavedConnections(string home) => CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(home, "ai-connections.json"), "The saved connections") ?? [];
 
     /// <summary>Resolves a schedule's saved connection the way the app does: a managed model must be running.</summary>
     static Func<CodeSchedule, TaskModelConnection> BindSchedule(string home) => due =>
     {
-        var all = CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(home, "ai-connections.json"), "The saved connections") ?? [];
-        var saved = all.SingleOrDefault(p => p.Id == due.Connection) ?? throw new InvalidOperationException("its model connection was removed");
+        var saved = SavedConnections(home).SingleOrDefault(p => p.Id == due.Connection) ?? throw new InvalidOperationException("its model connection was removed");
         string secret;
         try { secret = Secret(saved); } catch (System.Security.Cryptography.CryptographicException) { secret = ""; }
         if (saved.ManagedCapability != null && !Serves(saved, secret).GetAwaiter().GetResult()) throw new InvalidOperationException("its managed model is not running");
