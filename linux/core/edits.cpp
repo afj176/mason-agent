@@ -242,8 +242,7 @@ std::string indent_at(const std::string& text, size_t start, size_t offset) {
 }  // namespace
 
 std::string apply(const std::string& text, const Found& found, const std::string& new_text, bool all) {
-    // A file with CRLF line ends keeps them, however the match was made.
-    const bool crlf = text.find("\r\n") != std::string::npos;
+    const std::string usual = file_lines(text).usual();
     std::string out;
     size_t at = 0;
     for (size_t i = 0; i < found.matches.size(); i++) {
@@ -251,14 +250,20 @@ std::string apply(const std::string& text, const Found& found, const std::string
         std::string replacement = new_text;
         // Matched ignoring indentation: new_text moves to this match's indentation (each match its own).
         if (found.indent_loose) replacement = reindent(replace_all(replacement, "\r\n", "\n"), found.old_indent, indent_at(text, match.start, found.indent_line));
-        if (crlf) replacement = replace_all(replace_all(replacement, "\r\n", "\n"), "\n", "\r\n");
-        size_t end = match.end;
+        size_t start = match.start, end = match.end;
+        // A passage that begins with a bare "\n" begins at the "\r" before it.
+        if (start > at && text[start] == '\n' && text[start - 1] == '\r') start--;
+        // Line endings stay as they are (docs/design/review-fixes.md §24), however the match was made.
+        const FileLines replaced = file_lines(text.substr(start, end - start));
+        const bool breaks = !replaced.ends.empty() && !replaced.ends.front().empty();
+        replacement = replace_all(replacement, "\r\n", "\n");
+        if ((breaks ? replaced.usual() : usual) == "\r\n") replacement = replace_all(replacement, "\n", "\r\n");
         // Whole lines matched loosely and deleted take their line break too, so no blank line is left.
         if (found.loose && replacement.empty() && end > match.start && text[end - 1] != '\n' && (match.start == 0 || text[match.start - 1] == '\n')) {
             if (text.compare(end, 2, "\r\n") == 0) end += 2;
             else if (end < text.size() && text[end] == '\n') end += 1;
         }
-        out.append(text, at, match.start - at);
+        out.append(text, at, start - at);
         out += replacement;
         at = end;
         if (!all) break;

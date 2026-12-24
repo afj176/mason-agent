@@ -57,12 +57,19 @@ public static class CodeEdits
     {
         loose = false;
         var exact = Occurrences(content, edit.OldText);
-        // new_text takes the file's line endings, so a CRLF file never gets LF lines (and the other way round).
-        if (exact.Count > 0) { var put = Lines(edit.NewText, newline); return exact.Select(at => (at, edit.OldText.Length, put)).ToList(); }
+        // Line endings stay as they are (docs/design/review-fixes.md §24): new lines end as the replaced ones do, or else as most
+        // of the file's do. Where old_text begins with a bare line feed and the file has a CR before it, the passage begins at the CR.
+        string usual = Ending(content) ?? "\n";
+        (int, int, string) Put(int start, int length, string text)
+        {
+            if (start > 0 && content[start] == '\n' && content[start - 1] == '\r') { start--; length++; }
+            return (start, length, Lines(text, Ending(content.AsSpan(start, length)) ?? usual));
+        }
+        if (exact.Count > 0) return exact.Select(at => Put(at, edit.OldText.Length, edit.NewText)).ToList();
         // CRLF/LF normalised: the model writes "\n", Windows checkouts are often CRLF (and the other way round).
-        string oldText = Lines(edit.OldText, newline), newText = Lines(edit.NewText, newline);
+        string oldText = Lines(edit.OldText, newline);
         var normalised = Occurrences(content, oldText);
-        if (normalised.Count > 0) return normalised.Select(at => (at, oldText.Length, newText)).ToList();
+        if (normalised.Count > 0) return normalised.Select(at => Put(at, oldText.Length, edit.NewText)).ToList();
         // Line by line: trailing whitespace ignored, then leading indentation too.
         var lines = LineSpans(content);
         var wanted = edit.OldText.Replace("\r\n", "\n").Split('\n').ToList();
@@ -93,10 +100,16 @@ public static class CodeEdits
                     if (end < content.Length && content[end] == '\n') end++;
                     return (start, end - start, "");
                 }
-                return (start, end - start, Lines(text, newline));
+                return Put(start, end - start, text);
             }).ToList();
         }
         return [];
+    }
+    /// <summary>The line ending most lines of a text have, null when it has none.</summary>
+    static string? Ending(ReadOnlySpan<char> text)
+    {
+        int all = text.Count('\n'), crlf = text.Count("\r\n");
+        return all == 0 ? null : crlf > all - crlf ? "\r\n" : "\n";
     }
 
     /// <summary>When old_text matched only ignoring indentation, new_text moves by the same indentation difference: the

@@ -10570,7 +10570,7 @@ int main(int argc, char** argv) {
         {"message boxes", test_message_boxes},
         {"session list marks", test_session_list_marks},
         {"Mason's own Git calls: programs", test_own_git_programs}, {"Mason's own Git calls: the commit", test_own_git_commit}, {"Mason's own Git calls: Git LFS", test_own_git_lfs},
-        {"a file saved while its card is open", test_saved_while_waiting}, {"apply_patch: places, endings and sections", test_patches}, {"applying a background run file by file", test_background_files_whole},
+        {"a file saved while its card is open", test_saved_while_waiting}, {"apply_patch: places, endings and sections", test_patches}, {"apply_patch: a file that can't be written", test_partly_written_patch}, {"edits keep line endings", test_edits_keep_line_endings}, {"applying a background run file by file", test_background_files_whole},
         {"applying a background run byte for byte", test_background_files_as_bytes}, {"applying a background run after you went on working", test_background_files_meanwhile}, {"applying a background run: your Git settings for diffs", test_diff_settings_change_nothing},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.

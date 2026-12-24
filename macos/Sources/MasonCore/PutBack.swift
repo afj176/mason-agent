@@ -130,6 +130,7 @@ extension FileChange {
 
     /// This change and a later one of the same file as one: how the file was at first, and how it is now.
     func then(_ later: FileChange) -> FileChange {
+        if later.startsOver == true { return later }
         var all = self
         all.after = later.after; all.afterBlob = later.afterBlob; all.afterMissing = later.afterMissing
         if later.byCommand == true { all.byCommand = true }

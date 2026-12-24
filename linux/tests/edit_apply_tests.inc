@@ -97,6 +97,67 @@ static void test_patches() {
     expect(p.read("a.txt") == "new\n" && said.find("The patch changes nothing.") != std::string::npos, "sections that cancel each other change nothing, and the model is told: " + said);
 }
 
+/// A patch whose later file can't be written: the model hears which ones were, and only those count as changed.
+static void test_partly_written_patch() {
+    Repository p(false);
+    const auto patch = [&](const std::string& sections) {
+        ScriptedModel model;
+        model.replies = {call("apply_patch", {{"input", "*** Begin Patch\n" + sections + "\n*** End Patch"}}), say("The patch is applied now.")};
+        Agent(p.store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(p.session, "Apply the patch");
+        return model.seen.back().back().content;
+    };
+    p.write("a.txt", "one\n");
+    p.write("move.txt", "kept\n");
+    p.write("old", "file\n");
+    std::string said = patch("*** Update File: a.txt\n-one\n+ONE\n*** Add File: a.txt/in.txt\n+x\n*** Add File: c.txt\n+c");
+    expect(p.read("a.txt") == "ONE\n" && p.read("c.txt") == "<none>", "the files before it are written, the ones after it are not");
+    expect(said.find("a.txt/in.txt could not be written: ") != std::string::npos && said.find("\nNot changed: a.txt/in.txt, c.txt.\nChanged before that:\nEdited a.txt (+1 −1).") != std::string::npos && said.find(p.workspace.root()) == std::string::npos, "the model hears which is which: " + said);
+    expect(p.changed() == std::vector<std::string>{"a.txt"}, "only what was written is on the card: " + join(p.changed(), ", "));
+    Agent::undo_latest(p.session, p.store);
+    expect(p.read("a.txt") == "one\n", "and Undo takes that back");
+
+    said = patch("*** Update File: move.txt\n*** Move to: a.txt/moved.txt\n-kept\n+KEPT");
+    expect(p.read("move.txt") == "kept\n" && p.changed().empty() && said.find("a.txt/moved.txt could not be written: ") != std::string::npos && said.find("\nNothing was changed.") != std::string::npos, "a file that can't be written at its new place stays at the old one: " + said);
+    said = patch("*** Update File: a.txt\n-one\n+ONE\n*** Add File: big.txt\n+" + std::string(Workspace::kMaxFileBytes, 'x'));
+    expect(p.read("a.txt") == "one\n" && said.find("big.txt would be larger than 2 MiB. Nothing was changed.") != std::string::npos, "a file that would be too large is known before the first is written: " + said.substr(0, 200));
+    said = patch("*** Add File: old/in.txt\n+x\n*** Delete File: old");
+    expect(p.read("old/in.txt") == "x\n", "a folder takes the place of a file the patch deletes: " + said);
+
+    if (::geteuid() == 0) return;  // Root may write everywhere.
+    p.write("closed/x.txt", "x\n");
+    fs::permissions(p.box.project / "closed", fs::perms::owner_read | fs::perms::owner_exec);
+    said = patch("*** Update File: a.txt\n-one\n+ONE\n*** Delete File: closed/x.txt");
+    const std::string alone = patch("*** Update File: closed/x.txt\n-x\n+X");
+    fs::permissions(p.box.project / "closed", fs::perms::owner_all);
+    expect(p.read("closed/x.txt") == "x\n" && said.find("closed/x.txt could not be deleted: Permission denied.\nNot changed: closed/x.txt.\nChanged before that:\nEdited a.txt") != std::string::npos, "a file that can't be deleted is not said to be gone: " + said);
+    expect(alone.find("closed/x.txt could not be written: Permission denied.\nNothing was changed.") != std::string::npos, "nor one that can't be written to be changed: " + alone);
+}
+
+/// edit_file and the line endings of the file it changes: a CRLF is never taken apart, and new lines end as the others do.
+static void test_edits_keep_line_endings() {
+    const auto same = [](const std::string& text, const std::string& old_text, const std::string& new_text, const std::string& wanted, const std::string& what) {
+        const edits::Found found = edits::find(text, old_text);
+        const std::string now = found.matches.size() == 1 ? edits::apply(text, found, new_text, false) : std::to_string(found.matches.size()) + " places";
+        expect(now == wanted, what + ": " + json(now).dump());
+    };
+    const std::string text = "one\r\ntwo\r\nthree\r\n";
+    same(text, "\ntwo", "\nTWO", "one\r\nTWO\r\nthree\r\n", "a bare line break first");
+    same(text, "\ntwo", "\nTWO\nmore", "one\r\nTWO\r\nmore\r\nthree\r\n", "and a new line");
+    same(text, "\ntwo\nthree", "\nTWO\nTHREE", "one\r\nTWO\r\nTHREE\r\n", "with a line break in it as well");
+    same(text, "\ntwo", "", "one\r\nthree\r\n", "the line goes with its break");
+    same(text, "two\n", "TWO\n", "one\r\nTWO\r\nthree\r\n", "a bare line break last");
+    same(text, "two\n", "", "one\r\nthree\r\n", "the line goes with its break then too");
+    same(text, "\r\ntwo", "\r\nTWO", "one\r\nTWO\r\nthree\r\n", "written as the file has it");
+    same(text, "\ntwo", " two", "one two\r\nthree\r\n", "two lines become one");
+    same("one\n\ntwo\r\nthree\r\n", "\ntwo", "\nTWO", "one\n\nTWO\r\nthree\r\n", "in a file with both kinds, at a line break without a CR");
+    same("one\r\ntwo\nthree\n", "three", "THREE\nmore", "one\r\ntwo\nTHREE\nmore\n", "one stray CRLF does not give new lines a CR");
+    same("one\ntwo\nthree\n", "two", "TWO\r\nmore", "one\nTWO\nmore\nthree\n", "nor does the model's own text");
+    same("one\ntwo\nthree\n", "one\r\ntwo\r\n", "ONE\r\nTWO\r\n", "ONE\nTWO\nthree\n", "nor what it takes for the file's");
+    same("a\rb\ntwo\n", "two", "TWO", "a\rb\nTWO\n", "a CR that stands alone stays");
+    edits::Found all = edits::find("a\r\nx\r\nb\r\nx\r\n", "\nx");
+    expect(all.matches.size() == 2 && edits::apply("a\r\nx\r\nb\r\nx\r\n", all, "\ny", true) == "a\r\ny\r\nb\r\ny\r\n", "every place of several");
+}
+
 /// Applying a background run: a file is written only when all its changes fit, and the others go on.
 static void test_background_files_whole() {
     const auto lines = [](const std::map<int, std::string>& changed) {

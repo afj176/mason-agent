@@ -9,6 +9,9 @@
 
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <functional>
 #include <set>
 
 namespace mason {
@@ -19,6 +22,20 @@ namespace {
 const char* const kSecretSuffixes[] = {".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring"};
 
 std::string shown(const std::string& relative) { return relative.size() > 160 ? relative.substr(0, 160) + "…" : relative; }
+
+/// Runs a step that writes or deletes a file. When it fails, the words name the file as the project knows it, and why.
+void put(const std::string& relative, const char* what, const std::function<void()>& step) {
+    std::string why;
+    errno = 0;
+    try {
+        return step();
+    } catch (const fs::filesystem_error& error) {
+        why = error.code().message();
+    } catch (const Error&) {
+        if (errno != 0) why = std::strerror(errno);
+    }
+    throw Error(relative + " could not be " + what + (why.empty() ? "." : ": " + why + "."));
+}
 }  // namespace
 
 Workspace::Workspace(const std::string& path) {
@@ -123,7 +140,7 @@ void Workspace::write(const std::string& relative, const std::string& content) c
     std::error_code failure;
     const bool existed = fs::exists(path, failure);
     const fs::perms previous = existed ? fs::status(path, failure).permissions() : fs::perms::none;
-    write_file_atomic(path, content);
+    put(relative, "written", [&] { write_file_atomic(path, content); });
     if (existed) fs::permissions(path, previous, failure);
 }
 
@@ -145,8 +162,8 @@ void Workspace::write_data(const std::string& relative, const std::string& bytes
 }
 
 void Workspace::remove(const std::string& relative) const {
-    std::error_code failure;
-    fs::remove(resolve(relative), failure);
+    const fs::path path = resolve(relative);
+    put(relative, "deleted", [&] { fs::remove(path); });
 }
 
 FileListing Workspace::files(const std::string& under, size_t limit, const std::function<void(const std::string&)>& left_out) const {
@@ -395,6 +412,22 @@ std::vector<std::string> lines_of(const std::optional<std::string>& text) {
     return split(normalized, '\n');
 }
 }  // namespace
+
+FileLines file_lines(const std::string& text) {
+    FileLines file;
+    for (size_t start = 0; start < text.size();) {
+        const size_t stop = text.find('\n', start);
+        std::string line = text.substr(start, stop == std::string::npos ? stop : stop - start);
+        const bool crlf = stop != std::string::npos && !line.empty() && line.back() == '\r';
+        if (crlf) line.pop_back();
+        file.lines.push_back(std::move(line));
+        file.ends.push_back(stop == std::string::npos ? "" : crlf ? "\r\n" : "\n");
+        start = stop == std::string::npos ? text.size() : stop + 1;
+    }
+    return file;
+}
+
+std::string FileLines::usual() const { return std::count(ends.begin(), ends.end(), "\r\n") > std::count(ends.begin(), ends.end(), "\n") ? "\r\n" : "\n"; }
 
 std::vector<DiffLine> diff_lines(const std::optional<std::string>& before, const std::string& after) {
     const std::vector<std::string> old_lines = lines_of(before), new_lines = lines_of(after);

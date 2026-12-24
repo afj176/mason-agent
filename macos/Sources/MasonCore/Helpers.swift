@@ -256,6 +256,7 @@ extension Agent {
             let counts = ActivityScenes.lineCounts(change)
             changed.append(["path": change.path, "added": counts.added, "removed": counts.removed])
         }
+        for path in helper.savedMeanwhile ?? [] { session.saved(path) }
         snapshot = Snapshot.capture(workspace, previous: child.snapshot).entries
         session.turns[turn].note(unread: snapshot)
 

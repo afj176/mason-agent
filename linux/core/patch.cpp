@@ -1,4 +1,5 @@
 #include "patch.hpp"
+#include "workspace.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -36,21 +37,6 @@ std::string squeeze(const std::string& line, int level) {
         return out;
     }
     return trim(line);
-}
-
-/// A file's lines, and the line ending of each: "\r\n", "\n", or "" for a last line that has none.
-std::pair<std::vector<std::string>, std::vector<std::string>> file_lines(const std::string& text) {
-    std::vector<std::string> lines, ends;
-    for (size_t start = 0; start < text.size();) {
-        const size_t stop = text.find('\n', start);
-        std::string line = text.substr(start, stop == std::string::npos ? stop : stop - start);
-        const bool crlf = stop != std::string::npos && !line.empty() && line.back() == '\r';
-        if (crlf) line.pop_back();
-        lines.push_back(line);
-        ends.push_back(stop == std::string::npos ? "" : crlf ? "\r\n" : "\n");
-        start = stop == std::string::npos ? text.size() : stop + 1;
-    }
-    return {lines, ends};
 }
 
 /// Where `wanted` starts in `lines` at or after `from`, comparing at a level of leniency; npos when nowhere.
@@ -149,8 +135,9 @@ std::vector<FileOp> parse(const std::string& text) {
 
 std::string apply(const std::string& original, const std::vector<Hunk>& hunks, const std::string& path) {
     const bool final_newline = original.empty() || original.back() == '\n';
-    auto [lines, ends] = file_lines(original);
-    const std::string usual = std::count(ends.begin(), ends.end(), "\r\n") > std::count(ends.begin(), ends.end(), "\n") ? "\r\n" : "\n";
+    FileLines file = file_lines(original);
+    const std::string usual = file.usual();
+    std::vector<std::string>&lines = file.lines, &ends = file.ends;
     size_t cursor = 0;
     int number = 0;
     for (const Hunk& hunk : hunks) {

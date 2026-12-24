@@ -3536,6 +3536,15 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             planned.remove_if([](const Planned& file) { return file.before == file.after; });
             if (planned.empty()) throw Error("The patch changes nothing.");
+            // A file that moves is written at its new place before it goes from the old one, so it is never nowhere. Only
+            // what stands where a folder has to be goes first.
+            std::set<std::string> in_the_way;
+            for (const Planned& file : planned) {
+                if (file.after && file.after->size() > Workspace::kMaxFileBytes) throw Error(file.path + " would be larger than 2 MiB. Nothing was changed.");
+                for (size_t slash = file.path.find('/'); file.after && slash != std::string::npos; slash = file.path.find('/', slash + 1)) in_the_way.insert(file.path.substr(0, slash));
+            }
+            const auto turn_of = [&](const Planned& file) { return file.after ? 1 : in_the_way.count(file.path) ? 0 : 2; };
+            planned.sort([&](const Planned& a, const Planned& b) { return turn_of(a) < turn_of(b); });
             if (session.permission == Permission::ReviewEdits) {
                 std::string rows;
                 int shown = 0;
@@ -3558,20 +3567,28 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             for (const Planned& item : planned) before_edit(workspace, item.path);
             std::string report;
-            for (const Planned& item : planned) {
-                if (item.after) workspace.write(item.path, *item.after);
-                else workspace.remove(item.path);
-                FileChange change{item.path, item.before, item.after.value_or("")};
-                change.after_missing = !item.after;
+            for (auto item = planned.begin(); item != planned.end(); ++item) {
+                try {
+                    if (item->after) workspace.write(item->path, *item->after);
+                    else workspace.remove(item->path);
+                } catch (const std::exception& failure) {
+                    // The files before it are written already, and the model has to know which (docs/design/review-fixes.md §24).
+                    if (report.empty()) throw Error(std::string(failure.what()) + "\nNothing was changed.");
+                    std::string left;
+                    for (auto next = item; next != planned.end(); ++next) left += (left.empty() ? "" : ", ") + next->path;
+                    throw Error(std::string(failure.what()) + "\nNot changed: " + left + ".\nChanged before that:\n" + trim(report));
+                }
+                FileChange change{item->path, item->before, item->after.value_or("")};
+                change.after_missing = !item->after;
                 session.turns.back().add(std::move(change));
-                if (item.after) seen_[seen_key(workspace, item.path)] = *item.after;
-                else seen_.erase(seen_key(workspace, item.path));
-                if (!item.after) report += "Deleted " + item.path + "\n";
-                else if (!item.before) {
-                    const std::string created = edits::result("Created", item.path, std::nullopt, *item.after, false);
+                if (item->after) seen_[seen_key(workspace, item->path)] = *item->after;
+                else seen_.erase(seen_key(workspace, item->path));
+                if (!item->after) report += "Deleted " + item->path + "\n";
+                else if (!item->before) {
+                    const std::string created = edits::result("Created", item->path, std::nullopt, *item->after, false);
                     report += created.substr(0, created.find('\n')) + "\n";  // one line, as write_file (§2)
                 }
-                else report += edits::result("Edited", item.path, item.before, *item.after, false) + "\n";
+                else report += edits::result("Edited", item->path, item->before, *item->after, false) + "\n";
             }
             return finish("completed", trim(report));
         }

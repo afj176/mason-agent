@@ -1979,6 +1979,7 @@ public final class Agent {
                     if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                         return finish(.denied, "The user declined this edit. Do not retry it; ask what they want instead.")
                     }
+                    try stillAsShown([(path, before)], workspace: workspace, session: &session)
                 }
                 try workspace.write(path, after)
                 seen[key] = after
@@ -2191,6 +2192,7 @@ public final class Agent {
             if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch), files: planned.map(\.key)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
+            try stillAsShown(planned.map { ($0.path, $0.before) }, workspace: workspace, session: &session)
         }
         let said = try writePatch(planned, workspace: workspace, session: &session)
         var notes = ""
@@ -2199,12 +2201,14 @@ public final class Agent {
     }
 
     func recordDeleted(path: String, before: String?, session: inout Session) {
-        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: "", afterMissing: true))
+        let over = session.startsOver(path)
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: "", afterMissing: true, startsOver: over))
     }
 
     /// Keeps the first "before" of each file per request, so undo returns to the state the request started from.
     func record(path: String, before: String?, after: String, session: inout Session) {
-        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: after, made: before == nil ? true : nil))
+        let over = session.startsOver(path)
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: after, made: before == nil ? true : nil, startsOver: over))
         designWrote(path, text: after, session: &session)
         // A write by the model raises the design change at once, before the folder watcher hears of it (§9.1).
         DesignHub.shared.post(workspace: session.workspace, paths: [path])
@@ -2245,11 +2249,11 @@ public final class Agent {
             let new = split(change.after)
             if change.after != nil, new.text == nil, new.blob == nil { continue }   // could not be saved, so it cannot be undone
             // Of a file this request already changed, the first "before" stays, so this one need not be kept.
-            let known = session.turns[turn].changes.first { $0.path == change.path }
-            let old = change.before != nil && known?.deleted == false ? (text: "", blob: nil) : split(change.before)
+            let known = session.turns[turn].changes.first { $0.path == change.path }, over = session.startsOver(change.path)
+            let old = change.before != nil && known?.deleted == false && over == nil ? (text: "", blob: nil) : split(change.before)
             if change.before != nil, old.text == nil, old.blob == nil { continue }
             session.turns[turn].add(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
-                                               afterMissing: change.after == nil ? true : nil, byCommand: true, made: change.before == nil ? change.made : nil))
+                                               afterMissing: change.after == nil ? true : nil, byCommand: true, made: change.before == nil ? change.made : nil, startsOver: over))
             paths.append(change.path)
             if let text = new.text, change.after != nil { designWrote(change.path, text: text, session: &session) }
         }

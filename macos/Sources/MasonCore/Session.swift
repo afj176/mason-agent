@@ -230,6 +230,9 @@ public struct FileChange: Codable, Equatable {
     /// For a file that was not there before: true when Mason knows that the request made it, so Undo may delete it; false
     /// when it may have been somewhere else. nil in the sessions of earlier versions (docs/design/review-fixes.md §2).
     public var made: Bool? = nil
+    /// True when you had saved the file while a card about it was open: `before` is your version, and undoing goes back to
+    /// that, not past it (§13).
+    public var startsOver: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;
@@ -388,6 +391,8 @@ public struct Session: Codable, Identifiable {
     /// The files the model has seen in this session, by project path, with a hash of the text it saw. It carries across
     /// requests and is dropped for a file that changed outside the model's own tools (agent-loop.md §9).
     public var seenFiles: [String: String]?
+    /// The files you saved while a card about them was open, until Mason changes them again (docs/design/review-fixes.md §13).
+    public var savedMeanwhile: [String]?
     /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
     public var pendingImages: [String]?
     /// The next request is design work: set by Start a design and `/design new`, so the design skill and view_design

@@ -682,6 +682,7 @@ extension Agent {
                 if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }
+                try stillAsShown([(path, before)], workspace: workspace, session: &session)
             }
             try workspace.write(path, after)
             seen[key] = after

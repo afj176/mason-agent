@@ -92,6 +92,14 @@ struct DiffLine {
     int number;  // line number in the new text for same/added lines, in the old text for removed lines
 };
 
+/// A file's lines, and how each ends: "\r\n", "\n", or "" for a last line without an ending.
+struct FileLines {
+    std::vector<std::string> lines, ends;
+    /// The ending most of them have.
+    std::string usual() const;
+};
+FileLines file_lines(const std::string& text);
+
 /// Line diff of two texts. `before` is null for a file that did not exist.
 std::vector<DiffLine> diff_lines(const std::optional<std::string>& before, const std::string& after);
 struct DiffCounts { int added = 0, removed = 0; };

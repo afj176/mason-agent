@@ -29,8 +29,8 @@ struct Found {
 /// ignoring leading indentation too. The first try that matches anywhere gives every place it matches.
 Found find(const std::string& text, const std::string& old_text);
 
-/// The text with the matches replaced by new_text: the first match only, or all of them. A loose match in a file
-/// with CRLF line ends gets new_text with CRLF line ends.
+/// The text with the matches replaced by new_text: the first match only, or all of them. New lines end the way the
+/// replaced ones do, or else the way most of the file does, and a CRLF is never taken apart.
 std::string apply(const std::string& text, const Found& found, const std::string& new_text, bool all);
 
 /// "matched ignoring whitespace", added to an edit's result when the match was loose.
