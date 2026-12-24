@@ -819,6 +819,7 @@ internal sealed partial class Interactive
             case "/compact":
                 if (verb == "auto") { AutoCompact(argument); return true; }
                 if (!await EnsureModel()) return true;
+                int had = session.Activities.Count;
                 using (var stop = new CancellationTokenSource())
                 {
                     run = stop;
@@ -831,7 +832,10 @@ internal sealed partial class Interactive
                     }
                     finally { run = null; Term.Status(""); }
                 }
-                Term.Line(Term.Paint(Term.Dim, "  " + (session.Detail.Length > 0 ? session.Detail : "Compacted.")));
+                var compacted = session.Activities.Skip(had).Where(a => a.State == "Completed").ToArray();
+                foreach (var made in compacted) Show(session, made);
+                // Without one the session says why.
+                if (compacted.Length == 0) Term.Line(Term.Paint(Term.Dim, "  " + session.Detail));
                 return true;
             case "/queue": return null;
             // The same request, from where it stopped (harness-speed §8), through the normal send path.

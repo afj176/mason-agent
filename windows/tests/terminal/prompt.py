@@ -93,6 +93,17 @@ def main(cli, area):
         said = mason(home, project, ["one", "two", "three"], [f"This is answer number {n}." for n in (1, 2, 3)])
         check([said.count(f"This is answer number {n}.") for n in (1, 2, 3)] == [1, 1, 1], "every answer is printed once", said)
 
+        # What can't be sent or done says why, and an open question stays open until its answer is sent.
+        home, project = place("words")
+        said = mason(home, project, ["/compact", "/compact", "/skill nope", "Paint it", "a" * 17000, "2", "/compact"],
+                     [[("ask_user", {"question": "Red or blue?", "options": ["Red", "Blue"]})], "Blue it is."])
+        said = " ".join(said.split())
+        for words, name in (("There is no skill named nope. The skills are: none.", "/skill without skills says that there are none"),
+                            ("✓ Asking you", "a question is no failed step"), ("✗ Not sent A message has at most 16,000 characters, and this one has 17,000. Put the long part in a file and name the file instead.", "a message that is too long says how long it is"),
+                            ("› Blue Blue it is.", "the question can still be answered with its number"), ("── Context compacted", "/compact says what it did")):
+            check(words in said, name, said)
+        check(said.count("There is no coding history to compact yet.") == 2 and "0 files changed" not in said, "/compact without a conversation says so each time", said)
+
         # Two chats at once: both are open before either is written in.
         home, project = place("chats")
         chats = []

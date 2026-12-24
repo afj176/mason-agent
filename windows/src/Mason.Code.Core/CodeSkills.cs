@@ -82,7 +82,7 @@ public static partial class CodeSkills
     public static string Read(IReadOnlyList<CodeSkill> all, string name)
     {
         var skill = all.FirstOrDefault(s => !s.Hidden && s.Name.Equals(name, StringComparison.Ordinal)) ?? all.FirstOrDefault(s => !s.Hidden && s.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            ?? throw new ArgumentException("There is no skill named " + name + ". The skills are: " + string.Join(", ", all.Where(s => !s.Hidden && s.Enabled).Select(s => s.Name)) + ".");
+            ?? throw new ArgumentException("There is no skill named " + name + ". The skills are: " + string.Join(", ", all.Where(s => !s.Hidden && s.Enabled).Select(s => s.Name).DefaultIfEmpty("none")) + ".");
         if (!skill.Enabled) throw new UnauthorizedAccessException("The skill " + skill.Name + " is switched off for this project.");
         return skill.Body;
     }

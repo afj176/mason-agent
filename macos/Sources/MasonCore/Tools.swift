@@ -144,7 +144,8 @@ public enum Skills {
     public static func read(_ name: String, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         let everything = all(workspace, home: home)
         guard let skill = everything.first(where: { !$0.shadowed && $0.name.lowercased() == name.lowercased() }) else {
-            throw MasonError("No skill named \(name). Skills: " + everything.filter { !$0.shadowed && $0.enabled }.map(\.name).joined(separator: ", "))
+            let names = everything.filter { !$0.shadowed && $0.enabled }.map(\.name)
+            throw MasonError("No skill named \(name). Skills: " + (names.isEmpty ? "none" : names.joined(separator: ", ")))
         }
         guard skill.enabled else { throw MasonError("The skill \(skill.name) is switched off for this project.") }
         return "Skill \(skill.name) (\(skill.source)):\n" + skill.body

@@ -372,7 +372,7 @@ public enum Chat {
             case "read_skill":
                 let all = skills(home: home)
                 guard let name = arguments["name"] as? String, let skill = all.first(where: { $0.name.lowercased() == name.lowercased() }) else {
-                    throw MasonError("No skill named \(arguments["name"] as? String ?? ""). Skills: " + all.map(\.name).joined(separator: ", "))
+                    throw MasonError("No skill named \(arguments["name"] as? String ?? ""). Skills: " + (all.isEmpty ? "none" : all.map(\.name).joined(separator: ", ")))
                 }
                 return (.completed, "Skill \(skill.name) (\(skill.source)):\n" + skill.body)
             case "mcp_tools", "mcp_call":

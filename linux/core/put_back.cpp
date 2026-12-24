@@ -206,6 +206,11 @@ void remember(Session& session, const Moved& moved) {
     }
 }
 
+void tell(Session& session, const std::string& sentence) {
+    std::string& waiting = session.pending_note;
+    if (!ends_with(waiting, sentence)) waiting += (waiting.empty() ? "" : "\n\n") + sentence;
+}
+
 std::string words(const Reasons& kept) {
     std::string text;
     for (size_t i = 0; i < kept.size() && i < 5; i++) text += (i > 0 ? ", " : "") + kept[i].first + " (" + kept[i].second + ")";

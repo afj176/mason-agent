@@ -275,7 +275,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         lock (gate)
         {
             FlushThink();
-            foreach (var item in items) if (item.Ended == null) { item.Ended = Now; item.Failed = item.Activity is { } a ? Failed(a) : item.Kind == CodeLiveKind.Tool; }
+            foreach (var item in items) if (item.Ended == null) { item.Ended = Now; item.Failed = item.Activity is { } a ? Failed(a) : item.Kind == CodeLiveKind.Tool && item.Tool is not ("ask_user" or "request_access"); }
             version++;
         }
     }

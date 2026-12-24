@@ -53,6 +53,9 @@ struct Moved {
 Moved move(const Workspace& workspace, const std::vector<Step>& steps);
 /// The session's records of files that went and could be run say so, for when they are brought back.
 void remember(Session& session, const Moved& moved);
+/// Tells the model with the next request what became of its files. What waits for that request already stays before it:
+/// after /compact that is the summary of the whole conversation.
+void tell(Session& session, const std::string& sentence);
 
 /// "a.txt (its version can't be read from Git), b.txt (it could not be written) and 3 more"
 std::string words(const Reasons& kept);

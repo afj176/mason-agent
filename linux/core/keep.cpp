@@ -370,7 +370,7 @@ Outcome undo_several(Session& session, const std::vector<File>& chosen, std::vec
     std::vector<std::string> said = left_words(outcome);
     if (!outcome.done.empty()) said.insert(said.begin(), "Put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
-    if (!outcome.done.empty()) session.pending_note = "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.";
+    if (!outcome.done.empty()) put_back::tell(session, "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.");
     return outcome;
 }
 
@@ -387,7 +387,7 @@ Outcome undo_file(Session& session, const fs::path& home, const std::string& pat
         return outcome;
     }
     outcome.message = outcome.done.empty() ? base(path) + " is already put back." : (file->created ? "Removed " : "Put back ") + base(path) + ".";
-    session.pending_note = "The user undid your changes to " + path + ". Read it again before relying on what you saw earlier.";
+    put_back::tell(session, "The user undid your changes to " + path + ". Read it again before relying on what you saw earlier.");
     return outcome;
 }
 
@@ -455,7 +455,7 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
     decide(session, path, "", "");
     outcome.done.push_back(path);
     outcome.message = "Undid “" + part.what + "” in " + base(path) + ".";
-    session.pending_note = "The user undid part of your change to " + path + " (" + part.title + "). Read it again before relying on what you saw earlier.";
+    put_back::tell(session, "The user undid part of your change to " + path + " (" + part.title + "). Read it again before relying on what you saw earlier.");
     return outcome;
 }
 
@@ -474,7 +474,7 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     std::vector<std::string> said = left_words(outcome);
     said.insert(said.begin(), "Undid the run: put back " + std::to_string(outcome.done.size()) + (outcome.done.size() == 1 ? " file." : " files."));
     outcome.message = join(said, " ");
-    session.pending_note = "The user undid the file changes of the request \"" + utf8_prefix(turn->request, 200) + "\". Read affected files again before relying on what you saw earlier.";
+    put_back::tell(session, "The user undid the file changes of the request \"" + utf8_prefix(turn->request, 200) + "\". Read affected files again before relying on what you saw earlier.");
     return outcome;
 }
 
@@ -848,7 +848,7 @@ std::string drop_turns(Session& session, size_t turn, size_t at) {
 Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what) {
     Outcome outcome;
     if (turn >= session.turns.size()) { outcome.message = "There is no such message to rewind to."; return outcome; }
-    const std::string request = session.turns[turn].request;
+    const std::string request = session.turns[turn].request, waiting = session.pending_note;
     // The conversation's cut is found first, so nothing changes when it cannot be made.
     const turn_places::Place place = turn_places::find(session, turn);
     if (what != Rewind::Files && place.kind != turn_places::Place::Kind::At) {
@@ -892,7 +892,9 @@ Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what)
     if (what == Rewind::Conversation && session.turns.size() == turn) {
         session.pending_note = "The user rewound the conversation to an earlier point but kept the files as they are now. Read files again before relying on what you saw earlier.";
     } else if (what == Rewind::Files) {
-        session.pending_note = "The user put the files back as they were before the request \"" + utf8_prefix(request, 200) + "\". Read affected files again before relying on what you saw earlier.";
+        // One sentence for all of them, after what waited before.
+        session.pending_note = waiting;
+        put_back::tell(session, "The user put the files back as they were before the request \"" + utf8_prefix(request, 200) + "\". Read affected files again before relying on what you saw earlier.");
     } else if (!outcome.ok()) {
         std::vector<std::string> left = outcome.conflicts;
         for (const auto& [path, why] : outcome.kept) left.push_back(path);
