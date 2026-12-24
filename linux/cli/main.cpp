@@ -1956,7 +1956,7 @@ private:
         }
         if (name == "/update" || name == "/updates") {
             if (to_lower(trim(rest)) == "install") { install_update(); return true; }
-            if (rest.empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
+            if (rest.empty() && updates::problem(store_.home()).empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
             for (const std::string& line : split(updates::command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }

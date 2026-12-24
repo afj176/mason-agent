@@ -244,19 +244,21 @@ void SettingsPage::fill_web_search() {
         adw_action_row_set_activatable_widget(ADW_ACTION_ROW(line), GTK_WIDGET(radio->gobj()));
         radio->signal_toggled().connect([this, radio, provider, home] {
             if (!radio->get_active()) return;
+            bool saved = false;
             try {
                 search_settings::Choice now = search_settings::to_change(home);
                 if (now.provider == provider) return;
                 now.provider = provider;
                 // The choice is saved even when the test that follows fails (§3).
                 search_settings::save(home, now);
+                saved = true;
             } catch (const std::exception& error) {
                 controller_.notice.emit(error.what());
             }
             web_result_text_.clear();
-            Glib::signal_idle().connect_once([this] {
+            Glib::signal_idle().connect_once([this, saved] {
                 fill_web_search();
-                test_web_search();
+                if (saved) test_web_search();
             });
         });
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), line);

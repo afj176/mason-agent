@@ -38,6 +38,8 @@ Gtk::Widget* app_mark(const std::string& icon, const std::string& name, int size
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
+/// A notice at the bottom of the window. A long one wraps, so that a file it names can be read to the end.
+AdwToast* notice_toast(const std::string& text);
 /// Inline Markdown (bold, italic, code and web links) as Pango markup. Paths of the project's files become
 /// "mason-file:" links, which follow_file_links opens in Files.
 std::string inline_markup(const std::string& text);

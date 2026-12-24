@@ -26,6 +26,22 @@ std::string escape(const std::string& text) {
     return Glib::Markup::escape_text(text);
 }
 
+AdwToast* notice_toast(const std::string& text) {
+    // A toast reads its text as markup, and a question's command often holds & or <.
+    AdwToast* toast = adw_toast_new(escape(text).c_str());
+    adw_toast_set_timeout(toast, 6);
+    if (utf8_length(text) <= 80) return toast;
+    GtkWidget* words = gtk_label_new(replace_all(text, std::string(1, '\0'), "").c_str());
+    gtk_widget_add_css_class(words, "heading");
+    gtk_label_set_xalign(GTK_LABEL(words), 0);
+    gtk_label_set_wrap(GTK_LABEL(words), true);
+    gtk_label_set_wrap_mode(GTK_LABEL(words), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_ellipsize(GTK_LABEL(words), PANGO_ELLIPSIZE_END);
+    gtk_label_set_lines(GTK_LABEL(words), 5);
+    adw_toast_set_custom_title(toast, words);
+    return toast;
+}
+
 /// Binary thousands, as every context size is shown: 5,445 -> "5.3k", 32,768 -> "32k", 131,072 -> "128k".
 std::string compact_tokens(int n) {
     if (n < 1024) return std::to_string(n);
@@ -1409,7 +1425,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     }, false);
     Glib::wrap(GTK_WINDOW(window_), true)->add_controller(shortcuts);
     controller_.save_failed.connect([this](const std::string& id, const std::string& reason) {
-        AdwToast* toast = adw_toast_new(escape(reason).c_str());
+        AdwToast* toast = notice_toast(reason);
         adw_toast_set_timeout(toast, 0);
         adw_toast_set_button_label(toast, "Retry save");
         auto* retry = new std::function<void()>([this, id] { controller_.retry_save(id); });
@@ -1430,10 +1446,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             dialog->show(*Glib::wrap(GTK_WINDOW(window_), true));
             return;
         }
-        // A toast reads its text as markup, and a question's command often holds & or <.
-        AdwToast* toast = adw_toast_new(escape(message).c_str());
-        adw_toast_set_timeout(toast, 6);
-        adw_toast_overlay_add_toast(toasts_, toast);
+        adw_toast_overlay_add_toast(toasts_, notice_toast(message));
     });
     refresh();
 }
