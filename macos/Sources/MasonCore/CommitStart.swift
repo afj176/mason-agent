@@ -116,9 +116,10 @@ extension RunCommit {
     func others(_ session: Session, _ at: Int, _ git: OwnGit, open: [OwnGit.Open]) async throws -> Set<String> {
         let turn = session.turns[at], start = turn.commitStart ?? CommitStart(others: nil), left = versions(session, before: at)
         var found = Set<String>(), unsure: [FileChange] = []
-        // Most Mac disks open a file under any mix of capitals, but a commit has it under one name.
-        let names = Set(open.map(\.path)), known = Dictionary(names.map { (CommitStart.name($0), $0) }) { $1 }
-        func inGit(_ path: String) -> String { names.contains(path) ? path : known[CommitStart.name(path)] ?? path }
+        // Most Mac disks open a file under any mix of capitals, and with an accent written either way, which is one name to
+        // Swift. A commit has it under one name, letter for letter.
+        let names = Dictionary(open.map { ($0.path, $0.path) }) { $1 }, known = Dictionary(names.values.map { (CommitStart.name($0), $0) }) { $1 }
+        func inGit(_ path: String) -> String { names[path] ?? known[CommitStart.name(path)] ?? path }
         for change in turn.changes {
             if change.committed == true { continue }
             if start.holds(change.path) { found.insert(change.path); continue }
