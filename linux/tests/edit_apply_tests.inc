@@ -1,0 +1,141 @@
+// docs/design/review-fixes.md §13 and §24: a file saved while its approval card is open, apply_patch (a hunk without
+// context, line endings, several sections for one file), and a background run whose changes no longer all fit.
+
+/// A run that asks before each edit. The user does `saved` while the first card is open, then allows it. Returns what
+/// the model was told after each step.
+static std::vector<std::string> waited(Repository& project, const std::function<void()>& saved, const std::vector<ModelReply>& steps) {
+    project.session.permission = Permission::ReviewEdits;
+    ScriptedModel model;
+    model.replies.assign(steps.begin(), steps.end());
+    model.replies.push_back(say("The edit is ready now."));
+    bool open = true;
+    const auto answer = [&](const ApprovalRequest&) {
+        if (open) saved();
+        open = false;
+        return true;
+    };
+    Agent(project.store, model, answer, [](const AgentEvent&) {}).run(project.session, "Change a.txt");
+    std::vector<std::string> told;
+    for (size_t i = 1; i < model.seen.size(); i++) told.push_back(model.seen[i].back().content);
+    return told;
+}
+
+static void test_saved_while_waiting() {
+    const std::string words = " changed while the edit was waiting for approval, so nothing was written.";
+    const auto start = [](Repository& p) {
+        p.write("a.txt", "one\ntwo\n");
+        p.write("b.txt", "bee\n");
+    };
+    const ModelReply read = call("read_file", {{"path", "a.txt"}});
+    const std::vector<std::pair<std::string, ModelReply>> tools = {
+        {"edit_file", call("edit_file", {{"path", "a.txt"}, {"old_text", "one"}, {"new_text", "ONE"}})},
+        {"edits", call("edit_file", {{"path", "a.txt"}, {"edits", {{{"old_text", "one"}, {"new_text", "ONE"}}, {{"old_text", "two"}, {"new_text", "TWO"}}}}})},
+        {"write_file", call("write_file", {{"path", "a.txt"}, {"content", "ONE\n"}})},
+        {"apply_patch", call("apply_patch", {{"input", "*** Begin Patch\n*** Update File: b.txt\n-bee\n+BEE\n*** Update File: a.txt\n-one\n+ONE\n*** End Patch"}})},
+    };
+    for (const auto& [name, step] : tools) {
+        Repository p(false);
+        start(p);
+        const std::vector<std::string> told = waited(p, [&] { p.write("a.txt", "one\ntwo\nmine\n"); }, {read, step, call("edit_file", {{"path", "a.txt"}, {"old_text", "mine"}, {"new_text", "mine too"}})});
+        expect(told.size() == 3 && told[1].find("a.txt" + words + " Its current text:\n1\tone\n2\ttwo\n3\tmine\nMake your change against this text.") != std::string::npos, name + ": the model is told, with the current text: " + join(told, " | "));
+        expect(p.read("a.txt") == "one\ntwo\nmine too\n" && p.read("b.txt") == "bee\n", name + ": your version stays, nothing else is written, and the next edit works on it: " + p.read("a.txt") + p.read("b.txt"));
+        Agent::undo_latest(p.session, p.store);
+        expect(p.read("a.txt") == "one\ntwo\nmine\n", name + ": Undo brings back your version, not the older text: " + p.read("a.txt"));
+    }
+    Repository appeared(false), gone(false), untouched(false), lengthy(false);
+    std::vector<std::string> told = waited(appeared, [&] { appeared.write("new.txt", "yours\n"); }, {call("write_file", {{"path", "new.txt"}, {"content", "model\n"}})});
+    expect(appeared.read("new.txt") == "yours\n" && !told.empty() && told.back().find("new.txt" + words + " Its current text:\n1\tyours\n") != std::string::npos, "a file that appeared while the card for creating it was open stays: " + join(told, " | "));
+    start(gone);
+    told = waited(gone, [&] { fs::remove(gone.box.project / "a.txt"); }, {read, tools[0].second});
+    expect(gone.read("a.txt") == "<none>" && told.back().find("a.txt" + words) != std::string::npos && told.back().find("current text") == std::string::npos && gone.session.turns.back().changes.empty(), "a file deleted while its card was open is not written again: " + told.back());
+    start(untouched);
+    told = waited(untouched, [] {}, {read, tools[0].second});
+    expect(untouched.read("a.txt") == "ONE\ntwo\n", "an approved edit of a file nobody touched is written: " + told.back());
+    std::string text;
+    for (int i = 1; i <= 400; i++) text += "line " + std::to_string(i) + "\n";
+    lengthy.write("a.txt", text);
+    told = waited(lengthy, [&] { lengthy.write("a.txt", replace_all(text, "line 300\n", "line 300 by me\n")); }, {read, call("edit_file", {{"path", "a.txt"}, {"old_text", "line 5\n"}, {"new_text", "five\n"}})});
+    expect(told.back().find("a.txt" + words + " The current text where it changed:\n297\tline 297\n") != std::string::npos && told.back().find("300\tline 300 by me") != std::string::npos && told.back().size() < 1000, "of a long file the model gets the part that changed: " + told.back());
+}
+
+static void test_patches() {
+    const auto apply = [](const std::string& text, const std::string& hunks) { return patch::apply(text, patch::parse("*** Begin Patch\n*** Update File: f\n" + hunks + "\n*** End Patch")[0].hunks, "f"); };
+    const auto same = [](const std::string& found, const std::string& wanted, const std::string& what) { expect(found == wanted, what + ": " + json(found).dump()); };
+    same(apply("one\ntwo\n", "+three"), "one\ntwo\nthree\n", "a hunk with only added lines goes to the end of the file");
+    same(apply("one\ntwo\n", "@@\n+three\n+four"), "one\ntwo\nthree\nfour\n", "the same after an empty @@ line");
+    same(apply("one\ntwo\n", "-one\n+ONE\n@@\n+three"), "ONE\ntwo\nthree\n", "the same when another hunk comes first");
+    same(apply("one\ntwo", "+three"), "one\ntwo\nthree", "a file without a final newline stays without one");
+    same(apply("", "+one"), "one\n", "an empty file gets its first line");
+    same(apply("def a():\n  1\ndef b():\n  2\n", "@@ def a():\n+  0"), "def a():\n  0\n  1\ndef b():\n  2\n", "an added line goes below the place its @@ line names");
+    std::string missing;
+    try { missing = apply("one\n", "@@ def zzz():\n+two"); } catch (const Error& error) { missing = error.what(); }
+    expect(starts_with(missing, "Hunk 1 of f does not match the file. Its lines were:\n  @@ def zzz():\n"), "an @@ line that is nowhere in the file is an error, not a guess: " + missing);
+    same(apply("one\r\ntwo\nthree\nfour\n", "-two\n+TWO"), "one\r\nTWO\nthree\nfour\n", "one stray CRLF does not convert the file");
+    same(apply("one\r\ntwo\r\nthree\r\n", " one\n-two\n+TWO\n+more"), "one\r\nTWO\r\nmore\r\nthree\r\n", "a CRLF file stays CRLF");
+    same(apply("one\r\ntwo\r\nthree\nfour\r\n", " two\n three\n+more\n four"), "one\r\ntwo\r\nthree\nmore\r\nfour\r\n", "every line keeps its own ending, and an added one takes the usual one");
+    same(apply("one  \ntwo\n", " one\n-two\n+TWO"), "one  \nTWO\n", "a kept line keeps its trailing spaces");
+
+    Repository p(false);
+    const auto patch = [&](const std::string& sections) {
+        ScriptedModel model;
+        model.replies = {call("apply_patch", {{"input", "*** Begin Patch\n" + sections + "\n*** End Patch"}}), say("The patch is applied now.")};
+        Agent(p.store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(p.session, "Apply the patch");
+        return model.seen.back().back().content;
+    };
+    const std::string text = "one\r\ntwo\r\nthree\r\nfour\r\n";
+    p.write("a.txt", text);
+    std::string said = patch("*** Update File: a.txt\n-one\n+ONE\n*** Add File: n.txt\n+first\n*** Update File: a.txt\n ONE\n-two\n+TWO\n*** Update File: n.txt\n first\n+second");
+    expect(p.read("a.txt") == "ONE\r\nTWO\r\nthree\r\nfour\r\n" && p.read("n.txt") == "first\nsecond\n", "two sections for one file are applied in order, the second on what the first left: " + json(p.read("a.txt")).dump() + " · " + said);
+    expect(p.changed() == std::vector<std::string>{"a.txt", "n.txt"} && p.session.turns.back().changes[0].before == text, "and count as one change to the file");
+    Agent::undo_latest(p.session, p.store);
+    expect(p.read("a.txt") == text && p.read("n.txt") == "<none>", "Undo puts back what was there before both");
+    said = patch("*** Update File: a.txt\n-one\n+ONE\n*** Update File: a.txt\n-nowhere\n+x");
+    expect(p.read("a.txt") == text && said.find("Hunk 1 of a.txt does not match the file.") != std::string::npos, "when a later section does not fit, the file stays as it was: " + said);
+    said = patch("*** Update File: a.txt\n*** Move to: b.txt\n-one\n+ONE\n*** Update File: b.txt\n-two\n+TWO\n*** Add File: a.txt\n+new");
+    expect(p.read("b.txt") == "ONE\r\nTWO\r\nthree\r\nfour\r\n" && p.read("a.txt") == "new\n", "a section may follow a moved file, and a new one take its place: " + json(p.read("b.txt")).dump() + " · " + said);
+    said = patch("*** Update File: a.txt\n-new\n+newer\n*** Update File: a.txt\n-newer\n+new");
+    expect(p.read("a.txt") == "new\n" && said.find("The patch changes nothing.") != std::string::npos, "sections that cancel each other change nothing, and the model is told: " + said);
+}
+
+/// Applying a background run: a file is written only when all its changes fit, and the others go on.
+static void test_background_files_whole() {
+    const auto lines = [](const std::map<int, std::string>& changed) {
+        std::string text;
+        for (int i = 1; i <= 60; i++) text += (changed.count(i) ? changed.at(i) : "line " + std::to_string(i)) + "\n";
+        return text;
+    };
+    const auto blocks = [](const std::set<int>& changed) {
+        std::string text;
+        for (int i = 0; i < 20; i++) text += std::string("x {\n  ") + (changed.count(i) ? "z" : "y") + "\n}\n";
+        return text;
+    };
+    Repository p;
+    p.write("a.txt", lines({}));
+    p.write("b.txt", lines({}));
+    p.write("same.txt", blocks({}));
+    p.write("gone.txt", "gone\n");
+    p.commit("start");
+    const std::string id = background::start("/bin/true", p.workspace, "Change two places", {"http://127.0.0.1:1", "m", ""}, Permission::WorkspaceEdits, p.box.home);
+    const fs::path copy = background::task(id, p.box.home)->run_in;
+    ScriptedModel model;
+    model.replies = {say("Both places are changed.")};
+    model.on_request = [&](size_t) {
+        write_file_atomic(copy / "a.txt", lines({{5, "five by the run"}, {50, "fifty by the run"}}));
+        write_file_atomic(copy / "b.txt", lines({{5, "five by the run"}, {50, "fifty by the run"}}));
+        write_file_atomic(copy / "same.txt", blocks({4, 15}));
+        write_file_atomic(copy / "new.txt", "new\n");
+        fs::remove(copy / "gone.txt");
+    };
+    expect(background::work(id, p.box.home, &model) == 0, "the run ends");
+    // The user goes on working in the project: the second change to a.txt no longer fits.
+    p.write("a.txt", lines({{50, "fifty by me"}}));
+    p.write("b.txt", "a line of mine\r\n" + lines({}));
+    const background::Applied applied = background::apply(id, {}, p.box.home);
+    expect(p.read("a.txt") == lines({{50, "fifty by me"}}), "a file with one change that does not fit stays exactly as it was: " + p.read("a.txt").substr(0, 60));
+    expect(applied.left == std::vector<std::string>{"a.txt changed in the project since, so its changes do not fit and nothing was changed."}, "and it is named: " + join(applied.left, " | "));
+    expect(applied.done == std::vector<std::string>{"b.txt", "gone.txt", "new.txt", "same.txt"} && p.read("b.txt") == "a line of mine\r\n" + lines({{5, "five by the run"}, {50, "fifty by the run"}}) && p.read("gone.txt") == "<none>" && p.read("new.txt") == "new\n",
+           "the other files are applied whole, also where lines moved: " + join(applied.done, ", "));
+    expect(p.read("same.txt") == blocks({4, 15}), "changes among repeated lines go where the run made them");
+    expect(applied.words() == "Applied 4 files to this project: b.txt, gone.txt, new.txt, same.txt.\nNot applied: a.txt changed in the project since, so its changes do not fit and nothing was changed.", "in these words: " + applied.words());
+    expect(background::applied(id, p.box.home) == applied.done, "and only those count as applied");
+}

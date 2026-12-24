@@ -209,4 +209,19 @@ final class RunCommitsTests: XCTestCase {
             else { XCTAssertEqual(project.session.detail, "Committed 2 files. Another Git program was busy, so Git lists them as changed until you run git reset.") }
         }
     }
+
+    func testAScriptStaysExecutable() async throws {
+        let project = try committing(tracked())
+        func set(_ mode: Int, _ path: String) throws { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: project.at(path).path) }
+        func mode(_ path: String) -> Int { ((try? FileManager.default.attributesOfItem(atPath: project.at(path).path))?[.posixPermissions] as? NSNumber)?.intValue ?? 0 }
+        for name in ["edit.sh", "patch.sh", "echo.sh"] { try project.write(name, "one\n"); try set(0o755, name) }
+        try project.commit("scripts")
+        await project.run("Change the scripts", [call("read_file", ["path": "edit.sh"]), call("edit_file", ["path": "edit.sh", "old_text": "one", "new_text": "two"]),
+                                                 call("apply_patch", ["input": "*** Begin Patch\n*** Update File: patch.sh\n-one\n+two\n*** End Patch"]), shell("echo two > echo.sh; echo new > new.sh; chmod 755 new.sh")])
+        let modes = try project.git("ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD").components(separatedBy: "\n").filter { $0.hasSuffix(".sh") }
+        XCTAssertEqual(modes, ["100755 echo.sh", "100755 edit.sh", "100755 new.sh", "100755 patch.sh"], "in the commit")
+        XCTAssertEqual(["echo.sh", "edit.sh", "new.sh", "patch.sh"].map(mode), [0o755, 0o755, 0o755, 0o755], "and in the folder")
+        _ = try Agent.undoLatest(&project.session, store: project.store)
+        XCTAssertEqual(["echo.sh", "edit.sh", "patch.sh"].map(mode), [0o755, 0o755, 0o755], "also after Undo"); assertSame(project.read("edit.sh"), "one\n", "which put the text back")
+    }
 }

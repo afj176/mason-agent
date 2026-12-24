@@ -66,9 +66,13 @@ public enum FileTools {
     }
     static func leadingWhitespace(_ line: Substring) -> Substring { line.prefix { $0 == " " || $0 == "\t" } }
 
-    /// Every non-overlapping place `needle` occurs exactly.
+    /// Every non-overlapping place `needle` occurs exactly. The bytes are compared first: a Mac takes a CRLF for one
+    /// character, so a text search there doesn't find a bare line feed's passage behind a CR. The text search then finds
+    /// a letter that is written in another way (é in one piece or in two).
     static func occurrences(of needle: String, in text: String) -> [Range<String.Index>] {
         guard !needle.isEmpty else { return [] }
+        let written = text.utf8.ranges(of: needle.utf8)
+        if !written.isEmpty { return written }
         var found: [Range<String.Index>] = []
         var from = text.startIndex
         while from < text.endIndex, let range = text.range(of: needle, range: from..<text.endIndex) {

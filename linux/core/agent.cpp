@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <list>
 #include <map>
 #include <set>
 #include <thread>
@@ -2911,6 +2912,24 @@ std::optional<std::string> Agent::stale(const Workspace& workspace, const std::s
 
 void Agent::see(const Workspace& workspace, const std::string& path, const std::string& text) { seen_[seen_key(workspace, path)] = text; }
 
+void Agent::still_as_shown(const Workspace& workspace, const std::vector<std::pair<std::string, std::optional<std::string>>>& files) {
+    std::vector<std::string> changed;
+    for (const auto& [path, shown] : files) {
+        std::optional<std::string> now;
+        bool readable = true;
+        try {
+            if (workspace.exists(path)) now = workspace.read(path);
+        } catch (const std::exception&) {
+            readable = false;
+        }
+        if (readable && now == shown) continue;
+        if (now) see(workspace, path, *now);
+        else seen_.erase(seen_key(workspace, path));
+        changed.push_back(edits::changed_while_waiting(path, shown, now));
+    }
+    if (!changed.empty()) throw Error(join(changed, "\n\n"));
+}
+
 std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
                                                                             const Workspace& workspace, Session& session, const CancelToken& cancel, double seconds, const std::vector<std::string>& refused) {
     using Outcome = std::pair<std::string, std::string>;
@@ -3314,6 +3333,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined these edits. Do not retry them; ask what they want instead.");
                 }
+                still_as_shown(workspace, {{*path, before}});
             }
             workspace.write(*path, after);
             Turn& turn = session.turns.back();
@@ -3391,6 +3411,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined this edit. Do not retry it; ask what they want instead.");
                 }
+                still_as_shown(workspace, {{*path, before}});
             }
             workspace.write(*path, after);
             // Keep the first "before" of each file per request, so undo returns to the state the request started from.
@@ -3447,37 +3468,49 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             may_change(call.name, named, session);
             struct Planned {
                 std::string path;
-                std::optional<std::string> before, after;  // after empty: deleted
+                std::optional<std::string> before, after;  // as it is on disk, and as the sections so far leave it; empty: no such file
             };
-            std::vector<Planned> planned;
-            std::set<std::string> touched;
-            for (const patch::FileOp& op : ops) {
-                if (!scope_.empty() && (!helpers::in_scope(scope_, op.path) || (!op.move_to.empty() && !helpers::in_scope(scope_, op.move_to)))) throw Error(helpers::not_written(scope_));
-                if (!touched.insert(op.path).second) throw Error(op.path + " appears twice in the patch; put all its changes in one *** Update File.");
+            // Each section works on what the ones before it left (docs/design/review-fixes.md §24), so a file may have
+            // several. A list keeps its items in place while more are added.
+            std::list<Planned> planned;
+            const auto open = [&](const std::string& path) -> Planned& {
+                if (!scope_.empty() && !helpers::in_scope(scope_, path)) throw Error(helpers::not_written(scope_));
+                for (Planned& file : planned) {
+                    if (seen_key(workspace, file.path) == seen_key(workspace, path)) return file;
+                }
                 std::optional<std::string> before;
-                if (workspace.exists(op.path)) before = workspace.read(op.path);
+                if (workspace.exists(path)) before = workspace.read(path);
+                planned.push_back({path, before, before});
+                return planned.back();
+            };
+            for (const patch::FileOp& op : ops) {
+                Planned& file = open(op.path);
                 if (op.kind == patch::FileOp::Kind::Add) {
-                    if (before) throw Error(op.path + " already exists. Use *** Update File to change it.");
+                    if (file.after) throw Error(op.path + " already exists. Use *** Update File to change it.");
                     if (escaped_twice(op.path, op.content)) throw Error(kEscapedTwiceMessage);
-                    planned.push_back({op.path, std::nullopt, op.content});
+                    file.after = op.content;
                     continue;
                 }
-                if (!before) throw Error(op.path + " does not exist.");
-                if (const std::optional<std::string> refusal = stale(workspace, op.path, *before, op.hunks.empty() || op.hunks.front().before.empty() ? "" : op.hunks.front().before.front())) throw Error(*refusal);
+                if (!file.after) throw Error(op.path + " does not exist.");
+                if (file.before) {
+                    if (const std::optional<std::string> refusal = stale(workspace, op.path, *file.before, op.hunks.empty() || op.hunks.front().before.empty() ? "" : op.hunks.front().before.front())) throw Error(*refusal);
+                }
                 if (op.kind == patch::FileOp::Kind::Delete) {
-                    planned.push_back({op.path, before, std::nullopt});
+                    file.after.reset();
                     continue;
                 }
-                const std::string after = op.hunks.empty() ? *before : patch::apply(*before, op.hunks, op.path);
+                const std::string after = op.hunks.empty() ? *file.after : patch::apply(*file.after, op.hunks, op.path);
                 if (op.move_to.empty()) {
-                    planned.push_back({op.path, before, after});
-                } else {
-                    if (workspace.exists(op.move_to)) throw Error(op.move_to + " already exists, so " + op.path + " was not moved there.");
-                    if (!touched.insert(op.move_to).second) throw Error(op.move_to + " appears twice in the patch.");
-                    planned.push_back({op.path, before, std::nullopt});
-                    planned.push_back({op.move_to, std::nullopt, after});
+                    file.after = after;
+                    continue;
                 }
+                Planned& moved = open(op.move_to);
+                if (moved.after) throw Error(op.move_to + " already exists, so " + op.path + " was not moved there.");
+                file.after.reset();
+                moved.after = after;
             }
+            planned.remove_if([](const Planned& file) { return file.before == file.after; });
+            if (planned.empty()) throw Error("The patch changes nothing.");
             if (session.permission == Permission::ReviewEdits) {
                 std::string rows;
                 int shown = 0;
@@ -3494,6 +3527,9 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed(request, session)) {
                     return finish("denied", "The user declined this patch. Do not retry it; ask what they want instead.");
                 }
+                std::vector<std::pair<std::string, std::optional<std::string>>> shown_files;
+                for (const Planned& item : planned) shown_files.push_back({item.path, item.before});
+                still_as_shown(workspace, shown_files);
             }
             Turn& turn = session.turns.back();
             std::string report;

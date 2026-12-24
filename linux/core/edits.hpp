@@ -50,6 +50,11 @@ std::string changed_region(const std::optional<std::string>& before, const std::
 /// at most 80 lines, else the lines most like old_text (or the first 40).
 std::string current_region(const std::string& text, const std::string& old_text);
 
+/// What the model is told when a file is no longer the one its approval card was made from (docs/design/review-fixes.md
+/// §13): that nothing was written, and the text as it is now (all of it up to 200 lines, else where it changed).
+/// `current` is nothing when the file is gone or holds no text.
+std::string changed_while_waiting(const std::string& path, const std::optional<std::string>& shown, const std::optional<std::string>& current);
+
 /// "Edited app.js (+2 −1)." or "Created app.js (+4 −0)." with ", matched ignoring whitespace" when loose, then the
 /// changed region on the following lines.
 std::string result(const std::string& verb, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool loose, const std::string& extra = "");

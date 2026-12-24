@@ -461,6 +461,9 @@ private:
     /// The refusal for an edit of a file that changed on disk since the model saw it, with its current text; nothing when it did not.
     std::optional<std::string> stale(const Workspace& workspace, const std::string& path, const std::string& current, const std::string& old_text);
     void see(const Workspace& workspace, const std::string& path, const std::string& text);
+    /// Right before an approved edit is written: each file must still be the one its card was made from (nothing: no
+    /// such file). Otherwise it throws, so nothing is written, and the model has seen the current text from then on.
+    void still_as_shown(const Workspace& workspace, const std::vector<std::pair<std::string, std::optional<std::string>>>& files);
     /// Set by perform when the latest call was refused (by the policy or the access level), so the batch stops there.
     bool last_refused_ = false;
     /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow

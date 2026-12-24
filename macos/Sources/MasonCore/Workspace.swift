@@ -142,8 +142,16 @@ public struct Workspace {
     public func write(_ relative: String, _ content: String) throws {
         let url = try resolve(relative)
         guard content.utf8.count <= Workspace.maxFileBytes else { throw MasonError("Refusing to write more than 2 MiB to \(relative).") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(content.utf8).write(to: url, options: .atomic)
+        try Workspace.put(Data(content.utf8), at: url)
+    }
+
+    /// Writes a file in one go. One that was there keeps its permissions, so a script stays executable.
+    static func put(_ data: Data, at url: URL) throws {
+        let files = FileManager.default, known = try? files.attributesOfItem(atPath: url.path)
+        try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        guard known?[.type] as? FileAttributeType == .typeRegular, let mode = known?[.posixPermissions] else { return }
+        try? files.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 
     /// A file's bytes, or nil when it does not exist. Used to compare and restore files of any kind.
@@ -154,9 +162,7 @@ public struct Workspace {
     }
 
     public func write(_ relative: String, data: Data) throws {
-        let url = try resolve(relative)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        try Workspace.put(data, at: resolve(relative))
     }
 
     public func delete(_ relative: String) throws {

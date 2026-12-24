@@ -325,6 +325,14 @@ std::string current_region(const std::string& text, const std::string& old_text)
     return near.empty() ? numbered(text, 1, 40) : near;
 }
 
+std::string changed_while_waiting(const std::string& path, const std::optional<std::string>& shown, const std::optional<std::string>& current) {
+    const std::string said = path + " changed while the edit was waiting for approval, so nothing was written.";
+    if (!current) return said;
+    const size_t lines = plain_lines(*current).size();
+    return said + (lines <= 200 ? " Its current text:\n" + numbered(*current, 1, static_cast<int>(lines)) : " The current text where it changed:\n" + changed_region(shown, *current)) +
+           "\nMake your change against this text.";
+}
+
 std::string result(const std::string& verb, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool loose, const std::string& extra) {
     const DiffCounts counts = diff_counts(before, after);
     std::string head = verb + " " + path + extra + " (+" + std::to_string(counts.added) + " −" + std::to_string(counts.removed) + ")" + (loose ? std::string(", ") + kLoose : "") + ".";

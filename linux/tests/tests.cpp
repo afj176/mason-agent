@@ -10494,6 +10494,8 @@ static void test_small_model_harness() {
 #include "llama_build_tests.inc"
 #include "server_key_tests.inc"
 #include "background_command_tests.inc"
+#include "own_git_tests.inc"
+#include "edit_apply_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10563,6 +10565,8 @@ int main(int argc, char** argv) {
         {"undo: what the ignore rules hide", test_undo_and_ignored_files}, {"undo: past commits", test_undo_past_commits}, {"undo: commit after a run", test_commit_after_own_commits}, {"undo: old records and long lists", test_undo_of_old_records},
         {"message boxes", test_message_boxes},
         {"session list marks", test_session_list_marks},
+        {"Mason's own Git calls: programs", test_own_git_programs}, {"Mason's own Git calls: the commit", test_own_git_commit}, {"Mason's own Git calls: Git LFS", test_own_git_lfs},
+        {"a file saved while its card is open", test_saved_while_waiting}, {"apply_patch: places, endings and sections", test_patches}, {"applying a background run file by file", test_background_files_whole},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");
