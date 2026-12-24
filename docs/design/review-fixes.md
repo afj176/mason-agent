@@ -473,6 +473,9 @@ change only the capitals of a file's name, on a Mac too, where both names open t
 **macOS**
 
 - Commands find what the user's own terminal finds: Mason reads PATH from the login shell once.
+- Letters with accents, and Korean and Japanese ones, reach commands, hooks, MCP servers, Git and ripgrep as they are
+  written, and files are listed by their names as people type them. macOS takes such letters apart in what a program is
+  started with and in the names of files, and patterns and Git compare letter by letter.
 - A command that leaves a program running (`server &`) ends when the command itself does, and the program is ended half a
   second later. Stop always works.
 - A picture on the web in a reply loads only from a site Mason may read without asking: any site with Full access,

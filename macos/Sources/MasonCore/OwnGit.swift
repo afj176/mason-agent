@@ -227,9 +227,7 @@ struct OwnGit {
         let asked = scratch.appendingPathComponent("in"), said = scratch.appendingPathComponent("out"), wrong = scratch.appendingPathComponent("err")
         for (file, content) in [(asked, input), (said, Data()), (wrong, Data())] { try content.write(to: file) }
         let process = Process(), ended = AsyncSignal(), late = AsyncSignal()
-        process.executableURL = URL(fileURLWithPath: program)
-        process.arguments = arguments
-        process.environment = environment
+        process.prepare(program, arguments, environment: environment)
         process.currentDirectoryURL = folder
         let files = [try FileHandle(forReadingFrom: asked), try FileHandle(forWritingTo: said), try FileHandle(forWritingTo: wrong)]
         // A program may hold only so many files open, and these would stay open long after Git has ended.

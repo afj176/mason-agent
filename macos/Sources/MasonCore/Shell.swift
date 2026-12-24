@@ -321,14 +321,11 @@ public enum Shell {
             var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,
                                        caches: SandboxProfile.userCaches, relay: network?.port, tag: tag)
             policy.take(choices, of: project, home: dataHome, journal: journal)
-            process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
-            process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
-            process.environment = environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)
+            process.prepare(SandboxProfile.tool, ["-p", SandboxProfile.profile(policy)] + wrapped,
+                           environment: environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers))
             if SandboxLog.available { log = SandboxLog(tag: tag) }
         } else {
-            process.executableURL = URL(fileURLWithPath: bash)
-            process.arguments = Array(wrapped.dropFirst())
-            process.environment = own
+            process.prepare(bash, Array(wrapped.dropFirst()), environment: own)
         }
         process.currentDirectoryURL = folder ?? workspace.root
         let pipe = Pipe()

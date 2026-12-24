@@ -157,10 +157,8 @@ public enum Hooks {
                         until stop: AsyncSignal = AsyncSignal()) -> (code: Int32, out: String, err: String, timedOut: Bool) {
         BrokenPipe.handle()
         let process = Process(), ended = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", command]
+        process.prepare("/bin/sh", ["-c", command], environment: LoginPath.shared.environment.merging(environment) { $1 })
         process.currentDirectoryURL = folder
-        process.environment = LoginPath.shared.environment.merging(environment) { $1 }
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
         process.terminationHandler = { _ in ended.signal() }

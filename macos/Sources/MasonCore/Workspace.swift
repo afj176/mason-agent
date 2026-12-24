@@ -207,17 +207,18 @@ public struct Workspace {
         guard start == root || FileManager.default.fileExists(atPath: start.path) else { throw MasonError("\(relative) does not exist.") }
         var found: [String] = []
         // Each folder travels with its project-relative prefix, so the result never depends on how the system spells the root.
-        let startPrefix = start.path == root.path ? "" : String(start.path.dropFirst(root.path.count + 1)) + "/"
+        let startPrefix = start.path == root.path ? "" : Workspace.typed(String(start.path.dropFirst(root.path.count + 1)), in: root.path) + "/"
         var pending = [(start, startPrefix)]
         var truncated = false
         while let (folder, prefix) = pending.popLast(), !truncated {
             // Sort names once. Construct URLs only for folders and inspect links without following them.
             let directory = folder.path
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { notes.leftOut.insert(String(prefix.dropLast())); continue }
-            for name in entries.sorted() {
-                if Workspace.unlisted(name) { continue }
+            for listed in entries.sorted() {
+                if Workspace.unlisted(listed) { continue }
                 var metadata = stat()
-                guard lstat(directory + "/" + name, &metadata) == 0 else { notes.leftOut.insert(prefix + name); continue }
+                guard lstat(directory + "/" + listed, &metadata) == 0 else { notes.leftOut.insert(prefix + listed); continue }
+                let name = Workspace.typed(listed, in: directory)
                 let kind = metadata.st_mode & mode_t(S_IFMT)
                 let isFolder = kind == mode_t(S_IFDIR)
                 guard isFolder || kind == mode_t(S_IFREG), !ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) else { notes.leftOut.insert(prefix + name); continue }
@@ -231,6 +232,17 @@ public struct Workspace {
             }
         }
         return (found.sorted(), truncated)
+    }
+
+    /// A name as people, models and Git write it. The folder of a Mac may list an "ü" as a "u" with its dots after it, and
+    /// patterns and ignore rules compare letter by letter. Only where the disk has one file under both.
+    private static func typed(_ name: String, in folder: String) -> String {
+        guard !name.utf8.allSatisfy({ $0 < 128 }) else { return name }
+        let composed = name.precomposedStringWithCanonicalMapping
+        var one = stat(), other = stat()
+        guard !composed.utf8.elementsEqual(name.utf8), lstat(folder + "/" + name, &one) == 0, lstat(folder + "/" + composed, &other) == 0,
+              one.st_dev == other.st_dev, one.st_ino == other.st_ino else { return name }
+        return composed
     }
 
     /// True when the path names a folder of the project ("." is the project itself).

@@ -52,10 +52,8 @@ final class McpStdio: @unchecked Sendable {
     init(_ server: McpServer) throws {
         name = server.name
         let executable = URL(fileURLWithPath: server.executable ?? "")
-        process.executableURL = executable
-        process.arguments = server.arguments ?? []
+        process.prepare(executable.path, server.arguments ?? [], environment: McpEnvironment.variables(for: server))
         process.currentDirectoryURL = executable.deletingLastPathComponent()
-        process.environment = McpEnvironment.variables(for: server)
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
         BrokenPipe.handle()
         do { try process.run() } catch { throw MasonError("\(name) could not be started.") }

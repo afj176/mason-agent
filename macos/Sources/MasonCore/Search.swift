@@ -67,13 +67,11 @@ public enum Ripgrep {
     static func filter(_ paths: [String], query: SearchQuery, in workspace: Workspace) -> [String]? {
         guard !paths.isEmpty, let rg = path(for: workspace) else { return nil }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: rg)
-        process.environment = OwnPrograms.environment(for: workspace)
         process.currentDirectoryURL = workspace.root
         var arguments = ["--no-config", "--files-with-matches", "--no-ignore", "--hidden", "--no-messages", "--max-filesize", "2M"]
         if !query.regex { arguments.append("--fixed-strings") }
         if !query.caseSensitive { arguments.append("--ignore-case") }
-        process.arguments = arguments + ["-e", query.pattern, "--"] + paths
+        process.prepare(rg, arguments + ["-e", query.pattern, "--"] + paths, environment: OwnPrograms.environment(for: workspace))
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
