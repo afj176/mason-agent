@@ -236,7 +236,8 @@ public:
     static std::string rules_unread(const Session& session, const fs::path& rules_home);
 
     /// `approve` and `emit` are called on the thread that calls `run`. `rules_home` is the data folder with what the user
-    /// chose for the project (policy, saved rules, trust, sandbox, internet), when the session is kept in another one.
+    /// set up (policy, saved rules, trust, tools, servers, skills, notes and everything else in Settings), when the session
+    /// is kept in another one.
     Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
 
     static const std::vector<ToolSpec>& tools();

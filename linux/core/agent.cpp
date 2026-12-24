@@ -358,7 +358,7 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
     const auto steps = [&](const std::string& app, const std::vector<std::string>& lines) { activity.subject = app + "\n" + join(lines, "\n"); };
     computer_session_ = &session;
     try {
-        if (!computer::Settings::load(store_.home()).enabled) {
+        if (!computer::Settings::load(rules_home_).enabled) {
             state = "failed";
             steps("", {std::string("✕ ") + computer::kOff});
             return computer::kOff;
@@ -368,7 +368,7 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
         if (!computer_run_) {
             const CancelToken stop = caller_cancel_ ? caller_cancel_ : cancel;
             computer_run_ = std::make_unique<computer::Run>(
-                driver, store_.home(), session.id,
+                driver, rules_home_, session.id,
                 [this](const std::string& title, const std::string& detail, const std::vector<std::string>& choices) -> int {
                     if (unattended || !computer_session_) return -1;
                     ApprovalRequest request{"request_app_access", title, detail, title};
@@ -542,21 +542,21 @@ int Agent::instructions_tokens() {
 
 std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace) const {
     std::vector<ToolSpec> offered = tools();
-    const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), store_.home());
+    const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), rules_home_);
     offered.insert(offered.end(), extra.begin(), extra.end());
     if (!network_settings::web(session, rules_home_)) std::erase_if(offered, [](const ToolSpec& tool) { return tool.name == "web_fetch" || tool.name == "web_search"; });
     // Computer use (docs/design/computer-use.md §11.2): only when it is on, and never for a helper.
     if (depth_ == 0) {
-        const std::vector<ToolSpec> computer = computer_tools(session, store_.home(), computer_driver() != nullptr);
+        const std::vector<ToolSpec> computer = computer_tools(session, rules_home_, computer_driver() != nullptr);
         offered.insert(offered.end(), computer.begin(), computer.end());
     }
-    if (const std::vector<McpServer> servers = mcp::enabled(store_.home()); !servers.empty()) {
+    if (const std::vector<McpServer> servers = mcp::enabled(rules_home_); !servers.empty()) {
         offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
         // docs/design/harness-parity.md §11: each allowed MCP tool is also a native function with the server's schema.
         // A stdio server is started for its schemas only when the user already let Mason start it (§11).
         std::vector<McpServer> startable;
         for (const McpServer& server : servers) {
-            if (mcp::start_approved(server, store_.home())) startable.push_back(server);
+            if (mcp::start_approved(server, rules_home_)) startable.push_back(server);
         }
         for (const auto& [server, tool] : mcp::native_tools(startable)) {
             json schema = tool.schema.is_object() && !tool.schema.empty() ? tool.schema : json{{"type", "object"}, {"properties", json::object()}};
@@ -649,7 +649,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     if (call.name == "suggest_note") {
         if (suggested_note_) throw Error("Only one note can be suggested per request.");
         const std::string note = trim(text("text").value_or(""));
-        if (const std::string problem = project_notes::suggestion_problem(note, workspace.root(), store_.home()); !problem.empty()) throw Error(problem);
+        if (const std::string problem = project_notes::suggestion_problem(note, workspace.root(), rules_home_); !problem.empty()) throw Error(problem);
         suggested_note_ = true;
         session.suggested_note = note;
         return Outcome{"completed", "Shown to the user, who decides whether to keep it. Continue with the request."};
@@ -970,8 +970,8 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         may_run(call.name, {line, saved_rules::Reads::Unknown, workspace.root(), workspace.root()}, session);
         return Outcome{"completed", jobs_.send(*id, line, eof)};
     }
-    if (call.name == "read_documentation") return Outcome{"completed", bundles::read(text("query").value_or(""), store_.home(), workspace)};
-    if (call.name == "read_skill") return Outcome{"completed", skills::read(skills::all(workspace, store_.home()), text("name").value_or(""))};
+    if (call.name == "read_documentation") return Outcome{"completed", bundles::read(text("query").value_or(""), rules_home_, workspace)};
+    if (call.name == "read_skill") return Outcome{"completed", skills::read(skills::all(workspace, rules_home_), text("name").value_or(""))};
     return std::nullopt;
 }
 
@@ -1050,7 +1050,7 @@ void Agent::apply_thinking(const std::string& level, bool declares, bool plannin
 void Agent::apply_session_thinking(const Session& session) {
     const OpenAIClient* client = client_of(model_);
     if (!client) return;
-    const std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), store_.home());
+    const std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), rules_home_);
     apply_thinking(session.reasoning, declared && declared->thinks(), session.ask_only || session.permission == Permission::ReadOnly, model_);
 }
 
@@ -1083,7 +1083,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
     while (true) {
         // A file already dirty when the request began may contain the user's work, even after a command rewrites it.
         std::optional<git_state::Status> initial;
-        if (depth_ == 0 && keep::commits(session, store_.home())) {
+        if (depth_ == 0 && keep::commits(session, rules_home_)) {
             try { initial = git_state::status(Workspace(session.workspace).root()); } catch (const std::exception&) {}
         }
         // Each request has its own stop signal: steering sets it, and so does the caller's stop.
@@ -1141,7 +1141,7 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
             Turn& ran = session.turns.back();
             ran.finished = now_iso();
             // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed.
-            if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, store_.home())) {
+            if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, rules_home_)) {
                 std::optional<std::set<std::string>> dirty;
                 if (initial) dirty.emplace();
                 if (initial) for (const auto& file : initial->files) dirty->insert(file.path);
@@ -1421,7 +1421,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // begins (docs/design/review-fixes.md §26).
     try {
         policy_ = policies::load(rules_home_, workspace->root());
-        if (const std::string unread = project_notes::problem(store_.home(), workspace->root()); !unread.empty()) throw Error(unread);
+        if (const std::string unread = project_notes::problem(rules_home_, workspace->root()); !unread.empty()) throw Error(unread);
     } catch (const std::exception& error) {
         session.state = "Failed";
         session.detail = error.what();
@@ -1461,8 +1461,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     for (const ToolSpec& tool : offered) offered_names_.push_back(tool.name);
     // Specialised tools are loaded a group at a time. A group the prompt already points the model at starts loaded.
     enabled_groups_.clear();
-    if (!mcp::enabled(store_.home()).empty()) enabled_groups_.insert("mcp");
-    if (!skills::list(*workspace, store_.home()).empty()) enabled_groups_.insert("workflows");
+    if (!mcp::enabled(rules_home_).empty()) enabled_groups_.insert("mcp");
+    if (!skills::list(*workspace, rules_home_).empty()) enabled_groups_.insert("workflows");
     // view_design starts loaded when the project has design/ or the request is about design (design-tools.md §9.2).
     if (design::read(workspace->root()).exists || design::about_design(input)) enabled_groups_.insert("design");
     std::string prompt = depth_ > 0 && !helper_prompt_.empty() ? helper_prompt_ : system_prompt(session);
@@ -1477,10 +1477,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             prompt += "\nMore tools load on request. Call enable_tools with one of: " + join(waiting, "; ") + ".";
         }
     }
-    if (const std::string listed = skills::prompt(skills::all(*workspace, store_.home())); !listed.empty() && std::find(offered_names_.begin(), offered_names_.end(), "read_skill") != offered_names_.end()) prompt += "\n" + listed;
+    if (const std::string listed = skills::prompt(skills::all(*workspace, rules_home_)); !listed.empty() && std::find(offered_names_.begin(), offered_names_.end(), "read_skill") != offered_names_.end()) prompt += "\n" + listed;
     {
         std::vector<std::string> names;
-        for (const McpServer& server : mcp::enabled(store_.home())) names.push_back(server.name);
+        for (const McpServer& server : mcp::enabled(rules_home_)) names.push_back(server.name);
         if (!names.empty()) prompt += "\nThe user registered these MCP servers: " + join(names, ", ") + ". Use mcp_tools to see what one offers before calling it.";
     }
     {
@@ -1500,7 +1500,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // processes its new message. What changes per request (notes, the plan, milestones, an attached window) goes at the
     // start of that request's user message instead.
     std::string request_context;
-    if (const std::string notes = project_notes::context(store_.home(), *workspace); !notes.empty()) request_context += notes + "\n";
+    if (const std::string notes = project_notes::context(rules_home_, *workspace); !notes.empty()) request_context += notes + "\n";
     if (!session.plan_steps.empty()) request_context += "Your plan so far (update it with update_plan):\n" + plan_text(session.plan_steps) + "\n";
     if (!session.milestones.empty()) request_context += milestones::context(*workspace, session.milestones) + "\n";
     // Built-in skills (docs/design/harness-like-codex-claude.md §2): each one whose test matches this project and
@@ -1548,7 +1548,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     // Computer use (§2): the order Claude uses, or where to turn it on.
     if (depth_ == 0 && computer_driver()) {
-        if (computer::Settings::load(store_.home()).enabled) request_context += "To use apps on this computer, prefer your own tools first, then commands, then the browser tools (check_page, browse_page); use computer only for apps nothing else can reach. Call request_app_access before the first action in an app, then take a screenshot.\n";
+        if (computer::Settings::load(rules_home_).enabled) request_context += "To use apps on this computer, prefer your own tools first, then commands, then the browser tools (check_page, browse_page); use computer only for apps nothing else can reach. Call request_app_access before the first action in an app, then take a screenshot.\n";
         else if (const std::string asked = to_lower(request); asked.find("computer") != std::string::npos || asked.find(" app") != std::string::npos || asked.find("window") != std::string::npos) request_context += std::string(computer::kOff) + "\n";
     }
     if (!session.messages.empty() && session.messages.front().role == "system") session.messages.front().content = prompt;
@@ -1594,7 +1594,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             it = same ? std::next(it) : seen_.erase(it);
         }
     }
-    std::string prepared = customization::prepare(store_.home(), session, input);
+    std::string prepared = customization::prepare(rules_home_, session, input);
     if (!request_context.empty()) prepared = "[Context for this request]\n" + request_context + "\n[Request]\n" + prepared;
     if (!hooks_.empty()) {
         if (session.turns.empty()) {
@@ -2337,7 +2337,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // A helper's task goes on it as the job "helper", recorded by the run that started it.
     if (depth_ == 0) {
         try {
-            records::record_run(store_.home(), abilities::key_for(model_), model_display_name(model_.name()), session, model_.context_window());
+            records::record_run(rules_home_, abilities::key_for(model_), model_display_name(model_.name()), session, model_.context_window());
         } catch (const std::exception&) {
             // A record that cannot be written never changes how the run ended.
         }
@@ -2475,7 +2475,7 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
             const bool answer = ask_about_host(request, session.listed_under());
             session.state = "Running";
             return answer;
-        }, web_resolve_, web_fetch_, store_.home());
+        }, web_resolve_, web_fetch_, rules_home_);
     }
     const auto text = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
     const std::string url = text("url"), query = text("query");
@@ -2518,8 +2518,8 @@ bool Agent::model_reads_images() {
     try {
         const OpenAIClient* client = client_of(model_);
         if (!client) return false;
-        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), store_.home());
-        if (!declared) declared = abilities::read_server(client->endpoint(), store_.home());
+        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(client->endpoint()), rules_home_);
+        if (!declared) declared = abilities::read_server(client->endpoint(), rules_home_);
         return declared && declared->reads_images();
     } catch (const std::exception&) {
         return false;
@@ -2954,7 +2954,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
         // Variant helpers end side by side and share the record file: one writes at a time.
         static std::mutex records_lock;
         const std::lock_guard<std::mutex> hold(records_lock);
-        records::record_helper(store_.home(), abilities::key_for(model_), model_display_name(model_.name()), child, report.done);
+        records::record_helper(rules_home_, abilities::key_for(model_), model_display_name(model_.name()), child, report.done);
     } catch (const std::exception&) {
         // A record that cannot be written never changes the report.
     }
@@ -3691,10 +3691,10 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
         if (starts_with(call.name, "mcp__")) {
-            const std::vector<McpServer> servers = mcp::enabled(store_.home());
+            const std::vector<McpServer> servers = mcp::enabled(rules_home_);
             std::vector<McpServer> startable;
             for (const McpServer& server : servers) {
-                if (mcp::start_approved(server, store_.home())) startable.push_back(server);
+                if (mcp::start_approved(server, rules_home_)) startable.push_back(server);
             }
             for (const auto& [server, tool] : mcp::native_tools(startable, cancel)) {
                 if (mcp::native_name(server.name, tool.name) != call.name) continue;
@@ -3715,7 +3715,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {
             // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.
-            const std::vector<McpServer> servers = mcp::enabled(store_.home());
+            const std::vector<McpServer> servers = mcp::enabled(rules_home_);
             const std::string wanted = text("server").value_or("");
             const auto server = std::find_if(servers.begin(), servers.end(), [&](const McpServer& item) { return item.name == wanted; });
             if (server == servers.end()) {
@@ -3737,7 +3737,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed(exactly({call.name, "Call " + server->name + " / " + tool, server->transport() + "\n" + parsed_arguments.dump(2), server->name + "/" + tool}, server->name + "/" + tool + "\n" + written(parsed_arguments)), session)) {
                     return finish("denied", "The user declined this MCP call. Do not retry it; ask what they want instead.");
                 }
-                mcp::remember_start(*server, store_.home());
+                mcp::remember_start(*server, rules_home_);
                 emit_({AgentEvent::Kind::Status, "Calling " + server->name + " / " + tool, {}});
                 const mcp::Result result = mcp::call(*server, tool, parsed_arguments, cancel);
                 return finish(result.failed ? "failed" : "completed", result.text);
@@ -3750,7 +3750,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed({call.name, title, server->transport(), server->name + (uri ? "/" + *uri : "")}, session)) {
                     return finish("denied", "The user declined. Do not retry it; ask what they want instead.");
                 }
-                mcp::remember_start(*server, store_.home());
+                mcp::remember_start(*server, rules_home_);
             }
             const mcp::Operation operation = call.name == "mcp_read" ? mcp::Operation::Read : call.name == "mcp_resources" ? mcp::Operation::Resources : mcp::Operation::Tools;
             return finish("completed", mcp::request(*server, operation, uri.value_or(""), json::object(), cancel));
@@ -4069,7 +4069,7 @@ std::string Agent::language_note(const std::string& path, const Workspace& works
     static const std::set<std::string> script = {"ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"};
     const Workspace copy = workspace;
     if (script.count(kind)) return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
-    const std::optional<LanguageServer> server = language_servers::server_for(kind, store_.home());
+    const std::optional<LanguageServer> server = language_servers::server_for(kind, rules_home_);
     if (!server) {
         if (kind == "py" || kind == "pyi") return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
         const Language* language = language_servers::language_for(kind);
