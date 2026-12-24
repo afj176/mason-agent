@@ -478,7 +478,7 @@ public sealed partial class LocalAiClient
             // A model that wrote its call as text (wrong tags, a fenced block) still gets its action executed.
             if(answer!=null && result.ToolCalls.Count==0)
             {
-                var (recovered,problem,before)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? [],result.FinishReason=="length");
+                var (recovered,problem,before)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? [],result.FinishReason=="length",options.ToolDefinitions.Value);
                 if(recovered.Count>0)result=result with{ToolCalls=recovered.Take(options.ParallelToolCalls?Mason.Code.CodeStreamedCalls.Most:1).ToArray(),RecoveredToolCall=true,BeforeToolCall=before};
                 else if(problem!=null)result=result with{UnreadableToolCall=problem};
             }

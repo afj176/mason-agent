@@ -31,6 +31,16 @@ static class TextCallChecks
                 }
         }
 
+        // ── a parameter that takes text ──────────────────────────────────────────────────────
+        static string Block(string tool, params (string Name, string Value)[] parameters) => "<function=" + tool + ">\n" + string.Concat(parameters.Select(p => "<parameter=" + p.Name + ">\n" + p.Value + "\n</parameter>\n")) + "</function>";
+        var offered = CodeSchema.NativeTools(Tools);
+        foreach (var content in new[] { "{\n  \"name\": \"shop\",\n  \"private\": true\n}", "[1, 2]", "10", "true", "null", "\"10\"", " 10 ", "\nfirst\n\nlast\n\n" })
+            foreach (var (where, reply) in new[] { ("between markers", "<tool_call>\n" + Block("write_file", ("path", "package.json"), ("content", content)) + "\n</tool_call>"), ("without markers", Block("write_file", ("path", "package.json"), ("content", content))) })
+                check(ToolCallRecovery.RecoverAll(reply, Tools, qwen, definitions: offered).Calls is [{ Name: "write_file" } one] && Arguments(one).GetProperty("content") is { ValueKind: JsonValueKind.String } text && text.GetString() == content,
+                    $"what a file holds is text, written {where}: {content.ReplaceLineEndings("⏎")}");
+        var part = ToolCallRecovery.RecoverAll(Block("read_file", ("path", "2026"), ("limit", "40")), Tools, qwen, definitions: offered).Calls;
+        check(part is [var partial] && Arguments(partial).GetRawText() == "{\"path\":\"2026\",\"limit\":40}", "a parameter that takes a number gets one: " + part[0].Arguments);
+
         // ── every format that is read ────────────────────────────────────────────────────────
         var deepseek = ToolCallRecovery.Markers("<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>{{ name }}<｜tool▁call▁end｜><｜tool▁calls▁end｜>");
         var mistral = ToolCallRecovery.Markers("{{ '[TOOL_CALLS]' + calls|tojson }}");
@@ -104,5 +114,13 @@ static class TextCallChecks
             Words("<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"split.js\",\"old_text\":\"/x+/\",\"new_text\":\"/[^,]{2,}/\",}}\n</tool_call>"), Words("Done.")) { Template = "<tool_call>{{ call }}</tool_call>" }.Coder(),
             (_, _) => Task.FromResult(true), () => { }).Run(edited, "Match two or more characters.", default);
         check(edited.State == "Completed" && File.ReadAllText(Path.Combine(regex, "split.js")) == "const parts = /[^,]{2,}/;\n", "a pattern such as [^,]{2,} is saved as the model wrote it");
+        var shop = Path.Combine(root, "shop"); Directory.CreateDirectory(shop); File.WriteAllText(Path.Combine(shop, "limits.js"), "const most = 10;\n");
+        var saved = store.New(shop); saved.Permission = CodePermission.WorkspaceEdits; string package = "{\"name\":\"shop\",\"version\":\"1.0.0\"}";
+        await new CodeEngine(store, new ScriptedModelServer(
+            Words(Block("write_file", ("path", "package.json"), ("content", package))), Words(Block("read_file", ("path", "limits.js"))),
+            Words(Block("edit_file", ("path", "limits.js"), ("old_text", "10"), ("new_text", "20"))), Words("Done.")).Coder(),
+            (_, _) => Task.FromResult(true), () => { }).Run(saved, "Add a package.json and raise the limit.", default);
+        check(saved.State == "Completed" && File.Exists(Path.Combine(shop, "package.json")) && File.ReadAllText(Path.Combine(shop, "package.json")) == package && File.ReadAllText(Path.Combine(shop, "limits.js")) == "const most = 20;\n",
+            "a package.json is written, and 10 becomes 20: " + saved.Detail + " " + string.Join(" / ", saved.Activities.Select(a => a.Tool + " " + a.State + " " + a.Result.ReplaceLineEndings(" "))));
     }
 }

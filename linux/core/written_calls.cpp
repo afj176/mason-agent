@@ -45,6 +45,24 @@ std::optional<std::string> begun_message(const std::string& written) {
     return std::nullopt;
 }
 
+/// Whether a schema takes text and nothing else. Null beside it only means that the value may be left out.
+bool says_text(const json& schema) {
+    if (!schema.is_object()) return false;
+    for (const char* field : {"type", "anyOf", "oneOf"}) {
+        const auto given = schema.find(field);
+        if (given == schema.end()) continue;
+        if (!given->is_array()) return *given == "string";
+        bool text = false;
+        for (const json& one : *given) {
+            if (one == "null" || (one.is_object() && one.contains("type") && one["type"] == "null")) continue;
+            if (one != "string" && !says_text(one)) return false;
+            text = true;
+        }
+        return text;
+    }
+    return false;
+}
+
 /// A call read from the text. Cut: the reply stopped inside it. Bare: a tag with neither values nor an end.
 struct Found {
     std::string name, arguments;
@@ -75,9 +93,20 @@ struct Reader {
 
     /// Offered, or accepted under an older name for an offered tool (harness-like-codex-claude.md §3: run_shell for
     /// run_command, check_page for browse_page).
-    bool offered(const std::string& name) const {
+    bool offered(const std::string& name) const { return spec(name) != nullptr; }
+    const ToolSpec* spec(const std::string& name) const {
         const std::string now = canonical_tool(name);
-        return std::any_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name || tool.name == now; });
+        const auto found = std::find_if(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name || tool.name == now; });
+        return found == tools.end() ? nullptr : &*found;
+    }
+    /// Whether a parameter of a tool is text, as its schema says.
+    bool is_text(const std::string& tool, const std::string& parameter) const {
+        const ToolSpec* offer = spec(tool);
+        if (!offer || !offer->parameters.is_object()) return false;
+        const auto properties = offer->parameters.find("properties");
+        if (properties == offer->parameters.end() || !properties->is_object()) return false;
+        const auto found = properties->find(parameter);
+        return found != properties->end() && says_text(*found);
     }
     bool offered(const std::vector<Found>& calls) const {
         return std::any_of(calls.begin(), calls.end(), [&](const Found& call) { return offered(call.name); });
@@ -257,8 +286,8 @@ struct Reader {
 
     // ---- <function=name><parameter=key>value</parameter>…</function> (Qwen3-Coder and others) ----
 
-    /// A value that reads as JSON (a number, true, a list) is kept as that; anything else is text. A value without its
-    /// closing tag is unfinished, so its call is too.
+    /// A value of a parameter that is not text is kept as the JSON it reads as (a number, true, a list); anything else is
+    /// text. A value without its closing tag is unfinished, so its call is too.
     std::vector<Found> function_blocks(size_t from, const Markers* marker, size_t& end) {
         std::vector<Found> calls;
         size_t at = from;
@@ -283,8 +312,9 @@ struct Reader {
                     at = parameter;
                     break;
                 }
-                const size_t key = parameter + kParameterOpen.size();
-                arguments[text.substr(key, value - 1 - key)] = parameter_value(text.substr(value, ends - value));
+                const size_t key_at = parameter + kParameterOpen.size();
+                const std::string key = text.substr(key_at, value - 1 - key_at);
+                arguments[key] = parameter_value(text.substr(value, ends - value), is_text(call.name, key));
                 // The value may hold the closing tags as text; the ones that count come after it.
                 at = ends + kParameterClose.size();
                 close = next(kFunctionClose, at);
@@ -304,9 +334,10 @@ struct Reader {
         end = calls.empty() ? markers_end(at, marker) : at;
         return calls;
     }
-    static json parameter_value(std::string value) {
+    static json parameter_value(std::string value, bool is_text) {
         if (!value.empty() && value.front() == '\n') value.erase(0, 1);
         if (!value.empty() && value.back() == '\n') value.pop_back();
+        if (is_text) return value;
         json read = json::parse(value, nullptr, false);
         return read.is_number() || read.is_boolean() || read.is_array() || read.is_object() ? read : json(value);
     }

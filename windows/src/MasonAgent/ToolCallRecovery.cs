@@ -110,16 +110,17 @@ public static partial class ToolCallRecovery
     readonly record struct Place(int At, int End, List<Found> Calls);
 
     /// <summary>Every call the text holds, what was wrong when it looked like a call that could not be read, and the words
-    /// before the first call. <paramref name="lengthLimit"/>: the reply stopped at its length limit.</summary>
-    public static (IReadOnlyList<AiToolCall> Calls, string? Problem, string Before) RecoverAll(string text, IReadOnlySet<string> tools, IReadOnlyList<CallMarkers>? markers = null, bool lengthLimit = false)
+    /// before the first call. <paramref name="lengthLimit"/>: the reply stopped at its length limit.
+    /// <paramref name="definitions"/>: the offered tools as they were sent, which say what each parameter takes.</summary>
+    public static (IReadOnlyList<AiToolCall> Calls, string? Problem, string Before) RecoverAll(string text, IReadOnlySet<string> tools, IReadOnlyList<CallMarkers>? markers = null, bool lengthLimit = false, JsonElement definitions = default)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 200_000 || tools.Count == 0) return ([], null, text);
         var calls = new List<AiToolCall>();
         string? problem = null; int first = -1;
         // A call may write a file that holds another one, so the one around it is the call.
-        var marked = Marked(text, tools, [.. markers ?? [], .. Common], lengthLimit);
+        var marked = Marked(text, tools, [.. markers ?? [], .. Common], lengthLimit, definitions);
         List<Place>? places = null;
-        foreach (var found in new[] { marked, Blocks(text, tools, lengthLimit), Fenced(text, tools, lengthLimit), Whole(text, tools, lengthLimit) })
+        foreach (var found in new[] { marked, Blocks(text, tools, lengthLimit, definitions), Fenced(text, tools, lengthLimit), Whole(text, tools, lengthLimit) })
             if (found.Any(p => p.Calls.Any(c => tools.Contains(c.Name))) && (places == null || found[0].At < places[0].At && found[0].End > places[0].At)) places = found;
         foreach (var place in places ?? marked)
         {
@@ -163,7 +164,7 @@ public static partial class ToolCallRecovery
 
     /// <summary>The calls behind the markers. A marker is one only when a call follows it (docs/design/review-fixes.md §11);
     /// an answer may mention it.</summary>
-    static List<Place> Marked(string text, IReadOnlySet<string> tools, IReadOnlyList<CallMarkers> markers, bool lengthLimit)
+    static List<Place> Marked(string text, IReadOnlySet<string> tools, IReadOnlyList<CallMarkers> markers, bool lengthLimit, JsonElement definitions)
     {
         var found = new List<Place>();
         foreach (var marker in markers)
@@ -172,7 +173,7 @@ public static partial class ToolCallRecovery
             {
                 at = start + marker.Open.Length;
                 if (!CallFollows(text, at, tools, lengthLimit)) continue;
-                var calls = ReadCalls(text, at, marker, lengthLimit, out int end);
+                var calls = ReadCalls(text, at, marker, lengthLimit, definitions, out int end);
                 found.Add(new(start, end, calls)); at = end;
             }
             if (found.Count > 0) break;
@@ -201,10 +202,10 @@ public static partial class ToolCallRecovery
     /// <summary>The calls from a place on: JSON (one, or a list), &lt;function=…&gt; blocks, or a name followed by its JSON
     /// arguments. A file being written may hold the closing marker itself, so a call ends where it ends, not at the first
     /// marker in it.</summary>
-    static List<Found> ReadCalls(string text, int from, CallMarkers? marker, bool lengthLimit, out int end)
+    static List<Found> ReadCalls(string text, int from, CallMarkers? marker, bool lengthLimit, JsonElement definitions, out int end)
     {
         int at = Past(text, from);
-        if (Starts(text, at, FunctionOpen)) return FunctionBlocks(text, at, marker, lengthLimit, out end);
+        if (Starts(text, at, FunctionOpen)) return FunctionBlocks(text, at, marker, lengthLimit, definitions, out end);
         // "name {json}" or "name\n{json}"; DeepSeek writes "function<sep>name\n```json {…} ```".
         string? name = null;
         if (Named().Match(text, at) is { Success: true } named) { name = named.Groups["name"].Value; at = Past(text, at + named.Length); }
@@ -260,50 +261,58 @@ public static partial class ToolCallRecovery
         catch (ArgumentException) { return null; } // The same field twice.
     }
 
-    /// <summary>&lt;function=name&gt;&lt;parameter=key&gt;value&lt;/parameter&gt;…&lt;/function&gt; blocks (Qwen3 Coder and others). A value that
-    /// reads as JSON (a number, true, a list) is kept as that; anything else is text. A value without its closing tag is
-    /// unfinished, so its call is too.</summary>
-    static List<Found> FunctionBlocks(string text, int at, CallMarkers? marker, bool lengthLimit, out int end)
+    /// <summary>&lt;function=name&gt;&lt;parameter=key&gt;value&lt;/parameter&gt;…&lt;/function&gt; blocks (Qwen3 Coder and others). A value without
+    /// its closing tag is unfinished, so its call is too.</summary>
+    static List<Found> FunctionBlocks(string text, int at, CallMarkers? marker, bool lengthLimit, JsonElement definitions, out int end)
     {
         var found = new List<Found>();
         int Next(string what, int from) => text.IndexOf(what, from, StringComparison.Ordinal) is var next and >= 0 ? next : text.Length;
         while (Function().Match(text, at) is { Success: true } function)
         {
             at += function.Length;
-            var arguments = new JsonObject(); bool unfinished = false;
+            var arguments = new JsonObject(); bool unfinished = false; var tool = function.Groups[1].Value;
             int close = Next(FunctionClose, at), stop = MarkersEnd(text, at, marker);
             while (Next(ParameterOpen, at) is var parameter && parameter < close && parameter < stop)
             {
                 int value = Next(">", parameter) + 1, ends = value > text.Length ? text.Length : Next(ParameterClose, value);
                 if (ends == text.Length) { unfinished = true; at = parameter; break; }
-                arguments[text[(parameter + ParameterOpen.Length)..(value - 1)]] = Value(text[value..ends]);
+                var key = text[(parameter + ParameterOpen.Length)..(value - 1)];
+                arguments[key] = Value(text[value..ends], IsText(definitions, tool, key));
                 // The value may hold the closing tags as text; the ones that count come after it.
                 at = ends + ParameterClose.Length; close = Next(FunctionClose, at); stop = MarkersEnd(text, at, marker);
             }
             bool closed = close < stop;
             at = closed ? close + FunctionClose.Length : stop;
-            found.Add(new(function.Groups[1].Value, arguments.ToJsonString(CodeProtocol.ModelJson), unfinished || !closed && lengthLimit));
+            found.Add(new(tool, arguments.ToJsonString(CodeProtocol.ModelJson), unfinished || !closed && lengthLimit));
             // Another block before the closing marker.
             if (marker != null && Next(FunctionOpen, at) is var another && another < MarkersEnd(text, at, marker)) at = another;
         }
         end = found.Count > 0 ? at : MarkersEnd(text, at, marker);
         return found;
     }
-    static JsonNode? Value(string text)
+    /// <summary>A parameter's value, without the line breaks around it. For a parameter that is not text, one that reads as
+    /// JSON (a number, true, a list) is that; anything else is text.</summary>
+    static JsonNode? Value(string text, bool isText)
     {
         if (text.StartsWith('\n')) text = text[1..];
         if (text.EndsWith('\n')) text = text[..^1];
+        if (isText) return JsonValue.Create(text);
         try { return JsonNode.Parse(text) is JsonValue value && value.GetValueKind() == JsonValueKind.String ? JsonValue.Create(text) : JsonNode.Parse(text); }
         catch (JsonException) { return JsonValue.Create(text); }
     }
+    /// <summary>Whether a parameter of an offered tool takes text.</summary>
+    static bool IsText(JsonElement definitions, string tool, string parameter) => definitions.ValueKind == JsonValueKind.Array && definitions.EnumerateArray().Any(offered =>
+        offered.TryGetProperty("function", out var function) && function.TryGetProperty("name", out var name) && name.ValueEquals(tool)
+        && function.TryGetProperty("parameters", out var takes) && takes.ValueKind == JsonValueKind.Object && takes.TryGetProperty("properties", out var fields) && fields.ValueKind == JsonValueKind.Object
+        && fields.TryGetProperty(parameter, out var field) && field.ValueKind == JsonValueKind.Object && field.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.ValueEquals("string"));
 
     /// <summary>&lt;function=…&gt; blocks without markers. Without them, only calls to offered tools count.</summary>
-    static List<Place> Blocks(string text, IReadOnlySet<string> tools, bool lengthLimit)
+    static List<Place> Blocks(string text, IReadOnlySet<string> tools, bool lengthLimit, JsonElement definitions)
     {
         var found = new List<Place>();
         for (int at = 0; text.IndexOf(FunctionOpen, at, StringComparison.Ordinal) is var start and >= 0;)
         {
-            var calls = FunctionBlocks(text, start, null, lengthLimit, out int end);
+            var calls = FunctionBlocks(text, start, null, lengthLimit, definitions, out int end);
             at = calls.Count > 0 ? end : start + FunctionOpen.Length;
             // The bare tag in a sentence has neither parameters nor an end.
             bool written = calls.Count > 0 && (text.IndexOf(ParameterOpen, start, end - start, StringComparison.Ordinal) >= 0 || text.IndexOf(FunctionClose, start, end - start, StringComparison.Ordinal) >= 0 || calls[^1].Cut);

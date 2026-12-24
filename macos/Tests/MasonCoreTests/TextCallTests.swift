@@ -81,6 +81,20 @@ final class TextCallTests: XCTestCase {
         XCTAssertEqual(given["limit"] as? Int, 40)
     }
 
+    /// The ways a server's own tools say that they take text, some of it left out when there is none.
+    func testAServersToolGetsItsTextAsItWasWritten() throws {
+        let given = #"{"plain":{"type":"string"},"any":{"anyOf":[{"type":"string"},{"type":"null"}]},"one":{"oneOf":[{"type":"null"},{"type":"string"}]},"list":{"type":["string","null"]},"either":{"type":["string","number"]},"count":{"anyOf":[{"type":"integer"},{"type":"null"}]},"open":{}}"#
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(given.utf8)) as? [String: Any]), texts = ["plain", "any", "one", "list"]
+        let tool = ToolSpec(name: "mcp__files__write", description: "", parameters: ["type": "object", "properties": fields])
+        for written in ["10", "true", "null", "{\n  \"name\": \"shop\",\n  \"private\": true\n}"] {
+            let parameters = fields.keys.sorted().map { "<parameter=" + $0 + ">\n" + written + "\n</parameter>\n" }.joined()
+            let read = ToolCallRecovery.recoverAll(from: "<function=mcp__files__write>\n" + parameters + "</function>", tools: [tool], markers: Self.qwen)
+            let values = arguments(read.calls.first)
+            for name in texts { XCTAssertEqual(values[name] as? String, written, name) }
+            for name in ["either", "count", "open"] { XCTAssertNil(values[name] as? String, name + " is not only text: " + written) }
+        }
+    }
+
     static let answers = [
         "Qwen marks a call with <tool_call> and </tool_call>.",
         "The parser looks for `<tool_call>`, then for a name.",

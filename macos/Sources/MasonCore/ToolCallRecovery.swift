@@ -28,8 +28,22 @@ public enum ToolCallRecovery {
         func offers(_ name: String) -> Bool { tools[name] != nil }
         /// Whether a parameter of a tool is text.
         func isText(_ parameter: String, of tool: String) -> Bool {
-            ((tools[tool]?.parameters["properties"] as? [String: Any])?[parameter] as? [String: Any])?["type"] as? String == "string"
+            saysText((tools[tool]?.parameters["properties"] as? [String: Any])?[parameter])
         }
+    }
+
+    /// Whether a schema takes text and nothing else. Null beside it only means that the value may be left out.
+    static func saysText(_ schema: Any?) -> Bool {
+        guard let schema = schema as? [String: Any], let given = schema["type"] ?? schema["anyOf"] ?? schema["oneOf"] else { return false }
+        if let type = given as? String { return type == "string" }
+        var text = false
+        for kind in given as? [Any] ?? [] {
+            let type = kind as? String ?? (kind as? [String: Any])?["type"] as? String
+            if type == "null" { continue }
+            guard type == "string" || saysText(kind) else { return false }
+            text = true
+        }
+        return text
     }
 
     /// The first readable call, for callers that take one.
@@ -296,7 +310,7 @@ public enum ToolCallRecovery {
             var arguments: [String: Any] = [:], unfinished = false
             var close = next(functionClose, at), stop = markersEnd(text, at, marker)
             while case let parameter = next(parameterOpen, at), parameter < close, parameter < stop {
-                let value = next(">", parameter) + 1, ends = value > text.end ? text.end : next(parameterClose, value)
+                let value = next(">", parameter) + 1, ends = value > text.end ? text.end : valueEnd(text, value, marker, rules)
                 if ends == text.end { unfinished = true; break }
                 let key = text[(parameter + parameterOpen.utf8.count)..<(value - 1)]
                 arguments[key] = self.value(text, value..<ends, isText: rules.isText(key, of: tool))
@@ -305,13 +319,30 @@ public enum ToolCallRecovery {
                 if close < at { close = next(functionClose, at) }
                 if stop < at { stop = markersEnd(text, at, marker) }
             }
-            let closed = close < stop
-            at = closed ? close + functionClose.utf8.count : stop
+            // What stands after an unfinished value belongs to it, also when it looks like the call's end or another call.
+            let closed = !unfinished && close < stop
+            at = unfinished ? text.end : closed ? close + functionClose.utf8.count : stop
             found.append(Found(name: tool, arguments: encoded(arguments), cut: unfinished || (!closed && rules.lengthLimit)))
             // Another block before the closing marker.
             if marker != nil, case let another = next(functionOpen, at), another < markersEnd(text, at, marker) { at = another }
         }
         return (found, found.isEmpty ? markersEnd(text, at, marker) : at)
+    }
+    /// Where a parameter's value ends: at the closing tag after which the call goes on, with its next parameter or its own end,
+    /// or after which the reply ends. The value may hold other ones: a project's XML, or an example of a call, whose parameters
+    /// have closing tags of their own. When none is like that, the first one ends it, or in a reply that stopped at its length
+    /// limit none does.
+    static func valueEnd(_ text: WrittenText, _ from: Int, _ marker: CallMarkers?, _ rules: Rules) -> Int {
+        let follows = [parameterOpen, functionClose, functionOpen] + [marker?.open, marker?.close].compactMap { $0 }
+        var at = from, inside = 0
+        while let close = text.find(parameterClose, from: at) {
+            while let open = text.find(parameterOpen, from: at), open < close { inside += 1; at = open + parameterOpen.utf8.count }
+            at = close + parameterClose.utf8.count
+            guard inside == 0 else { inside -= 1; continue }
+            let next = text.past(at)
+            if next == text.end || follows.contains(where: { text.starts($0, at: next) }) { return close }
+        }
+        return rules.lengthLimit ? text.end : text.find(parameterClose, from: from) ?? text.end
     }
     /// A parameter's value, without the line breaks around it. For a parameter that is not text, one that reads as JSON (a
     /// number, true, a list) is that; anything else is text.
