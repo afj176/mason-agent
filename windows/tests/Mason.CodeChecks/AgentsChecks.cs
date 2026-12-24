@@ -185,6 +185,18 @@ internal static class AgentsChecks
             check(CodeBackground.Sync(app, tasks).Count == 0, "a settled run is not copied again; from then on it is an ordinary session");
         }
 
+        // Two terminals in the project: each has a copy of the run's session in its store.
+        using (var one = CodeTerminalStores.Open(home, project)) using (var two = CodeTerminalStores.Open(home, project))
+        {
+            var listedUnder = new CodeWorkspace(project).Root; CodeBackground.Sync(one, tasks, project); var there = CodeBackground.Sync(two, tasks, project).Single();
+            string[] Listed() => CodeTerminalStores.List(one, home, listedUnder, Guid.Empty, out _).Select(l => l.Row.Id + (l.Root == one.Root ? " here" : " there")).ToArray();
+            check(Listed().SequenceEqual([there.Id + " here"]), "/resume lists a run once: " + string.Join(" ", Listed()));
+            there.Turns.Add(new() { Text = "Go on" }); there.State = "Blocked"; there.Updated = DateTimeOffset.UtcNow; two.Save(there);
+            check(Listed().SequenceEqual([there.Id + " there"]), "a run that went on in the other terminal is listed as it is there: " + string.Join(" ", Listed()));
+            var mark = Path.Combine(home, "background-tasks", id.ToString("N"), "session-deleted"); two.Delete(there.Id); one.Delete(there.Id);
+            check(File.Exists(mark) && Listed().Length == 0, "deleted, it is gone from the list"); File.Delete(mark);
+        }
+
         // The CLI's /resume: only this project's runs join its store, and a finished one can be continued in its worktree.
         using (var cli = new CodeStore(Path.Combine(area, "cli"), home))
         {

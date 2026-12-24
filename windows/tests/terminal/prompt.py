@@ -117,6 +117,22 @@ def main(cli, area):
         asked = sorted([turn["Text"] for turn in chat["Turns"] if turn["Role"] == "user"] for chat in saved)
         check(asked == [["To the first"], ["To the second"]], "two mason chats at once each keep their own messages", f"{asked}\n" + "\n".join(said))
 
+        # What one mason saved is listed by another, and opened there once the first has ended.
+        home, project = place("sessions")
+        first = start(home, project, "--workspace", str(project), "--trust", "--auto")
+        Model.replies = ["This is the first answer."]
+        first.stdin.write(b"To the first\n")
+        first.stdin.flush()
+        for line in first.stdout:
+            if b"This is the first answer." in line:
+                break
+        said = " ".join(mason(home, project, ["/resume", "/resume 2", "/sessions delete 2"]).split())
+        check("← current 2 To the first" in said and "open in another mason Continue one with" in said and said.count("That session is open in another mason. Close it there, or start a new one with mason.") == 2,
+              "/resume lists a session of another mason and leaves it alone", said)
+        first.communicate(b"/exit\n", timeout=120)
+        said = " ".join(mason(home, project, ["Something else", "/resume 2", "/status"]).split())
+        check("Resumed To the first" in said and "This is the first answer." in said and "Session To the first" in said, "/resume goes on with it once that mason has ended", said)
+
         # A server that is added is saved with its model, so /model has it.
         home, project = place("connection")
         server_url = f"http://127.0.0.1:{server.server_port}/"

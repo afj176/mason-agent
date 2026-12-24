@@ -80,12 +80,14 @@ internal sealed partial class Interactive
     void DeleteSession(string rest)
     {
         SyncBackground();
-        var mine = store.Numbered(projectScope.Root, session.Id);
+        var mine = CodeTerminalStores.List(store, host, projectScope.Root, session.Id, out _);
         if (!int.TryParse(rest.Trim(), out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use /sessions delete NUMBER from the /sessions list.");
-        var doomed = mine[number - 1];
+        var (doomed, root, open) = mine[number - 1];
+        if (open) throw new ArgumentException(CodeTerminalStores.Elsewhere);
         if (!Confirm("Delete \"" + Term.Clip(doomed.Title, 50) + "\" and its history? This cannot be undone.")) { Term.Line(Term.Paint(Term.Dim, "  Kept.")); return; }
         bool current = doomed.Id == session.Id;
-        if (!store.Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
+        using (var other = root == store.Root ? null : CodeTerminalStores.Take(root, host))
+            if (!(other ?? store).Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
         if (current)
         {
             Switch(Fresh(store, projectScope.Root));

@@ -11,14 +11,14 @@ using Mason.Code;
 /// All console input is read on the calling thread; the engine runs on the thread pool and hands approvals back through a queue.
 /// </summary>
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-internal sealed partial class Interactive
+internal sealed partial class Interactive : IDisposable
 {
     readonly string host;
     /// <summary>Where the current session works: the project, or a background run's worktree once it is continued.</summary>
     CodeWorkspace scope;
     /// <summary>The project this terminal was opened in; background runs and new sessions belong to it.</summary>
     readonly CodeWorkspace projectScope;
-    readonly CodeStore store;
+    CodeStore store;
     readonly Queue<(CodeApproval Request, TaskCompletionSource<bool> Answer)> approvals = new();
     CodeSession session;
     AiEndpointProfile? profile;
@@ -32,6 +32,22 @@ internal sealed partial class Interactive
     Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.Project = scope.Root; }
     /// <summary>Makes another session current; a background run's session works in its worktree.</summary>
     void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.Project = scope.Root; }
+    /// <summary>Makes a session of the /resume list current. One that another mason saved goes on in the store it is in, which
+    /// only one of them has open at a time (docs/design/review-fixes.md §14).</summary>
+    void Switch(CodeTerminalStores.Listed row)
+    {
+        bool here = row.Root == store.Root; var from = here ? store : CodeTerminalStores.Take(row.Root, host);
+        if (from.Find(row.Row.Id) is not { } found)
+        {
+            var why = from.Unreadable.FirstOrDefault() ?? "That session is gone.";
+            if (!here) from.Dispose();
+            throw new InvalidOperationException(why);
+        }
+        using var last = here ? null : store;
+        store = from; Switch(found);
+    }
+    /// <summary>Closes the store the terminal was in last.</summary>
+    public void Dispose() => store.Dispose();
     /// <summary>Where the pictures of a run go: in the project, or in Mason's data folder when .mason/out leads out of the project.</summary>
     string? PicturesFolder() { try { return CodePaths.InMason(scope.Root, "out"); } catch (IOException) { return null; } }
 
@@ -83,10 +99,10 @@ internal sealed partial class Interactive
         if (!Enter(host, scope.Root, trust)) return 0;
         // harness-speed §9: the session index lists them; only the session that is opened is read.
         var resumed = values.TryGetValue("resume", out var wanted) ? CodeTerminalStores.Resume(host, scope.Root, wanted) : null;
-        using var store = resumed?.Store ?? Open(host, scope.Root);
+        var store = resumed?.Store ?? Open(host, scope.Root);
         var session = resumed?.Session ?? Fresh(store, scope.Root);
 
-        var app = new Interactive(host, scope, store, session);
+        using var app = new Interactive(host, scope, store, session);
         if (flags.Count == 1) app.SetPermission(flags.Single() switch { "full-access" => CodePermission.FullAccess, "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
         if (values.TryGetValue("endpoint", out var endpoint)) app.PinEndpoint(endpoint, values["model"]);
         try { return await app.Loop(resumed != null, resumed?.Note); }
@@ -984,22 +1000,22 @@ internal sealed partial class Interactive
         // Background runs of this project are listed too, and can be continued once they have ended.
         SyncBackground();
         // Listed from the session index; only the one picked is read in full (harness-speed §9).
-        var mine = store.Numbered(projectScope.Root, session.Id);
+        var listed = CodeTerminalStores.List(store, host, projectScope.Root, session.Id, out var unreadable); var mine = listed.Select(l => l.Row).ToArray();
         if (rest.Length == 0)
         {
             Term.Line();
-            for (int i = 0; i < mine.Count; i++)
+            for (int i = 0; i < mine.Length; i++)
             {
                 bool current = mine[i].Id == session.Id;
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(current ? Term.Paint(Term.Bold, Term.Clip(mine[i].Title, 60)) : Term.Clip(mine[i].Title, 60))}" +
-                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : "")));
+                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : listed[i].Open ? "  ·  open in another mason" : "")));
             }
             Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER."));
-            foreach (var line in store.Unreadable) Term.Line(Term.Paint(Term.Yellow, "  " + line));
+            foreach (var line in unreadable) Term.Line(Term.Paint(Term.Yellow, "  " + line));
             return;
         }
-        if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use a number from the /resume list.");
-        Switch(store.Find(mine[number - 1].Id) ?? throw new InvalidOperationException(store.Unreadable.FirstOrDefault() ?? "That session is gone."));
+        if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Length) throw new ArgumentException("Use a number from the /resume list.");
+        Switch(listed[number - 1]);
         Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName() + (session.Workspace != projectScope.Root ? "  ·  works in " + session.Workspace : "")));
         if (BackgroundLive(session)) Term.Line(Term.Paint(Term.Dim, "  It is still running in the background; send messages once it is done. /bg open watches it."));
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)
