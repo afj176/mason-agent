@@ -96,7 +96,7 @@ public enum SandboxBlock: Equatable {
         let writes = denials.filter { $0.operation.hasPrefix("file-write") || $0.operation == "file-link" }
         if let write = writes.first(where: { !$0.target.isEmpty && output.contains($0.target) }) ?? writes.first {
             let path = write.target
-            if SandboxPaths.within(path, workspace) || SandboxPaths.within(path, "/private" + workspace) {
+            if SandboxPaths.within(path, workspace) || SandboxPaths.within(path, "/private" + workspace) || SandboxGit.covers(path) {
                 return .sandbox(line: "\(write.process) may not change \(path): commands may not change this part of the project")
             }
             return .write(path: path, folder: write.operation == "file-link" ? nil : SandboxPaths.folder(for: path, workspace: workspace, data: data))

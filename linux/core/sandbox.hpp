@@ -1,6 +1,7 @@
 // The Auto sandbox on Linux (docs/design/sandbox.md): bubblewrap for the file system and namespaces, a seccomp filter
 // Mason installs itself just before the command starts, a filtered environment, and the project's own sandbox choices.
 #pragma once
+#include "sandbox_git.hpp"
 #include "util.hpp"
 
 #include <set>
@@ -57,6 +58,7 @@ struct Policy {
     bool shared_network = false;         ///< §7 the command joins the project's long-lived network instead of a new one
     long process_limit = 0;
     std::vector<std::pair<std::string, std::string>> env;
+    GitFiles git;                        ///< the files that tell Git where to look and what to run
 };
 
 /// The policy for a project now: its saved choices, the home and cache folders, Mason's data folder.

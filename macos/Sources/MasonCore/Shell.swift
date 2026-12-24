@@ -64,6 +64,16 @@ public enum SandboxProfile {
         "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
+    /// A path, and what is in it, as an expression that takes its last name in any mix of capitals. Nil when it holds
+    /// something the sandbox's expressions don't know.
+    static func inAnyCase(_ path: String) -> String? {
+        guard path.utf8.allSatisfy({ $0 >= 32 && $0 <= 125 && $0 != UInt8(ascii: "\"") }), let slash = path.lastIndex(of: "/") else { return nil }
+        func plain(_ letter: Character) -> String { "\\^.[]$()|*+?{}".contains(letter) ? "\\" + String(letter) : String(letter) }
+        let folder = path[...slash].map(plain).joined()
+        let name = path[slash...].dropFirst().map { $0.isLetter ? "[" + $0.lowercased() + $0.uppercased() + "]" : plain($0) }.joined()
+        return "^" + folder + name + "(/|$)"
+    }
+
     /// The per-user temporary folder that macOS programs use even when TMPDIR points elsewhere (mktemp, compilers).
     public static var userTemporaryFolder: String? {
         #if os(macOS)
@@ -165,10 +175,15 @@ public enum SandboxProfile {
         let writableInside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
         if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
-        let protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
-        lines.append("(deny file-write* " + subpaths(protected) + tag + ")")
+        let git = SandboxGit(project: policy.workspace)
+        var protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
+        protected += git.files.filter { !protected.contains($0) }
+        // Most Mac disks open a file under any mix of capitals, so one that isn't there can't be made under another either.
+        let missing = protected.filter { !FileManager.default.fileExists(atPath: $0) }.compactMap(inAnyCase)
+        lines.append("(deny file-write* " + subpaths(protected) + missing.map { " (regex #\"\($0)\")" }.joined() + tag + ")")
         // Renaming the folder above a protected path would carry it away from its rule.
-        lines.append("(deny file-write-unlink (literal \(quoted(policy.workspace + "/.git")))\(tag))")
+        let above = [policy.workspace + "/.git"] + git.folders.filter { $0 != policy.workspace + "/.git" }
+        lines.append("(deny file-write-unlink " + above.map { "(literal \(quoted($0)))" }.joined(separator: " ") + tag + ")")
         // A hard link to a file outside the roots would let a write inside the project change it (§6); so would one
         // to a protected or hidden file.
         lines.append("(deny file-link (require-not (require-any " + subpaths(roots) + "))\(tag))")

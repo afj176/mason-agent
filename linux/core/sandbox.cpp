@@ -363,6 +363,7 @@ Policy policy_for(const std::string& workspace) {
     std::vector<std::string> variables;
     for (char** entry = environ; entry && *entry; entry++) variables.emplace_back(*entry);
     policy.env = environment(variables, policy.project.env_pass);
+    policy.git = git_files(policy.workspace, policy.project.writable);
     return policy;
 }
 
@@ -409,6 +410,9 @@ std::vector<std::string> arguments(const Policy& policy) {
     for (const std::string& folder : policy.project.writable) {
         if (is_dir(folder) && !refused_folder(folder, home) && !refused_folder(real(folder), home)) args.insert(args.end(), {"--bind", folder, folder});
     }
+    // Git data the project keeps in one of those folders. Whatever is hidden below stays hidden.
+    const auto add = [&](const std::vector<std::string>& mounts) { args.insert(args.end(), mounts.begin(), mounts.end()); };
+    add(git_mounts(policy.git, policy.workspace, false));
     // §4 credentials and Mason's own data, by the name given and by the real path a link leads to.
     auto mask_one = [&](const std::string& target) {
         if (is_dir(target)) args.insert(args.end(), {"--tmpfs", target});
@@ -450,8 +454,8 @@ std::vector<std::string> arguments(const Policy& policy) {
         mask_one(real(folder));
         args.insert(args.end(), {"--bind", policy.workspace, policy.workspace});
     }
-    const std::vector<std::string> worktree = worktree_mounts(policy.workspace);
-    args.insert(args.end(), worktree.begin(), worktree.end());
+    add(worktree_mounts(policy.workspace));
+    add(git_mounts(policy.git, policy.workspace, true));
     // §3 protected paths in the project are read-only (a missing one has a placeholder for the run).
     for (const std::string& name : protected_paths()) {
         const std::string target = policy.workspace + "/" + name;
@@ -638,7 +642,9 @@ Placeholders::Placeholders(const std::string& workspace) {
 
 Placeholders::~Placeholders() {
     std::lock_guard<std::mutex> guard(placeholder_lock);
-    for (const std::string& target : made_) {
+    // The last one first: the folder made for the first is empty again only when the others in it are gone.
+    for (auto each = made_.rbegin(); each != made_.rend(); ++each) {
+        const std::string& target = *each;
         auto found = placeholders().find(target);
         if (found == placeholders().end() || --found->second.users > 0) continue;
         // Only an untouched placeholder goes: anything Mason itself put there meanwhile stays.

@@ -145,8 +145,8 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         // §3 a protected project path (git init writing .git/config, a tool making .vscode): its read-only placeholder
         // answers with EROFS, EACCES, EBUSY (a rename onto it) or EEXIST. Only running outside can help.
         const bool protected_path = std::any_of(sandbox::protected_paths().begin(), sandbox::protected_paths().end(), [&](const std::string& name) { return line.find(name) != std::string::npos; }) ||
-                                    // or, in a worktree, the project's own Git data
-                                    (worktree && line.find(worktree->shared + "/") != std::string::npos);
+                                    // or, in a worktree, the project's own Git data, or a file that tells Git where to look
+                                    (worktree && line.find(worktree->shared + "/") != std::string::npos) || sandbox::git_refused(line);
         if (protected_path && (read_only || denied || contains_ci(line, "Device or resource busy") || contains_ci(line, "File exists") || contains_ci(line, "Operation not permitted"))) {
             Cause found;
             found.title = kBlockedTitle;

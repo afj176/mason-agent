@@ -55,7 +55,7 @@ public final class Imports {
     }
 
     /// A plain file: reading a pipe or a device could wait for ever.
-    private static func isFile(_ path: String) -> Bool {
+    static func isFile(_ path: String) -> Bool {
         var found = stat()
         return stat(path, &found) == 0 && found.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
     }

@@ -109,6 +109,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     sandbox::Policy policy;
     std::unique_ptr<sandbox::Placeholders> placeholders;
     std::unique_ptr<sandbox::WorktreePlaceholder> worktree_settings;
+    std::unique_ptr<sandbox::GitPlaceholders> git_placeholders;
     struct NamespaceFiles {
         int user = -1, net = -1;
         ~NamespaceFiles() { if (user >= 0) ::close(user); if (net >= 0) ::close(net); }
@@ -155,6 +156,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
         placeholders = std::make_unique<sandbox::Placeholders>(workspace.root());
         worktree_settings = std::make_unique<sandbox::WorktreePlaceholder>(workspace.root());
+        git_placeholders = std::make_unique<sandbox::GitPlaceholders>(policy.git);
         arguments = sandbox::arguments(policy);
         arguments.insert(arguments.begin(), sandbox_tool());
         const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
