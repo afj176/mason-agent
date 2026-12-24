@@ -738,7 +738,7 @@ public enum DesignVersions {
         guard let text = content(workspace, frame: path, file: file), let entry = list(workspace, frame: path).first(where: { $0.file == file }) else {
             throw MasonError("That version is no longer there.")
         }
-        let before = DesignRecord.read(workspace, [path])
+        let before = try DesignRecord.read(workspace, [path])
         try workspace.write(path, text)
         let label = entry.name ?? ((entry.who == "you" ? "You" : "Mason") + " · " + DesignVersions.time(entry.at))
         let note = "Restored \(DesignState.name(of: path)) to the version “\(label)”"
@@ -902,7 +902,7 @@ public enum DesignAdjust {
         for change in list where !frames.contains(change.frame) { frames.append(change.frame) }
         for frame in frames {
             guard var source = try? workspace.read(frame) else { left += list.filter { $0.frame == frame }; continue }
-            let before = DesignRecord.read(workspace, [frame])
+            let before: [String: String?] = [frame: source]
             var told: [String] = []
             var elements: [String] = []
             for change in list where change.frame == frame && !elements.contains(change.selector) { elements.append(change.selector) }
@@ -1006,7 +1006,7 @@ public enum DesignSource {
         let href = relative(to, from: folder)
         let opening = String(source[range])
         let changed = tag.lowercased() == "a" ? withAttribute(opening, name: "href", value: href) : withAttribute(opening, name: "onclick", value: "location.href='\(href)'")
-        let before = DesignRecord.read(workspace, [path])
+        let before = try DesignRecord.read(workspace, [path])
         source.replaceSubrange(range, with: changed)
         try workspace.write(path, source)
         if !DesignRecord.record(&session, workspace: workspace, before: before, paths: [path], note: "Linked \(label) on \(DesignState.name(of: path)) to \(DesignState.name(of: to))").isEmpty {
@@ -1382,14 +1382,13 @@ public enum DesignProposal {
         let droppedTokens = Set(dropped.compactMap(\.token)), droppedComponents = Set(dropped.filter { $0.group == .components }.map(\.name))
         let root = DesignState.root(workspace)
         let targets = [root + "/DESIGN.md", root + "/tokens.css"]
-        let before = DesignRecord.read(workspace, targets)
+        let design = try? workspace.read(designFile), css = try? workspace.read(tokensFile)
         var written: [String] = []
-        if let design = try? workspace.read(designFile) {
-            try workspace.write(targets[0], keptDesign(design, droppedTokens: droppedTokens, droppedComponents: droppedComponents)); written.append(targets[0])
-        }
-        if let css = try? workspace.read(tokensFile) {
-            try workspace.write(targets[1], keptTokens(css, dropped: droppedTokens)); written.append(targets[1])
-        }
+        if design != nil { written.append(targets[0]) }
+        if css != nil { written.append(targets[1]) }
+        let before = try DesignRecord.read(workspace, written)
+        if let design { try workspace.write(targets[0], keptDesign(design, droppedTokens: droppedTokens, droppedComponents: droppedComponents)) }
+        if let css { try workspace.write(targets[1], keptTokens(css, dropped: droppedTokens)) }
         let keptCount = all.count - dropped.count
         let note = "Kept \(keptCount) of \(all.count) design system items"
         if !DesignRecord.record(&session, workspace: workspace, before: before, paths: written, note: note).isEmpty {

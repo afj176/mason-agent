@@ -129,6 +129,7 @@ if(args.Length==2 && args[0]=="--snapshot-keeping-checks"){int count=0;await Sna
 if(args.Length==2 && args[0]=="--far-commit-checks"){int count=0;await FarCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" far commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-question-checks"){int count=0;await EditQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit question checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-apply-checks"){int count=0;await EditApplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit and apply checks passed.");return;}
+if(args.Length==2 && args[0]=="--design-file-checks"){int count=0;DesignFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" design file checks passed.");return;}
 if(args.Length==2 && args[0]=="--moved-file-commit-checks"){int count=0;await MovedFileCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" moved file commit checks passed.");return;}
 if(args.Length==2 && args[0]=="--partly-written-patch-checks"){int count=0;await PartlyWrittenPatchChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" partly written patch checks passed.");return;}
 if(args.Length==2 && args[0]=="--edit-endings-checks"){int count=0;EditEndingsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit endings checks passed.");return;}
@@ -488,6 +489,7 @@ try
     await EditApplyChecks.Run(root,Check);
     await PartlyWrittenPatchChecks.Run(root,Check);
     EditEndingsChecks.Run(Check);
+    DesignFileChecks.Run(root,Check);
     await HarnessCodexClaudeChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();

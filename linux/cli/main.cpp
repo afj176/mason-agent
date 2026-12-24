@@ -2049,7 +2049,7 @@ private:
         }
         design::restore_version(workspace_, session_, frame.path, version.file);
         store_.save(session_);
-        term::line("  Restored " + frame.name() + " to " + design::version_title(version) + paint(term::dim, "  · /undo puts it back"));
+        term::line("  Restored " + frame.name() + " to " + design::version_title(version));
     }
 
     /// /design system with code in the project (design-live.md §4): the proposal, numbered; numbers to drop; then

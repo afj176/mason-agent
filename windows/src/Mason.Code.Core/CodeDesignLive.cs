@@ -888,15 +888,25 @@ public sealed class DesignProposal
 
     /// <summary>Done: writes design/DESIGN.md and design/tokens.css from the kept items and removes the proposal. Returns
     /// the two paths.</summary>
-    public string[] Finish(string workspace)
+    public string[] Finish(string workspace) => Finish(workspace, out _);
+
+    /// <summary>Done, as the user's change: both files are in Changes, and Undo can bring them back.</summary>
+    public string[] Finish(CodeStore store, CodeSession session)
     {
-        var folder = System.IO.Path.Combine(workspace, CodeDesign.Folder);
-        Directory.CreateDirectory(folder);
-        System.IO.File.WriteAllText(System.IO.Path.Combine(folder, "DESIGN.md"), DesignMd());
-        System.IO.File.WriteAllText(System.IO.Path.Combine(folder, "tokens.css"), TokensCss());
+        var written = Finish(session.Workspace, out var before);
+        foreach (var path in written) CodeDesign.Record(store, session, path, before[path], CodeDesign.TextOf(session.Workspace, path), "Kept " + Items.Count(i => i.Kept) + " design-system items");
+        return written;
+    }
+
+    string[] Finish(string workspace, out Dictionary<string, string?> before)
+    {
+        string[] written = ["design/DESIGN.md", "design/tokens.css"];
+        // Unless both can be read, neither is written.
+        before = written.ToDictionary(path => path, path => CodeDesign.TextOf(workspace, path, write: true));
+        CodeDesign.Write(workspace, written[0], DesignMd());
+        CodeDesign.Write(workspace, written[1], TokensCss());
         try { Directory.Delete(PathOf(workspace), recursive: true); } catch (IOException) { }
         dropped.TryRemove(Key(workspace), out _);
-        string[] written = ["design/DESIGN.md", "design/tokens.css"];
         CodeDesign.Raise(workspace, written.Append(CodeDesign.LivePath).ToArray());
         return written;
     }

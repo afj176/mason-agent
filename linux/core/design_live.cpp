@@ -1599,13 +1599,20 @@ std::vector<std::string> write_system(const Workspace& workspace, Session& sessi
     for (const Proposal& item : items) {
         if (item.kept) kept.push_back(item);
     }
-    const std::vector<std::pair<std::string, std::string>> files = {{folder + "/DESIGN.md", design_md(name, kept)}, {folder + "/tokens.css", tokens_css(kept)}};
+    struct Change {
+        std::string path, after;
+        std::optional<std::string> before = std::nullopt;
+    };
+    std::vector<Change> changes = {{folder + "/DESIGN.md", design_md(name, kept)}, {folder + "/tokens.css", tokens_css(kept)}};
+    // Both are read before the first is written: both change, or none.
+    for (Change& change : changes) {
+        if (workspace.exists(change.path)) change.before = workspace.read(change.path);
+    }
     std::vector<std::string> paths;
-    for (const auto& [path, text] : files) {
-        const std::optional<std::string> before = workspace.exists(path) ? std::optional<std::string>(workspace.read(path)) : std::nullopt;
-        workspace.write(path, text);
-        record(session, path, before, text, false, "Made the " + name + " design system");
-        paths.push_back(path);
+    for (const Change& change : changes) {
+        workspace.write(change.path, change.after);
+        record(session, change.path, change.before, change.after, false, "Made the " + name + " design system");
+        paths.push_back(change.path);
     }
     note_change(session, "You kept " + std::to_string(kept.size()) + " of " + std::to_string(items.size()) + " items read from the project and wrote " + join(paths, " and "));
     // The proposal is done with: its folder goes (a fixed path inside the project's .mason/).

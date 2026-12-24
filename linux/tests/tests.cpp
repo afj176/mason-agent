@@ -10673,6 +10673,7 @@ int main(int argc, char** argv) {
         {"run fixes: starting a design", test_run_fixes_start_design},
         {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},
+        {"design live: a file that can't be read", test_design_live_unreadable},
         {"downloads that break", test_downloads_that_break},
         {"saved prompts", test_saved_prompts},
         {"replaced llama.cpp builds", test_replaced_builds},

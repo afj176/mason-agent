@@ -232,8 +232,9 @@ struct TextEdit {
 /// Writes a text change in a frame back to its file when the old text appears exactly once; otherwise nothing is
 /// written and the note says so. A write is recorded in the session's latest request, so Changes and Undo cover it.
 TextEdit edit_text(const Workspace& workspace, Session& session, const std::string& frame, const std::string& before, const std::string& after);
-/// Writes a knob's value into its file (the frame, or tokens.css). Returns the file written.
-std::string keep_knob(const Workspace& workspace, Session& session, const std::string& file, const std::string& variable, const std::string& value);
+/// Keep on the knobs: writes the new values (by file, then by variable) into the frame and tokens.css. All of them, or none
+/// when a file can't be read or no longer has the variable. Returns the files that changed.
+std::vector<std::string> keep_knobs(const Workspace& workspace, Session& session, const std::map<std::string, std::map<std::string, std::string>>& values);
 /// The text with one variable's value replaced (the first declaration), or the text as it was when it has none.
 std::string with_variable(const std::string& text, const std::string& variable, const std::string& value);
 /// Keep this one: the chosen variant's text replaces the original, and the other variants move to design/old/.

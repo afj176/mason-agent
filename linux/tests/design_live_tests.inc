@@ -603,6 +603,77 @@ static void test_design_live_versions() {
     CHECK(std::any_of(list.begin(), list.end(), [](const design::Version& item) { return item.request.find("Variant") != std::string::npos; }));
 }
 
+/// What is in a file that isn't UTF-8 text, or is too large to read, can't be kept for Undo. So nothing in the tab writes
+/// over such a file or moves it.
+static void test_design_live_unreadable() {
+    const std::string page = "design/home.html", second = "design/home.v2.html", third = "design/home.v3.html", rules = "design/DESIGN.md", tokens = "design/tokens.css";
+    for (const auto& [why, more] : std::vector<std::pair<std::string, std::string>>{{"is not UTF-8 text.", "\xFC"}, {"is larger than 2 MiB.", std::string(Workspace::kMaxFileBytes, ' ')}}) {
+        // A project with a page, two variants of it and a design system, of which Mason can't read `unread`.
+        struct Project {
+            Sandbox box;
+            Workspace workspace{box.project.string()};
+            SessionStore store{box.home};
+            Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+            std::map<std::string, std::string> files() const {
+                std::map<std::string, std::string> all;
+                for (const auto& entry : fs::recursive_directory_iterator(box.project)) {
+                    if (entry.is_regular_file()) all[entry.path().string()] = read_file(entry.path());
+                }
+                return all;
+            }
+        };
+        const auto make = [&](const std::string& unread) {
+            auto made = std::make_unique<Project>();
+            for (const auto& [path, text] : std::vector<std::pair<std::string, std::string>>{{page, "<style>:root { --gap: 8px; }</style><h1>Hi</h1>"}, {second, "<h1>Hi there</h1>"}, {third, "<h1>Hey</h1>"},
+                                                                                             {rules, "# Shop design system\n"}, {tokens, ":root { --accent: #2563eb; }\n"}}) {
+                made->box.write(path, path == unread ? text + more : text);
+            }
+            design::save_version(made->workspace.root(), page, "<h1>Old</h1>", "mason", "Draw it");
+            return made;
+        };
+        using Act = std::function<void(const Workspace&, Session&)>;
+        const auto refuses = [&](const std::string& name, const std::string& unread, const Act& act) {
+            const std::unique_ptr<Project> project = make(unread);
+            const std::map<std::string, std::string> files = project->files();
+            const std::string recorded = to_json(project->session).dump();
+            std::string said;
+            try {
+                act(project->workspace, project->session);
+            } catch (const std::exception& error) {
+                said = error.what();
+            }
+            const int before = failures;
+            CHECK(said == unread + " " + why);
+            CHECK(project->files() == files);
+            CHECK(to_json(project->session).dump() == recorded);
+            if (failures != before) std::cerr << "    " << name << ", " << unread << " " << why << " Said: " << said << "\n";
+        };
+        const design::Values accent = {{"--accent", "#112233"}};
+        refuses("Restore", page, [&](const Workspace& workspace, Session& session) { design::restore_version(workspace, session, page, design::versions(workspace.root(), page)[0].file); });
+        for (const std::string& unread : {page, second, third}) refuses("Keep this one", unread, [&](const Workspace& workspace, Session& session) { design::keep_variant(workspace, session, page, second); });
+        for (const std::string& unread : {rules, tokens}) {
+            refuses("Done in the review", unread, [&](const Workspace& workspace, Session& session) { design::write_system(workspace, session, {{"colour", "Accent", "--accent", "#112233", ""}}, "Shop"); });
+        }
+        for (const std::string& unread : {page, tokens}) {
+            refuses("Keep on two knobs", unread, [&](const Workspace& workspace, Session& session) { design::keep_knobs(workspace, session, {{page, {{"--gap", "9px"}}}, {tokens, {{"--accent", "#112233"}}}}); });
+        }
+        refuses("Keep on Look", tokens, [&](const Workspace& workspace, Session& session) { design::keep_look(workspace, session, tokens, accent); });
+        refuses("Use 72 px", page, [&](const Workspace& workspace, Session& session) { design::use_match(workspace, session, {"72 px", "--big", 72, {second, page}}); });
+        refuses("Edit text", page, [&](const Workspace& workspace, Session& session) { design::edit_text(workspace, session, page, "Hi", "Hello"); });
+        refuses("Link to…", page, [&](const Workspace& workspace, Session& session) { design::link_element(workspace, session, page, "h1", "Hi", second); });
+
+        // Only what is changed has to be readable.
+        const std::unique_ptr<Project> one = make(tokens);
+        CHECK(design::keep_knobs(one->workspace, one->session, {{page, {{"--gap", "9px"}}}}) == std::vector<std::string>{page});
+        CHECK(one->box.read(page) == "<style>:root { --gap: 9px; }</style><h1>Hi</h1>");
+        // Apply myself skips what it can't write, and says so.
+        const std::unique_ptr<Project> two = make(page);
+        const std::map<std::string, std::string> files = two->files();
+        const design::Applied applied = design::apply_adjustments(two->workspace, two->session, {{page, "h1", "Hi", "color", "#000", "#333"}});
+        CHECK(applied.written.empty() && applied.skipped == std::vector<std::string>{"h1 color"} && two->files() == files && two->session.turns.empty());
+    }
+}
+
 // 6. Start: the panel's choices end up in the request; the CLI prompt.
 static void test_design_live_start() {
     CHECK(std::string(design::kDescribePlaceholder) == "What should it be for, and who will use it?");

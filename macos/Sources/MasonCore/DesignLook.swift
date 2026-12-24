@@ -511,7 +511,7 @@ public enum DesignMatch {
 extension DesignRecord {
     /// Keep on Look, recorded: every value in the tokens file as one change of the user's. Returns how many it wrote.
     public static func keepLook(_ session: inout Session, workspace: Workspace, file: String, values: [DesignLook.Value]) throws -> Int {
-        let before = read(workspace, [file])
+        let before = try read(workspace, [file])
         let kept = try DesignLook.write(workspace, file: file, values: values)
         guard kept > 0 else { return 0 }
         if !record(&session, workspace: workspace, before: before, paths: [file], note: DesignLook.kept(kept, file: (file as NSString).lastPathComponent)).isEmpty {
@@ -522,7 +522,7 @@ extension DesignRecord {
 
     /// Use 72 px, recorded: each page's title takes the token, as the user's change.
     public static func useTitle(_ session: inout Session, workspace: Workspace, use: DesignMatch.Use) throws {
-        let before = read(workspace, use.paths)
+        let before = try read(workspace, use.paths)
         // Every page is worked out before one is written, so a page without a title leaves them all as they were.
         var changed: [(path: String, file: DesignFileText)] = []
         for path in use.paths where workspace.exists(path) {

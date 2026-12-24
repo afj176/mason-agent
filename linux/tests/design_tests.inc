@@ -373,13 +373,16 @@ static void test_design_edits() {
     // Text as the page shows it, written in the source as HTML.
     CHECK(design::edit_text(workspace, session, "design/home.html", "Fish & chips", "Fish & peas").written && box.read("design/home.html").find("Fish &amp; peas") != std::string::npos);
 
-    // Knobs: Keep writes the value into tokens.css (or the frame) and nothing else.
+    // Knobs: Keep writes the values into tokens.css and the frame, and nothing else.
     CHECK(design::with_variable("a{--x: 1px; --y: 2px}", "--y", "9px") == "a{--x: 1px; --y: 9px}");
-    design::keep_knob(workspace, session, "design/tokens.css", "--color-accent", "#0057ff");
+    CHECK(design::keep_knobs(workspace, session, {{"design/tokens.css", {{"--color-accent", "#0057ff"}, {"--space-4", "16px"}}}, {"design/home.html", {{"--hero-pad", "72px"}}}}) ==
+          (std::vector<std::string>{"design/home.html", "design/tokens.css"}));
     CHECK(box.read("design/tokens.css") == ":root {\n  --color-accent: #0057ff;\n  --space-4: 16px;\n}\n");
-    design::keep_knob(workspace, session, "design/home.html", "--hero-pad", "72px");
     CHECK(box.read("design/home.html").find("--hero-pad: 72px; /* knob: Hero padding, 0–120 */") != std::string::npos);
-    CHECK_THROWS(design::keep_knob(workspace, session, "design/tokens.css", "--nope", "1px"));
+    CHECK(design::versions(workspace.root(), "design/home.html")[0].request == "Knobs: hero-pad");
+    // All of them, or none.
+    CHECK_THROWS(design::keep_knobs(workspace, session, {{"design/home.html", {{"--hero-pad", "9px"}}}, {"design/tokens.css", {{"--nope", "1px"}}}}));
+    CHECK(box.read("design/home.html").find("--hero-pad: 72px;") != std::string::npos);
 
     // Variants: Keep this one puts the chosen one over the original and moves the rest to design/old/.
     box.write("design/home.v2.html", "<p>two</p>");

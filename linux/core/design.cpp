@@ -1052,19 +1052,39 @@ std::string with_variable(const std::string& text, const std::string& variable, 
     return out;
 }
 
-std::string keep_knob(const Workspace& workspace, Session& session, const std::string& file, const std::string& variable, const std::string& value) {
-    const std::string before = workspace.read(file);
-    const std::string after = with_variable(before, variable, value);
-    if (after == before) {
-        if (before.find(variable) == std::string::npos) throw Error(file + " does not declare " + variable + ".");
-        return file;
+std::vector<std::string> keep_knobs(const Workspace& workspace, Session& session, const std::map<std::string, std::map<std::string, std::string>>& values) {
+    // Every file is worked out before the first is written: all of them change, or none.
+    struct Change {
+        std::string path, before, after;
+        std::vector<std::string> variables, names, notes;
+    };
+    std::vector<Change> changes;
+    for (const auto& [file, knobs] : values) {
+        const std::string before = workspace.read(file);
+        Change change{file, before, before, {}, {}, {}};
+        for (const auto& [variable, value] : knobs) {
+            const std::string after = with_variable(change.after, variable, value);
+            if (after == change.after) {
+                if (after.find(variable) == std::string::npos) throw Error(file + " does not declare " + variable + ".");
+                continue;
+            }
+            change.after = after;
+            change.variables.push_back(variable);
+            change.names.push_back(variable.substr(std::min<size_t>(2, variable.size())));
+            change.notes.push_back("Set " + variable + " to " + trim(value) + " in " + file);
+        }
+        if (change.after != before) changes.push_back(std::move(change));
     }
-    workspace.write(file, after);
-    record(session, file, before, after, false, "Set " + variable + " in " + file);
-    note_change(session, "Set " + variable + " to " + trim(value) + " in " + file);
-    if (is_frame_path(file, folder_of(workspace.root()))) save_version(workspace.root(), file, after, "you", "Knobs: " + variable.substr(std::min<size_t>(2, variable.size())));
-    announce(workspace.root(), {file});
-    return file;
+    std::vector<std::string> paths;
+    for (const Change& change : changes) {
+        workspace.write(change.path, change.after);
+        record(session, change.path, change.before, change.after, false, "Set " + join(change.variables, ", ") + " in " + change.path);
+        for (const std::string& note : change.notes) note_change(session, note);
+        if (is_frame_path(change.path, folder_of(workspace.root()))) save_version(workspace.root(), change.path, change.after, "you", "Knobs: " + join(change.names, ", "));
+        paths.push_back(change.path);
+    }
+    if (!paths.empty()) announce(workspace.root(), paths);
+    return paths;
 }
 
 std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string& original) {
@@ -1105,18 +1125,17 @@ std::vector<std::string> keep_variant(const Workspace& workspace, Session& sessi
     std::vector<std::string> variants = variants_of(snapshot, original);
     if (std::find(variants.begin(), variants.end(), chosen) == variants.end()) throw Error(chosen + " is not a variant of " + original + ".");
     std::vector<std::string> changed;
+    // Every file is read before the first is written: all of them change, or none.
     const std::optional<std::string> before = workspace.exists(original) ? std::optional<std::string>(workspace.read(original)) : std::nullopt;
     const std::string kept = workspace.read(chosen);
+    std::vector<std::pair<std::string, std::string>> others;
+    for (const std::string& other : variants) {
+        if (other != chosen) others.emplace_back(other, workspace.read(other));
+    }
     const std::string action = "Kept " + chosen + " as " + original;
     // design-live.md §5: Keep this one saves what it replaces, and each variant, as versions of the original.
     if (before) save_version(workspace.root(), original, *before, "mason", "Before " + frame_name(chosen) + " was kept");
-    for (const std::string& other : variants) {
-        if (other == chosen) continue;
-        try {
-            save_version(workspace.root(), original, workspace.read(other), "mason", "Variant " + frame_name(other));
-        } catch (const std::exception&) {
-        }
-    }
+    for (const auto& [other, text] : others) save_version(workspace.root(), original, text, "mason", "Variant " + frame_name(other));
     save_version(workspace.root(), original, kept, "you", "Kept " + frame_name(chosen));
     workspace.write(original, kept);
     record(session, original, before, kept, false, action);
@@ -1125,9 +1144,7 @@ std::vector<std::string> keep_variant(const Workspace& workspace, Session& sessi
     record(session, chosen, kept, "", true, action);
     changed.push_back(chosen);
     const std::string folder = snapshot.folder;
-    for (const std::string& other : variants) {
-        if (other == chosen) continue;
-        const std::string text = workspace.read(other);
+    for (const auto& [other, text] : others) {
         std::string moved = folder + "/old/" + other.substr(folder.size() + 1);
         for (int number = 2; workspace.exists(moved) && number < 100; number++) {
             const size_t dot = moved.rfind('.');

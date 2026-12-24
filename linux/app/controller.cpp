@@ -684,20 +684,6 @@ void Controller::design_text_edit(const std::string& frame, const std::string& b
     }
 }
 
-void Controller::keep_design_knob(const std::string& file, const std::string& variable, const std::string& value) {
-    const Session* current = editable();
-    if (!current || !store_) return;
-    if (design_busy()) return;
-    try {
-        Session updated = *current;
-        design::keep_knob(Workspace(updated.workspace), updated, file, variable, value);
-        keep(updated);
-        if (design::DesignState* state = design_state()) state->reload({file});
-    } catch (const std::exception& error) {
-        notice.emit(error.what());
-    }
-}
-
 void Controller::keep_design_variant(const std::string& original, const std::string& chosen) {
     const Session* current = editable();
     if (!current || !store_ || design_busy()) return;

@@ -325,7 +325,6 @@ public:
     /// Edit text: writes the change back, or makes it a comment when the old text is there more than once.
     void design_text_edit(const std::string& frame, const std::string& before, const std::string& after);
     /// Knobs › Keep: writes the value into the frame or tokens.css.
-    void keep_design_knob(const std::string& file, const std::string& variable, const std::string& value);
     /// Variants › Keep this one.
     void keep_design_variant(const std::string& original, const std::string& chosen);
     /// True (and says so) while a run works on the session in view: the tab's changes wait for it to end.

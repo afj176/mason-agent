@@ -845,8 +845,10 @@ public sealed partial class MainWindow
         panelBody.Children.Add(tabs);panelBody.Children.Add(fileArea);
         changesPanel=BuildChangesPanel(store,()=>session,()=>{RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();},path=>OpenTab("file",path,true),SendReview,message=>Tell(message));
         panelBody.Children.Add(changesPanel.View);
-        designPanel=BuildDesignPanel(new DesignHost(()=>session,store,message=>Tell(message),
-            ()=>{RenderReferences();RenderSurfaceHeader();changesPanel.Refresh();RenderTranscript();RefreshSidebar();Save();},
+        // What the tab said about one click goes when the next one has worked.
+        string designSaid="";
+        designPanel=BuildDesignPanel(new DesignHost(()=>session,store,message=>{designSaid=message;Tell(message);},
+            ()=>{if(designSaid.Length>0&&state.Text==designSaid)state.Text=session?.Detail??"";designSaid="";RenderReferences();RenderSurfaceHeader();changesPanel.Refresh();RenderTranscript();RefreshSidebar();Save();},
             SendRequest,
             frame=>{variantsAskFor=frame;ShowAsk(CodeAskCause.Opened);},
             (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(Exception e)when(CodeSavedFile.Failed(e)){owner.SaveWarning="Session save failed · "+e.Message;}if(owner==session)RenderTranscript();},

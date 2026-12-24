@@ -707,11 +707,17 @@ void MainWindow::refresh_design() {
                     Glib::signal_idle().connect_once([this, frame_path, tokens_path] {
                         design::DesignState* now = controller_.design_state();
                         if (!now) return;
-                        for (const std::string& file : {frame_path, tokens_path}) {
-                            if (file.empty()) continue;
-                            for (const auto& [variable, value] : now->knob_values(file)) controller_.keep_design_knob(file, variable, value);
-                            now->reset_knobs(file);
+                        // The knobs that are shown: a page that Mason wrote again since may have lost others.
+                        std::map<std::string, std::map<std::string, std::string>> values;
+                        for (const design::Knob& knob : now->knobs(frame_path)) {
+                            const std::string& file = knob.source == "tokens" ? tokens_path : frame_path;
+                            const auto moved = now->knob_values(file);
+                            if (moved.count(knob.variable)) values[file][knob.variable] = moved.at(knob.variable);
                         }
+                        // The knobs stay as they are when nothing could be written.
+                        if (!values.empty() && !controller_.design_change([&](Session& session) { design::keep_knobs(Workspace(session.workspace), session, values); })) return;
+                        now->reset_knobs(frame_path);
+                        if (!tokens_path.empty()) now->reset_knobs(tokens_path);
                         design_shown_.clear();
                         refresh_design();
                     });

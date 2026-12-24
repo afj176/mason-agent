@@ -225,7 +225,7 @@ public static partial class CodeExperiment
 
     /// <summary>Writes a file of the project whole. <paramref name="held"/> is the one it replaces, whose other properties stay: who may
     /// read it, for one.</summary>
-    static void Put(Stream content, string target, FileStream? held)
+    internal static void Put(Stream content, string target, FileStream? held)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         var made = target + ".mason-" + Guid.NewGuid().ToString("N")[..8];

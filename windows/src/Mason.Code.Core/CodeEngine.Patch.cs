@@ -107,7 +107,7 @@ public sealed partial class CodeEngine
                 edit.TakeBack();
                 // The files before it are written already, and the model has to know which (docs/design/review-fixes.md §24).
                 if (!CodeToolFailure.Known(error)) try { diagnostic?.Invoke(error); } catch { /* Diagnostics cannot suppress the failure receipt. */ }
-                var why = CodeToolFailure.Unwritten(path, Path.Combine(scope.Root, path), after == null, error);
+                var why = CodeToolFailure.CouldNot(path, Path.Combine(scope.Root, path), after == null ? "deleted" : "written", error);
                 if (report.Count == 0) throw error is CodeStaleEditException ? error : new IOException(why + "\nNothing was changed.", error);
                 int written = report.Count;
                 return new(why + "\nNot changed: " + string.Join(", ", planned.Skip(written).Select(p => p.Path)) + ".\nChanged before that:\n" + string.Join("\n", report), "changes", "", Failed: true)

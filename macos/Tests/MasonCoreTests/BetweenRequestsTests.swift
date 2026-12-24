@@ -42,7 +42,7 @@ final class BetweenRequestsTests: XCTestCase {
 
     /// A change in the Design tab, written and recorded as its tools do it.
     private func inTab(_ project: RunProject, _ page: String, _ old: String, _ new: String, line: UInt = #line) throws {
-        let workspace = try Workspace(path: project.root.path), before = DesignRecord.read(workspace, [page])
+        let workspace = try Workspace(path: project.root.path), before = try DesignRecord.read(workspace, [page])
         try project.write(page, try XCTUnwrap(project.read(page)).replacingOccurrences(of: old, with: new))
         XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: [page], note: "Changed text"), [page], line: line)
     }

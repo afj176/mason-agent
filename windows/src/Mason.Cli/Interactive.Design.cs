@@ -83,11 +83,7 @@ internal sealed partial class Interactive
                     var versions = DesignVersions.List(scope.Root, frame.Path);
                     if (number < 1 || number > versions.Count) throw new ArgumentException("There is no version " + number + " of " + frame.Name + ".");
                     var version = versions[number - 1];
-                    var full = Path.Combine(scope.Root, frame.Path);
-                    var before = File.Exists(full) ? File.ReadAllText(full) : null;
-                    var text = DesignVersions.Read(scope.Root, frame.Path, version.File);
-                    File.WriteAllText(full, text);
-                    CodeDesign.Record(store, session, frame.Path, before, text, CodeDesign.Words.Restored(frame.Path, version));
+                    CodeDesign.Restore(store, session, frame.Path, version);
                     CodeDesign.NoteForModel(session, CodeDesign.Words.Restored(frame.Path, version));
                     try { store.Save(session); } catch (IOException) { }
                     Term.Line("  " + CodeDesign.Words.Restored(frame.Path, version));
@@ -175,9 +171,7 @@ internal sealed partial class Interactive
                 {
                     if (words.Length < 2) throw new ArgumentException("Name the variant to keep: /design keep home.v2.");
                     var chosen = Frame(words[1]);
-                    var changed = CodeDesign.KeepVariant(scope.Root, chosen.Path);
-                    foreach (var path in changed.Where(p => !p.StartsWith(CodeDesign.Folder + "/old/", StringComparison.OrdinalIgnoreCase)))
-                        CodeDesign.Record(store, session, path, null, File.Exists(Path.Combine(scope.Root, path)) ? File.ReadAllText(Path.Combine(scope.Root, path)) : null);
+                    CodeDesign.KeepVariant(store, session, chosen.Path);
                     Term.Line("  " + CodeDesign.Words.VariantsHint(chosen.VariantOf ?? chosen.Name));
                     return;
                 }

@@ -661,10 +661,11 @@ public enum DesignRecord {
         session.pendingNote = note.contains(header) ? note + "\n" + item : note + "\n\n" + header + "\n" + item
     }
 
-    /// The files' text now; nil for a file that does not exist.
-    public static func read(_ workspace: Workspace, _ paths: [String]) -> [String: String?] {
+    /// The files' text before a change; nil for a file that does not exist. One that is there and can't be read is an error
+    /// before anything is written: Undo could not bring back what is in it, and would remove the file as a new one.
+    public static func read(_ workspace: Workspace, _ paths: [String]) throws -> [String: String?] {
         var found: [String: String?] = [:]
-        for path in paths { found[path] = workspace.exists(path) ? (try? workspace.read(path)) : nil }
+        for path in paths { found[path] = try workspace.exists(path) ? workspace.read(path) : nil }
         return found
     }
 
@@ -703,7 +704,7 @@ public enum DesignRecord {
     public static func textEdit(_ session: inout Session, workspace: Workspace, frame: String, old: String, new: String, selector: String, description: String,
                                 x: Double = 0, y: Double = 0) throws -> DesignTextEdit.Outcome {
         let path = DesignState.normalize(frame)
-        let before = read(workspace, [path])
+        let before = try read(workspace, [path])
         let outcome = try DesignTextEdit.apply(workspace, frame: path, old: old, new: new, selector: selector, description: description, x: x, y: y)
         DesignTextEdit.record(outcome, in: &session)
         if case .written(let note) = outcome { record(&session, workspace: workspace, before: before, paths: [path], note: note) }
@@ -712,8 +713,11 @@ public enum DesignRecord {
 
     /// Keep on knobs, recorded: each changed value written into the frame or tokens.css.
     public static func keepKnobs(_ session: inout Session, workspace: Workspace, values: [(DesignKnob, String)], frame: DesignFrame, state: DesignState) throws -> [String] {
-        let files = [frame.path] + (state.system?.tokensFile.map { [$0] } ?? [])
-        let before = read(workspace, files)
+        // Only the files these knobs are in have to be readable.
+        var files: [String] = []
+        if values.contains(where: { $0.0.source == .frame }) { files.append(frame.path) }
+        if let tokens = state.system?.tokensFile, values.contains(where: { $0.0.source == .tokens }) { files.append(tokens) }
+        let before = try read(workspace, files)
         var lines: [String] = []
         for (knob, value) in values {
             let file = try DesignKnobs.keep(workspace, knob: knob, value: value, frame: frame, state: state)
@@ -729,7 +733,7 @@ public enum DesignRecord {
         let pick = DesignState.normalize(chosen)
         guard let original = state.frame(pick)?.variantOf else { throw MasonError("\(pick) is not a variant.") }
         let involved = [original] + state.frames.filter { $0.variantOf == original }.map(\.path)
-        let before = read(workspace, involved)
+        let before = try read(workspace, involved)
         // What Keep this one replaces is saved as versions first, so nothing a variant did is lost (design-live.md §5).
         for path in involved { if let text = before[path] ?? nil { DesignVersions.save(workspace, frame: path, content: text, who: path == pick ? "mason" : "you", request: DesignWords.keepThisOne) } }
         let moves = try DesignVariants.keep(workspace, chosen: pick, state: state)

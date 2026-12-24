@@ -29,17 +29,17 @@ static class CodeToolFailure
     public static bool Moved(Exception error) => error is PlaywrightException &&
         (error.Message.Contains("Execution context was destroyed", StringComparison.Ordinal) || error.Message.Contains("Cannot find context with specified id", StringComparison.Ordinal));
 
-    /// <summary>Why a file could not be written or deleted, by its name in the project. What Mason says itself stays as it is.</summary>
-    public static string Unwritten(string path, string full, bool delete, Exception error)
+    /// <summary>Why a file could not be "written", "deleted" or "read", by its name in the project. What Mason says itself stays as it is.</summary>
+    public static string CouldNot(string path, string full, string done, Exception error)
     {
         if (error is CodeWorkspacePathException || (error.HResult & 0xffff0000) != 0x80070000) return Words(error);
-        return path + " could not be " + (delete ? "deleted" : "written") + (error.HResult & 0xffff) switch
+        return path + " could not be " + done + (error.HResult & 0xffff) switch
         {
             2 or 3 => ": it is not there any more.",
             32 or 33 => ": another program has it open.",
             39 or 112 => ": the disk is full.",
             _ when Directory.Exists(full) => ": a folder has its name.",
-            _ when new FileInfo(full) is { Exists: true, IsReadOnly: true } => ": it is marked read-only.",
+            _ when done != "read" && new FileInfo(full) is { Exists: true, IsReadOnly: true } => ": it is marked read-only.",
             _ => "."
         };
     }

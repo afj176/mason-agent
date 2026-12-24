@@ -227,7 +227,7 @@ final class WhatStaysOutOfTheCommitTests: XCTestCase {
     func testFilesYouChangedInTheDesignTab() async throws {
         let project = try project(), mine = ["a.txt": "a\nmore\nmine\n", "c.txt": "c\nmine\n", "new.txt": "mine\n"], paths = mine.keys.sorted()
         try await ask(project, [add("more", "a", "b"), add("never", "d")], stop: 2)
-        let workspace = try Workspace(path: project.root.path), before = DesignRecord.read(workspace, paths)
+        let workspace = try Workspace(path: project.root.path), before = try DesignRecord.read(workspace, paths)
         for (path, text) in mine { try project.write(path, text) }
         XCTAssertEqual(DesignRecord.record(&project.session, workspace: workspace, before: before, paths: paths, note: "Changed text"), paths)
         try await ask(project, [add("again", "a", "b", "c", "d", "new")])

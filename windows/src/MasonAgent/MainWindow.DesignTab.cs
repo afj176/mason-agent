@@ -485,15 +485,13 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, file);
+                int kept = CodeDesign.KeepLook(host.Store, s, file, values);
                 // The pages keep the values they show until they are read again with the file's own.
                 Post(new { look = new Dictionary<string, string>(), kept = 1 });
                 lookBar.Reset();
-                int kept = CodeDesign.KeepLook(s.Workspace, file, values);
                 host.Note(s, DesignLook.Note(values, file));
-                CodeDesign.Record(host.Store, s, file, before, ReadDesignFile(s.Workspace, file), DesignLook.Kept(kept, Path.GetFileName(file)));
-                host.Say(DesignLook.Kept(kept, Path.GetFileName(file)));
                 OpenLook(false); host.Changed();
+                host.Say(DesignLook.Kept(kept, Path.GetFileName(file)));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
         }
@@ -536,17 +534,10 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                foreach (var path in use.Paths)
-                {
-                    if (ReadDesignFile(s.Workspace, path) is not { } before) continue;
-                    var after = DesignMatch.UseTitle(before, use.Token);
-                    if (after == before) continue;
-                    CodeDesign.WriteFrame(s.Workspace, path, after);
-                    CodeDesign.Record(host.Store, s, path, before, after, "Matched the title size");
-                }
+                CodeDesign.Change(host.Store, s, use.Paths, (_, text) => DesignMatch.UseTitle(text, use.Token), _ => "Matched the title size");
                 host.Note(s, DesignMatch.Matched(use.Px, use.Paths.Count) + " " + string.Join(", ", use.Paths) + " now use " + use.Token + ".");
-                host.Say(DesignMatch.Matched(use.Px, use.Paths.Count));
                 matchFlyout.Hide(); host.Changed();
+                host.Say(DesignMatch.Matched(use.Px, use.Paths.Count));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or InvalidDataException) { host.Say(e.Message); }
         }
@@ -631,22 +622,13 @@ public sealed partial class MainWindow
         knobKeep.Click += (_, _) =>
         {
             if (host.Current() is not { } s || pendingKnobs.Count == 0) return;
-            try { CodeDesign.EnsureIdle(s); } catch (InvalidOperationException e) { host.Say(e.Message); return; }
-            var kept = new List<string>();
-            foreach (var (knob, value) in pendingKnobs.Values.ToArray())
-            {
-                try
-                {
-                    var before = ReadDesignFile(s.Workspace, knob.File);
-                    var file = CodeDesign.KeepKnob(s.Workspace, knob, value);
-                    CodeDesign.NoteForModel(s, CodeDesign.Words.KnobKept(knob.Variable, value, file));
-                    CodeDesign.Record(host.Store, s, file, before, ReadDesignFile(s.Workspace, file), "Kept " + knob.Label + " in " + file);
-                    kept.Add(knob.Label);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
-            }
+            // Unless every file they are in can be read, none is written, and they stay as they are set.
+            string? missed;
+            try { CodeDesign.EnsureIdle(s); missed = CodeDesign.KeepKnobs(host.Store, s, pendingKnobs.Values.ToArray()); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); return; }
             pendingKnobs.Clear(); Post(new { reset = 1 });
             host.Changed(); RenderKnobs();
+            if (missed != null) host.Say(missed);
         };
 
         // ── comment and edit text ────────────────────────────────────────────────────────────────────────────
@@ -693,16 +675,12 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, frame) ?? "";
                 var relative = Path.GetRelativePath(Path.GetDirectoryName(frame.Replace('/', Path.DirectorySeparatorChar)) ?? "", target.Replace('/', Path.DirectorySeparatorChar)).Replace('\\', '/');
-                var after = DesignAdjust.LinkTo(before, element.Tag, element.Index, relative);
-                if (after == before) return;
-                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), after);
-                CodeDesign.Record(host.Store, s, frame, before, after, "Linked " + element.Selector + " to " + Path.GetFileName(target));
+                if (CodeDesign.Change(host.Store, s, [frame], (_, text) => DesignAdjust.LinkTo(text, element.Tag, element.Index, relative), _ => "Linked " + element.Selector + " to " + Path.GetFileName(target)).Length == 0) return;
                 host.Note(s, Words.Linked(frame, DesignAdjust.Element(new(frame, element.Selector, element.Text, element.Tag, element.Index, "", "", "")), target));
                 host.Changed();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or InvalidDataException) { host.Say(e.Message); }
         }
         // The bar above the message box (board I).
         adjustBar = BuildAdjustBar(
@@ -717,19 +695,13 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                foreach (var group in live.Adjustments().GroupBy(a => a.Frame, StringComparer.OrdinalIgnoreCase))
-                {
-                    var before = ReadDesignFile(s.Workspace, group.Key) ?? "";
-                    var after = DesignAdjust.ApplyMyself(before, group.ToArray());
-                    if (after == before) continue;
-                    File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(group.Key), after);
-                    CodeDesign.Record(host.Store, s, group.Key, before, after, Words.Applied(group.Key, group.Count()));
-                    host.Note(s, Words.Applied(group.Key, group.Count()) + ": " + string.Join("; ", group.Select(a => DesignAdjust.Element(a) + " " + a.Property + " " + a.Old + " → " + a.New)));
-                }
+                var pages = live.Adjustments().GroupBy(a => CodeDesign.Normalize(a.Frame), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
+                foreach (var page in CodeDesign.Change(host.Store, s, pages.Keys, (page, text) => DesignAdjust.ApplyMyself(text, pages[page]), page => Words.Applied(page, pages[page].Length)))
+                    host.Note(s, Words.Applied(page, pages[page].Length) + ": " + string.Join("; ", pages[page].Select(a => DesignAdjust.Element(a) + " " + a.Property + " " + a.Old + " → " + a.New)));
                 live.ClearAdjustments(); CodeDesign.RaiseLive(s.Workspace);
                 host.Changed();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or InvalidDataException) { host.Say(e.Message); }
         }
         async Task SendAdjustments()
         {
@@ -758,10 +730,7 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, frame);
-                var text = DesignVersions.Read(s.Workspace, frame, version.File);
-                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), text);
-                CodeDesign.Record(host.Store, s, frame, before, text, Words.Restored(frame, version));
+                CodeDesign.Restore(host.Store, s, frame, version);
                 host.Note(s, Words.Restored(frame, version));
                 shownVersion = null; versionNow = false;
                 host.Changed(); Reload([frame]); SendHistory();
@@ -841,11 +810,7 @@ public sealed partial class MainWindow
                     try
                     {
                         CodeDesign.EnsureIdle(owner);
-                        var folder = CodeDesign.FolderOf(owner.Workspace) ?? CodeDesign.Folder;
-                        var files = new[] { folder + "/DESIGN.md", folder + "/tokens.css" };
-                        var before = files.ToDictionary(f => f, f => ReadDesignFile(owner.Workspace, f));
-                        var written = proposal.Finish(owner.Workspace);
-                        foreach (var f in written) CodeDesign.Record(host.Store, owner, f, before.GetValueOrDefault(f), ReadDesignFile(owner.Workspace, f), "Kept " + proposal.Items.Count(i => i.Kept) + " design-system items");
+                        var written = proposal.Finish(host.Store, owner);
                         host.Note(owner, Words.ReviewCount(proposal.Items.Count, proposal.Items.Count(i => i.Kept)) + " · wrote " + string.Join(", ", written));
                         reviewOpen = false; host.Changed(); RenderReview();
                     }
@@ -892,19 +857,16 @@ public sealed partial class MainWindow
             try { CodeDesign.EnsureIdle(s); } catch (InvalidOperationException e) { host.Say(e.Message); Reload([frame]); return; }
             try
             {
-                var before = ReadDesignFile(s.Workspace, frame);
-                if (CodeDesign.EditText(s.Workspace, frame, old, now))
+                if (CodeDesign.EditText(host.Store, s, frame, old, now))
                 {
-                    CodeDesign.Record(host.Store, s, frame, before, ReadDesignFile(s.Workspace, frame), "Changed text in " + frame);
                     host.Note(s, Words.TextChanged(Path.GetFileName(frame), old, now));
                     host.Changed();
                     return;
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); Reload([frame]); return; }
             // More than once (or nowhere): the change becomes a comment chip instead.
-            host.Say(Words.Ambiguous(old));
-            AddComment(s, new(Guid.NewGuid(), frame, selector, old, description, x, y, $"Change \"{old}\" to \"{now}\""));
+            if (AddComment(s, new(Guid.NewGuid(), frame, selector, old, description, x, y, $"Change \"{old}\" to \"{now}\""))) host.Say(Words.Ambiguous(old));
             Reload([frame]);
         }
 
@@ -1125,15 +1087,8 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var folder = CodeDesign.FolderOf(s.Workspace) ?? CodeDesign.Folder;
-                var original = CodeDesign.Describe(chosen, folder, "").VariantOf;
-                if (original == null) return;
-                // Every file Keep this one can touch, before: so Changes and Undo cover it.
-                var family = (panel.State?.Frames ?? []).Where(f => f.Path.Equals(original, StringComparison.OrdinalIgnoreCase) || (f.VariantOf?.Equals(original, StringComparison.OrdinalIgnoreCase) ?? false)).Select(f => f.Path).Append(original).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                var before = family.ToDictionary(p => p, p => ReadDesignFile(s.Workspace, p), StringComparer.OrdinalIgnoreCase);
-                var changed = CodeDesign.KeepVariant(s.Workspace, chosen);
-                CodeDesign.NoteForModel(s, CodeDesign.Words.VariantKept(CodeDesign.Normalize(chosen), original));
-                foreach (var path in changed) CodeDesign.Record(host.Store, s, path, before.GetValueOrDefault(path), ReadDesignFile(s.Workspace, path), "Kept " + Path.GetFileName(chosen) + " as " + Path.GetFileName(original));
+                if (CodeDesign.Describe(chosen, CodeDesign.FolderOf(s.Workspace) ?? CodeDesign.Folder, "").VariantOf == null) return;
+                var original = CodeDesign.KeepVariant(host.Store, s, chosen);
                 CodeDesign.Live(s.Id).ClearVariants(original);
                 Focus(original);
                 host.Changed();
@@ -1234,12 +1189,6 @@ public sealed partial class MainWindow
         };
         RenderRows();
         return panel;
-    }
-
-    static string? ReadDesignFile(string workspace, string relative)
-    {
-        try { var full = new CodeWorkspace(workspace).Resolve(CodeDesign.Normalize(relative)); return File.Exists(full) ? File.ReadAllText(full) : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>#rgb, #rrggbb, #rrggbbaa or rgb()/rgba() as a colour; anything else (oklch, a var) has no well.</summary>
