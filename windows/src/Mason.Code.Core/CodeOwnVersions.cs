@@ -34,6 +34,9 @@ sealed class CodeOwnVersions(CodeSession session, CodeWorkspace scope, CodeUserS
     internal static bool Same(CodeChange change, string? text) => change.AfterMissing ? text == null
         : text != null && (text == change.After || IsOwn(change, HashOf(text, false)) || IsOwn(change, HashOf(text, true)));
 
+    /// <summary>The same for what a request notes about its own edit of the file.</summary>
+    internal static bool Same(TurnEdit edit, string? text) => text == null ? edit.AfterHash.Length == 0 : edit.AfterHash == HashOf(text, false) || edit.AfterHash == HashOf(text, true);
+
     static string HashOf(string text, bool bom) => CodeProtocol.Hash(CodeWorkspace.TextBytes(text, bom));
 
     /// <summary>Before a step in which Mason's own work can change files without an edit tool: a command, a workflow or a hook. A

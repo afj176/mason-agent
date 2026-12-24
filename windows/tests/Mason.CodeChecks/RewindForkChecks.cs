@@ -108,6 +108,23 @@ static class RewindForkChecks
                 name + ": its edits go back, and what else changed is named: " + p.Read("a.txt").Trim() + " · " + went.Summary);
         }
 
+        // A page the user went on typing in, and then changed in the Design tab. Nothing that goes back passes what they typed.
+        foreach (bool stopped in new[] { false, true })
+        foreach (bool made in new[] { false, true })
+        {
+            string name = "A page " + (made ? "the run made" : "that was there before") + (stopped ? ", of a request Mason was stopped in" : "") + ", typed in and changed in the Design tab";
+            string drawn = "<h1>Hello</h1>\n", typed = drawn + "<p>mine</p>\n", tab = typed.Replace("Hello", "Welcome");
+            var p = new Project(store, root, "design-tab" + (stopped ? "-stopped" : "") + (made ? "-made" : ""), git: false); p.Write("b.txt", "bee\n"); if (!made) p.Write("page.html", "<h1>Hi</h1>\n");
+            await p.Do("Request one", null, [.. made ? [Make("page.html", drawn)] : Edit("page.html", "Hi", "Hello"), .. Edit("b.txt", "bee", "boo")]); began = p.Request.Id;
+            if (stopped) p.Request.SnapshotAfter = null;
+            p.Write("page.html", tab); CodeDesign.Record(store, p.Session, "page.html", typed, tab, "Changed text in page.html");
+            await p.Do("Request two", null, Edit("page.html", "mine", "mine, by Mason")); CodeRewind.Undo(store, p.Session, p.Request.Id);
+            check(p.Read("page.html") == tab, name + ": undoing the next request leaves both: " + p.Read("page.html").ReplaceLineEndings("|"));
+            went = CodeTurnRewind.Apply(store, p.Session, began, RewindScope.Files);
+            check(p.Read("page.html") == (stopped ? typed : tab) && p.Read("b.txt") == "bee\n" && went.Files!.Conflicts.SequenceEqual(stopped ? [] : ["page.html"]),
+                name + ": a rewind doesn't go past what was typed: " + p.Read("page.html").ReplaceLineEndings("|") + " · " + went.Summary);
+        }
+
         // A request that moved to a very different branch: Mason keeps only the names of so many versions, and Git has them.
         var wide = new Project(store, root, "wide-branch");
         for (int i = 0; i < 260; i++) wide.Write($"src/{i}.txt", "main " + i + "\n");

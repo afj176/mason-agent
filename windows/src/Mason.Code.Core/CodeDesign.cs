@@ -542,8 +542,8 @@ public static partial class CodeDesign
     public static void Record(CodeStore store, CodeSession session, string path, string? before, string? after, string action = "Changed the design")
     {
         path = Normalize(path);
-        // The change joins the latest request's changes, merged per file like a model write, so Undo run and rewind go
-        // back to before that request. A session with no request yet gets a turn of its own, named by what was done.
+        // The change joins the latest request's changes, merged per file like a model write. A session with no request yet
+        // gets a turn of its own, named by what was done.
         var turn = session.Turns.LastOrDefault(t => t.Role == "user" && !t.Rewound);
         if (turn == null)
         {
@@ -556,7 +556,8 @@ public static partial class CodeDesign
         catch (IOException) { }
         int at = turn.Edits.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
         if (at < 0) turn.Edits.Add(new(path, before, marked, afterHash));
-        else turn.Edits[at] = turn.Edits[at] with { AfterHash = afterHash };
+        // What the user typed in the file since is where the request's part of it begins now (docs/design/review-fixes.md §2).
+        else turn.Edits[at] = CodeOwnVersions.Same(turn.Edits[at], before) ? turn.Edits[at] with { AfterHash = afterHash } : new(path, before, marked, afterHash);
         var change = session.Changes.LastOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
         // A file the user edited outside Mason since begins a change of its own (docs/design/review-fixes.md §2).
         if (change != null && !CodeOwnVersions.Same(change, before)) { CodeFileEdit.Close(change); change = null; }
