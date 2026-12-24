@@ -203,7 +203,8 @@ public static class CodePageCheck
             int acted = -1; string before = "";
             void Arrived()
             {
-                if (acted >= 0 && results[acted] is { Ok: true, Detail: "" } earlier && Where(page) != before) results[acted] = earlier with { Detail = "the page is now " + Where(page) };
+                if (acted >= 0 && results[acted] is { Ok: true, Detail: "" } earlier && Where(page) != before)
+                    results[acted] = Away(page) ? earlier with { Ok = false, Detail = CodeIsolatedBrowser.Left } : earlier with { Detail = "the page is now " + Where(page) };
                 acted = -1;
             }
             foreach (var step in steps)
@@ -231,11 +232,13 @@ public static class CodePageCheck
                                 }
                     }
                 }
+                // What the browser shows in place of another site is not a page of the project.
+                if (done.Ok && Away(page)) done = new(step.Action, false, CodeIsolatedBrowser.Left);
                 results.Add(done);
                 if (!done.Ok) break;
             }
             string? shown = null;
-            for (int attempt = 0; shown == null && attempt < 3; attempt++)
+            for (int attempt = 0; shown == null && attempt < 3 && !Away(page); attempt++)
                 try { shown = await page.EvaluateAsync<string>(StateScript); }
                 catch (Exception e) when (Failure(e))
                 {
@@ -243,7 +246,8 @@ public static class CodePageCheck
                     await Settle(page);
                 }
             Arrived();
-            using var state = JsonDocument.Parse(shown!);
+            if (shown == null || Away(page)) return "";
+            using var state = JsonDocument.Parse(shown);
             title = state.RootElement.GetProperty("title").GetString() ?? "";
             text = state.RootElement.GetProperty("text").GetString() ?? "";
             controls = state.RootElement.GetProperty("controls").EnumerateArray().Select(c => c.GetString() ?? "").Take(MaxControls).ToArray();
@@ -252,6 +256,7 @@ public static class CodePageCheck
         }, ct, scriptErrors: errors, console: console); }
         // What the steps before it found is worth more than the reason the visit ended.
         catch (Exception e) when (results.Count > 0 && !ct.IsCancellationRequested && (Failure(e) || e is OperationCanceledException)) { errors.Add(CodeToolFailure.Words(e)); }
+        if (results.Any(r => r.Detail == CodeIsolatedBrowser.Left)) errors.Remove(CodeIsolatedBrowser.Left); // the step says it
         if (text.Length > MaxText) text = text[..MaxText] + "…";
         string[] messages; lock (console) messages = console.ToArray();
         return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas) { Console = messages, Screenshot = shot, Captured = captured };
@@ -264,7 +269,8 @@ public static class CodePageCheck
         try { await page.WaitForLoadStateAsync(Microsoft.Playwright.LoadState.Load, new() { Timeout = 10000 }); }
         catch (Exception e) when (Failure(e)) { }
     }
-    static string Where(Microsoft.Playwright.IPage page) => page.Url.StartsWith(CodeIsolatedBrowser.Origin + "/", StringComparison.Ordinal) ? Uri.UnescapeDataString(page.Url[(CodeIsolatedBrowser.Origin.Length + 1)..]) : page.Url;
+    static bool Away(Microsoft.Playwright.IPage page) => !page.Url.StartsWith(CodeIsolatedBrowser.Origin + "/", StringComparison.Ordinal);
+    static string Where(Microsoft.Playwright.IPage page) => Away(page) ? page.Url : Uri.UnescapeDataString(page.Url[(CodeIsolatedBrowser.Origin.Length + 1)..]);
 
     static async Task<(bool Ok, string Detail)> Canvas(Microsoft.Playwright.IPage page)
     {

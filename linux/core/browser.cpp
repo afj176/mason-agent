@@ -53,14 +53,23 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
   var q = new URLSearchParams(location.search), out = { steps: [], errors: [], title: '', text: '' }, f = document.getElementById('f');
   function done() { document.getElementById('mason-result').textContent = 'MASON:' + btoa(unescape(encodeURIComponent(JSON.stringify(out)))) + ':MASON'; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-  // The page in the frame. One that left the project for another site can't be read.
-  function doc() { var d = f.contentDocument; if (!d) throw new Error('the page left this project for another site, which the check does not read'); return d; }
   // Requests the page has in flight (fetch and XMLHttpRequest); a check after a click or fill waits for them.
-  function track() { var w = f.contentWindow; if (!w || w.__masonPending !== undefined) return; w.__masonPending = 0; var of = w.fetch; if (of) w.fetch = function () { w.__masonPending++; return of.apply(this, arguments).finally(function () { w.__masonPending--; }); }; var X = w.XMLHttpRequest; if (X) { var os = X.prototype.send; X.prototype.send = function () { w.__masonPending++; this.addEventListener('loadend', function () { w.__masonPending--; }); return os.apply(this, arguments); }; } } async function settle() { var t = Date.now(); await sleep(50); doc(); while (((f.contentWindow || {}).__masonPending || 0) > 0 && Date.now() - t < 15000) await sleep(50); }
+  function track() { var w = f.contentWindow; if (!w || w.__masonPending !== undefined) return; w.__masonPending = 0; var of = w.fetch; if (of) w.fetch = function () { w.__masonPending++; return of.apply(this, arguments).finally(function () { w.__masonPending--; }); }; var X = w.XMLHttpRequest; if (X) { var os = X.prototype.send; X.prototype.send = function () { w.__masonPending++; this.addEventListener('loadend', function () { w.__masonPending--; }); return os.apply(this, arguments); }; } } async function settle() { var t = Date.now(); await sleep(50); while (f.contentDocument && (f.contentWindow.__masonPending || 0) > 0 && Date.now() - t < 15000) await sleep(50); }
+  // The page may open another one, or move on while it is read (docs/design/review-fixes.md §7): the steps go on with the
+  // page that is there once it has loaded, and what the pages before it reported stays in the result.
+  var left = 'The page navigated away from the project.', heard = [];
+  function doc() { if (!f.contentDocument) throw new Error(left); return f.contentDocument; }
+  async function loaded() {
+    for (var t = Date.now(); doc().readyState !== 'complete' && Date.now() - t < 5000;) await sleep(50);
+    if (!doc().body) throw new Error('The page moved on while it was being read. Read it again now that it has settled.');
+  }
+  function where() { var at = f.contentDocument ? f.contentWindow.location.href.slice(location.origin.length + 1) : ''; try { return decodeURI(at); } catch (e) { return at; } }
+  function listen() { var w = f.contentDocument && f.contentWindow; if (w && w.__masonErrors && !heard.some(function (h) { return h[0] === w.__masonErrors; })) heard.push([w.__masonErrors, w.__masonConsole || []]); }
+  f.addEventListener('load', function () { if (f.contentDocument) { track(); listen(); } });
   try {
     var steps = JSON.parse(decodeURIComponent(escape(atob(q.get('steps') || 'W10='))));
     if (steps.length && steps[0].action === 'viewport') { f.style.width = Number(steps[0].width) + 'px'; steps.shift(); }
-    await new Promise(function (r) { f.onload = r; f.src = q.get('page'); }); track();
+    await new Promise(function (r) { f.onload = r; f.src = q.get('page'); });
     await sleep(300);
     function find(s) {
       if (s.selector) return doc().querySelector(s.selector);
@@ -70,8 +79,9 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
       return all.filter(function (e) { return label(e) === want; })[0] || all.filter(function (e) { return e.children.length === 0 && label(e).indexOf(want) >= 0; })[0] || null;
     }
     for (var i = 0; i < steps.length; i++) {
-      var s = steps[i], r = { action: s.action, ok: false, detail: '' };
+      var s = steps[i], r = { action: s.action, ok: false, detail: '' }, before = where();
       try {
+        await loaded();
         var body = function () { return String(doc().body.innerText || ''); };
         if (s.action === 'click') { var e = find(s); if (!e) throw new Error('nothing on the page matches'); e.click(); await sleep(s.wait || 300); await settle(); r.ok = true; }
         else if (s.action === 'fill') {
@@ -87,9 +97,9 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
           // Give requestAnimationFrame loops time to draw, then count the colours (to 5 bits a channel, at most 64) each visible canvas shows.
           // Virtual time runs ahead of real frames, so the wait also lasts until the page has had a few real frames.
           await sleep(1500);
-          var cw = f.contentWindow, frames = 0;
-          for (var tries = 0; frames < 3 && tries < 40; tries++) await Promise.race([new Promise(function (done) { cw.requestAnimationFrame(function () { frames++; done(); }); }), sleep(100)]);
-          var cd = doc(), width = parseInt(f.style.width, 10) || 1280, canvases = [];
+          var frames = 0;
+          for (var tries = 0; frames < 3 && tries < 40; tries++) await Promise.race([new Promise(function (done) { f.contentWindow.requestAnimationFrame(function () { frames++; done(); }); }), sleep(100)]);
+          var cd = doc(), cw = f.contentWindow, width = parseInt(f.style.width, 10) || 1280, canvases = [];
           Array.prototype.slice.call(cd.querySelectorAll('canvas')).forEach(function (c) {
             var rect = c.getBoundingClientRect(), st = cw.getComputedStyle(c);
             if (rect.width < 2 || rect.height < 2 || st.visibility === 'hidden' || st.display === 'none') return;
@@ -165,18 +175,23 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
           r.ok = true; r.detail = from.length + ' elements';
         }
         else throw new Error('unknown action; use click, fill, scroll, press, hover, screenshot, capture, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
-      } catch (error) { r.detail = String(error && error.message || error); }
+        doc(); listen();
+        if (r.ok && !r.detail && where() !== before) r.detail = 'the page is now ' + where();
+      } catch (error) { r.ok = false; r.detail = String(error && error.message || error); }
       out.steps.push(r);
       if (!r.ok) break;
     }
-    out.title = doc().title; out.text = String(doc().body.innerText || '').slice(0, 6000);
-    out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
-    out.console = (f.contentWindow.__masonConsole || []).slice(0, 40);
-    out.controls = Array.prototype.slice.call(doc().querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,textarea,[role=button]')).filter(function (e) { return e.getClientRects().length > 0; }).slice(0, 64).map(function (e) {
-      var kind = e.tagName.toLowerCase(), selector = e.id ? '#' + e.id : kind + (e.name ? '[name="' + e.name + '"]' : '');
-      return selector + ' | ' + kind + ' | ' + String(e.getAttribute('aria-label') || e.innerText || e.placeholder || e.value || e.name || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-    });
+    if (f.contentDocument) {
+      await loaded();
+      out.title = doc().title; out.text = String(doc().body.innerText || '').slice(0, 6000);
+      out.controls = Array.prototype.slice.call(doc().querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,textarea,[role=button]')).filter(function (e) { return e.getClientRects().length > 0; }).slice(0, 64).map(function (e) {
+        var kind = e.tagName.toLowerCase(), selector = e.id ? '#' + e.id : kind + (e.name ? '[name="' + e.name + '"]' : '');
+        return selector + ' | ' + kind + ' | ' + String(e.getAttribute('aria-label') || e.innerText || e.placeholder || e.value || e.name || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+      });
+    } else if (out.steps.every(function (r) { return r.ok; })) out.errors.push(left);
   } catch (error) { out.errors.push('The check could not run: ' + String(error && error.message || error)); }
+  listen(); out.console = [];
+  heard.forEach(function (h) { out.errors = out.errors.concat(h[0]).slice(0, 20); out.console = out.console.concat(h[1]).slice(0, 40); });
   done();
 })();
 </script>
@@ -852,7 +867,7 @@ std::string report(const Result& result, const std::string& page) {
     std::string text = std::string(result.passed() ? "PASSED" : "FAILED") + ": " + page + (result.title.empty() ? "" : "  ·  title: " + result.title);
     for (size_t i = 0; i < result.steps.size(); i++) {
         const Step& step = result.steps[i];
-        text += "\n" + std::to_string(i + 1) + ". " + step.action + ": " + (step.ok ? "ok" : "FAILED" + (step.detail.empty() ? "" : " (" + step.detail + ")"));
+        text += "\n" + std::to_string(i + 1) + ". " + step.action + ": " + (step.ok ? "ok" : "FAILED") + (step.detail.empty() ? "" : " (" + step.detail + ")");
     }
     if (!result.errors.empty()) {
         text += "\nScript errors:";

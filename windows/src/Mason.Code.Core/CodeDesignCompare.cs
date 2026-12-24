@@ -45,6 +45,9 @@ public static partial class CodeDesignRender
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException) { return []; }
     }
 
+    /// <summary>How long the preview may take for one step, such as opening the page. Checks shorten it.</summary>
+    internal static TimeSpan Patience { get; set; } = TimeSpan.FromSeconds(20);
+
     static bool Loopback(Uri uri) => uri.Scheme is "http" or "https" && (uri.IsLoopback || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A page at the frame's size: a project file in the sandbox (as frames are), or a loopback preview URL with
@@ -68,8 +71,8 @@ public static partial class CodeDesignRender
             else try { if (u != null && await Fetch(route, u) is { } answer) await route.FulfillAsync(new() { Response = answer }); else await route.AbortAsync(); } catch (PlaywrightException) { }
         });
         var page = await context.NewPageAsync();
-        page.SetDefaultTimeout(20000);
-        await page.GotoAsync(url.ToString(), new() { WaitUntil = WaitUntilState.Load, Timeout = 20000 });
+        page.SetDefaultTimeout((float)Patience.TotalMilliseconds);
+        await page.GotoAsync(url.ToString(), new() { WaitUntil = WaitUntilState.Load });
         try { await page.EvaluateAsync("() => document.fonts ? document.fonts.ready.then(() => true) : true"); } catch (PlaywrightException) { }
         await page.WaitForTimeoutAsync(400);
         var shot = await page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
@@ -158,7 +161,8 @@ public static partial class CodeDesignRender
         var (framePng, frameElements) = await Shoot(browser, workspace, frame, w, h, deadline.Token);
         (byte[] Png, IReadOnlyList<DesignElement> Elements) built;
         try { built = await Shoot(browser, workspace, target, w, h, deadline.Token); }
-        catch (PlaywrightException e) { throw new InvalidOperationException(CodeDesign.Words.CompareEmpty, e); }
+        // A server that takes the request and never answers ends in the second one.
+        catch (Exception e) when (e is PlaywrightException or TimeoutException) { throw new InvalidOperationException(CodeDesign.Words.CompareEmpty, e); }
         var a = DesignPng.Decode(framePng); var b = DesignPng.Decode(built.Png);
         var regions = DesignCompare.Regions(a, b);
         var diffs = DesignCompare.Differences(regions, frameElements, built.Elements);

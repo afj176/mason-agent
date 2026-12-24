@@ -2307,6 +2307,12 @@ static void test_browser() {
     CHECK(browser::respond("/%2e%2e/secret.html", workspace).status == 404);
     CHECK(browser::respond("/site/missing.html", workspace).status == 404);
 
+    // The report names the page a step led to (docs/design/review-fixes.md §7).
+    browser::Result led;
+    led.title = "About us";
+    led.steps = {{"click", true, "the page is now about.html"}, {"expect_text", true, ""}, {"hover", false, "nothing on the page matches"}};
+    CHECK(starts_with(browser::report(led, "index.html"), "FAILED: index.html  ·  title: About us\n1. click: ok (the page is now about.html)\n2. expect_text: ok\n3. hover: FAILED (nothing on the page matches)\n"));
+
     if (browser::find().empty()) {
         std::cout << "  (no browser on this computer: the real-browser part was not run)\n";
         return;
@@ -2327,6 +2333,21 @@ static void test_browser() {
 
     const browser::Result broken = browser::run(workspace, "site/broken.html");
     CHECK(!broken.passed() && broken.errors.size() == 1 && broken.errors[0].find("missing") != std::string::npos && broken.text.find("Shown") != std::string::npos);
+
+    // A page may open another one (docs/design/review-fixes.md §7): the steps go on with the page that is there then, the
+    // step says which one, and what the page before it reported stays.
+    box.write("away/index.html", "<!doctype html><title>Home</title><h1>Home</h1><a href='about.html'>About</a> <a href='https://elsewhere.example/'>Away</a><script>throw new Error('home is broken')</script>");
+    box.write("away/about.html", "<!doctype html><title>About us</title><h1>About us</h1><p>Since 1998</p>");
+    box.write("away/soon.html", "<!doctype html><title>Soon</title><p>On the way</p><script>console.log('on the way');setTimeout(() => location.href = 'about.html', 400)</script>");
+    const browser::Result followed = browser::run(workspace, "away/index.html", json::array({{{"action", "click"}, {"text", "About"}}, {{"action", "expect_text"}, {"text", "Since 1998"}}}));
+    CHECK(followed.steps.size() == 2 && followed.steps[0].ok && followed.steps[0].detail == "the page is now away/about.html" && followed.steps[1].ok && followed.title == "About us");
+    CHECK(!followed.passed() && followed.errors.size() == 1 && followed.errors[0].find("home is broken") != std::string::npos);
+    const browser::Result moved = browser::run(workspace, "away/soon.html", json::array({{{"action", "wait"}, {"ms", 900}}, {{"action", "expect_heading"}, {"text", "About us"}}}));
+    CHECK(moved.passed() && moved.steps.size() == 2 && moved.steps[0].detail == "the page is now away/about.html" && moved.console == std::vector<std::string>{"log: on the way"});
+    // A page outside the project is not followed, and the step says so.
+    const browser::Result gone = browser::run(workspace, "away/index.html", json::array({{{"action", "click"}, {"text", "Away"}}, {{"action", "expect_text"}, {"text", "Home"}}}));
+    CHECK(gone.steps.size() == 1 && !gone.steps[0].ok && gone.steps[0].detail == "The page navigated away from the project.");
+    CHECK(std::none_of(gone.errors.begin(), gone.errors.end(), [](const std::string& error) { return error.find("could not run") != std::string::npos; }));
 
     // Scroll, press a key, hover, the console, and a picture of the page (computer-use.md §6).
     box.write("site/keys.html", "<!DOCTYPE html><title>Keys</title><input id=\"q\"><p id=\"said\">none</p><button id=\"tip\">Tip</button><p id=\"hint\"></p>"

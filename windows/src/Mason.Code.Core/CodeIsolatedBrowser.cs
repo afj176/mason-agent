@@ -64,6 +64,9 @@ internal static class CodeIsolatedBrowser
         return await Visit(browser,scope,path,1280,act,deadline.Token,live,scriptErrors,console);
     }
 
+    /// <summary>What a visit says when the page went to another site: only the project's own pages are read.</summary>
+    internal const string Left = "The page navigated away from the project.";
+
     internal static Task<IBrowser> Launch(IPlaywright driver)
     {
         var edge = new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles }
@@ -158,24 +161,27 @@ internal static class CodeIsolatedBrowser
         if(console!=null)page.Console+=(_,message)=>{if(message.Type=="warning" && message.Text.Contains("sandbox attribute",StringComparison.Ordinal))return;lock(console)if(console.Count<40)console.Add(message.Type+": "+(message.Text.Length>300?message.Text[..300]+"…":message.Text));};
         page.Popup += (_, _) => Record("Unexpected popup in the isolated browser.");
         page.SetDefaultTimeout(2200);
+        string? stuck=null;
+        await using var watch=new CodePageWatch(page,runtime,said=>stuck=said);
         try { await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.Load, Timeout = 15000 }); }
         catch(PlaywrightException e) when(errors.TryPeek(out var cause)) {
             throw new InvalidDataException("Page load failed: "+cause,e);
         }
         void ThrowPageErrors()
         {
+            if(stuck!=null)throw new InvalidDataException(stuck);
             if(scriptFailure!=null)throw new InvalidDataException(scriptFailure);
             if (errors.TryPeek(out var error)) throw new InvalidDataException(error);
         }
         if(scriptErrors==null)ThrowPageErrors();
         string observed;
         try { observed=await act(page,ct); }
-        catch(Exception) when(scriptErrors==null && !ct.IsCancellationRequested && scriptFailure!=null) { throw new InvalidDataException(scriptFailure); }
-        const string left = "The page navigated away from the project.";
+        catch(Exception) when(scriptErrors==null && !ct.IsCancellationRequested && (stuck??scriptFailure)!=null) { throw new InvalidDataException(stuck??scriptFailure); }
         bool away = page.Url != url && (!Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin);
-        if (away && scriptErrors == null) throw new InvalidDataException(left);
-        if (away) scriptErrors!.Add(left);
+        if (away && scriptErrors == null) throw new InvalidDataException(Left);
+        if (away) scriptErrors!.Add(Left);
         if(scriptErrors!=null){
+            if(stuck!=null)scriptErrors.Add(stuck);
             scriptErrors.AddRange(allScript.Distinct().Take(20));
             scriptErrors.AddRange(errors.Where(e=>allScript.IsEmpty || !e.StartsWith("JavaScript error",StringComparison.Ordinal)));
         }

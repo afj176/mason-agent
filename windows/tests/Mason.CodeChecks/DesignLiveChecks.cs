@@ -235,6 +235,17 @@ static class DesignLiveChecks
         string empty = "";
         try { await CodeDesignRender.Compare(workspace, "design/home.html", null, default); } catch (InvalidOperationException e) { empty = e.Message; }
         check(empty == "Mason could not open the built page. Set it in Preview, then Compare again.", "compare: with no preview and no matching page, the empty state");
+        var silent = Directory.CreateDirectory(Path.Combine(root, "design-silent")).FullName; Directory.CreateDirectory(Path.Combine(silent, "design")); Directory.CreateDirectory(Path.Combine(silent, ".mason"));
+        File.WriteAllText(Path.Combine(silent, "design", "home.html"), "<!doctype html><title>Home</title><h1>Home</h1>");
+        using (var preview = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            preview.Start(); File.WriteAllText(Path.Combine(silent, ".mason", "launch.json"), "{\"configurations\":[{\"port\":" + ((System.Net.IPEndPoint)preview.LocalEndpoint).Port + "}]}");
+            var patience = CodeDesignRender.Patience; CodeDesignRender.Patience = TimeSpan.FromSeconds(2); string said = "";
+            try { await CodeDesignRender.Compare(silent, "design/home.html", null, default); }
+            catch (Exception e) { said = e is InvalidOperationException ? e.Message : e.GetType().Name + ": " + e.Message; }
+            finally { CodeDesignRender.Patience = patience; }
+            check(said == CodeDesign.Words.CompareEmpty, "compare: a preview that takes the request and never answers can't be opened either: " + said);
+        }
         var withFix = new DesignCompareResult("design/home.html", "/index.html", "index.html", 160, 160, [], [], [], diffs);
         check(withFix.FixRequest(".mason/out/design/home-frame.png", ".mason/out/design/home-built.png").Contains("@.mason/out/design/home-built.png") && withFix.Check().Contains("1. a.cta “Start” (colour)"),
             "compare: Fix the differences sends the list with both pictures; the run's check lists them");

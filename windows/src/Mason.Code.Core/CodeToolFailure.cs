@@ -10,6 +10,7 @@ static class CodeToolFailure
 {
     public const string TookTooLong = "This did not finish in the time Mason gives it, so it was stopped. Try something smaller, or another way.";
     public const string PageMoved = "The page moved on while it was being read. Read it again now that it has settled.";
+    public const string PageClosed = "The page was closed.";
     public const string Internal = "Mason ran into a problem of its own with this step, so it may not have finished. Check what changed before you go on.";
 
     public static string Words(Exception error) => error switch
@@ -17,6 +18,7 @@ static class CodeToolFailure
         // A tool's own time limit. The user's Stop and the run's limit never come here.
         OperationCanceledException => TookTooLong,
         PlaywrightException when Moved(error) => PageMoved,
+        PlaywrightException when error.Message.Contains("Target closed", StringComparison.Ordinal) || error.Message.Contains("has been closed", StringComparison.Ordinal) => PageClosed,
         PlaywrightException or TimeoutException => FirstLine(error.Message, TookTooLong),
         AggregateException { InnerException: { } inner } => Words(inner),
         _ when Known(error) => error.Message,

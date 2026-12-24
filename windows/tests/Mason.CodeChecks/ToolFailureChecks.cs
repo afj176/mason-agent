@@ -98,6 +98,7 @@ static class ToolFailureChecks
         File.WriteAllText(Path.Combine(site.Workspace, "index.html"), "<title>Home</title><h1>Home</h1><a href='about.html'>About</a><a href='far.html'>Far</a><a href='https://elsewhere.example/'>Away</a>");
         File.WriteAllText(Path.Combine(site.Workspace, "about.html"), "<title>About us</title><h1>About us</h1><p>Since 1998</p>");
         File.WriteAllText(Path.Combine(site.Workspace, "far.html"), "<title>Far</title><p>On the way</p><script>setTimeout(()=>location.href='about.html',400)</script>");
+        File.WriteAllText(Path.Combine(site.Workspace, "strays.html"), "<title>Strays</title><p>Going</p><script>setTimeout(()=>location.href='https://elsewhere.example/',400)</script>");
         File.WriteAllText(Path.Combine(site.Workspace, "loop.html"), "<title>Loop</title><p>round</p><script>setTimeout(()=>location.reload(),5)</script>");
         var scope = new CodeWorkspace(site.Workspace);
         async Task<string> Visit(string page, params object[] steps) => CodePageCheck.Report(await CodePageCheck.Run(scope, page, CodePageCheck.ParseSteps(Json(steps)), default), page);
@@ -106,12 +107,25 @@ static class ToolFailureChecks
         var moved = await Visit("far.html", new { action = "wait", ms = 900 }, new { action = "expect_heading", text = "About us" });
         check(moved.StartsWith("PASSED"), "a page that moves on by itself while a step waits is read where it went: " + moved.ReplaceLineEndings(" "));
         var away = await Visit("index.html", new { action = "expect_text", text = "Home" }, new { action = "click", text = "Away" });
-        check(away.StartsWith("FAILED") && away.Contains("1. expect_text: ok") && away.Contains("The page navigated away from the project."), "a page that leaves the project says so, after the steps that worked: " + away.ReplaceLineEndings(" "));
+        check(away.StartsWith("FAILED") && away.Contains("1. expect_text: ok") && away.Contains("2. click: FAILED (The page navigated away from the project.)"), "a page that leaves the project says so, after the steps that worked: " + away.ReplaceLineEndings(" "));
+        check(!away.Contains("chrome-error") && !away.Contains("reach this page") && away.Split("navigated away").Length == 2, "what the browser shows in place of the other site is not read as a page of the project");
+        var strays = await Visit("strays.html", new { action = "expect_text", text = "Going" }, new { action = "wait", ms = 900 }, new { action = "expect_text", text = "Going" });
+        check(strays.Contains("2. wait: FAILED (The page navigated away from the project.)") && !strays.Contains("3. ") && !strays.Contains("chrome-error"), "a page that leaves the project by itself is the result of the step that waited: " + strays.ReplaceLineEndings(" "));
         var hovered = await Visit("index.html", new { action = "expect_text", text = "Home" }, new { action = "hover", text = "Nowhere" });
         check(hovered.Contains("1. expect_text: ok") && hovered.Contains("2. hover: FAILED (nothing on the page matches)"), "a step that finds nothing is that step's result");
         var restless = await Work(site, Call("browse_page", new { url = "loop.html", steps = new object[] { new { action = "expect_text", text = "round" }, new { action = "wait", ms = 200 } } }));
         check(Last(restless, "browse_page").State is "Failed" or "Completed" && !Last(restless, "browse_page").Result.Contains("Execution context"), "a page that never settles is that step's result, in plain words: " + Last(restless, "browse_page").Result.ReplaceLineEndings(" "));
         WentOn(restless, "a page that never settles");
+        File.WriteAllText(Path.Combine(site.Workspace, "stuck.html"), "<title>Stuck</title><h1>Here</h1><button id='once' onclick='while(true){}'>Once</button><button id='always' onclick='setInterval(()=>{while(true){}},1)'>Always</button>");
+        File.WriteAllText(Path.Combine(site.Workspace, "start.html"), "<title>Start</title><h1>Here</h1><script>while(true){}</script>");
+        CodePageWatch.Patience = TimeSpan.FromSeconds(2); var clock = Stopwatch.StartNew();
+        var once = await Visit("stuck.html", new { action = "expect_text", text = "Here" }, new { action = "click", selector = "#once" });
+        check(once.StartsWith("FAILED") && once.Contains("1. expect_text: ok") && once.Contains(CodePageWatch.Stopped) && once.Contains("title: Stuck") && clock.Elapsed.TotalSeconds < 30, $"a script without an end is stopped, and the page can still be read ({clock.Elapsed.TotalSeconds:0} s): " + once.ReplaceLineEndings(" "));
+        clock.Restart(); var always = await Visit("stuck.html", new { action = "click", selector = "#always" }, new { action = "wait", ms = 300 }, new { action = "look" });
+        check(always.StartsWith("FAILED") && always.Contains("1. click: ok") && always.Contains("2. wait: FAILED (" + CodeToolFailure.PageClosed + ")") && always.Contains(CodePageWatch.Closed) && clock.Elapsed.TotalSeconds < 40, $"a page that does it each time is closed ({clock.Elapsed.TotalSeconds:0} s): " + always.ReplaceLineEndings(" "));
+        clock.Restart(); var start = await Visit("start.html", new { action = "look" });
+        check(start.Contains(CodePageWatch.Stopped) && start.Contains("1. look: ok (shows: Here)") && clock.Elapsed.TotalSeconds < 15, $"so is one that does it while it loads ({clock.Elapsed.TotalSeconds:0} s): " + start.ReplaceLineEndings(" "));
+        CodePageWatch.Patience = TimeSpan.FromSeconds(10);
 
         // ── the web ──────────────────────────────────────────────────────────────────────────
         async Task<bool> Later(string host, CancellationToken ct) { await Task.Delay(700, ct); return true; }
@@ -148,7 +162,7 @@ static class ToolFailureChecks
         {
             (new OperationCanceledException(), CodeToolFailure.TookTooLong), (new TaskCanceledException("A task was canceled."), CodeToolFailure.TookTooLong), (new TimeoutException("git did not answer within a minute."), "git did not answer within a minute."),
             (new HttpRequestException("The model server did not answer within 15 seconds."), "The model server did not answer within 15 seconds."), (new Microsoft.Playwright.PlaywrightException("Execution context was destroyed, most likely because of a navigation"), CodeToolFailure.PageMoved),
-            (new Microsoft.Playwright.PlaywrightException("Target closed\nCall log:\n  - waiting"), "Target closed"), (new NullReferenceException(), CodeToolFailure.Internal), (new OverflowException(), CodeToolFailure.Internal), (new AggregateException(new IOException("The disk is full.")), CodeToolFailure.Internal),
+            (new Microsoft.Playwright.PlaywrightException("Target closed\nCall log:\n  - waiting"), CodeToolFailure.PageClosed), (new NullReferenceException(), CodeToolFailure.Internal), (new OverflowException(), CodeToolFailure.Internal), (new AggregateException(new IOException("The disk is full.")), CodeToolFailure.Internal),
         })
         {
             var session = Fresh(); File.WriteAllText(Path.Combine(session.Workspace, "a.txt"), "alpha\n"); Exception? logged = null;
