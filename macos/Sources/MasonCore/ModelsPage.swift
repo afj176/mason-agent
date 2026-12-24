@@ -79,10 +79,10 @@ public struct LibraryPlaces: Codable, Equatable {
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        folders = c.value(.folders, [])
-        includeCommon = c.value(.includeCommon, true)
+        folders = try c.decodeIfPresent([String].self, forKey: .folders) ?? []
+        includeCommon = try c.decodeIfPresent(Bool.self, forKey: .includeCommon) ?? true
         destination = try c.decodeIfPresent(String.self, forKey: .destination)
-        previousDownloads = c.value(.previousDownloads, [])
+        previousDownloads = try c.decodeIfPresent([String].self, forKey: .previousDownloads) ?? []
     }
 
     /// Where new downloads go.
@@ -91,19 +91,14 @@ public struct LibraryPlaces: Codable, Equatable {
         return DataHome.url.appendingPathComponent("Models")
     }
 
-    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-places.json") }
-    public static func load(home: URL = DataHome.url) -> LibraryPlaces {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode(LibraryPlaces.self, from: $0) } ?? LibraryPlaces()
-    }
-    public func save(home: URL = DataHome.url) {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? encoder.encode(self) { try? data.write(to: LibraryPlaces.file(home), options: .atomic) }
-    }
+    static func saved(_ home: URL) -> SavedFile<LibraryPlaces> { SavedFile(home.appendingPathComponent("model-places.json"), "The model settings") }
+    public static func load(home: URL = DataHome.url) -> LibraryPlaces { (try? saved(home).read()) ?? LibraryPlaces() }
+    /// Why they can't be read, for where the folders are listed; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     public static func change(_ action: String, _ value: String, home: URL = DataHome.url) throws {
-        let file = file(home)
-        var places = try FileManager.default.fileExists(atPath: file.path) ? JSONDecoder().decode(Self.self, from: Data(contentsOf: file)) : Self()
+        let saved = saved(home)
+        var places = try saved.toChange() ?? Self()
         let folder = URL(fileURLWithPath: value).standardizedFileURL
         let path = folder.path
         switch action {
@@ -129,8 +124,7 @@ public struct LibraryPlaces: Codable, Equatable {
             }
         default: throw MasonError("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].")
         }
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(places).write(to: file, options: .atomic)
+        try saved.write(JSONEncoder().encode(places))
     }
 
 }
@@ -624,7 +618,7 @@ public struct ConnectionRow: Equatable {
 /// Servers the user added on Engines or with mason --endpoint, kept in model-connections.json: on this computer, or
 /// on the local network (harness-parity §15).
 public enum Connections {
-    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-connections.json") }
+    static func saved(_ home: URL) -> SavedFile<[String]> { SavedFile(home.appendingPathComponent("model-connections.json"), "The saved connections") }
 
     /// An address the user typed for a model server (mason --endpoint, mason exec --endpoint): one on the local
     /// network is added explicitly by that, then the address is checked as usual.
@@ -634,16 +628,16 @@ public enum Connections {
         }
         return try ModelEndpoint.validated(text, added: load(home: home))
     }
-    public static func load(home: URL = DataHome.url) -> [String] {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
-    }
+    public static func load(home: URL = DataHome.url) -> [String] { (try? saved(home).read()) ?? [] }
+    /// Why they can't be read, for where they are listed; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
     public static func add(_ text: String, home: URL = DataHome.url) throws {
         guard let url = ConnectionRow.addable(text) else { throw MasonError("Use a server on this computer or the local network, such as http://127.0.0.1:8080 or http://192.168.1.4:8080.") }
-        var all = load(home: home)
+        let saved = saved(home)
+        var all = try saved.toChange() ?? []
         guard !all.contains(url.absoluteString) else { return }
         all.append(url.absoluteString)
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(all) { try? data.write(to: file(home), options: .atomic) }
+        try saved.write(JSONEncoder().encode(all))
     }
 }
 

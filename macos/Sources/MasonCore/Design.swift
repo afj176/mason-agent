@@ -382,18 +382,17 @@ public struct DesignState: Equatable, Sendable {
 
     // MARK: the design system in use, saved per project
 
-    static func choicesFile(_ home: URL) -> URL { home.appendingPathComponent("design-systems.json") }
+    static func choices(_ home: URL) -> SavedFile<[String: String]> { SavedFile(home.appendingPathComponent("design-systems.json"), "The saved design systems") }
 
     public static func savedSystem(_ workspace: Workspace, home: URL = DataHome.url) -> String? {
-        guard let data = try? Data(contentsOf: choicesFile(home)), let saved = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        let saved = (try? choices(home).read()) ?? [:]
         return saved[workspace.root.path]
     }
 
     public static func chooseSystem(_ folder: String, workspace: Workspace, home: URL = DataHome.url) throws {
-        var saved = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: choicesFile(home)))) ?? [:]
+        var saved = try choices(home).toChange() ?? [:]
         saved[workspace.root.path] = folder
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(saved).write(to: choicesFile(home), options: .atomic)
+        try choices(home).write(JSONEncoder().encode(saved))
     }
 }
 

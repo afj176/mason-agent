@@ -22,6 +22,7 @@ internal sealed partial class Interactive
             Directory.CreateDirectory(Downloads().Folder);
             downloadHub = Hub();
             downloadQueue = new ModelDownloads(host, downloadHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path));
+            if (downloadQueue.Lost is { } lost && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + lost));
             return downloadQueue;
         }
         catch (IOException)

@@ -13,7 +13,9 @@ static class SavedFileChecks
         var area = Directory.CreateDirectory(Path.Combine(root, "saved-" + Guid.NewGuid().ToString("N")[..8])).FullName;
         Refused(area, check);
         Shown(area, check);
+        Empty(area, check);
         PutAside(area, check);
+        await Downloads(area, check);
         await Always(area, check);
         Helper(area, check);
     }
@@ -147,6 +149,43 @@ static class SavedFileChecks
         check(groups[0].Problem?.Contains(policy) == true && groups[1].Problem?.Contains(policy) == true && groups[2].Problem == null && CodeToolRows.Groups(home, session).All(g => g.Problem == null), "the switches of a project whose policy can't be read name the file: " + groups[0].Problem);
     }
 
+    /// <summary>A power cut can leave a file that is there without its content. It counts as no file: nothing stops at it,
+    /// and the next change begins a new one.</summary>
+    static void Empty(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "empty")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "empty-project")).FullName;
+        var scope = new CodeWorkspace(project); var library = Path.Combine(home, "model-library.json");
+        int Chats() { using var chats = new ChatLibrary(home); return chats.State.Conversations.Count; }
+        void Chat() { using var chats = new ChatLibrary(home); chats.State.Conversations.Add(new ChatConversation { Title = "Bread" }); chats.Save(); }
+        // The file, what saves one thing in it, and how many are found in it.
+        (string File, Action Save, Func<int> Found)[] stores =
+        [
+            ("project-notes", () => CodeNotes.Add(home, scope, "We use pnpm."), () => CodeNotes.Load(home, project).Length),
+            ("project-policies", () => CodeProjectPolicy.Edit(home, project, p => p with { DisabledTools = ["web_search"] }), () => CodeProjectPolicy.Load(home, project)?.DisabledTools.Length ?? 0),
+            ("mcp-servers.json", () => CodeMcpRegistry.Save(home, [new("docs", "http://127.0.0.1:9000/mcp", ["search"])]), () => CodeMcpRegistry.Active(home).Length),
+            ("model-library.json", () => CodeSavedFile.Write(library, new ModelLibrarySettings([], "C:\\llama\\llama-server.exe", ""), "The model settings"), () => ModelLibrarySettings.ReadSaved(library) == null ? 0 : 1),
+            ("chat-library.json", Chat, Chats),
+            ("harness-bundles", () => CodeBundles.Save(home, new("docs", "1.0", new() { ["review"] = "Read the change." }, [], []), true), () => CodeBundles.List(home).Length),
+        ];
+        foreach (var store in stores)
+        {
+            store.Save();
+            var file = store.File.EndsWith(".json") ? Path.Combine(home, store.File) : Only(Path.Combine(home, store.File), "*.json"); var wrong = new List<string>();
+            foreach (var empty in new byte[][] { [], new byte[256] })
+            {
+                File.WriteAllBytes(file, empty); int found = -1;
+                if (Thrown(() => found = store.Found()) is { } error) wrong.Add(error.Message); else if (found != 0) wrong.Add(found + " found");
+                if (Thrown(store.Save) is { } refused) wrong.Add("not saved: " + refused.Message); else if (store.Found() != 1) wrong.Add("it was not saved");
+            }
+            check(wrong.Count == 0, store.File + ": one with nothing in it counts as none, and the next change begins a new one" + (wrong.Count == 0 ? "" : ": " + string.Join(" | ", wrong)));
+        }
+
+        // All chats are in one file. When it is damaged as a whole, they stay in it, also when Mason has it open.
+        var chatFile = Path.Combine(home, "chat-library.json"); var damaged = File.ReadAllText(chatFile)[..^20]; using var open = new ChatLibrary(home); File.WriteAllText(chatFile, damaged);
+        open.State.Conversations.Add(new ChatConversation { Title = "Later" }); var saving = Thrown(open.Save); var opening = Thrown(() => Chats());
+        check(saving is InvalidDataException && opening is InvalidDataException && saving.Message == "The saved chats could not be read: chat-library.json." && opening.Message == saving.Message && File.ReadAllText(chatFile) == damaged, "a damaged chat library is named and stays as it is: " + saving?.Message);
+    }
+
     static void PutAside(string area, Action<bool, string> check)
     {
         var home = Directory.CreateDirectory(Path.Combine(area, "aside")).FullName; var project = Directory.CreateDirectory(Path.Combine(area, "aside-project")).FullName;
@@ -171,6 +210,17 @@ static class SavedFileChecks
             }
             check(kept, store.File + ": one that can't be read is put aside under a name of its own, and Mason goes on with a new one");
         }
+    }
+
+    /// <summary>A list of downloads that can't be read doesn't stop new ones, and it is said where it is kept.</summary>
+    static async Task Downloads(string area, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(area, "downloads")).FullName; var file = Path.Combine(home, "model-downloads.json");
+        using var hub = new HubClient(handler: new HttpClientHandler());
+        async Task<(string? Lost, int Count)> Queue(string? content) { if (content != null) File.WriteAllText(file, content); await using var queue = new ModelDownloads(home, hub); return (queue.Lost, queue.Snapshot().Length); }
+        check(await Queue(null) == (null, 0) && await Queue("") == (null, 0) && await Queue(new string('\0', 64)) == (null, 0) && Directory.GetFiles(home, "*damaged*").Length == 0, "no list of downloads, or one with nothing in it: there are none");
+        var cut = "[{\"Id\":\"0b0e"; var first = await Queue(cut);
+        check(first == ("The list of downloads could not be read. It is kept as model-downloads.damaged.json.", 0) && File.ReadAllText(Path.Combine(home, "model-downloads.damaged.json")) == cut && await Queue(null) == (null, 0), "one that can't be read is put aside and named, and downloads work: " + first.Lost);
     }
 
     /// <summary>The user's "Always" in Chat counts for the message when the list can't be changed, and the row says so.</summary>

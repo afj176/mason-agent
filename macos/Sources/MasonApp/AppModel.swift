@@ -160,6 +160,8 @@ final class AppModel: ObservableObject {
     /// The notes of the project in view, newest first, and those whose file changed since.
     @Published var projectNotes: [ProjectNote] = []
     @Published var staleNotes: Set<UUID> = []
+    /// Why they can't be read.
+    @Published var unreadNotes: String?
     /// What Undo in the tray puts back, while it shows.
     @Published var notesUndo: NotesUndo?
     /// True while the tray asks whether to clear every note.
@@ -299,7 +301,10 @@ final class AppModel: ObservableObject {
             drafts.keep(only: Set(store.summaries.map { Drafts.Box.session($0.id) } + chats.map { Drafts.Box.chat($0.id) }))
         }
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.reloadChats() }
+            Task { @MainActor in
+                self?.reloadChats()
+                self?.readRepaired()
+            }
         }
         // The models Mason loaded stop with the app, loaded alongside or not, and so do the sandboxed language servers
         // kept between requests, as the command line stops them.
@@ -334,6 +339,13 @@ final class AppModel: ObservableObject {
         }
         // `mason`'s /design open: --open-session FILE --design FRAME at launch, or a notification while running.
         listenForHandOff()
+    }
+
+    /// Reads again what couldn't be read: the files may have been put right in another program (docs/design/review-fixes.md §26).
+    func readRepaired() {
+        if unreadNotes != nil { reloadNotes() }
+        if modelsPage.unreadPlaces != nil { lookAgain() }
+        if modelsPage.unreadConnections != nil { readConnections() }
     }
 
     // MARK: background runs
@@ -979,6 +991,8 @@ final class AppModel: ObservableObject {
                 await agent.designVariants(&working, frame: variants.frame, count: variants.count, direction: variants.direction)
             } else {
                 await agent.run(&working, request: sent)
+                // A request that couldn't begin is not in the session, so its text goes back to the box.
+                if let unsent = Agent.unsent(text, before: current, after: working) { self.drafts.putBack(unsent, in: .session(id)) }
             }
             self.activeAgent = nil
             self.finish(working)
@@ -1220,7 +1234,7 @@ final class AppModel: ObservableObject {
         takeover.accept(endpoint)
         if let own = loaded.at(endpoint) { loaded.keep(own.modelPath) }
         self.endpoint = endpoint; endpointName = name
-        var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
+        var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; try? preferences.save()
         goOnWithImages()
         sendHeld()
     }
@@ -1360,7 +1374,7 @@ final class AppModel: ObservableObject {
                     preferences.lastCpuOnly = started.cpuOnly; preferences.lastCache = started.cache
                 }
                 preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache, byHand: started.cpuOnly)
-                preferences.save()
+                try? preferences.save()
                 done()
                 if takesOver { self.use(started.endpoint, name: model.displayName) }
                 // A start that ran out of memory and went again smaller says so (run-fixes.md §3).

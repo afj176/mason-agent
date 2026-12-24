@@ -209,6 +209,7 @@ struct GeneralPane: View {
                 }
             }
             Section("New sessions") {
+                if let unread = ChangesDefaults.problem(home: model.dataHome) ?? Preferences.problem { UnreadFile(unread) }
                 Toggle(ChangesMode.switchTitle, isOn: Binding(get: { model.changesDefaults.reviewsWhenDone }, set: { on in
                     var defaults = model.changesDefaults; defaults.reviewsWhenDone = on; model.setChangesDefaults(defaults)
                 }))
@@ -217,13 +218,13 @@ struct GeneralPane: View {
                 }))
                 // No step limit by default (harness-like-codex-claude.md §1): No limit, or a number from 1 to 500.
                 Picker("Step limit", selection: Binding(get: { Agent.savedStepLimit() == nil ? 0 : 1 }, set: { choice in
-                    Agent.saveStepLimit(choice == 0 ? nil : 100); model.objectWillChange.send()
+                    keep { try Agent.saveStepLimit(choice == 0 ? nil : 100) }
                 })) {
                     Text("No limit").tag(0)
                     Text("A number of steps").tag(1)
                 }
                 if let steps = Agent.savedStepLimit() {
-                    Stepper(value: Binding(get: { steps }, set: { Agent.saveStepLimit($0); model.objectWillChange.send() }),
+                    Stepper(value: Binding(get: { steps }, set: { steps in keep { try Agent.saveStepLimit(steps) } }),
                             in: Agent.stepRange, step: 10) {
                         Text("A request pauses after \(steps) steps")
                     }
@@ -232,10 +233,10 @@ struct GeneralPane: View {
                     .font(.callout).foregroundStyle(.secondary)
                 // No time limit by default; time waiting for you never counts (agent-loop.md §8).
                 Toggle("Time limit", isOn: Binding(get: { Agent.savedTimeLimit() != nil }, set: { on in
-                    Agent.saveTimeLimit(minutes: on ? 30 : nil); model.objectWillChange.send()
+                    keep { try Agent.saveTimeLimit(minutes: on ? 30 : nil) }
                 }))
                 if let limit = Agent.savedTimeLimit() {
-                    Stepper(value: Binding(get: { Int(limit / 60) }, set: { Agent.saveTimeLimit(minutes: $0); model.objectWillChange.send() }),
+                    Stepper(value: Binding(get: { Int(limit / 60) }, set: { minutes in keep { try Agent.saveTimeLimit(minutes: minutes) } }),
                             in: Agent.timeRange, step: 5) {
                         Text(Agent.timeLimitWords(limit))
                     }
@@ -274,5 +275,12 @@ struct GeneralPane: View {
             }
         }
         .formStyle(.grouped)
+        .onComingBack { model.objectWillChange.send() }
+    }
+
+    /// Saves a limit, or says why it can't be saved, and shows what is saved now.
+    func keep(_ change: () throws -> Void) {
+        do { try change() } catch { model.notice = model.describe(error) }
+        model.objectWillChange.send()
     }
 }

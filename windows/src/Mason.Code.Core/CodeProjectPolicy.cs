@@ -11,12 +11,11 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
     public static CodeProjectPolicy? Load(string host,string workspace,bool includeExpired=false)
     {
         string path=Location(host,workspace);
-        if(!File.Exists(path))return null;
-        using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
-        if(stream.Length>32768)throw new InvalidDataException("Project policy is too large.");
-        CodeProjectPolicy p;
-        try{p=JsonSerializer.Deserialize<CodeProjectPolicy>(stream)??throw new InvalidDataException("Invalid project policy.");}
-        catch(JsonException error){throw new InvalidDataException("This project's policy could not be read. Repair or remove this file first: "+path,error);}
+        if(File.Exists(path)&&new FileInfo(path).Length>32768)throw new InvalidDataException("Project policy is too large.");
+        CodeProjectPolicy? p;
+        try{p=CodeSavedFile.Read<CodeProjectPolicy>(path,"This project's policy");}
+        catch(IOException error){throw new InvalidDataException("This project's policy could not be read. Repair or remove this file first: "+path,error);}
+        if(p==null)return null;
         Validate(p,workspace);
         // Older names (create_file, replace_file, read_lines, search_text) are kept as the tool they now are.
         p=p with{DisabledTools=Canonical(p.DisabledTools)};

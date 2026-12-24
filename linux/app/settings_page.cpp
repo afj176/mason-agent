@@ -627,11 +627,13 @@ void SettingsPage::refresh() {
     clear(content_);
     Glib::signal_idle().connect_once([this, scrolled] { get_vadjustment()->set_value(scrolled); });
 
-    auto report = [&c](const std::function<void()>& work) {
+    auto report = [this, &c](const std::function<void()>& work) {
         try {
             work();
         } catch (const std::exception& error) {
             c.notice.emit(error.what());
+            // Nothing was changed: a switch goes back to what holds.
+            shown_.clear();
         }
         c.changed.emit();
     };

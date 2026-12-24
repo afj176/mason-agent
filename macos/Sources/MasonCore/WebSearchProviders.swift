@@ -80,29 +80,44 @@ public struct WebSearchSettings: Equatable {
     static func file(_ home: URL) -> URL { home.appendingPathComponent("web-search.json") }
     static func keysFile(_ home: URL) -> URL { home.appendingPathComponent("web-search-keys.json") }
 
+    static func saved(_ home: URL) -> SavedFile<[String: Any]> { SavedFile(object: file(home), "The web search settings") }
+    static func savedKeys(_ home: URL) -> SavedFile<[String: String]> { SavedFile(keysFile(home), "The saved web search keys") }
+    /// Why the choice can't be read, or the keys when the chosen provider needs one; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? {
+        saved(home).problem ?? (load(home: home).provider.needsKey ? savedKeys(home).problem : nil)
+    }
+
     /// The saved choice. A missing or unreadable file, or an unknown provider, is DuckDuckGo.
-    public static func load(home: URL = DataHome.url) -> WebSearchSettings {
-        guard let data = try? Data(contentsOf: file(home)), let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return WebSearchSettings() }
+    public static func load(home: URL = DataHome.url) -> WebSearchSettings { (try? read(home: home)) ?? WebSearchSettings() }
+
+    /// The same for a search: without knowing which provider was chosen, Mason asks none.
+    static func read(home: URL) throws -> WebSearchSettings {
         var settings = WebSearchSettings()
+        guard let object = try saved(home).read() else { return settings }
         settings.provider = (object["provider"] as? String).flatMap { SearchProvider(rawValue: $0.lowercased()) } ?? .duckduckgo
         settings.searxng = (object["searxng"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return settings
     }
 
+    /// Changes the saved choice. What `edit` leaves alone stays as it is saved.
+    @discardableResult
+    public static func change(home: URL = DataHome.url, _ edit: (inout WebSearchSettings) throws -> Void) throws -> WebSearchSettings {
+        _ = try saved(home).toChange()
+        var settings = try read(home: home)
+        try edit(&settings)
+        try save(settings, home: home)
+        return settings
+    }
+
     /// Saves the choice atomically.
     public static func save(_ settings: WebSearchSettings, home: URL = DataHome.url) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         var object: [String: Any] = ["provider": settings.provider.rawValue]
         let address = settings.searxng.trimmingCharacters(in: .whitespacesAndNewlines)
         if !address.isEmpty { object["searxng"] = address }
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        try data.write(to: file(home), options: .atomic)
+        try saved(home).write(JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
     }
 
-    static func keys(_ home: URL) -> [String: String] {
-        guard let data = try? Data(contentsOf: keysFile(home)), let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
-        return object.compactMapValues { $0 as? String }
-    }
+    static func keys(_ home: URL) -> [String: String] { (try? savedKeys(home).read()) ?? [:] }
 
     /// The saved key for a provider, or nil.
     public static func key(for provider: SearchProvider, home: URL = DataHome.url) -> String? {
@@ -116,7 +131,7 @@ public struct WebSearchSettings: Equatable {
     /// atomically, so it is never readable by others, not even for a moment.
     public static func saveKey(_ key: String, for provider: SearchProvider, home: URL = DataHome.url) throws {
         guard provider.needsKey else { return }
-        var all = keys(home)
+        var all = try savedKeys(home).toChange() ?? [:]
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         all[provider.rawValue] = trimmed.isEmpty ? nil : trimmed
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -166,6 +181,7 @@ public struct WebSearchSettings: Equatable {
 
     /// What /search says about the choice: "Web search: Brave Search · key saved".
     public static func status(home: URL = DataHome.url) -> String {
+        if let problem = problem(home: home) { return problem }
         let settings = load(home: home)
         var line = "Web search: " + settings.provider.name
         switch settings.provider {
@@ -182,18 +198,17 @@ public struct WebSearchSettings: Equatable {
         guard let name = words.first?.lowercased() else { throw MasonError("Choose duckduckgo, searxng ADDRESS, brave or tavily.") }
         let aliases: [String: SearchProvider] = ["duckduckgo": .duckduckgo, "ddg": .duckduckgo, "searxng": .searxng, "brave": .brave, "tavily": .tavily]
         guard let provider = aliases[name] else { throw MasonError("Choose duckduckgo, searxng ADDRESS, brave or tavily.") }
-        var settings = load(home: home)
-        if provider == .searxng {
-            if words.count > 1 {
-                guard let url = address(words[1]) else { throw MasonError("Give the SearXNG address as http://host:port, for example \(exampleAddress).") }
-                settings.searxng = url.absoluteString
-            } else if settings.searxng.isEmpty {
-                throw MasonError("Give the address of your SearXNG server, for example /search use searxng \(exampleAddress).")
+        return try change(home: home) { settings in
+            if provider == .searxng {
+                if words.count > 1 {
+                    guard let url = address(words[1]) else { throw MasonError("Give the SearXNG address as http://host:port, for example \(exampleAddress).") }
+                    settings.searxng = url.absoluteString
+                } else if settings.searxng.isEmpty {
+                    throw MasonError("Give the address of your SearXNG server, for example /search use searxng \(exampleAddress).")
+                }
             }
+            settings.provider = provider
         }
-        settings.provider = provider
-        try save(settings, home: home)
-        return settings
     }
 }
 
@@ -287,7 +302,8 @@ extension WebReader {
     public func searchResults(_ query: String) async throws -> (provider: SearchProvider, results: [WebSearch.Result]) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 500 else { throw MasonError("web_search needs a query of up to 500 characters.") }
-        let settings = WebSearchSettings.load(home: home)
+        // Mason never switches to another provider on its own, so not when it can't read which one was chosen either.
+        let settings = try WebSearchSettings.read(home: home)
         let provider = settings.provider
         switch provider {
         case .duckduckgo:
@@ -313,6 +329,7 @@ extension WebReader {
             if let words = SearchRequests.failure(provider, response: response) { throw MasonError(words) }
             return (provider, SearchRequests.parse(provider, body: response.body) ?? [])
         case .brave, .tavily:
+            _ = try WebSearchSettings.savedKeys(home).read()
             guard let key = WebSearchSettings.key(for: provider, home: home) else { throw MasonError(SearchWords.keyMissing(provider)) }
             let request = provider == .brave ? SearchRequests.brave(trimmed, key: key) : SearchRequests.tavily(trimmed, key: key)
             let host = try WebReader.vet(request.url.absoluteString).host

@@ -121,6 +121,9 @@ final class ModelsPage: ObservableObject {
 
     // The engine
     @Published var connections: [ConnectionRow] = []
+    /// Why the servers and the folders the user added can't be read.
+    @Published var unreadConnections: String?
+    @Published var unreadPlaces: String?
     @Published var connectionsRead = false
     @Published var connectionsBusy = false
     /// The servers the user added on other computers were asked too, which only the Engine tab does.
@@ -422,6 +425,7 @@ extension AppModel {
     /// The folders with what they hold.
     func readFolders() {
         modelsPage.places = LibraryPlaces.load(home: dataHome)
+        modelsPage.unreadPlaces = LibraryPlaces.problem(home: dataHome)
         modelsPage.folders = LibraryFolder.list(localModels, places: modelsPage.places)
     }
 
@@ -574,6 +578,7 @@ extension AppModel {
     /// Asks the servers for their models. The panel asks only the ones on this Mac and keeps what was known of the others.
     func readConnections(onlyHere: Bool = false) {
         let page = modelsPage, all = Connections.load(home: dataHome)
+        page.unreadConnections = Connections.problem(home: dataHome)
         page.connectionsBusy = true
         if !onlyHere { page.connectionsAll = true }
         Task {

@@ -68,6 +68,7 @@ struct FoldersColumn: View {
                 VStack(spacing: 2) {
                     ForEach(page.folders) { folder in FolderRow(folder: folder, selected: folder.id == page.folder) { page.folder = folder.id } }
                 }
+                if let unread = page.unreadPlaces { UnreadFile(unread).font(.system(size: Size.ui)).padding(.horizontal, 12) }
                 downloads
                 usualPlaces
                 checked

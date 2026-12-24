@@ -67,9 +67,9 @@ final class HarnessLikeCodexClaudeTests: XCTestCase {
         XCTAssertNil(HelperWords.stepLimit)
         agent.stepLimit = 30
         XCTAssertEqual(agent.effectiveStepLimit, 30, "a limit the user sets applies")
-        Agent.saveStepLimit(40)
+        try Agent.saveStepLimit(40)
         XCTAssertEqual(HelperWords.stepLimit, 40, "a helper works to the user's limit")
-        Agent.saveStepLimit(nil)
+        try Agent.saveStepLimit(nil)
         XCTAssertFalse(Agent.stepLimitNote.contains("200"))
         XCTAssertTrue(Agent.stepLimitNote.hasPrefix("No limit by default"))
 
@@ -92,9 +92,9 @@ final class HarnessLikeCodexClaudeTests: XCTestCase {
         XCTAssertNil(Agent.savedStepLimit(), "200 was the old default, not the user's choice")
         try #"{"stepLimit":120}"#.write(to: dataHome.appendingPathComponent("preferences.json"), atomically: true, encoding: .utf8)
         XCTAssertEqual(Agent.savedStepLimit(), 120)
-        Agent.saveStepLimit(200)
+        try Agent.saveStepLimit(200)
         XCTAssertEqual(Agent.savedStepLimit(), 200, "a 200 chosen now is kept")
-        Agent.saveStepLimit(nil)
+        try Agent.saveStepLimit(nil)
         XCTAssertNil(Agent.savedStepLimit(), "/steps off and Settings › No limit")
         XCTAssertEqual(Agent.stepLimitWords(nil), "Step limit: none")
         XCTAssertEqual(Agent.stepLimitWords(120), "Step limit: 120")

@@ -89,14 +89,19 @@ public enum Mcp {
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("mcp-servers.json") }
 
-    /// Every registration, including servers that are switched off.
-    public static func all(home: URL) throws -> [McpServer] {
-        let path = file(home)
-        guard FileManager.default.fileExists(atPath: path.path) else { return [] }
-        let data = try Data(contentsOf: path)
-        guard data.count <= 262_144 else { throw MasonError("The MCP configuration is larger than 256 KiB.") }
-        return try JSONDecoder().decode([McpServer].self, from: data)
+    static func saved(_ home: URL) -> SavedFile<[McpServer]> {
+        SavedFile(url: file(home), what: "The list of MCP servers") { data in
+            guard data.count <= 262_144 else { throw MasonError("The MCP configuration is larger than 256 KiB.") }
+            return try JSONDecoder().decode([McpServer].self, from: data)
+        }
     }
+
+    /// Every registration, including servers that are switched off.
+    public static func all(home: URL) throws -> [McpServer] { try saved(home).read() ?? [] }
+    /// The same before a change to the list.
+    public static func toChange(home: URL) throws -> [McpServer] { try saved(home).toChange() ?? [] }
+    /// Why the list can't be read, for where it is shown; nil when it can be.
+    public static func problem(home: URL) -> String? { saved(home).problem }
 
     /// The servers the agent may use: switched on and valid. A broken file gives no servers, not an error mid-request.
     public static func enabled(home: URL) -> [McpServer] {
@@ -107,13 +112,12 @@ public enum Mcp {
     public static func save(_ servers: [McpServer], home: URL) throws {
         guard servers.count <= 16, Set(servers.map(\.name)).count == servers.count else { throw MasonError("Register up to 16 MCP servers with distinct names.") }
         // One that is saved already as it is was checked then. Its program may be gone since, which stops no change to another.
-        let saved = (try? all(home: home)) ?? []
-        for server in servers where server.enabled && !saved.contains(server) { try validate(server) }
+        let before = try toChange(home: home)
+        for server in servers where server.enabled && !before.contains(server) { try validate(server) }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(servers)
         guard data.count <= 262_144 else { throw MasonError("The MCP configuration is larger than 256 KiB.") }
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try data.write(to: file(home), options: .atomic)
+        try saved(home).write(data)
     }
 
     public static func validate(_ server: McpServer) throws {
@@ -152,22 +156,21 @@ public enum Mcp {
         return String(format: "%016llx", hash)
     }
     static func startedFile(_ home: URL) -> URL { home.appendingPathComponent("mcp-started.json") }
+    static func started(_ home: URL) -> SavedFile<[String: String]> { SavedFile(startedFile(home)) }
 
     /// Whether Mason may start this server by itself, to read its tools' schemas: an HTTP server always; a program once
     /// the user let Mason start it with this command.
     public static func startApproved(_ server: McpServer, home: URL) -> Bool {
         guard server.executable != nil else { return true }
-        let saved = (try? Data(contentsOf: startedFile(home))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        let saved = (try? started(home).read()) ?? [:]
         return saved[server.name] == startKey(server)
     }
 
     /// Remembers that the user let Mason start this server with this command.
     public static func rememberStart(_ server: McpServer, home: URL) {
-        guard server.executable != nil else { return }
-        var saved = (try? Data(contentsOf: startedFile(home))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        guard server.executable != nil, var saved = try? started(home).toChange() ?? [:] else { return }
         saved[server.name] = startKey(server)
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: saved, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: startedFile(home), options: .atomic) }
+        if let data = try? JSONSerialization.data(withJSONObject: saved, options: [.prettyPrinted, .sortedKeys]) { try? started(home).write(data) }
     }
 
     // MARK: native tools

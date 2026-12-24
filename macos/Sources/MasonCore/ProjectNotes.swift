@@ -44,12 +44,16 @@ public enum ProjectNotes {
         home.appendingPathComponent("project-notes").appendingPathComponent(fingerprint(Data(workspace.utf8)) + ".dismissed.json")
     }
 
-    public static func load(home: URL = DataHome.url, workspace: String) -> [ProjectNote] {
+    static func saved(home: URL, workspace: String) -> SavedFile<[ProjectNote]> {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: file(home: home, workspace: workspace)), let saved = try? decoder.decode([ProjectNote].self, from: data) else { return [] }
-        return saved
+        return SavedFile(file(home: home, workspace: workspace), "The saved notes", showsPath: true, decoder: decoder)
     }
+    public static func load(home: URL = DataHome.url, workspace: String) -> [ProjectNote] { (try? saved(home: home, workspace: workspace).read()) ?? [] }
+    /// Why they can't be read, for where they are listed; nil when they can be.
+    public static func problem(home: URL = DataHome.url, workspace: String) -> String? { saved(home: home, workspace: workspace).problem }
+    /// The project's notes before a change to them.
+    static func toChange(home: URL, workspace: String) throws -> [ProjectNote] { try saved(home: home, workspace: workspace).toChange() ?? [] }
 
     /// The project's notes, newest first, as they are listed and sent.
     public static func newest(home: URL = DataHome.url, workspace: String) -> [ProjectNote] {
@@ -57,12 +61,10 @@ public enum ProjectNotes {
     }
 
     static func save(_ notes: [ProjectNote], home: URL, workspace: String) throws {
-        let target = file(home: home, workspace: workspace)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(notes).write(to: target, options: .atomic)
+        try saved(home: home, workspace: workspace).write(encoder.encode(notes))
     }
 
     /// A note tied to a file is current while that file is as it was when the note was saved.
@@ -100,7 +102,7 @@ public enum ProjectNotes {
     @discardableResult
     public static func add(_ text: String, about source: String? = nil, workspace: Workspace, home: URL = DataHome.url, now: Date = Date()) throws -> ProjectNote {
         let trimmed = try checked(text)
-        var notes = load(home: home, workspace: workspace.root.path)
+        var notes = try toChange(home: home, workspace: workspace.root.path)
         guard notes.count < limit else { throw MasonError("\(limit) of \(limit). Remove one to add another.") }
         var cleaned = source?.trimmingCharacters(in: .whitespaces)
         if cleaned?.isEmpty == true { cleaned = nil }
@@ -117,7 +119,7 @@ public enum ProjectNotes {
     @discardableResult
     public static func edit(_ id: UUID, text: String, refreshSource: Bool = false, workspace: Workspace, home: URL = DataHome.url) throws -> ProjectNote {
         let trimmed = try checked(text)
-        var notes = load(home: home, workspace: workspace.root.path)
+        var notes = try toChange(home: home, workspace: workspace.root.path)
         guard let index = notes.firstIndex(where: { $0.id == id }) else { throw MasonError("That note is no longer there.") }
         notes[index].text = trimmed
         if refreshSource, let source = notes[index].source { notes[index].sourceHash = try hash(of: source, in: workspace) }
@@ -128,7 +130,7 @@ public enum ProjectNotes {
     /// Keep anyway: a note whose file changed is saved against the file's current contents, so it is sent again.
     @discardableResult
     public static func refresh(_ id: UUID, workspace: Workspace, home: URL = DataHome.url) throws -> ProjectNote {
-        var notes = load(home: home, workspace: workspace.root.path)
+        var notes = try toChange(home: home, workspace: workspace.root.path)
         guard let index = notes.firstIndex(where: { $0.id == id }) else { throw MasonError("That note is no longer there.") }
         if let source = notes[index].source { notes[index].sourceHash = try hash(of: source, in: workspace) }
         try save(notes, home: home, workspace: workspace.root.path)
@@ -136,20 +138,20 @@ public enum ProjectNotes {
     }
 
     public static func remove(_ id: UUID, workspace: String, home: URL = DataHome.url) throws {
-        try save(load(home: home, workspace: workspace).filter { $0.id != id }, home: home, workspace: workspace)
+        try save(toChange(home: home, workspace: workspace).filter { $0.id != id }, home: home, workspace: workspace)
     }
 
     /// Removes every note and returns them, so the removal can be undone with `restore`.
     @discardableResult
     public static func clear(workspace: String, home: URL = DataHome.url) throws -> [ProjectNote] {
-        let previous = load(home: home, workspace: workspace)
+        let previous = try toChange(home: home, workspace: workspace)
         try save([], home: home, workspace: workspace)
         return previous
     }
 
     /// Undo: puts back notes that were removed or cleared, keeping any that are there now.
     public static func restore(_ notes: [ProjectNote], workspace: String, home: URL = DataHome.url) throws {
-        var kept = load(home: home, workspace: workspace)
+        var kept = try toChange(home: home, workspace: workspace)
         for note in notes where !kept.contains(where: { $0.id == note.id }) { kept.append(note) }
         try save(kept, home: home, workspace: workspace)
     }
@@ -157,11 +159,10 @@ public enum ProjectNotes {
     /// How a note's text is compared: trimmed, ignoring case.
     static func key(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
+    static func savedDismissed(home: URL, workspace: String) -> SavedFile<[String]> { SavedFile(dismissedFile(home: home, workspace: workspace)) }
+
     /// The suggestions dismissed for this project, oldest first.
-    public static func dismissed(home: URL = DataHome.url, workspace: String) -> [String] {
-        guard let data = try? Data(contentsOf: dismissedFile(home: home, workspace: workspace)), let saved = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return saved
-    }
+    public static func dismissed(home: URL = DataHome.url, workspace: String) -> [String] { (try? savedDismissed(home: home, workspace: workspace).read()) ?? [] }
 
     /// Remembers a dismissed suggestion, so Mason does not suggest it again for this project. The newest 50 are kept.
     public static func dismiss(_ text: String, workspace: String, home: URL = DataHome.url) throws {
@@ -169,9 +170,7 @@ public enum ProjectNotes {
         guard !trimmed.isEmpty else { return }
         var saved = dismissed(home: home, workspace: workspace).filter { key($0) != key(trimmed) }
         saved.append(trimmed)
-        let target = dismissedFile(home: home, workspace: workspace)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(Array(saved.suffix(dismissedLimit))).write(to: target, options: .atomic)
+        try savedDismissed(home: home, workspace: workspace).write(JSONEncoder().encode(Array(saved.suffix(dismissedLimit))))
     }
 
     /// Why a suggested note cannot be shown, or nil when it can: its length, a note that says the same, or a
@@ -221,9 +220,11 @@ public enum ProjectNotes {
 
     public static func command(_ rest: String, workspace: Workspace, home: URL = DataHome.url, now: Date = Date()) throws -> String {
         let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).map(String.init)
-        let notes = newest(home: home, workspace: workspace.root.path)
-        switch parts.first ?? "" {
-        case "help": return help
+        let verb = parts.first ?? ""
+        if verb == "help" { return help }
+        if verb.isEmpty, let problem = problem(home: home, workspace: workspace.root.path) { return problem }
+        let notes = try toChange(home: home, workspace: workspace.root.path).sorted { $0.saved > $1.saved }
+        switch verb {
         case "":
             if notes.isEmpty { return "No notes for this project. /note TEXT adds one." }
             var lines = [title]

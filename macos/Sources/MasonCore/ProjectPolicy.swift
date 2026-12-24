@@ -30,11 +30,34 @@ public enum Policies {
     static var encoder: JSONEncoder { let made = JSONEncoder(); made.dateEncodingStrategy = .iso8601; made.outputFormatting = [.prettyPrinted, .sortedKeys]; return made }
     static var decoder: JSONDecoder { let made = JSONDecoder(); made.dateDecodingStrategy = .iso8601; return made }
 
-    /// The project's policy while it is in force.
-    public static func load(home: URL = DataHome.url, workspace: String, includeExpired: Bool = false) -> ProjectPolicy? {
-        guard let data = try? Data(contentsOf: file(home, workspace)), data.count <= 32 * 1024, let policy = try? decoder.decode(ProjectPolicy.self, from: data), policy.workspace == realPath(workspace) else { return nil }
+    static func saved(_ home: URL, _ workspace: String) -> SavedFile<ProjectPolicy> {
+        SavedFile(url: file(home, workspace), what: "This project's policy", showsPath: true) { data in
+            guard data.count <= 32 * 1024 else { throw MasonError("The policy is larger than 32 KiB.") }
+            return try decoder.decode(ProjectPolicy.self, from: data)
+        }
+    }
+
+    /// The project's policy while it is in force. One that can't be read is an error and not no policy: what the user
+    /// switched off would be back (docs/design/review-fixes.md §26).
+    public static func read(home: URL = DataHome.url, workspace: String, includeExpired: Bool = false) throws -> ProjectPolicy? {
+        try current(saved(home, workspace).read(), workspace, includeExpired)
+    }
+    private static func current(_ policy: ProjectPolicy?, _ workspace: String, _ includeExpired: Bool) -> ProjectPolicy? {
+        guard let policy, policy.workspace == realPath(workspace) else { return nil }
         if !includeExpired, let expires = policy.expires, expires <= Date() { return nil }
         return policy
+    }
+    /// The same for a list that only shows it, beside `problem`.
+    public static func load(home: URL = DataHome.url, workspace: String, includeExpired: Bool = false) -> ProjectPolicy? {
+        try? read(home: home, workspace: workspace, includeExpired: includeExpired)
+    }
+    /// Why it can't be read, for where it is shown; nil when it can be.
+    public static func problem(home: URL = DataHome.url, workspace: String) -> String? { saved(home, workspace).problem }
+    /// The saved policy before a change to it, or a new one.
+    static func toChange(_ home: URL, _ workspace: Workspace) throws -> ProjectPolicy {
+        let root = workspace.root.path
+        return try current(saved(home, root).toChange(), root, true)
+            ?? ProjectPolicy(name: "for " + workspace.root.lastPathComponent, workspace: realPath(root), disabledTools: [], workflows: nil, expires: nil, hooks: false)
     }
 
     public static func set(_ policy: ProjectPolicy?, home: URL = DataHome.url, workspace: String) throws {
@@ -45,16 +68,14 @@ public enum Policies {
               !(policy.disabledTools + (policy.workflows ?? []) + (policy.disabledSkills ?? [])).contains(where: { $0.isEmpty || $0.count > 80 }) else {
             throw MasonError("A policy has a name of up to 80 characters, up to 128 tools, up to 256 skills and up to 32 workflows.")
         }
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoder.encode(policy).write(to: target, options: .atomic)
+        try saved(home, workspace).write(encoder.encode(policy))
     }
 
     /// The project's policy, or a new one, changed by `edit` and saved.
     public static func update(home: URL = DataHome.url, workspace: Workspace, _ edit: (inout ProjectPolicy) throws -> Void) throws {
-        let root = workspace.root.path
-        var policy = load(home: home, workspace: root, includeExpired: true) ?? ProjectPolicy(name: "for " + workspace.root.lastPathComponent, workspace: realPath(root), disabledTools: [], workflows: nil, expires: nil, hooks: false)
+        var policy = try toChange(home, workspace)
         try edit(&policy)
-        try set(policy, home: home, workspace: root)
+        try set(policy, home: home, workspace: workspace.root.path)
     }
 
     public static let usage = """
@@ -84,10 +105,15 @@ public enum Policies {
     public static func command(_ rest: String, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         let words = rest.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         let root = workspace.root.path
-        var policy = load(home: home, workspace: root, includeExpired: true) ?? ProjectPolicy(name: "for " + workspace.root.lastPathComponent, workspace: realPath(root), disabledTools: [], workflows: nil, expires: nil, hooks: false)
         guard let verb = words.first?.lowercased() else {
-            return load(home: home, workspace: root, includeExpired: true).map(described) ?? "This project has no policy: every tool is available, any workflow may run, and hooks are off.\n" + usage
+            return try read(home: home, workspace: root, includeExpired: true).map(described) ?? "This project has no policy: every tool is available, any workflow may run, and hooks are off.\n" + usage
         }
+        // Also one that can't be read.
+        if verb == "clear" {
+            try set(nil, home: home, workspace: root)
+            return "Removed this project's policy."
+        }
+        var policy = try toChange(home, workspace)
         let rest = Array(words.dropFirst())
         switch verb {
         case "disable": guard !rest.isEmpty else { throw MasonError("Name the tools to switch off.") }; policy.disabledTools = Array(Set(policy.disabledTools + rest)).sorted()
@@ -101,9 +127,6 @@ public enum Policies {
                 policy.expires = Date().addingTimeInterval(Double(days) * 86_400)
             }
         case "name": guard !rest.isEmpty else { throw MasonError("Give the policy a name.") }; policy.name = rest.joined(separator: " ")
-        case "clear":
-            try set(nil, home: home, workspace: root)
-            return "Removed this project's policy."
         default: return usage
         }
         try set(policy, home: home, workspace: root)

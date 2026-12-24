@@ -23,10 +23,9 @@ internal static partial class CodeMcp
     static McpRegistration[] ReadDirect(string root)
     {
         var path=Path.Combine(root,"mcp-servers.json");
-        if(!File.Exists(path))return [];
-        if(new FileInfo(path).Length>262144)throw new InvalidDataException("MCP configuration exceeds 256 KiB.");
-        var servers=JsonSerializer.Deserialize<McpRegistration[]>(File.ReadAllText(path),new JsonSerializerOptions{PropertyNameCaseInsensitive=true,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow});
-        if(servers==null||servers.Length>16||servers.Select(s=>s.Name).Distinct().Count()!=servers.Length)throw new InvalidDataException("Invalid MCP registrations.");
+        if(File.Exists(path)&&new FileInfo(path).Length>262144)throw new InvalidDataException("MCP configuration exceeds 256 KiB.");
+        var servers=CodeSavedFile.Read<McpRegistration[]>(path,CodeMcpRegistry.What,new JsonSerializerOptions{PropertyNameCaseInsensitive=true,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow})??[];
+        if(servers.Length>16||servers.Select(s=>s.Name).Distinct().Count()!=servers.Length)throw new InvalidDataException("Invalid MCP registrations.");
         // Each one is checked when it is used, so a program that is gone stops its own server and no other.
         return servers.Where(s=>s.Enabled).ToArray();
     }
@@ -154,13 +153,14 @@ public static class CodeMcpRegistry
 {
     static string Path_(string root)=>Path.Combine(root,"mcp-servers.json");
     static readonly JsonSerializerOptions Reading=new(){PropertyNameCaseInsensitive=true};
+    internal const string What="The list of MCP servers";
     /// <summary>An <see cref="IOException"/> that names the file when it can't be read: then nothing may be written over it.</summary>
-    public static List<McpRegistration> ReadAll(string root)=>CodeSavedFile.Read<List<McpRegistration>>(Path_(root),"The list of MCP servers",Reading)??[];
+    public static List<McpRegistration> ReadAll(string root)=>CodeSavedFile.Read<List<McpRegistration>>(Path_(root),What,Reading)??[];
     public static void Save(string root,IReadOnlyList<McpRegistration> servers)
     {
         if(servers.Count>16||servers.Select(s=>s.Name).Distinct(StringComparer.Ordinal).Count()!=servers.Count)throw new InvalidDataException("Register up to 16 MCP servers with distinct names.");
         // One that is saved already as it is was checked then. Its program may be gone since, which stops no change to another.
-        HashSet<string> saved=[..(CodeSavedFile.ToChange<List<McpRegistration>>(Path_(root),"The list of MCP servers",Reading)??[]).Select(s=>JsonSerializer.Serialize(s))];
+        HashSet<string> saved=[..(CodeSavedFile.ToChange<List<McpRegistration>>(Path_(root),What,Reading)??[]).Select(s=>JsonSerializer.Serialize(s))];
         foreach(var s in servers.Where(s=>s.Enabled&&!saved.Contains(JsonSerializer.Serialize(s))))CodeMcp.Validate(s);
         Directory.CreateDirectory(root);
         var path=Path_(root);var temp=path+"."+Guid.NewGuid().ToString("N")[..8]+".tmp";

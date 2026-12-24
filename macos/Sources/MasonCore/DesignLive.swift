@@ -662,19 +662,18 @@ public enum DesignVersions {
 
     static func url(_ workspace: Workspace, _ frame: String) -> URL { workspace.root.appendingPathComponent(folder(for: frame)) }
 
+    static func index(_ workspace: Workspace, _ frame: String) -> SavedFile<[Entry]> { SavedFile(url(workspace, frame).appendingPathComponent("index.json")) }
+
     /// A frame's versions, newest first.
     public static func list(_ workspace: Workspace, frame: String) -> [Entry] {
-        guard let data = try? Data(contentsOf: url(workspace, frame).appendingPathComponent("index.json")),
-              let entries = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
+        let entries = (try? index(workspace, frame).read()) ?? []
         return entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }
     }
 
     static func store(_ workspace: Workspace, frame: String, _ entries: [Entry]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let folder = url(workspace, frame)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try encoder.encode(entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }).write(to: folder.appendingPathComponent("index.json"), options: .atomic)
+        try index(workspace, frame).write(encoder.encode(entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }))
     }
 
     /// A version's text.

@@ -341,6 +341,8 @@ struct ToolsPopover: View {
     let close: () -> Void
     let changed: () -> Void
     @State private var rows: [ToolRows.Row] = []
+    /// Why a section can't show what is saved.
+    @State private var problems: [ToolRows.Kind: String] = [:]
     @State private var filter = ""
     /// Set when browser or desktop tools were just switched on, to say whether the model can look at what they show.
     @State private var adviseImages = false
@@ -371,7 +373,7 @@ struct ToolsPopover: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                             let members = shown.filter { $0.kind == section.kind }
-                            if members.isEmpty {
+                            if let problem = problems[section.kind] { UnreadFile(problem).font(.system(size: 11)) } else if members.isEmpty {
                                 Text(ToolRows.empty).font(.system(size: Size.ui)).foregroundStyle(.secondary)
                             }
                             ForEach(members) { row in rowView(row) }
@@ -425,8 +427,9 @@ struct ToolsPopover: View {
     }
 
     func load() {
-        guard let workspace else { rows = []; return }
+        guard let workspace else { rows = []; problems = [:]; return }
         rows = ToolRows.rows(current, workspace: workspace, home: model.dataHome)
+        problems = ToolRows.problems(workspace, home: model.dataHome)
     }
 
     func set(_ row: ToolRows.Row, _ on: Bool) {
@@ -706,7 +709,7 @@ struct AddConnectorSection: View {
         do {
             let made = try described()
             try Mcp.validate(made)
-            var all = try Mcp.all(home: model.dataHome)
+            var all = try Mcp.toChange(home: model.dataHome)
             guard !all.contains(where: { $0.name.lowercased() == made.name.lowercased() }) else { throw MasonError("A connector named \(made.name) is already added.") }
             all.append(made)
             try Mcp.save(all, home: model.dataHome)

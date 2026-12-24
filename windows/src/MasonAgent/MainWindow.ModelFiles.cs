@@ -98,7 +98,7 @@ public sealed partial class MainWindow
         var heading = Txt(title, 15, strong: true); heading.FontFamily = DisplayFont; heading.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         main.Children.Add(Columns("* auto", 12, Down(2, heading, Txt(open == null ? "Every model Mason found. Files stay where they are." : open.Key!.Length == 0 ? open.Path : "Files stay where they are.", 12, Ink.Muted)), actions));
 
-        if (downloadsProblem != null && open?.Key is null or "") main.Children.Add(Padded(Wrapped(downloadsProblem, 12), 0, 10));
+        if ((downloadsProblem ?? modelDownloads?.Lost) is { } trouble && open?.Key is null or "") main.Children.Add(Padded(Wrapped(trouble, 12), 0, 10));
         foreach (var job in open == null || open.Key!.Length == 0 ? Queue().Where(j => !j.Terminal && Matched(j.Repository + " " + j.Variant)) : []) main.Children.Add(DownloadRow(job));
 
         const string widths = "36* 17* 17* 14* 16*";

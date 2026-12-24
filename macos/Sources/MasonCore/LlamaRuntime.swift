@@ -78,7 +78,7 @@ public enum LlamaRuntime {
         } else {
             preferences.llamaServer = nil
         }
-        preferences.save()
+        try preferences.save()
     }
 
     /// The release asset name suffix for this computer, as published by ggml-org.

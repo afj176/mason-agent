@@ -166,6 +166,10 @@ struct ToolsPane: View {
     /// What the list of sites says when the project's saved rules can't be read.
     @State private var unread: String?
     @State private var chatHosts: [String] = []
+    /// Why the project's policy, the sites Chat may read or the sandbox's choices can't be read.
+    @State private var unreadPolicy: String?
+    @State private var unreadSites: String?
+    @State private var unreadSandbox: String?
     @State private var sandbox = ProjectSandbox()
     @State private var blockHomeReads = false
 
@@ -179,6 +183,7 @@ struct ToolsPane: View {
             if workspace == nil {
                 Text("Open a project to switch its tools on or off.").foregroundStyle(.secondary)
             }
+            if let unreadPolicy { UnreadFile(unreadPolicy) }
             ForEach(ToolCatalogue.groups, id: \.self) { group in
                 Section {
                     ForEach(ToolCatalogue.entries.filter { $0.group == group }, id: \.name) { tool in
@@ -202,7 +207,7 @@ struct ToolsPane: View {
                 Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
                 if let unread {
                     Text(unread).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
-                } else if projectHosts.isEmpty && chatHosts.isEmpty {
+                } else if projectHosts.isEmpty && chatHosts.isEmpty && unreadSites == nil {
                     Text("No host is always allowed.").foregroundStyle(.secondary)
                 }
                 ForEach(projectHosts, id: \.self) { host in
@@ -213,6 +218,7 @@ struct ToolsPane: View {
                         Text("Always allowed in this project")
                     }
                 }
+                if let unreadSites { UnreadFile(unreadSites) }
                 ForEach(chatHosts, id: \.self) { host in
                     LabeledContent {
                         Button("Remove") { forget(host, chat: true) }
@@ -227,6 +233,7 @@ struct ToolsPane: View {
                 Text(NetworkSettings.note + " The setting for this computer; a session can choose its own with /network.")
             }
             Section {
+                if let unreadSandbox { UnreadFile(unreadSandbox) }
                 Toggle(isOn: Binding(get: { sandbox.localServers }, set: { on in changeSandbox { $0.localServers = on } })) {
                     Text("Local servers")
                     Text("Commands may listen on this computer, and other commands and the browser may reach them")
@@ -236,7 +243,7 @@ struct ToolsPane: View {
                     Text("Block reading outside the project")
                     Text("Commands see only the project, the folders they may write and the system")
                 }
-                if project != nil && sandbox.writable.isEmpty && sandbox.unreadable.isEmpty && sandbox.environment.isEmpty {
+                if project != nil && unreadSandbox == nil && sandbox.writable.isEmpty && sandbox.unreadable.isEmpty && sandbox.environment.isEmpty {
                     Text("No other folders are writable.").foregroundStyle(.secondary)
                 }
                 ForEach(sandbox.writable, id: \.self) { folder in
@@ -305,6 +312,9 @@ struct ToolsPane: View {
         chatHosts = NetworkSettings.chatHosts(home: home)
         sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
+        unreadPolicy = workspace.flatMap { Policies.problem(home: home, workspace: $0.root.path) }
+        unreadSites = NetworkSettings.chatHostsProblem(home: home)
+        unreadSandbox = SandboxSettings.problem(home: home)
     }
 
     func changeSandbox(_ change: (inout ProjectSandbox) -> Void) {
@@ -350,6 +360,8 @@ struct ToolsPane: View {
 struct SkillsSection: View {
     @EnvironmentObject var model: AppModel
     @State private var skills: [SkillEntry] = []
+    /// Why the project's policy can't be read, which says what is switched off.
+    @State private var unread: String?
     @State private var viewing = false
     @State private var viewTitle = ""
     @State private var viewText = ""
@@ -365,6 +377,7 @@ struct SkillsSection: View {
             } else if skills.isEmpty {
                 Text("No skills yet. A skill is .mason/skills/NAME/SKILL.md in the project.").foregroundStyle(.secondary)
             }
+            if let unread { UnreadFile(unread) }
             ForEach(Array(skills.enumerated()), id: \.offset) { _, skill in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -396,6 +409,7 @@ struct SkillsSection: View {
             Text("Instructions for particular kinds of work, as .mason/skills/NAME/SKILL.md (also .claude/skills and .agents/skills) and from bundles. Mason reads the one that fits before doing that work. A switch applies to this project.")
         }
         .onAppear(perform: load)
+        .onComingBack(perform: load)
         .onChange(of: model.selection) { _, _ in load() }
         .sheet(isPresented: $viewing) {
             VStack(alignment: .leading, spacing: 10) {
@@ -413,7 +427,10 @@ struct SkillsSection: View {
         }
     }
 
-    func load() { skills = workspace.map { Skills.all($0, home: home) } ?? [] }
+    func load() {
+        skills = workspace.map { Skills.all($0, home: home) } ?? []
+        unread = workspace.flatMap { Policies.problem(home: home, workspace: $0.root.path) }
+    }
 
     func show(_ skill: SkillEntry) {
         viewTitle = skill.file.path
@@ -432,6 +449,8 @@ struct SkillsSection: View {
 struct McpSection: View {
     @EnvironmentObject var model: AppModel
     @State private var servers: [McpServer] = []
+    /// Why the list can't be read.
+    @State private var unread: String?
     @State private var offered: [String: [McpTool]] = [:]
     @State private var asking: String?
     @State private var newName = ""
@@ -451,7 +470,7 @@ struct McpSection: View {
                         Button("Import") { importProject() }
                     }
                 }
-                if servers.isEmpty { Text("No MCP servers.").foregroundStyle(.secondary) }
+                if let unread { UnreadFile(unread) } else if servers.isEmpty { Text("No MCP servers.").foregroundStyle(.secondary) }
                 ForEach(servers, id: \.name) { server in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -501,11 +520,13 @@ struct McpSection: View {
                 Text("Servers whose tools Mason may call. Every call shows its arguments and asks first, and a server on another computer asks before Mason first talks to it. Registered for all projects, in Mason's data folder.")
             }
             .onAppear(perform: load)
+            .onComingBack(perform: load)
             .onChange(of: model.selection) { _, _ in load() }
     }
 
     func load() {
-        do { servers = try Mcp.all(home: DataHome.url) } catch { model.notice = model.describe(error) }
+        servers = (try? Mcp.all(home: DataHome.url)) ?? []
+        unread = Mcp.problem(home: DataHome.url)
         importable = project.map { Mcp.importable($0, home: DataHome.url) } ?? []
     }
 
@@ -531,7 +552,7 @@ struct McpSection: View {
     /// Applies a change to the saved registrations and shows the result.
     func change(_ edit: (inout [McpServer]) -> Void) {
         do {
-            var all = try Mcp.all(home: DataHome.url)
+            var all = try Mcp.toChange(home: DataHome.url)
             edit(&all)
             try Mcp.save(all, home: DataHome.url)
         } catch { model.notice = model.describe(error) }
@@ -542,7 +563,7 @@ struct McpSection: View {
         do {
             let server = try McpEnvironment.typed([newName.trimmingCharacters(in: .whitespaces)] + McpEnvironment.words(newAddress))
             try Mcp.validate(server)
-            var all = try Mcp.all(home: DataHome.url)
+            var all = try Mcp.toChange(home: DataHome.url)
             all.append(server)
             try Mcp.save(all, home: DataHome.url)
             newName = ""; newAddress = ""
@@ -625,5 +646,22 @@ struct SchedulesPane: View {
         let before = schedules.count
         run("add " + text)
         if schedules.count > before { newSchedule = "" }
+    }
+}
+
+/// Why a file Mason saved can't be read, where its content would be (docs/design/review-fixes.md §26).
+struct UnreadFile: View {
+    let words: String
+    init(_ words: String) { self.words = words }
+
+    var body: some View {
+        Text(words).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+}
+
+extension View {
+    /// Reads again when the user comes back to Mason: the file may have been put right in another program.
+    func onComingBack(perform read: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in read() }
     }
 }

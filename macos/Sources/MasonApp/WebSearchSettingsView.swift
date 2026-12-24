@@ -8,6 +8,8 @@ struct WebSearchSection: View {
     @State private var keyText = ""
     @State private var hasKey = false
     @State private var address = ""
+    /// Why the choice, or the key it needs, can't be read.
+    @State private var unread: String?
     @State private var testing = false
     /// The last Test: whether it found results, and its words.
     @State private var result: (ok: Bool, line: String)?
@@ -17,6 +19,7 @@ struct WebSearchSection: View {
         Section("Web search") {
             Text(WebSearchSettings.intro)
                 .font(.callout).foregroundStyle(Brand.muted)
+            if let unread { UnreadFile(unread) }
             ForEach(SearchProvider.allCases) { provider in
                 VStack(alignment: .leading, spacing: 8) {
                     providerRow(provider)
@@ -31,6 +34,7 @@ struct WebSearchSection: View {
                 .font(.callout).foregroundStyle(Brand.muted)
         }
         .onAppear(perform: load)
+        .onComingBack(perform: load)
     }
 
     func providerRow(_ provider: SearchProvider) -> some View {
@@ -95,11 +99,20 @@ struct WebSearchSection: View {
 
     func load() {
         settings = WebSearchSettings.load()
+        unread = WebSearchSettings.problem()
         address = settings.searxng
         hasKey = WebSearchSettings.hasKey(settings.provider)
     }
 
-    func save() { try? WebSearchSettings.save(settings) }
+    /// Saves the choice and runs Test once. One that can't be saved is not kept, and says why.
+    func save() {
+        do { try WebSearchSettings.save(settings) } catch {
+            load()
+            result = (false, error.localizedDescription)
+            return
+        }
+        test()
+    }
 
     /// The choice saves straight away, and Test runs once, even when the provider still needs a key or an address.
     func choose(_ provider: SearchProvider) {
@@ -108,7 +121,7 @@ struct WebSearchSection: View {
         keyText = ""
         hasKey = WebSearchSettings.hasKey(provider)
         save()
-        test()
+        unread = WebSearchSettings.problem()
     }
 
     func saveAddress() {
@@ -120,7 +133,6 @@ struct WebSearchSection: View {
         settings.searxng = url.absoluteString
         address = settings.searxng
         save()
-        test()
     }
 
     func saveKey(_ provider: SearchProvider) {
@@ -137,10 +149,12 @@ struct WebSearchSection: View {
     }
 
     func removeKey(_ provider: SearchProvider) {
-        try? WebSearchSettings.removeKey(for: provider)
-        hasKey = false
         keyText = ""
-        result = nil
+        do {
+            try WebSearchSettings.removeKey(for: provider)
+            hasKey = false
+            result = nil
+        } catch { result = (false, error.localizedDescription) }
     }
 
     /// One search for "mason agent"; a newer Test replaces an older one's answer.

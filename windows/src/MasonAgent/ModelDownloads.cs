@@ -69,6 +69,8 @@ public sealed class ModelDownloads : IAsyncDisposable
     string stopState = "Paused";
     Task worker = Task.CompletedTask;
     bool stopping;
+    /// <summary>Says that the saved list could not be read, and under which name it is kept. Null when it could.</summary>
+    public string? Lost { get; }
     /// <summary>How a second passes, and where the bytes go: tests put their own in.</summary>
     internal Func<TimeSpan,CancellationToken,Task> Sleep { get; init; } = Task.Delay;
     internal Func<Stream,Stream> Disk { get; init; } = stream=>stream;
@@ -82,7 +84,9 @@ public sealed class ModelDownloads : IAsyncDisposable
         caches=(cacheRoots??[]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         try
         {
-            jobs=File.Exists(statePath)?JsonSerializer.Deserialize<List<ModelDownload>>(File.ReadAllText(statePath))??throw new InvalidDataException("Empty download state."):[];
+            // The list is Mason's own: one that can't be read doesn't stop new downloads (docs/design/review-fixes.md §26).
+            jobs=Mason.Code.CodeSavedFile.ReadOrPutAside<List<ModelDownload>>(statePath,out var aside)??[];
+            if(aside!=null)Lost="The list of downloads could not be read. It is kept as "+aside+".";
             if(jobs.Count>500)throw new InvalidDataException("Download history is too large.");
             foreach(var j in jobs)Validate(j);
             if(jobs.Select(j=>j.Id).Distinct().Count()!=jobs.Count)throw new InvalidDataException("Duplicate download IDs.");

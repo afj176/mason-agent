@@ -496,16 +496,15 @@ public enum DesignMatch {
 
     // MARK: Leave it
 
-    private static let leftFile = ".mason/design-match.json"
-    /// The findings the user left. One comes back when the pages or the value in it change.
-    public static func left(_ workspace: Workspace) -> [String] {
-        guard let data = try? workspace.data(leftFile) else { return [] }
-        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    static func leftFile(_ workspace: Workspace) throws -> SavedFile<[String]> {
+        SavedFile(try workspace.resolve(".mason/design-match.json"), "The list of what you left as it is")
     }
+    /// The findings the user left. One comes back when the pages or the value in it change.
+    public static func left(_ workspace: Workspace) -> [String] { (try? leftFile(workspace).read()) ?? [] }
     public static func leaveIt(_ workspace: Workspace, key: String) throws {
-        let all = left(workspace)
+        let file = try leftFile(workspace), all = try file.toChange() ?? []
         guard !all.contains(key) else { return }
-        try workspace.write(leftFile, data: JSONEncoder().encode(all + [key]))
+        try file.write(JSONEncoder().encode(all + [key]))
     }
 }
 

@@ -89,7 +89,7 @@ extension Mcp {
     public static func importProject(_ project: URL, home: URL) throws -> String {
         let (found, problem) = entries(project)
         if let problem { return problem }
-        var registered = try all(home: home), added: [McpServer] = [], skipped: [String] = [], notes: [String] = []
+        var registered = try toChange(home: home), added: [McpServer] = [], skipped: [String] = [], notes: [String] = []
         for entry in found where !registered.contains(where: { $0.name.lowercased() == entry.server.name.lowercased() }) {
             var reason = entry.reason
             if reason.isEmpty {

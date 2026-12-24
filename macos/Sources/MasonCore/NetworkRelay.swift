@@ -87,11 +87,12 @@ public enum NetworkSettings {
     }
 
     static func projectFile(_ home: URL) -> URL { home.appendingPathComponent("project-network.json") }
+    static func projects(_ home: URL) -> SavedFile<[String: String]> { SavedFile(projectFile(home), "The internet settings of your projects") }
     static func projectKey(_ workspace: String) -> String { URL(fileURLWithPath: workspace).standardizedFileURL.resolvingSymlinksInPath().path }
 
     /// A project's own setting, chosen with "Allow internet for this project"; nil follows the computer's.
     public static func project(home: URL = DataHome.url, workspace: String) -> String? {
-        guard let data = try? Data(contentsOf: projectFile(home)), let all = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        let all = (try? projects(home).read()) ?? [:]
         return all[projectKey(workspace)].flatMap { modes.contains($0) ? $0 : nil }
     }
 
@@ -99,10 +100,9 @@ public enum NetworkSettings {
     /// removes it.
     public static func setProject(_ mode: String?, home: URL = DataHome.url, workspace: String) throws {
         if let mode, !modes.contains(mode) { throw MasonError("Unknown internet setting \(mode).") }
-        var all = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: projectFile(home)))) ?? [:]
+        var all = try projects(home).toChange() ?? [:]
         all[projectKey(workspace)] = mode
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(all).write(to: projectFile(home), options: .atomic)
+        try projects(home).write(JSONEncoder().encode(all))
     }
 
     /// Whether sandboxed commands in Auto ask for a host (only with "ask"); otherwise they have no network.
@@ -137,27 +137,19 @@ public enum NetworkSettings {
 
     // MARK: the hosts Chat may read without asking, for the whole computer
 
-    static func chatFile(_ home: URL) -> URL { home.appendingPathComponent("chat-hosts.json") }
+    static func chatSaved(_ home: URL) -> SavedFile<[String]> { SavedFile(home.appendingPathComponent("chat-hosts.json"), "The sites always allowed in Chat") }
 
     /// The hosts the user chose to always allow in Chat. They are kept apart from every project's list.
-    public static func chatHosts(home: URL = DataHome.url) -> [String] {
-        guard let data = try? Data(contentsOf: chatFile(home)), let hosts = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return hosts
-    }
+    public static func chatHosts(home: URL = DataHome.url) -> [String] { (try? chatSaved(home).read()) ?? [] }
+    /// Why they can't be read, for where they are listed; nil when they can be.
+    public static func chatHostsProblem(home: URL = DataHome.url) -> String? { chatSaved(home).problem }
 
-    public static func addChatHost(_ host: String, home: URL = DataHome.url) throws {
-        var hosts = chatHosts(home: home).filter { $0 != host.lowercased() }
-        hosts.append(host.lowercased())
-        try saveChatHosts(hosts.sorted(), home: home)
-    }
+    public static func addChatHost(_ host: String, home: URL = DataHome.url) throws { try changeChatHosts(home) { $0 + [host.lowercased()] } }
+    public static func removeChatHost(_ host: String, home: URL = DataHome.url) throws { try changeChatHosts(home) { hosts in hosts.filter { $0 != host.lowercased() } } }
 
-    public static func removeChatHost(_ host: String, home: URL = DataHome.url) throws {
-        try saveChatHosts(chatHosts(home: home).filter { $0 != host.lowercased() }, home: home)
-    }
-
-    static func saveChatHosts(_ hosts: [String], home: URL) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(Array(hosts.prefix(512))).write(to: chatFile(home), options: .atomic)
+    private static func changeChatHosts(_ home: URL, _ change: ([String]) -> [String]) throws {
+        let hosts = change(try chatSaved(home).toChange() ?? [])
+        try chatSaved(home).write(JSONEncoder().encode(Array(Set(hosts).sorted().prefix(512))))
     }
 
     public static let note = "Web pages are read over HTTPS from public hosts only. Every new host asks first."

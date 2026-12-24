@@ -375,6 +375,14 @@ public enum ToolRows {
         return made
     }
 
+    /// Why a section can't show what is saved: this project's policy or the list of MCP servers can't be read.
+    public static func problems(_ workspace: Workspace, home: URL = DataHome.url) -> [Kind: String] {
+        var found: [Kind: String] = [:]
+        if let policy = Policies.problem(home: home, workspace: workspace.root.path) { found[.builtIn] = policy; found[.skill] = policy }
+        if let servers = Mcp.problem(home: home) { found[.connector] = servers }
+        return found
+    }
+
     /// How many rows are effectively on: the Tools chip's count.
     public static func count(_ rows: [Row]) -> Int { rows.filter(\.effectivelyOn).count }
 
@@ -402,7 +410,7 @@ public enum ToolRows {
         case .skill:
             _ = try Skills.set(row.id, on: on, workspace: workspace, home: home)
         case .connector:
-            var servers = try Mcp.all(home: home)
+            var servers = try Mcp.toChange(home: home)
             for index in servers.indices where servers[index].name == row.id { servers[index].enabled = on }
             try Mcp.save(servers, home: home)
         }
@@ -454,14 +462,14 @@ public enum ToolRows {
     }
 
     /// What /tools prints: the popover as text.
-    public static func render(_ rows: [Row]) -> String {
+    public static func render(_ rows: [Row], problems: [Kind: String] = [:]) -> String {
         var lines = ["What Mason can use · in this project · \(count(rows)) on"]
         let idWidth = min(20, max(10, (rows.map(\.id.count).max() ?? 0) + 2))
         let nameWidth = min(28, max(22, (rows.map(\.name.count).max() ?? 0) + 2))
         for section in sections {
             lines.append(section.title.uppercased())
             let members = rows.filter { $0.kind == section.kind }
-            if members.isEmpty { lines.append("  " + empty) }
+            if let problem = problems[section.kind] { lines.append("  " + problem) } else if members.isEmpty { lines.append("  " + empty) }
             for row in members {
                 let mark = row.effectivelyOn ? "●" : "○"
                 let detail = row.alwaysOn ? "Always on · " + row.detail : row.detail
@@ -476,7 +484,7 @@ public enum ToolRows {
     /// A NAME that is not a row but is a tool in the catalogue switches that one tool, as /tools did before.
     public static func command(_ rest: String, session: Session, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         switch parse(rest) {
-        case .list: return render(rows(session, workspace: workspace, home: home))
+        case .list: return render(rows(session, workspace: workspace, home: home), problems: problems(workspace, home: home))
         case .usage: return usage
         case .addMenu, .add: return addMenu
         case .set(let name, let on):

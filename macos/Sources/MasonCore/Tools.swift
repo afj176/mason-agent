@@ -184,7 +184,8 @@ public enum Skills {
         let everything = all(workspace, home: home)
         guard !everything.isEmpty else { return "No skills yet. /skills new NAME makes one in .mason/skills." }
         let width = min(28, max(12, everything.map(\.name.count).max() ?? 12))
-        return everything.map { skill in
+        let problem = Policies.problem(home: home, workspace: workspace.root.path).map { $0 + "\n" } ?? ""
+        return problem + everything.map { skill in
             skill.name.padding(toLength: width, withPad: " ", startingAt: 0) + "  " + skill.state.padding(toLength: 6, withPad: " ", startingAt: 0) + "  "
                 + skill.origin.padding(toLength: 14, withPad: " ", startingAt: 0) + "  " + (skill.hiddenBy ?? skill.description)
         }.joined(separator: "\n")

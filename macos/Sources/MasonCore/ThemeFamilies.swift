@@ -77,23 +77,19 @@ public enum ThemeFamilies {
         (Int((rgb >> 16) & 0xFF), Int((rgb >> 8) & 0xFF), Int(rgb & 0xFF))
     }
 
+    static func appearance(_ home: URL) -> SavedFile<[String: Any]> { SavedFile(object: home.appendingPathComponent("appearance.json")) }
+
     /// The theme family saved in appearance.json ("Family") in Mason's data folder, shared by the app and the CLI.
     public static func saved(home: URL = DataHome.url) -> ThemeFamily {
-        let url = home.appendingPathComponent("appearance.json")
-        guard let data = try? Data(contentsOf: url),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return `default` }
+        guard let object = try? appearance(home).read() else { return `default` }
         return find(object["Family"] as? String)
     }
 
     /// Saves the family into appearance.json, keeping every other appearance setting written there.
     public static func save(_ family: ThemeFamily, home: URL = DataHome.url) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        let url = home.appendingPathComponent("appearance.json")
-        var values: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { values = object }
+        var values = try appearance(home).toChange() ?? [:]
         values["Family"] = family.name
-        let data = try JSONSerialization.data(withJSONObject: values, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: url, options: .atomic)
+        try appearance(home).write(JSONSerialization.data(withJSONObject: values, options: [.prettyPrinted, .sortedKeys]))
     }
 }
 

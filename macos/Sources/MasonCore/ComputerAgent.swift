@@ -108,11 +108,13 @@ extension Agent {
         if let warning = ComputerTiers.warning(app) { lines.append(warning) }
         let request = ApprovalRequest(tool: "request_app_access", title: ComputerWords.askTitle(app.name), detail: lines.joined(separator: "\n"), subject: app.id, choices: ComputerWords.askChoices)
         let picked = await askChoice(request, session: &session)
+        var always = false
         switch picked {
         case 0: ComputerAllow.allow(app.ref, session: session.id)
         case 1:
             ComputerAllow.allow(app.ref, session: session.id)
-            try ComputerUseSettings.update(home: home) { $0.alwaysAllow(app.ref) }
+            // One that can't be saved counts for this session (docs/design/review-fixes.md §26).
+            always = (try? ComputerUseSettings.update(home: home) { $0.alwaysAllow(app.ref) }) != nil
         default:
             return refuse("The user said no to \(app.name). Don't use it unless they ask.", .denied)
         }
@@ -122,7 +124,7 @@ extension Agent {
             computerRun.hidden.remove(at: index)
         }
         if app.pid == 0 { try? await desktop.launch(app) }
-        return (.completed, granted(picked == 1 ? "always" : "for this session"))
+        return (.completed, granted(always ? "always" : "for this session"))
     }
 
     // MARK: app_find and app_act

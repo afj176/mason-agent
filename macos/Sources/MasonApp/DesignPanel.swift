@@ -274,7 +274,7 @@ struct DesignPanel: View {
                 if design.state.systems.count > 1 {
                     Divider()
                     ForEach(design.state.systems, id: \.folder) { system in
-                        Button((design.state.system?.folder == system.folder ? "✓ " : "") + system.name) { design.choose(system.folder) }
+                        Button((design.state.system?.folder == system.folder ? "✓ " : "") + system.name) { model.chooseDesignSystem(system.folder) }
                     }
                 }
             } label: {

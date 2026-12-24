@@ -188,15 +188,14 @@ public enum Hooks {
     }
 
     /// The project hook sets the user allowed, by project folder: asked once, and again whenever they change.
-    static func approvedFile(_ home: URL) -> URL { home.appendingPathComponent("hooks-approved.json") }
+    static func approvals(_ home: URL) -> SavedFile<[String: String]> { SavedFile(home.appendingPathComponent("hooks-approved.json")) }
     public static func approved(_ project: String, fingerprint: String, home: URL) -> Bool {
-        let saved = (try? Data(contentsOf: approvedFile(home))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        let saved = (try? approvals(home).read()) ?? [:]
         return saved[project] == fingerprint
     }
     public static func approve(_ project: String, fingerprint: String, home: URL) {
-        var saved = (try? Data(contentsOf: approvedFile(home))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        guard var saved = try? approvals(home).toChange() ?? [:] else { return }
         saved[project] = fingerprint
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(saved) { try? data.write(to: approvedFile(home), options: .atomic) }
+        if let data = try? JSONEncoder().encode(saved) { try? approvals(home).write(data) }
     }
 }

@@ -178,7 +178,10 @@ public sealed class ChatLibrary : IDisposable
     {
         var path = LibraryPath;
         if (File.Exists(path) && new FileInfo(path).Length > 32 * 1024 * 1024) throw new InvalidDataException("Chat library exceeds its 32 MiB limit.");
-        var saved = File.Exists(path) ? JsonSerializer.Deserialize<SavedLibrary>(File.ReadAllText(path)) ?? throw new InvalidDataException("Chat library is empty.") : new();
+        SavedLibrary saved;
+        try { saved = Mason.Code.CodeSavedFile.Read<SavedLibrary>(path, "The saved chats") ?? new(); }
+        // An IOException means to the callers that another Mason is writing right now.
+        catch (IOException e) { throw new InvalidDataException(e.Message, e); }
         if (saved.Version != 1 || saved.Conversations is null) throw new InvalidDataException("Unsupported or invalid chat library. The original file has been preserved.");
         var state = new ChatLibraryState { LibraryOpen = saved.LibraryOpen, PreviewOpen = saved.PreviewOpen, Selected = saved.Selected };
         var unread = new List<UnreadChat>(); var ids = new HashSet<Guid>();

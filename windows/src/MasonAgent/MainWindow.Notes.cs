@@ -181,7 +181,7 @@ public sealed partial class MainWindow
             ProjectNote[] notes;
             try { notes = Notes(at); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
-            { content.Children.Add(Muted("The notes could not be read · " + e.Message)); return; }
+            { content.Children.Add(Muted(e.Message)); return; }
 
             var title = new TextBlock { Text = "Notes", Style = Token("MasonBodyLargeStrong"), VerticalAlignment = VerticalAlignment.Center };
             var subtitle = Muted("Mason reads these with every request", 12); subtitle.VerticalAlignment = VerticalAlignment.Center;

@@ -61,6 +61,7 @@ final class LlamaBuildTests: XCTestCase {
         try Data("{\"llamaServer\": \"".utf8).write(to: Preferences.file)
         LlamaBuilds.pruneOlder(than: newest, programs: { [] })
         XCTAssertEqual(left, "b8000 b9100")
+        try files.removeItem(at: Preferences.file)
         try LlamaRuntime.choose(nil)
         LlamaBuilds.pruneOlder(than: newest, programs: { [] })
         XCTAssertEqual(left, "b9100")

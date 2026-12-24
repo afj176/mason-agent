@@ -54,6 +54,15 @@ final class RunProject {
         try FileManager.default.createDirectory(at: at(path).deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: at(path))
     }
+    /// Many small files, "00000.txt" and on. Foundation waits for the disk after each one, which takes minutes on a busy machine.
+    func fill(_ folder: String, _ count: Int) throws {
+        try FileManager.default.createDirectory(at: at(folder), withIntermediateDirectories: true)
+        for number in 0..<count {
+            let path = at(folder).path + "/" + String(format: "%05d.txt", number)
+            guard let file = fopen(path, "w") else { throw MasonError("\(path) could not be written.") }
+            fputs("x", file); fclose(file)
+        }
+    }
     /// The file's text, or nil when it is not there.
     func read(_ path: String) -> String? { FileManager.default.contents(atPath: at(path).path).map { String(decoding: $0, as: UTF8.self) } }
 

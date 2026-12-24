@@ -68,15 +68,14 @@ public struct Drafts: Codable, Equatable {
     // MARK: the file
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("drafts.json") }
+    static func saved(_ home: URL) -> SavedFile<Drafts> { SavedFile(file(home)) }
 
-    public static func load(home: URL = DataHome.url) -> Drafts {
-        (try? JSONDecoder().decode(Drafts.self, from: Data(contentsOf: file(home)))) ?? Drafts()
-    }
+    public static func load(home: URL = DataHome.url) -> Drafts { (try? saved(home).read()) ?? Drafts() }
 
     public func save(home: URL = DataHome.url) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        try? encoder.encode(self).write(to: Drafts.file(home), options: .atomic)
+        try? Drafts.saved(home).write(encoder.encode(self))
     }
 }
 

@@ -56,18 +56,17 @@ public enum Experiments {
 
     // MARK: the record of experiments
 
-    static func file(_ home: URL) -> URL { home.appendingPathComponent("experiments.json") }
-
-    public static func load(home: URL = DataHome.url) -> [Experiment] {
-        guard let data = try? Data(contentsOf: file(home)) else { return [] }
+    static func saved(_ home: URL) -> SavedFile<[Experiment]> {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([Experiment].self, from: data)) ?? []
+        return SavedFile(home.appendingPathComponent("experiments.json"), "The list of experiments", decoder: decoder)
     }
+    public static func load(home: URL = DataHome.url) -> [Experiment] { (try? saved(home).read()) ?? [] }
+    /// Why the list can't be read, for where it is shown; nil when it can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     static func save(_ all: [Experiment], home: URL) throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try encoder.encode(all).write(to: file(home), options: .atomic)
+        try saved(home).write(encoder.encode(all))
     }
 
     /// This project's experiments whose worktrees still exist.
@@ -82,7 +81,9 @@ public enum Experiments {
     public static func fork(_ workspace: Workspace, name: String, home: URL = DataHome.url) async throws -> Experiment {
         guard name.range(of: "^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$", options: .regularExpression) != nil else { throw MasonError("Name the experiment with letters, digits, - or _ (up to 41 characters).") }
         let root = realPath(workspace.root.path)
-        guard !load(home: home).contains(where: { $0.parent == root && $0.name.lowercased() == name.lowercased() }) else { throw MasonError("This project already has an experiment named \(name).") }
+        // Asked before the worktree is made: one that can't be listed would be lost.
+        let listed = try saved(home).toChange() ?? []
+        guard !listed.contains(where: { $0.parent == root && $0.name.lowercased() == name.lowercased() }) else { throw MasonError("This project already has an experiment named \(name).") }
         guard FileManager.default.fileExists(atPath: root + "/.git") else { throw MasonError("Experiments need a Git repository, and this project is not one.") }
         let revision = try await capture(workspace)
         let destination = URL(fileURLWithPath: root).deletingLastPathComponent().appendingPathComponent(URL(fileURLWithPath: root).lastPathComponent + "-" + name).path
@@ -219,11 +220,13 @@ public enum Experiments {
         let words = rest.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         let all = list(workspace, home: home)
         func named(_ name: String?) throws -> Experiment {
+            if let problem = problem(home: home) { throw MasonError(problem) }
             guard let name, let found = all.first(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No experiment named \(name ?? "") in this project. /experiment lists them.") }
             return found
         }
         switch words.first?.lowercased() {
         case nil, "list":
+            if let problem = problem(home: home) { return problem }
             if all.isEmpty { return "No experiments. /experiment new NAME copies this project, as it stands, into a worktree beside it." }
             var lines: [String] = []
             for experiment in all {

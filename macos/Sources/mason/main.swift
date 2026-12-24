@@ -988,23 +988,25 @@ final class CLI: ModelSelection {
         case "/steps":
             // No step limit by default; Esc stops a request (harness-like-codex-claude.md §1).
             if rest.isEmpty {
+                if let problem = Preferences.problem { throw MasonError(problem) }
                 Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(maxSteps ?? Agent.savedStepLimit()) + ". /steps N sets one (\(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound)); /steps off removes it. With a limit, /continue goes on after it."))
             } else if rest.lowercased() == "off" {
-                Agent.saveStepLimit(nil); maxSteps = nil
+                try Agent.saveStepLimit(nil); maxSteps = nil
                 Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(nil) + "."))
             } else if let number = Int(rest), Agent.stepRange.contains(number) {
-                Agent.saveStepLimit(number); maxSteps = nil
+                try Agent.saveStepLimit(number); maxSteps = nil
                 Term.line(Term.paint(Term.dim, "  " + Agent.stepLimitWords(number) + ". Requests now pause after \(number) steps."))
             } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound), or off.")) }
         case "/time":
             // No time limit by default; time waiting for you never counts (agent-loop.md §8).
             if rest.isEmpty {
+                if let problem = Preferences.problem { throw MasonError(problem) }
                 Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ". /time MINUTES sets one (\(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound)); /time off removes it. Time waiting for you never counts."))
             } else if rest.lowercased() == "off" {
-                Agent.saveTimeLimit(minutes: nil)
+                try Agent.saveTimeLimit(minutes: nil)
                 Term.line(Term.paint(Term.dim, "  No time limit."))
             } else if let minutes = Int(rest), Agent.timeRange.contains(minutes) {
-                Agent.saveTimeLimit(minutes: minutes)
+                try Agent.saveTimeLimit(minutes: minutes)
                 Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ", not counting time waiting for you."))
             } else { Term.line(Term.paint(Term.yellow, "  Give minutes from \(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound), or off.")) }
         case "/ask":
@@ -1040,6 +1042,7 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.dim, word == "on" ? "  Also commit after each run: on. Each run's changes are committed when it ends." : "  Also commit after each run: off."))
         case "/changes" where rest.isEmpty:
             Term.line("  " + ChangesMode.switchTitle + ": " + Term.paint(Term.bold, session.reviewsWhenDone(ChangesDefaults.load(home: home)) ? "on" : "off") + Term.paint(Term.dim, "  ·  " + ChangesMode.commitTitle.lowercased() + " " + (session.commitAfterRun == true ? "on" : "off")))
+            if let problem = ChangesDefaults.problem(home: home) { Term.line(Term.paint(Term.yellow, "  " + problem)) }
             Term.line(Term.paint(Term.dim, "  /changes review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
             showKeeping()
         case "/diff", "/changes": diff(rest)
@@ -1171,6 +1174,7 @@ final class CLI: ModelSelection {
             for line in try await LanguageServers.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/notes", "/note":
             let arguments = ProjectNotes.arguments(name, rest)
+            if arguments.isEmpty || arguments.lowercased() == "clear", let problem = ProjectNotes.problem(home: home, workspace: workspace.root.path) { throw MasonError(problem) }
             if arguments.isEmpty { listNotes(); break }
             if arguments.lowercased() == "clear" {
                 let count = ProjectNotes.load(home: home, workspace: workspace.root.path).count
@@ -1448,7 +1452,8 @@ final class CLI: ModelSelection {
     /// MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.
     func mcp(_ rest: String) async throws {
         let words = McpEnvironment.words(rest)
-        var servers = try Mcp.all(home: home)
+        let looking = ["", "list", "tools"].contains(words.first?.lowercased() ?? "")
+        var servers = try looking ? Mcp.all(home: home) : Mcp.toChange(home: home)
         func index(_ name: String?) throws -> Int {
             guard let name, let found = servers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No MCP server named \(name ?? "").  /mcp lists them.") }
             return found
@@ -1765,6 +1770,7 @@ final class CLI: ModelSelection {
                 try LibraryPlaces.change(String(action), value, home: home)
                 listed = []
             }
+            if let problem = LibraryPlaces.problem(home: home) { throw MasonError(problem) }
             Term.line(LibraryPlaces.load(home: home).includeCommon ? "Common folders on" : "Common folders off")
             for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
         case "library": try await modelsLibrary(images: images, page: page)
@@ -1783,7 +1789,7 @@ final class CLI: ModelSelection {
             if !argument.isEmpty {
                 let path = (argument as NSString).expandingTildeInPath
                 guard FileManager.default.isExecutableFile(atPath: path) else { throw MasonError("\(path) is not a program.") }
-                preferences.python = path; preferences.save()
+                preferences.python = path; try preferences.save()
             }
             Term.line(Term.paint(Term.dim, "  Transformers models run with ") + (TransformersRuntime.python() ?? Term.paint(Term.yellow, "no python3 found")) + Term.paint(Term.dim, "  ·  it needs PyTorch and Transformers installed"))
         case "check":
@@ -2286,7 +2292,7 @@ final class CLI: ModelSelection {
             if takesOver { use(started.endpoint, name: model.name) }
             var preferences = Preferences.load()
             if takesOver { preferences.lastModelPath = model.path; preferences.lastContext = started.context; preferences.lastCpuOnly = started.cpuOnly; preferences.lastCache = started.cache }
-            preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache, byHand: started.cpuOnly); preferences.save()
+            preferences.remember(model.path, context: started.context, cpu: started.cpuOnly, cache: started.cache, byHand: started.cpuOnly); try? preferences.save()
             Term.line("  " + Term.paint(Term.green, "✓ Ready") + Term.paint(Term.dim, " · \(hostAndPort(started.endpoint.url)) · ") + (takesOver ? "this session now uses \(model.name)" : "loaded beside \(endpointName) · /model switches to it"))
             // A start that ran out of memory and went again smaller says so (run-fixes.md §3).
             if let said = started.startNote { Term.line(Term.paint(Term.yellow, "  " + said)) }

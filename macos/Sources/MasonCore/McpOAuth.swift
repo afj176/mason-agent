@@ -23,14 +23,12 @@ public enum McpOAuth {
     /// Where the server is, with the variables its address names filled in.
     static func address(_ server: McpServer) -> String { (try? McpEnvironment.resolve(server.endpoint, server: server.name)) ?? server.endpoint }
 
-    static func load(_ home: URL) -> [String: Saved] {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String: Saved].self, from: $0) } ?? [:]
-    }
+    static func tokens(_ home: URL) -> SavedFile<[String: Saved]> { SavedFile(file(home)) }
+    static func load(_ home: URL) -> [String: Saved] { (try? tokens(home).read()) ?? [:] }
 
     static func store(_ all: [String: Saved], home: URL) {
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(all) else { return }
-        try? data.write(to: file(home), options: .atomic)
+        try? tokens(home).write(data)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file(home).path)
     }
 

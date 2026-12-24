@@ -141,11 +141,11 @@ public final class Agent {
     }
     /// Saves the step limit for every later request (the app's settings and the CLI's /steps); kept within 1–500.
     /// nil saves no limit.
-    public static func saveStepLimit(_ steps: Int?) {
+    public static func saveStepLimit(_ steps: Int?) throws {
         var preferences = Preferences.load()
         preferences.stepLimit = steps.map { min(stepRange.upperBound, max(stepRange.lowerBound, $0)) }
         preferences.stepLimitChosen = true
-        preferences.save()
+        try preferences.save()
     }
     /// --max-steps N: a step limit of 1–500 for this run.
     public static func maxSteps(_ given: String) throws -> Int {
@@ -195,10 +195,10 @@ public final class Agent {
         minutes.flatMap { $0 > 0 ? TimeInterval(min(timeRange.upperBound, $0) * 60) : nil }
     }
     /// Saves the time limit for later requests (Settings and the CLI's /time); nil removes it.
-    public static func saveTimeLimit(minutes: Int?) {
+    public static func saveTimeLimit(minutes: Int?) throws {
         var preferences = Preferences.load()
         preferences.timeLimitMinutes = minutes.flatMap { $0 > 0 ? min(timeRange.upperBound, $0) : nil }
-        preferences.save()
+        try preferences.save()
     }
     /// The words for the time limit, for Settings and the CLI.
     public static func timeLimitWords(_ limit: TimeInterval?) -> String {
@@ -829,13 +829,13 @@ public final class Agent {
             }
         }
         await Agent.applyThinking(session.reasoning, to: model, home: home)
-        var input = request
+        var input = request, queued: FollowUp?
         if request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/queue" {
             guard let next = Agent.nextFollowUp(session) else {
                 session.state = "Failed"; session.detail = "No messages are queued."; session.ending = RunEnding(code: "failed"); return
             }
             session.pendingInput?.removeAll { $0.id == next.id }
-            input = next.text
+            input = next.text; queued = next
         }
         withInbox { accepting = true }
         while true {
@@ -875,6 +875,9 @@ public final class Agent {
                 session.pendingInput?.removeAll { $0.id == next.id }
                 input = next.text
             }
+            // A queued message whose request couldn't begin is still waiting.
+            if let given = queued, session.turns.count == start.turns.count { session.pendingInput = [given] + (session.pendingInput ?? []) }
+            queued = nil
             if session.pendingInput?.isEmpty == true { session.pendingInput = nil }
             if !arrived.isEmpty || continuing { persist(session) }
             if !continuing {
@@ -891,6 +894,12 @@ public final class Agent {
             emit(.followUp(session, input))
             emit(.status(next?.steer == true ? "Steering" : "Starting the queued message"))
         }
+    }
+
+    /// The words of a message whose request ended before it began, for the box they were typed in: the session doesn't have
+    /// them. nil when it does, and for a command.
+    public static func unsent(_ text: String, before: Session, after: Session) -> String? {
+        after.turns.count == before.turns.count && !text.hasPrefix("/") ? text : nil
     }
 
     /// Ends the turn that runs now, from any thread: Esc while Mason uses an app.
@@ -930,6 +939,12 @@ public final class Agent {
         guard let workspace = try? Workspace(path: session.workspace) else {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
         }
+        // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
+        // begins (docs/design/review-fixes.md §26).
+        do {
+            policy = try Policies.read(home: home, workspace: workspace.root.path)
+            _ = try ProjectNotes.saved(home: home, workspace: workspace.root.path).read()
+        } catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
         // Pin the required checks before the first tool runs. Removing or changing a gate cannot waive it.
         func gates() -> [String: ProjectWorkflows.Workflow]? {
             try? ProjectWorkflows.load(workspace).workflows.filter { $0.value.events.contains("beforeVerify") }
@@ -955,7 +970,6 @@ public final class Agent {
         session.designNext = nil
         if session.title == "New session" { session.title = input.count > 55 ? String(input.prefix(55)) + "…" : input }
         let servers = Mcp.enabled(home: home)
-        policy = Policies.load(home: home, workspace: workspace.root.path)
         trusted = trusts(session)
         imports = Imports(project: workspace.root.path, trusted: trusted, home: userHome.path)
         // Each allowed MCP tool is also a native function with the server's own schema (harness-parity §11).

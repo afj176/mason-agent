@@ -22,7 +22,8 @@ extension AppModel {
 
     /// Reads the notes of the project in view again, and which of them are out of date.
     func reloadNotes() {
-        guard let workspace = notesWorkspace else { projectNotes = []; staleNotes = []; return }
+        guard let workspace = notesWorkspace else { projectNotes = []; staleNotes = []; unreadNotes = nil; return }
+        unreadNotes = ProjectNotes.problem(home: notesHome, workspace: workspace.root.path)
         let all = ProjectNotes.newest(home: notesHome, workspace: workspace.root.path)
         projectNotes = all
         staleNotes = Set(all.filter { !ProjectNotes.current($0, in: workspace) }.map(\.id))
@@ -217,7 +218,9 @@ struct NotesTray: View {
                 .background(Brand.accent.opacity(0.14), in: Capsule())
             }
             if let problem { Text(problem).font(.system(size: 11)).foregroundStyle(Brand.critical) }
-            if model.projectNotes.isEmpty {
+            if let unread = model.unreadNotes {
+                UnreadFile(unread).font(.system(size: Size.ui))
+            } else if model.projectNotes.isEmpty {
                 emptyState
             } else if model.projectNotes.count > 5 {
                 ScrollView {

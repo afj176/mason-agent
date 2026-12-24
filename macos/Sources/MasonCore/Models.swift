@@ -901,11 +901,10 @@ public struct Preferences: Codable {
     public var timeLimitMinutes: Int?
 
     static var file: URL { DataHome.url.appendingPathComponent("preferences.json") }
-    public static func load() -> Preferences {
-        (try? JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))) ?? Preferences()
-    }
-    public func save() {
-        try? FileManager.default.createDirectory(at: DataHome.url, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(self).write(to: Preferences.file, options: .atomic)
-    }
+    static var saved: SavedFile<Preferences> { SavedFile(file, "The saved settings") }
+    public static func load() -> Preferences { (try? saved.read()) ?? Preferences() }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static var problem: String? { saved.problem }
+    /// What the user chose is refused when it can't be saved. What Mason notes for itself may go unsaved.
+    public func save() throws { try Preferences.saved.write(JSONEncoder().encode(self)) }
 }

@@ -268,6 +268,8 @@ public enum Shell {
         var log: SandboxLog?
         if sandboxed {
             let dataHome = home ?? DataHome.url
+            // Without them Mason doesn't know what is hidden from this project's commands, so none of them runs.
+            if let problem = SandboxSettings.problem(home: dataHome) { throw MasonError(problem) }
             let choices = SandboxSettings.project(home: dataHome, workspace: project ?? workspace.root.path)
             let tag = "mason-" + UUID().uuidString.prefix(12).lowercased()
             var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,

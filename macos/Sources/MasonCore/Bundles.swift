@@ -87,7 +87,7 @@ public enum Bundles {
     /// Adds a bundle's MCP servers to Mason's list, switched off, so each is looked at before it is used.
     /// Returns the names added; a server whose name is already registered is left as it is.
     public static func addServers(of bundle: InstalledBundle, home: URL = DataHome.url) throws -> [String] {
-        var registered = try Mcp.all(home: home)
+        var registered = try Mcp.toChange(home: home)
         var added: [String] = []
         for var server in try servers(of: bundle) where !registered.contains(where: { $0.name == server.name }) {
             try Mcp.validate(server)

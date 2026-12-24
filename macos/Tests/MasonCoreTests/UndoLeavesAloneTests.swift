@@ -196,7 +196,7 @@ final class UndoLeavesAloneTests: XCTestCase {
 
     func testPastTheFileLimitOnlyAFileMadeSinceIsNew() async throws {
         let project = try project(git: false)
-        for number in 0..<Snapshot.maxFiles + 20 { try project.write(String(format: "many/%05d.txt", number), "x") }
+        try project.fill("many", Snapshot.maxFiles + 20)
         try await Task.sleep(nanoseconds: 60_000_000)
         // What goes makes room in the list for files that were there all along.
         try await project.round("past the limit", changes: (0..<10).map { String(format: "many/%05d.txt", $0) } + ["many/00000-new.txt"],
@@ -205,7 +205,7 @@ final class UndoLeavesAloneTests: XCTestCase {
 
     func testWhatNewFilesPushPastTheLimit() async throws {
         let project = try project(git: false)
-        for number in 0..<Snapshot.maxFiles { try project.write(String(format: "many/%05d.txt", number), "x") }
+        try project.fill("many", Snapshot.maxFiles)
         // The project's own folder is read first, so these take the places of the last ones in the list.
         try await project.round("pushed past the limit", changes: (0..<8).map { "new\($0).txt" } + ["many/04997.txt", "many/04998.txt", "many/04999.txt"],
                                 [shell("for n in 0 1 2 3 4 5 6 7; do echo $n > new$n.txt; done; echo other > many/04999.txt; rm many/04998.txt"), shell("rm many/04997.txt")])
@@ -286,7 +286,7 @@ final class UndoLeavesAloneTests: XCTestCase {
     func testAPartOfTheProjectTheSnapshotNeverReached() async throws {
         let project = try project(git: false)
         // Folders are read from the last name to the first, so this one fills the list.
-        for number in 0..<Snapshot.maxFiles + 5 { try project.write(String(format: "zz/%05d.txt", number), "x") }
+        try project.fill("zz", Snapshot.maxFiles + 5)
         try project.write("aa/old.txt", "old\n"); try project.write("aa/edited.txt", "mine\n")
         try await Task.sleep(nanoseconds: 60_000_000)
         await project.run("Work there", [shell("rm zz/0000*.txt; echo new > aa/new.txt; sed -i.bak s/mine/theirs/ aa/edited.txt; rm aa/edited.txt.bak")])

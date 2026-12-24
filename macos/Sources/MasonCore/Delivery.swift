@@ -68,6 +68,7 @@ public enum Delivery {
     public static func draft(_ workspace: Workspace, base: String, pinned: String, title: String, selected: Set<String>, home: URL = DataHome.url) async throws -> DeliveryDraft {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...120).contains(title.count), !title.contains("\n"), (1...128).contains(selected.count) else { throw MasonError("Choose reviewed hunks and a pull request title of up to 120 characters.") }
+        _ = try saved(home).toChange()
         let reviewed = try await review(workspace, base: base)
         guard reviewed.revision == pinned else { throw MasonError("\(base) moved since you reviewed. Review again.") }
         let patches = reviewed.patches.filter { selected.contains($0.hunk.id) }
@@ -159,15 +160,14 @@ public enum Delivery {
 
     // MARK: the record of drafts
 
-    public static func load(home: URL = DataHome.url) -> [DeliveryDraft] {
-        guard let data = try? Data(contentsOf: home.appendingPathComponent("deliveries.json")) else { return [] }
-        return (try? JSONDecoder().decode([DeliveryDraft].self, from: data)) ?? []
-    }
+    static func saved(_ home: URL) -> SavedFile<[DeliveryDraft]> { SavedFile(home.appendingPathComponent("deliveries.json"), "The list of draft pull requests") }
+    public static func load(home: URL = DataHome.url) -> [DeliveryDraft] { (try? saved(home).read()) ?? [] }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     static func save(_ all: [DeliveryDraft], home: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try encoder.encode(all).write(to: home.appendingPathComponent("deliveries.json"), options: .atomic)
+        try saved(home).write(encoder.encode(all))
     }
 
     /// The project's current draft, if it has one.
@@ -196,7 +196,7 @@ public enum Delivery {
         }
         switch words.first?.lowercased() {
         case nil:
-            guard let draft = current(workspace, home: home) else { return ("No draft. /deliver review BASE shows what this checkout would deliver.", nil) }
+            guard let draft = current(workspace, home: home) else { return (problem(home: home) ?? "No draft. /deliver review BASE shows what this checkout would deliver.", nil) }
             return (described(draft), nil)
         case "review":
             guard words.count == 2 else { throw MasonError("Use /deliver review BASE, for example /deliver review main.") }
@@ -212,10 +212,10 @@ public enum Delivery {
             let made = try await draft(workspace, base: words[1], pinned: reviewed.revision, title: words.dropFirst(3).joined(separator: " "), selected: chosen, home: home)
             return ("Drafted " + described(made), nil)
         case "publish":
-            guard let draft = current(workspace, home: home) else { throw MasonError("No draft. Make one with /deliver draft.") }
+            guard let draft = current(workspace, home: home) else { throw MasonError(problem(home: home) ?? "No draft. Make one with /deliver draft.") }
             return ("Published as a draft pull request: " + (try await publish(workspace, draft, home: home)), nil)
         case "feedback":
-            guard let draft = current(workspace, home: home) else { throw MasonError("No draft. Make one with /deliver draft.") }
+            guard let draft = current(workspace, home: home) else { throw MasonError(problem(home: home) ?? "No draft. Make one with /deliver draft.") }
             let found = try await feedback(workspace, draft)
             if found.observations.isEmpty { return ("Nothing to act on at \(found.url): no failed checks, requested changes or review comments.", nil) }
             let text = "\(found.observations.count) thing\(found.observations.count == 1 ? "" : "s") to act on at \(found.url):\n" + found.observations.joined(separator: "\n")

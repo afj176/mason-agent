@@ -306,9 +306,9 @@ final class DesignModel: ObservableObject {
     }
 
     /// The design system the project uses, when several live side by side; remembered per project.
-    func choose(_ folder: String) {
+    func choose(_ folder: String) throws {
         guard let project = try? Workspace(path: workspace) else { return }
-        try? DesignState.chooseSystem(folder, workspace: project, home: home)
+        try DesignState.chooseSystem(folder, workspace: project, home: home)
         knobValues = [:]
         reload()
     }
@@ -588,6 +588,10 @@ extension AppModel {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = typed.isEmpty ? finding.request : draft.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression) + "\n" + finding.request
         focusComposer += 1
+    }
+
+    func chooseDesignSystem(_ folder: String) {
+        do { try design.choose(folder) } catch { notice = describe(error) }
     }
 
     func leaveDesignMatch(_ finding: DesignMatch.Finding) {

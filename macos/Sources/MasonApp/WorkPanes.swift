@@ -86,6 +86,10 @@ struct ProjectPane: View {
     @State private var policy: ProjectPolicy?
     @State private var experiments: [Experiment] = []
     @State private var draft: DeliveryDraft?
+    /// Why the policy, the experiments or the draft can't be read.
+    @State private var unread: String?
+    @State private var unreadExperiments: String?
+    @State private var unreadDraft: String?
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
 
@@ -95,11 +99,12 @@ struct ProjectPane: View {
                 Text("Open a project to see its policy, experiments, pull request and background runs.").foregroundStyle(.secondary)
             } else {
                 Section {
+                    if let unread { UnreadFile(unread) }
                     Toggle("Run the project's hooks", isOn: Binding(get: { policy?.hooks ?? false }, set: { run("/policy", $0 ? "hooks on" : "hooks off") }))
                     LabeledContent("Tools switched off", value: (policy?.disabledTools.isEmpty ?? true) ? "None" : (policy?.disabledTools ?? []).joined(separator: ", "))
                     LabeledContent("Workflows that may run", value: policy?.workflows.map { $0.isEmpty ? "None" : $0.joined(separator: ", ") } ?? "Any")
                     CommandField(prompt: "test lint  (or: any)", label: "Set") { run("/policy", "workflows " + $0) }
-                    if policy != nil { Button("Remove Policy") { run("/policy", "clear") } }
+                    if policy != nil || unread != nil { Button("Remove Policy") { run("/policy", "clear") } }
                 } header: {
                     Text("Project policy")
                 } footer: {
@@ -107,7 +112,7 @@ struct ProjectPane: View {
                 }
 
                 Section {
-                    if experiments.isEmpty { Text("No experiments").foregroundStyle(.secondary) }
+                    if let unreadExperiments { UnreadFile(unreadExperiments) } else if experiments.isEmpty { Text("No experiments").foregroundStyle(.secondary) }
                     ForEach(experiments, id: \.name) { experiment in
                         HStack {
                             VStack(alignment: .leading) {
@@ -141,7 +146,7 @@ struct ProjectPane: View {
                                 Button("Send to Mason") { run("/deliver", "feedback send", show: true) }
                             }
                         }
-                    } else {
+                    } else if let unreadDraft { UnreadFile(unreadDraft) } else {
                         Text("No draft").foregroundStyle(.secondary)
                     }
                     CommandField(prompt: "Branch to review against, such as main", label: "Review") { run("/deliver", "review " + $0, show: true) }
@@ -157,13 +162,17 @@ struct ProjectPane: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack(perform: load)
     }
 
     func load() {
         guard let session = model.session, let workspace = try? Workspace(path: session.workspace) else { return }
         policy = Policies.load(home: home, workspace: session.workspace, includeExpired: true)
+        unread = Policies.problem(home: home, workspace: session.workspace)
         experiments = Experiments.list(workspace, home: home)
+        unreadExperiments = Experiments.problem(home: home)
         draft = Delivery.current(workspace, home: home)
+        unreadDraft = Delivery.problem(home: home)
     }
 
     func run(_ name: String, _ rest: String, show: Bool = false) { model.runControl(name, rest, show: show, then: load) }
@@ -282,6 +291,8 @@ struct LanguagesPane: View {
 struct GenerationSection: View {
     @EnvironmentObject var model: AppModel
     @State private var values: [String: Double] = [:]
+    /// Why the saved settings can't be read.
+    @State private var unread: String?
     @State private var defaults = Generation.Defaults()
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
@@ -291,6 +302,7 @@ struct GenerationSection: View {
             if model.endpoint == nil {
                 Text("Start or choose a model first").foregroundStyle(.secondary)
             } else {
+                if let unread { UnreadFile(unread) }
                 ForEach(Generation.fields, id: \.key) { field in
                     LabeledContent(field.label, value: used(field))
                     CommandField(prompt: range(field), label: "Set") { run(field.key + " " + $0) }
@@ -303,6 +315,7 @@ struct GenerationSection: View {
             Text("Kept for " + (model.endpoint.map { "\($0.model) at \($0.url)" } ?? "the model in use") + ", and sent whenever it works as the coding agent. A setting you leave alone is the server's. Top K, Min P and repeat penalty are llama.cpp's. Chats have their own options.")
         }
         .onAppear(perform: load)
+        .onComingBack(perform: load)
         .task(id: model.endpoint) {
             defaults = Generation.Defaults()
             defaults = await model.generationDefaults()
@@ -319,7 +332,10 @@ struct GenerationSection: View {
         field.key == "seed" ? "A whole number, or off" : "\(Generation.shown(field.low, field)) to \(Generation.shown(field.high, field)), or off"
     }
 
-    func load() { values = model.endpoint.map { Generation.values(for: $0, home: home) } ?? [:] }
+    func load() {
+        values = model.endpoint.map { Generation.values(for: $0, home: home) } ?? [:]
+        unread = Generation.problem(home: home)
+    }
     func run(_ rest: String) { model.runControl("/generation", rest, then: load) }
 }
 

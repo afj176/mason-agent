@@ -154,6 +154,7 @@ extension CLI {
             Term.line("  " + row.name.padding(toLength: 12, withPad: " ", startingAt: 0) + Term.paint(Term.dim, Term.clip(row.line, 50).padding(toLength: 52, withPad: " ", startingAt: 0))
                       + Term.paint(row.answered == nil ? Term.dim : Term.green, row.state))
         }
+        if let problem = Connections.problem(home: home) { Term.line(Term.paint(Term.yellow, "  " + problem)) }
         Term.line(Term.paint(Term.dim, "  /models connections add http://127.0.0.1:PORT adds one · /model lists the models they serve"))
     }
 }

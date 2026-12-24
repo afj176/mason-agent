@@ -30,7 +30,7 @@ extension ModelSelection {
         needsModelChoice = false
         var preferences = Preferences.load()
         preferences.lastEndpoint = target
-        preferences.save()
+        try? preferences.save()
     }
 
     private func listed(_ target: ModelEndpoint) async -> Bool {

@@ -43,12 +43,11 @@ public static class CodeBundles
         var files=Directory.GetFiles(folder,"*.json");
         if(files.Length>32)throw new InvalidDataException("Too many installed extensions.");
         return files.Select(f=>{
-            using var stream=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
-            if(stream.Length>1024*1024)throw new InvalidDataException("Installed extension exceeds its limit.");
-            var entry=JsonSerializer.Deserialize<InstalledBundle>(stream,Json)??throw new InvalidDataException("Missing extension entry.");
+            if(new FileInfo(f).Length>1024*1024)throw new InvalidDataException("Installed extension exceeds its limit.");
+            var entry=CodeSavedFile.Read<InstalledBundle>(f,"The extension "+Path.GetFileNameWithoutExtension(f),Json);
             // Bundles saved before the install time was kept fall back to when their file was created.
-            return entry.Installed!=null?entry:entry with{Installed=File.GetCreationTimeUtc(f)};
-        }).OrderBy(b=>b.Installed).ThenBy(b=>b.Package.Name,StringComparer.Ordinal).ToArray();
+            return entry==null||entry.Installed!=null?entry:entry with{Installed=File.GetCreationTimeUtc(f)};
+        }).OfType<InstalledBundle>().OrderBy(b=>b.Installed).ThenBy(b=>b.Package.Name,StringComparer.Ordinal).ToArray();
     }
     public static void Save(string root,HarnessBundle bundle,bool enabled)
     {

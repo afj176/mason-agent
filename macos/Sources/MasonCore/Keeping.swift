@@ -80,13 +80,11 @@ public struct ChangesDefaults: Codable, Equatable, Sendable {
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("changes-mode.json") }
-    public static func load(home: URL = DataHome.url) -> ChangesDefaults {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode(ChangesDefaults.self, from: $0) } ?? ChangesDefaults()
-    }
-    public func save(home: URL = DataHome.url) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: ChangesDefaults.file(home), options: .atomic)
-    }
+    static func saved(_ home: URL) -> SavedFile<ChangesDefaults> { SavedFile(file(home), "The settings for reviewing changes") }
+    public static func load(home: URL = DataHome.url) -> ChangesDefaults { (try? saved(home).read()) ?? ChangesDefaults() }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
+    public func save(home: URL = DataHome.url) throws { try ChangesDefaults.saved(home).write(JSONEncoder().encode(self)) }
     /// A new session takes the review switch and the commit switch; its access level is left as it is.
     public func apply(to session: inout Session) {
         session.changesMode = reviewsWhenDone ? .review : .keep
