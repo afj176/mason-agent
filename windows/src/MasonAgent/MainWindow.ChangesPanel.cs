@@ -84,7 +84,7 @@ public sealed partial class MainWindow
         void SaveListWidth(double width)
         {
             preferences = preferences with { ChangesListWidth = width };
-            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+            try { Store.Write("appearance.json", preferences); } catch (Exception e) when (CodeSavedFile.Failed(e)) { }
         }
         listSeam.Finished += () => SaveListWidth(view.ColumnDefinitions[0].Width.Value);
         listSeam.Reset += () => { view.ColumnDefinitions[0].Width = new GridLength(220); SaveListWidth(0); };
@@ -233,7 +233,7 @@ public sealed partial class MainWindow
                 card.Comment = card.Saved = made;
                 return true;
             }
-            catch (Exception e) when (e is ArgumentException or IOException or InvalidOperationException) { say(e.Message); return false; }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException || CodeSavedFile.Failed(e)) { say(e.Message); return false; }
         }
         // Another file or session shows: what was typed is saved first.
         void CloseCards()
@@ -268,7 +268,7 @@ public sealed partial class MainWindow
             delete.Click += (_, _) =>
             {
                 try { if (s.ReviewComments.Any(c => c.Id == made.Comment.Id)) SaveReviewDrafts(s, s.ReviewComments.Where(c => c.Id != made.Comment.Id).ToList(), changed); }
-                catch (Exception e) when (e is IOException or InvalidOperationException) { say(e.Message); return; }
+                catch (Exception e) when (e is InvalidOperationException || CodeSavedFile.Failed(e)) { say(e.Message); return; }
                 cards.Remove(made); Render(true);
             };
             fix.Click += async (_, _) => { if (SaveCard(made, s)) await sendNow(); };

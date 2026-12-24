@@ -97,8 +97,7 @@ public sealed partial class CodeStore
     public void RemoveProject(Guid id)
     {
         var project = RequireProject(id);
-        if (SessionsFor(id).Any(s => s.State is "Running" or "Awaiting review"))
-            throw new InvalidOperationException("Finish or stop the project's active run before removing it.");
+        if (CodeRunInTheWay.Remove(SessionsFor(id).Select(s => s.State)) is { } why) throw new InvalidOperationException(why);
         CodeTrust.Forget(SettingsRoot, project.Workspace);
 
         // Only move the catalog entry. Journals, workspace files and offline folders are never opened.
@@ -126,6 +125,13 @@ public sealed partial class CodeStore
         var previous=projectState.SelectedProjectId;var last=project.LastSessionId;bool expanded=project.Expanded;
         projectState.SelectedProjectId=projectId;project.LastSessionId=selected?.Id;project.Expanded=true;
         try{SaveProjects();}catch{projectState.SelectedProjectId=previous;project.LastSessionId=last;project.Expanded=expanded;throw;}
+    }
+    /// <summary>Notes what is open, so that Mason begins there next time. When that can't be saved the session shows all the
+    /// same, and this is the line that says so.</summary>
+    public string? Remember(Guid projectId,Guid? sessionId)
+    {
+        try{ActivateProject(projectId,sessionId);return null;}
+        catch(Exception e)when(e is ArgumentException||CodeSavedFile.Failed(e)){return "The project list could not be saved: "+Path.GetFileName(ProjectPath)+". Mason may open another session next time.";}
     }
     public void SetProjectExpanded(Guid id,bool expanded)
     {

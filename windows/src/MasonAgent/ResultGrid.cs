@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
-using Windows.ApplicationModel.DataTransfer;
 namespace Mason;
 
 public sealed class ResultGrid : Grid
@@ -101,7 +100,7 @@ public sealed class ResultGrid : Grid
         if (left == DBNull.Value) return right == DBNull.Value ? 0 : -1; if (right == DBNull.Value) return 1; string a = Convert.ToString(left)!, b = Convert.ToString(right)!;
         if (decimal.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) && decimal.TryParse(b, NumberStyles.Float, CultureInfo.InvariantCulture, out var y)) return x.CompareTo(y); return StringComparer.OrdinalIgnoreCase.Compare(a, b);
     }
-    static void ClipboardText(string text) { var data = new DataPackage(); data.SetText(text); Clipboard.SetContent(data); }
+    static void ClipboardText(string text) => Copied.Text(text);
     void CopySelection() { if (Table == null || SelectedRows.Count == 0) return; ClipboardText(string.Join('\t', Table.Columns.Cast<DataColumn>().Select(c => c.ColumnName)) + "\r\n" + string.Join("\r\n", SelectedRows.Select(r => string.Join('\t', r.ItemArray.Select(v => v == DBNull.Value ? "NULL" : Convert.ToString(v)))))); }
 }
 

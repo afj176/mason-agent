@@ -854,6 +854,7 @@ public static class CodeDesignHandoff
         if (incoming.State is "Running" or "Awaiting review") incoming.State = "Ready";
         if (store.Find(incoming.Id) is { } known)
         {
+            if (known.State is "Running" or "Awaiting review") throw new InvalidOperationException("Finish or stop the active run, then open the design again.");
             if (incoming.Updated >= known.Updated) Take(known, incoming);
             store.Save(known);
             return known;

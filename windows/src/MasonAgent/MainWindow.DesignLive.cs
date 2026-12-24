@@ -111,7 +111,8 @@ public sealed partial class MainWindow
                 core.Navigate(CodeDesignCanvas.CanvasUrl + "?thumb=1");
                 CodeDesign.Changed += changed;
             }
-            catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException or ArgumentException) { }
+            // Without its picture the row still names the frame; the Design tab says what is missing.
+            catch (Exception) { host.Visibility = Visibility.Collapsed; }
         };
         web.Unloaded += (_, _) => { CodeDesign.Changed -= changed; liveThumbs.Remove(web); };
         web.Loaded += (_, _) => { if (!liveThumbs.Contains(web)) liveThumbs.Add(web); };

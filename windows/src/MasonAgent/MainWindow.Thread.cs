@@ -48,7 +48,7 @@ public sealed partial class MainWindow
         void Update()
         {
             bool busy = running();
-            rewindButton.IsEnabled = !busy;
+            rewindButton.Opacity = busy ? 0.6 : 1; // a click still says why
             ToolTipService.SetToolTip(rewindButton, busy ? "Stop the run first" : "Undo files and remove replies from here on");
             actions.Opacity = over || focused ? 1 : 0;
         }

@@ -11,6 +11,8 @@ public sealed partial class MainWindow
     /// <summary>The one way to show a dialog. Null when another one is open, so nobody was asked.</summary>
     Task<ContentDialogResult?> ShowDialog(ContentDialog dialog) => dialogPlace.Show(() => dialog.ShowAsync().AsTask());
 
+    void SayWhatWasNotCopied() => Copied.Refused = words => _ = Notice("Copy", words);
+
     async Task<bool> OfferModelCpuRetry(string detail) => await ShowDialog(new ContentDialog
     {
         XamlRoot = root.XamlRoot,
@@ -32,7 +34,8 @@ public sealed partial class MainWindow
     }) == ContentDialogResult.Primary;
 
     // Notices about the machine or its setup ask the user to act ("needs attention"); the rest report something that broke.
-    static readonly string[] AttentionNotices = ["Runtime", "Runtime setup", "llama.cpp", "Quantized runtime", "Hugging Face access", "Model folder", "Model locations", "Download storage", "Quick setup", "AI request active"];
+    static readonly string[] AttentionNotices = ["Runtime", "Runtime setup", "llama.cpp", "Quantized runtime", "Hugging Face access", "Model folder", "Model locations", "Download storage", "Quick setup", "AI request active", DeleteSessionTitle, RemoveProjectTitle];
+    const string DeleteSessionTitle = "Delete session", RemoveProjectTitle = "Remove project from Mason";
 
     /// <summary>A dialog body with a 64 px pose at its left.</summary>
     static FrameworkElement WithPose(string pose, FrameworkElement body, string? meaning = null)

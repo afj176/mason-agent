@@ -64,6 +64,14 @@ public static class CodeApprovalRules
         Save(host, workspace, ToChange(host, workspace).Where(r => !(CodeSchema.Canonical(r.Tool) == rule.Tool && r.Subject == rule.Subject)).Append(rule));
     }
 
+    /// <summary>Saves what "Always" stands for on a question. When it can't be saved the answer counts all the same
+    /// (docs/design/review-fixes.md §26), and these are the words of the line that says so.</summary>
+    public static string? Keep(Action save)
+    {
+        try { save(); return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { return "“Always” was not saved: " + e.Message; }
+    }
+
     public static void Remove(string host, string workspace, CodeApprovalRule rule)
     {
         Save(host, workspace, ToChange(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));

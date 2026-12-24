@@ -74,6 +74,10 @@ public static class CodeSavedFile
     }
     public static T? ReadOrPutAside<T>(string path, JsonSerializerOptions? options = null) where T : class => ReadOrPutAside<T>(path, out _, options);
 
+    /// <summary>Whether a file could not be read or written: no access, in use, no room, or grown too large. The window says so
+    /// where it matters and goes on.</summary>
+    public static bool Failed(Exception e) => e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or NotSupportedException;
+
     static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or InvalidOperationException;
     static IOException Refused(string what, string path, Exception? why = null) => new(what + " could not be read, so nothing was changed. Repair or remove this file first: " + path, why);
 

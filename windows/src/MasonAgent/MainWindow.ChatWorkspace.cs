@@ -90,8 +90,9 @@ public sealed partial class MainWindow
         ShowUnread();
         void Save()
         {
-            try { library.Save(); RefreshSidebar(); ShowUnread(); }
+            try { library.Save(); ShowUnread(); }
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
+            RefreshSidebar(); // the list marks the chat that is open, saved or not
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
         saveTimer.Tick += (_, _) => WindowWork.Run(() => { saveTimer.Stop(); Save(); });
@@ -311,7 +312,7 @@ public sealed partial class MainWindow
             if (busy) return;
             var before = conversation.Updated;
             try { library.Refresh(); ShowUnread(); }
-            catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException) { state.Text = "History could not be refreshed: " + error.Message; return; }
+            catch (Exception error) when (Mason.Code.CodeSavedFile.Failed(error)) { state.Text = "History could not be refreshed: " + error.Message; return; }
             if (!saved.Conversations.Contains(conversation)) conversation = saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New();
             if (conversation.Updated != before) { title.Text = conversation.Title; RenderTranscript(); }
         }
@@ -523,7 +524,7 @@ public sealed partial class MainWindow
         {
             if (previewWidth > 0) previewWidth = PreviewWidth(layout.ActualWidth);
             preferences = preferences with { ChatPreviewWidth = previewWidth };
-            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+            try { Store.Write("appearance.json", preferences); } catch (Exception e) when (Mason.Code.CodeSavedFile.Failed(e)) { }
         }
         void Arrange()
         {
@@ -688,7 +689,7 @@ public sealed partial class MainWindow
             // About 30 frames a second: rows update in place when the turn moved, clocks four times a second, the one
             // activity line at most every 500 ms. Stream callbacks only append to the live turn, from any thread.
             var frame = DispatcherQueue.CreateTimer(); frame.Interval = TimeSpan.FromMilliseconds(33); frame.IsRepeating = true;
-            frame.Tick += (_, _) =>
+            frame.Tick += (_, _) => WindowWork.Run(() =>
             {
                 long now = Environment.TickCount64;
                 if (live.Version != shownVersion || now - lastClock >= 250)
@@ -697,7 +698,7 @@ public sealed partial class MainWindow
                     liveView.Update(live.Snapshot());
                 }
                 if (now - lastPhrase >= 500) { lastPhrase = now; var phrase = live.Phrase() + " · " + CodeLiveTurn.Elapsed(clock.Elapsed.TotalSeconds); if (state.Text != phrase) state.Text = phrase; }
-            };
+            });
             frame.Start();
             void Unsent(string reason)
             {
@@ -779,7 +780,7 @@ public sealed partial class MainWindow
                 int sentAt = transcript.Children.IndexOf(sent);
                 if (sentAt >= 0) transcript.Children[sentAt] = RenderTurn(user, null);
                 RenderDraft(); RefreshArtifacts(); History(); Save(); QueueContextUsage();
-                if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
+                if (followTail) DispatcherQueue.Later(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
             }
         }
         liveDemoChat = async text => { Navigate("Chat"); await Task.Delay(1500); message.Text = text; await Send(); LiveTrace.Log("state", state.Text); };

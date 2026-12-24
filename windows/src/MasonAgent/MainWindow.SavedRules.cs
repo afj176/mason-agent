@@ -58,7 +58,7 @@ public sealed partial class MainWindow
 
     /// <summary>"Always allow…" on a question: the rule it would save, which the user can change, and why a text can't be
     /// one. Null when no rule could answer for this request.</summary>
-    static Button? AlwaysAllow(string host, CodeApproval request, CodeSession? owner, Action allowed)
+    static Button? AlwaysAllow(string host, CodeApproval request, CodeSession? owner, Action allowed, Action<string> say)
     {
         if (request.Offer is not { } offer) return null;
         var toolName = request.Tool.Replace('_', ' '); bool command = CodeCommandRules.IsCommandTool(request.Tool);
@@ -69,13 +69,15 @@ public sealed partial class MainWindow
         {
             try
             {
+                string? unsaved = null;
                 if (owner != null)
                 {
                     var (made, problem) = CodeApprovalRules.Make(request, rule.Text, owner.Workspace);
                     if (made == null) { note.Text = problem ?? ""; return; }
-                    CodeApprovalRules.Add(host, CodeApprovalRules.Home(owner), made);
+                    unsaved = CodeApprovalRules.Keep(() => CodeApprovalRules.Add(host, CodeApprovalRules.Home(owner), made));
                 }
                 always.Flyout?.Hide(); allowed();
+                if (unsaved != null) say(unsaved);
             }
             catch (Exception e) { note.Text = e.Message; }
         }

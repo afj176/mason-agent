@@ -180,10 +180,13 @@ public sealed partial class MainWindow
     {
         var view = new WebView2 { HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 240 };
         AutomationProperties.SetName(view, "Page from the reply");
+        var problem = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodySecondary"), Margin = new Thickness(16), Visibility = Visibility.Collapsed };
+        var place = new Grid { Children = { view, problem } };
         bool started = false;
-        view.Loaded += async (_, _) =>
+        place.Loaded += async (_, _) =>
         {
             if (started || token.IsCancellationRequested) return; started = true;
+            view.Visibility = Visibility.Visible; problem.Visibility = Visibility.Collapsed;
             try
             {
                 var env = await LocalBrowser("reply-webview");
@@ -200,10 +203,16 @@ public sealed partial class MainWindow
                 core.FrameNavigationStarting += (_, a) => a.Cancel = true;
                 core.NavigateToString(ChatContent.IsolatedHtml(html, root.ActualTheme == ElementTheme.Dark, scripts: true));
             }
-            catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException or ArgumentException) { }
+            catch (Exception) when (token.IsCancellationRequested) { }
+            // The next time it is shown it tries again, so nothing else has to be restarted.
+            catch (Exception e)
+            {
+                started = false; view.Visibility = Visibility.Collapsed; problem.Visibility = Visibility.Visible;
+                problem.Text = e.HResult == unchecked((int)0x80070002) ? "Install or repair the Microsoft Edge WebView2 Runtime, then open this page again." : "This page could not be shown. Source shows what is in it.";
+            }
         };
-        view.Unloaded += (_, _) => { if (token.IsCancellationRequested) view.Close(); };
-        return view;
+        place.Unloaded += (_, _) => { if (token.IsCancellationRequested) view.Close(); };
+        return place;
     }
 
     /// <summary>The Preview picker: "FROM THIS CONVERSATION", then "THE PROJECT", each row a title and its kind.</summary>

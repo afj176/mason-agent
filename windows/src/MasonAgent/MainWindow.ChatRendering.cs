@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace Mason;
 
@@ -27,7 +26,7 @@ public sealed partial class MainWindow
         Fluent.Live(panel);
         foreach (var item in items) panel.Children.Add(item);
     }
-    static void ChatCopy(string value) { var data = new DataPackage(); data.SetText(value); Clipboard.SetContent(data); }
+    static void ChatCopy(string value) => Copied.Text(value);
     // Chat and Code share the brand surface so message cards, code blocks and composers match.
     static Border ChatSurface(UIElement content, Thickness? padding = null) => BrandSurface(content, padding);
     static RichTextBlock ChatInline(string value, double size = 15, bool code = false)

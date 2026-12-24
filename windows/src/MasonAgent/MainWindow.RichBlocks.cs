@@ -544,9 +544,9 @@ public sealed partial class MainWindow
         {
             var stream = await RenderPng(element);
             var data = new DataPackage(); data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(stream));
-            Clipboard.SetContent(data);
+            await Copied.Put(data);
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException) { }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException) { Copied.Refused("The picture could not be copied."); }
     }
 
     static async Task<Windows.Storage.Streams.InMemoryRandomAccessStream> RenderPng(FrameworkElement element)

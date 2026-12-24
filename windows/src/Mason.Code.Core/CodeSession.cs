@@ -636,7 +636,7 @@ public sealed partial class CodeStore : IDisposable
     {
         var session = Find(id);
         if (session == null) return false;
-        if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the run before deleting this session.");
+        if (CodeRunInTheWay.Delete(session.State) is { } why) throw new InvalidOperationException(why);
         // Only store-owned journal paths are removed. Workspace paths are never traversed.
         var path = System.IO.Path.Combine(directory, id.ToString("N") + ".json");
         var affected=projectState.Projects.Where(p=>p.LastSessionId==id).ToArray();

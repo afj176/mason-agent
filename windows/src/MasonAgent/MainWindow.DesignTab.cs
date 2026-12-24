@@ -375,7 +375,7 @@ public sealed partial class MainWindow
             var version = shownVersion == null ? null : versions.FirstOrDefault(v => v.File == shownVersion);
             versionHost.Content = version == null ? null : VersionBar(version, versionNow,
                 () => { versionNow = !versionNow; SendHistory(); },
-                name => { try { DesignVersions.Name(shown.Workspace, focus.Path, version.File, name); } catch (IOException e) { host.Say(e.Message); } SendHistory(); },
+                name => { try { DesignVersions.Name(shown.Workspace, focus.Path, version.File, name); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } SendHistory(); },
                 () => Restore(focus.Path, version));
         }
         void SendPins()
@@ -814,7 +814,8 @@ public sealed partial class MainWindow
         }
         void FixDifferences(DesignCompareResult result)
         {
-            if (host.Current() is not { } s || host.Busy()) return;
+            if (host.Busy()) { host.Say(Words.WaitForRun); return; }
+            if (host.Current() is not { } s) return;
             try
             {
                 var (framePic, builtPic) = CodeDesignRender.SaveCompare(s.Workspace, result);
@@ -830,8 +831,8 @@ public sealed partial class MainWindow
             var s = shown;
             reviewHost.Content = DesignReviewView(proposal,
                 back: () => { reviewOpen = false; RenderReview(); },
-                changed: p => { try { p.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
-                keepAll: () => { foreach (var i in proposal.Items) i.Kept = true; try { proposal.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
+                changed: p => { try { p.Save(s.Workspace); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } },
+                keepAll: () => { foreach (var i in proposal.Items) i.Kept = true; try { proposal.Save(s.Workspace); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } },
                 done: () =>
                 {
                     if (host.Current() is not { } owner) return;
@@ -853,7 +854,7 @@ public sealed partial class MainWindow
         void AddComment(CodeSession s, CodeDesignComment item)
         {
             s.DesignComments.Add(item);
-            try { host.Store.Save(s); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { s.DesignComments.Remove(item); host.Say(e.Message); return; }
+            try { host.Store.Save(s); } catch (Exception e) when (CodeSavedFile.Failed(e)) { s.DesignComments.Remove(item); host.Say(e.Message); return; }
             panel.Reload(null); host.Changed();
         }
         (FrameworkElement, FlyoutBase)? Popover(string frame, string selector, string text, string description, double x, double y, double cx, double cy)
@@ -996,7 +997,8 @@ public sealed partial class MainWindow
         build.Click += (_, _) =>
         {
             var frame = FocusedFrame() ?? panel.State?.Frames.FirstOrDefault(f => f.VariantOf == null);
-            if (frame == null || host.Busy()) return;
+            if (frame == null) return;
+            if (host.Busy()) { host.Say(Words.WaitForRun); return; }
             host.SendRequest(CodeDesign.BuildRequest(frame.Path));
         };
 
@@ -1046,7 +1048,7 @@ public sealed partial class MainWindow
                     // design-canvas.md §5: draw every page that lacks this size, or the one whose empty slot was clicked.
                     if (Has("drawMissing"))
                     {
-                        if (host.Busy()) return;
+                        if (host.Busy()) { host.Say(Words.WaitForRun); return; }
                         var cards = Cards(); var size = S("drawMissing"); var lacking = CodeDesignBoard.Missing(cards, size);
                         if (Has("page")) lacking = lacking.Where(c => c.Page == S("page")).ToArray();
                         if (lacking.Count > 0) host.SendRequest(CodeDesignBoard.DrawRequest(cards, size, lacking));

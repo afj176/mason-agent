@@ -42,7 +42,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         Title = "Mason Agent";
-        SystemBackdrop = backdrop; Content = root;
+        SystemBackdrop = backdrop; Content = root; SayWhatWasNotCopied();
         try
         {
             preferences = Mason.Code.CodeSavedFile.ReadOrPutAside<AppPreferences>(Path.Combine(Store.Root, "appearance.json"), out var damaged) ?? new();
