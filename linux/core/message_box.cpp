@@ -136,6 +136,11 @@ bool took(const ChatConversation& before, const ChatConversation* after) {
     return after && asked(*after) != asked(before);
 }
 
+std::string over_chat(const ChatConversation& chat, const std::string& problem) {
+    const bool unanswered = !chat.messages.empty() && chat.messages.back().role == "user";
+    return !problem.empty() && !unanswered ? problem : chat::context_note(chat);
+}
+
 std::string busy(const std::string& title) { return "A request is running in " + named(title, "another session") + ". Wait for it to finish, or stop it there."; }
 std::string chat_busy(const std::string& title) { return "An answer is being written in " + named(title, "another chat") + ". Wait for it to finish, or stop it there."; }
 std::string after_request(const std::string& title) { return "Your message will send after the request in " + named(title, "another session") + "."; }

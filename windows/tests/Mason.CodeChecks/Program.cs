@@ -72,6 +72,7 @@ if(args.Length==2 && args[0]=="--web-view-checks"){int count=0;await WebViewChec
 if(args.Length==2 && args[0]=="--run-fixes-checks"){int count=0;await RunFixesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run fixes checks passed.");return;}
 if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOffReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" cut-off reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-shortening-checks"){int count=0;await ChatShorteningChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat shortening checks passed.");return;}
 if(args.Length==2 && args[0]=="--web-page-text-checks"){int count=0;await WebPageTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" web page text checks passed.");return;}
 if(args.Length==2 && args[0]=="--context-window-checks"){int count=0;await ContextWindowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" context window checks passed.");return;}
 if(args.Length==2 && args[0]=="--after-no-checks"){int count=0;await AfterNoChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" after a no checks passed.");return;}
@@ -205,6 +206,7 @@ try
     await ParityExtensionsChecks.Run(root, Check);
     await CutOffReplyChecks.Run(root, Check);
     await TextCallChecks.Run(root, Check);
+    await ChatShorteningChecks.Run(root, Check);
     await WebPageTextChecks.Run(root, Check);
     await ContextWindowChecks.Run(root, Check);
     await AfterNoChecks.Run(root, Check);

@@ -95,6 +95,11 @@ std::string Controller::held_line(bool in_chat) const {
     return in_chat ? message_box::kAfterAnswer : message_box::after_request(running_title());
 }
 
+std::string Controller::chat_line() const {
+    const ChatConversation* open = chat();
+    return !open || answering_here() ? "" : message_box::over_chat(*open, open->id == running_chat ? chat_problem : "");
+}
+
 void Controller::cancel_held(bool in_chat) {
     if (!endpoint && !starting_path.empty()) {
         cancel_load();

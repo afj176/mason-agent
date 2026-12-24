@@ -39,4 +39,11 @@ std::string decimal_text(double value, int places) {
     return text == "-0" ? "0" : text;
 }
 
+std::string grouped_text(long long value) {
+    std::string text = std::to_string(value);
+    const size_t first = value < 0 ? 1 : 0;
+    for (size_t at = text.size(); at > first + 3;) text.insert(at -= 3, ",");
+    return text;
+}
+
 }  // namespace mason

@@ -102,7 +102,7 @@ public sealed partial class MainWindow
         var contextUsage = Text("Context usage · choose a model", 12); contextUsage.IsTextSelectionEnabled = true; contextUsage.Opacity = .8;
         var contextMeter = BrandControl(new ProgressBar { Minimum = 0, Maximum = 100, Height = 4, HorizontalAlignment = HorizontalAlignment.Stretch });
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(contextMeter, "Prompt context usage percent");
-        var compactionNote = Text("Automatic compaction at 80% · originals stay in the library", 11); compactionNote.Opacity = .7;
+        var compactionNote = Text($"Automatic compaction at {ChatCompactor.TriggerPercent}% · originals stay in the library", 11); compactionNote.Opacity = .7;
         var reviewSummary = Button("View summary", (_, _) =>
         {
             if (ChatCompactionHistory.Active(conversation) is {} summary) ShowArtifact(new("Conversation summary", "markdown", summary.Markdown));
@@ -115,9 +115,9 @@ public sealed partial class MainWindow
         {
             var summary = ChatCompactionHistory.Active(conversation);
             reviewSummary.Visibility = summary == null ? Visibility.Collapsed : Visibility.Visible;
-            compactionNote.Text = summary?.Description ?? (conversation.AutomaticCompaction ? "Automatic compaction at 80% · originals stay in the library" : "Automatic compaction off · full history is used");
+            compactionNote.Text = summary?.Description ?? (conversation.AutomaticCompaction ? $"Automatic compaction at {ChatCompactor.TriggerPercent}% · originals stay in the library" : "Automatic compaction off · full history is used");
             if (summary == null && conversation.Compactions.Count > 0 && conversation.AutomaticCompaction)
-                compactionNote.Text += " · saved summaries require validation; original history is used";
+                compactionNote.Text += " · an earlier summary no longer matches these messages, so they are all used";
             if (conversation.CompactionStatus.Length > 0) compactionNote.Text += "\n" + conversation.CompactionStatus;
         }
         void QueueContextUsage()
@@ -138,7 +138,7 @@ public sealed partial class MainWindow
                 var input = ChatRequests.UserContent(Typed(message), selected.BoxAttachments);
                 int? before = selected.Edit is { } edit ? selected.Turns.FindIndex(t => t.Id == edit.Turn) : null;
                 var request = ChatRequests.BuildRaw(selected, input, before);
-                if (!ChatCompactor.FitsWire(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
+                if (!ChatCompactor.Countable(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
                 using var client = new LocalAiClient();
                 var measured = await client.MeasureChat(profile, KeyOf(profile), request, selected.Generation, info, cancellation.Token, allowEmptyDraft: true);
                 if (generation != usageGeneration || selected != conversation || measured == null) return;
@@ -708,7 +708,7 @@ public sealed partial class MainWindow
                 verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
                 // The choice belongs to the conversation; a model without thinking controls answers the way it always does.
                 generationOptions.Reasoning=verifiedServer.Reasoning?CodeThinking.ForChat(generationOptions.Reasoning):"default";
-                var prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,
+                var prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,Store.Root,
                     note => OnUi(() => contextUsage.Text=note),cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
                 plan=prepared.Plan; request=prepared.Messages;
@@ -723,7 +723,7 @@ public sealed partial class MainWindow
                 budgetStatus.Text=plan.Summary;
                 if(plan.Prompt is int prompt && plan.Context is int context) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
             }
-            catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); if(error is ChatCompactionQualityException){conversation.CompactionStatus=error.Message;Save();} return;}
+            catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); return;}
             if (replacing) conversation.Turns.RemoveRange(before, conversation.Turns.Count - before);
             var user = pendingUser;
             var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = plan.Summary };

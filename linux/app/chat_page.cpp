@@ -322,7 +322,7 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     composer->append(*buttons);
     // Above the box, as in a session: the held message while a model loads or another chat is answered, and the no-model
     // line (docs/design/small-model-harness.md §7).
-    for (Gtk::Label* words : {&held_text_, &gate_text_}) {
+    for (Gtk::Label* words : {&held_text_, &gate_text_, &context_text_}) {
         words->add_css_class("held-note");
         words->set_xalign(0);
         words->set_hexpand(true);
@@ -346,9 +346,11 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     gate_row_.append(gate_load_);
     gate_row_.append(gate_models_);
     gate_row_.set_visible(false);
+    context_text_.set_visible(false);
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
     composer_stack->append(gate_row_);
+    composer_stack->append(context_text_);
     composer_stack->append(*composer);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 720);
@@ -623,7 +625,9 @@ void ChatPage::refresh() {
     const size_t count = chat ? chat->messages.size() : 0;
     const bool hint = (!chat || chat->messages.size() <= 1) && !answering;
     const std::string start = chat_id + (hint ? "|hint" : "");
-    if (start != shown_chat_ || count < shown_messages_) {
+    // A question that got no answer takes in the next message, so the last one on the page may have more in it now.
+    const bool more = shown_messages_ > 0 && shown_messages_ <= count && chat->messages[shown_messages_ - 1].content != shown_last_;
+    if (start != shown_chat_ || count < shown_messages_ || more) {
         shown_chat_ = start;
         shown_messages_ = 0;
         live_box_ = nullptr;
@@ -669,6 +673,7 @@ void ChatPage::refresh() {
         if (Gtk::Widget* made = message_widget(*chat, i)) transcript_.append(*made);
     }
     shown_messages_ = count;
+    shown_last_ = count > 0 ? chat->messages.back().content : "";
     if (!live_box_ && !live_print.empty()) {
         live_shown_ = live_print;
         live_box_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 16);
@@ -698,6 +703,10 @@ void ChatPage::refresh() {
     refresh_buttons();
 }
 
+bool ChatPage::says(const std::string& problem) const {
+    return !problem.empty() && (live_shown_ == "failed|" + problem || (context_text_.get_visible() && context_text_.get_text().raw() == problem));
+}
+
 void ChatPage::refresh_gate() {
     gate_ = controller_.send_gate();
     const bool loading = gate_.kind == models_view::SendGate::Kind::Loading;
@@ -707,6 +716,9 @@ void ChatPage::refresh_gate() {
     held_cancel_.set_tooltip_text(loading ? "Keep the message in the box and stop loading the model" : "Keep the message in the box");
     const bool blocked = gate_.blocks() && controller_.chat() != nullptr;
     gate_row_.set_visible(blocked);
+    const std::string line = blocked || !held.empty() ? "" : controller_.chat_line();
+    context_text_.set_visible(!line.empty());
+    context_text_.set_text(line);
     if (!blocked) return;
     gate_text_.set_text(gate_.text());
     const bool known = gate_.kind == models_view::SendGate::Kind::StoppedKnown;

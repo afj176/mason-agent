@@ -12,6 +12,8 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
     public int Context { get; init; } = 32768;
     public bool NativeTools { get; init; } = true;
     public string Template { get; init; } = "plain";
+    /// <summary>False: a server that is not llama.cpp, so it says nothing about its context and counts nothing.</summary>
+    public bool Props { get; init; } = true;
     /// <summary>The chat requests, in order, and what each said it was for (X-Mason-Purpose).</summary>
     public readonly List<JsonElement> Chats = [];
     public readonly List<string> Purposes = [];
@@ -31,8 +33,8 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
                 Chats.Add(body); Purposes.Add(request.Headers.TryGetValues("X-Mason-Purpose", out var purpose) ? purpose.First() : "");
                 return reply(body, Chats.Count - 1);
             case "/v1/models": answer = new { data = new[] { new { id = Model } } }; break;
-            case "/props": answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools }, default_generation_settings = new { n_ctx = Context } }; break;
-            case "/apply-template": answer = new { prompt = string.Join("\n", body.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText())) }; break;
+            case "/props" when Props: answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools }, default_generation_settings = new { n_ctx = Context } }; break;
+            case "/apply-template": answer = new { prompt = string.Join("\n", body.GetProperty("messages").EnumerateArray().Select(m => m.GetRawText())) + (body.TryGetProperty("tools", out var tools) ? tools.GetRawText() : "") }; break;
             case "/tokenize": answer = new { tokens = new int[body.GetProperty("content").GetString()!.Length / 4] }; break;
             default: return new(HttpStatusCode.NotFound);
         }

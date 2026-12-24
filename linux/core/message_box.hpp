@@ -87,6 +87,9 @@ Drafts read(const std::string& saved, const std::set<std::string>& boxes);
 
 /// Whether a chat has the message that was sent. One it refused, or that could not be saved, goes back to the box.
 bool took(const ChatConversation& before, const ChatConversation* after);
+/// The line over a chat's box: why the last message is back in it (`problem`), else what the model does not read of the
+/// conversation. A question that got no answer says so in the conversation itself.
+std::string over_chat(const ChatConversation& chat, const std::string& problem);
 
 /// Said instead of sending while the request of another session runs, or the answer in another chat is written.
 std::string busy(const std::string& title);

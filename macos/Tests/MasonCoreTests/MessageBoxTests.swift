@@ -186,7 +186,7 @@ final class MessageBoxTests: XCTestCase {
         var chat = try store.create()
         let before = chat
         let model = ScriptedModel([ModelReply(text: "Hi.")])
-        do { try await Chat.stream(&chat, text: String(repeating: "a", count: 400_001), model: model, store: store, onEvent: { _ in }); XCTFail("it is too long") }
+        do { try await Chat.stream(&chat, text: String(repeating: "a", count: ChatContext.mostText + 1), model: model, store: store, onEvent: { _ in }); XCTFail("it is too long") }
         catch { XCTAssertEqual((error as? MasonError)?.description, "That message is too long for a chat.") }
         XCTAssertFalse(Chat.took(before: before, after: store.conversations.first { $0.id == before.id }))
         XCTAssertTrue(model.seen.isEmpty)

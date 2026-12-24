@@ -1,5 +1,6 @@
 // What a run does when the model's reply is empty or is an error, and when no summary comes (docs/design/review-fixes.md
 // §7). Nothing here ends as completed without an answer.
+#include "chat_context.hpp"
 
 namespace {
 /// One event of a reply's stream, and a whole reply as a server sends it.
@@ -23,7 +24,7 @@ struct SummaryModel : ScriptedModel {
     std::vector<std::string> summaries;
     size_t asked = 0;
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override {
-        if (starts_with(messages.front().content, "You condense a coding session")) return say(summaries[std::min(asked++, summaries.size() - 1)]);
+        if (request_purpose() == "digest") return say(summaries[std::min(asked++, summaries.size() - 1)]);
         return ScriptedModel::complete(messages, tools, on_text, cancel);
     }
 };
@@ -156,19 +157,19 @@ void test_empty_summaries() {
     const Session kept = run(full, 500, 1300, 100);
     CHECK(!kept.archived.empty() && std::any_of(kept.messages.begin(), kept.messages.end(), [](const ChatMessage& message) { return compaction::carries_summary(message.content); }));
 
-    // Chat: the message is answered either way.
+    // Chat asks for one once, and the message is answered without it.
     ChatStore chats(box.home);
-    for (const bool shortened : {false, true}) {
+    for (const bool longer : {false, true}) {
         ChatConversation conversation = chats.create();
         SummaryModel model;
         model.window = 10000;
         model.summaries = {""};
         for (int i = 0; i < 9; i++) {
             ModelReply reply = say("Answer " + std::to_string(i));
-            reply.prompt_tokens = i < 7 ? 100 : shortened ? 9500 : 8000;
+            reply.prompt_tokens = i < 7 ? 100 : longer ? 9500 : 8000;
             model.replies.push_back(reply);
-            chat::send(conversation, "Question " + std::to_string(i) + " " + std::string(shortened ? 3000 : 1000, 'q'), {}, model, chats, nullptr);
+            chat::send(conversation, "Question " + std::to_string(i) + " " + std::string(longer ? 3000 : 1000, 'q'), {}, model, chats, nullptr);
         }
-        CHECK(model.asked == 2 && conversation.messages.back().content == "Answer 8" && conversation.archived.empty() == !shortened);
+        CHECK(model.asked == 1 && conversation.messages.back().content == "Answer 8" && conversation.messages.size() == 19 && conversation.notice == ChatContext::kNoSummary);
     }
 }

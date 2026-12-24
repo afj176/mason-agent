@@ -94,6 +94,15 @@ public static class ChatTools
         return string.Join("\n", lines);
     }
 
+    /// <summary>The request with the tools this conversation offers: the system message says what they are for, the options how
+    /// they are called. It stays as it is when there are none.</summary>
+    public static IReadOnlyList<AiMessage> Offer(IReadOnlyList<AiMessage> request, ChatGenerationOptions options, ChatServerInfo server, string root, ChatToolSwitches switches)
+    {
+        var names = !Supported(server) || options.JsonOutput || options.ResponseSchema.HasValue ? [] : Offered(root, switches);
+        options.ToolDefinitions = names.Length == 0 ? null : Definitions(names);
+        return names.Length == 0 ? request : [request[0] with { Content = request[0].Content.Replace("You cannot execute tools or commands.", Prompt(root, names)) }, .. request.Skip(1)];
+    }
+
     static string RulesFile(string root) => Path.Combine(root, "chat-mcp-rules.json");
     /// <summary>MCP tools the user always allows in Chat, as "server/tool".</summary>
     public static SortedSet<string> McpRules(string root)
@@ -149,7 +158,7 @@ public static class ChatTools
     static string Field(JsonElement arguments, string name) => arguments.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
 
     /// <summary>Runs one tool call and returns what goes back to the model. Failures come back as text, never as errors.</summary>
-    public static async Task<string> Execute(string name, string argumentsJson, Session session, ChatToolSwitches switches, ChatToolStep step, CancellationToken ct)
+    public static async Task<string> Execute(string name, string argumentsJson, Session session, ChatToolSwitches switches, ChatToolStep step, CancellationToken ct, int? window = null)
     {
         step.Tool = name;
         try
@@ -174,7 +183,7 @@ public static class ChatTools
                             catch (CodeSearchException failed) { searchFailure = failed.Message; return failed.Message; }
                         }
                         int offset = arguments.TryGetProperty("offset", out var at) && at.ValueKind == JsonValueKind.Number ? at.GetInt32() : 0;
-                        return await web.Fetch(Field(arguments, "url"), offset, ct);
+                        return await web.Fetch(Field(arguments, "url"), offset, ct, window == null ? CodeWeb.PageChars : CodeResultBudget.Characters(window) - 500);
                     }
                     finally
                     {
@@ -227,12 +236,8 @@ public static class ChatTools
         ChatGenerationOptions options, ChatServerInfo server, ChatToolSwitches switches, Session session, Action<ChatToolStep> onStep, Action<string> onText, Action<string>? onReasoning,
         Action onRound, CancellationToken ct, Action<string>? onToolStarted = null)
     {
-        var names = Offered(session.Root, switches);
-        if (names.Length == 0 || !Supported(server) || options.JsonOutput || options.ResponseSchema.HasValue)
-            return await client.StreamChat(profile, key, request, output, onText, ct, onReasoning, options, server);
-        var messages = request.ToList();
-        messages[0] = messages[0] with { Content = messages[0].Content.Replace("You cannot execute tools or commands.", Prompt(session.Root, names)) };
-        options.ToolDefinitions = Definitions(names);
+        var messages = Offer(request, options, server, session.Root, switches).ToList();
+        if (!options.ToolDefinitions.HasValue) return await client.StreamChat(profile, key, request, output, onText, ct, onReasoning, options, server);
         for (int round = 0; ; round++)
         {
             bool last = round >= MaxRounds;
@@ -250,7 +255,8 @@ public static class ChatTools
             string answer;
             // docs/design/review-fixes.md §6: a call the reply stopped inside of is not run; the model reads why.
             if (call.Cut) { answer = CodeCutCallException.Words; step.Failed = true; step.Outcome = "not run · the reply was cut off"; }
-            else answer = await Execute(call.Name, call.Arguments, session, switches, step, ct);
+            // As in a coding session, one result takes about a tenth of the context at most.
+            else answer = CodeResultBudget.Fit(call.Name, step.Failed ? "Failed" : "Completed", await Execute(call.Name, call.Arguments, session, switches, step, ct, server.Context), server.Context);
             onStep(step);
             messages.Add(new("assistant", "") { ToolCalls = [call] });
             messages.Add(new("tool", answer.Length == 0 ? "(empty)" : answer) { ToolCallId = call.Id });

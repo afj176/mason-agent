@@ -1419,6 +1419,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         adw_toast_overlay_add_toast(toasts_, toast);
     });
     controller_.notice.connect([this](const std::string& message) {
+        // Why a message got no answer is said in the chat itself while it is open.
+        if (center_ == "chat" && chat_.says(message)) return;
         // Several lines do not fit a toast: a command's answer is shown in a dialog, where it can be read and copied.
         const size_t first = message.find('\n');
         if (first != std::string::npos) {

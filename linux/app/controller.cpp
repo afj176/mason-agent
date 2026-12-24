@@ -1681,6 +1681,7 @@ bool Controller::begin_chat(const message_box::Outgoing& message) {
                 AgentEvent event{step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step};
                 feed(true, event);
             };
+            tools.event = [this](const AgentEvent& event) { feed(true, event); };
             StreamSink sink;
             sink.text = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Text, piece, {}}); };
             sink.reasoning = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Reasoning, piece, {}}); };

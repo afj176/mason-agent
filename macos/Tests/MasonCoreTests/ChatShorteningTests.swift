@@ -23,7 +23,7 @@ final class ChatShorteningTests: XCTestCase {
     }
 
     /// A model with a context of its own. It counts every prompt, with its tools, and turns down what does not fit beside
-    /// the answer's limit, as llama.cpp does.
+    /// the answer's limit, as llama.cpp does. A # takes as much as eight letters.
     final class SmallModel: ChatModel {
         let name = "small"
         let size: Int
@@ -46,7 +46,9 @@ final class ChatShorteningTests: XCTestCase {
         func contextWindow() async -> Int? { says ? size : nil }
         static func all(_ messages: [ChatMessage]) -> String { messages.map(\.content).joined(separator: "\n") }
         func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
-            var letters = SmallModel.all(messages).utf8.count + ContextWindowTests.letters(tools)
+            let all = SmallModel.all(messages)
+            var letters = all.utf8.count + ContextWindowTests.letters(tools)
+            letters += all.utf8.filter { $0 == UInt8(ascii: "#") }.count * 7
             for call in messages.flatMap({ $0.toolCalls ?? [] }) { letters += call.name.utf8.count + call.arguments.utf8.count }
             let prompt = letters * 10 / 37, notes = ModelPurpose.current == "digest"
             let most = notes ? ModelPurpose.maxTokens ?? 1 : output
@@ -156,11 +158,14 @@ final class ChatShorteningTests: XCTestCase {
     }
 
     func testLongerQuestionsAndAnswersGoOnToo() async throws {
-        let sizes: [(context: Int, question: Int, answer: Int, tells: Bool)] = [(8_192, 1_000, 1_000, true), (4_096, 20, 130, true), (8_192, 40, 440, false)]
+        let sizes: [(context: Int, question: Int, answer: Int, tells: Bool, writes: Bool)] = [
+            (8_192, 1_000, 1_000, true, true), (4_096, 20, 130, true, true), (8_192, 40, 440, false, true), (8_192, 460, 440, true, false),
+        ]
         for given in sizes {
             var chat = try store.create()
             let model = SmallModel(given.context)
             model.tells = given.tells
+            if !given.writes { model.notes = { _ in ModelReply(text: "") } }
             model.answer = { ModelReply(text: "Answer. " + Self.prose($0, given.answer)) }
             for number in 1...20 { try await ask(&chat, "Question \(number). " + Self.prose(number, given.question), model) }
             XCTAssertEqual(model.turnedDown, 0, "\(given)")
@@ -231,7 +236,8 @@ final class ChatShorteningTests: XCTestCase {
 
     func testAMessageThatCannotFitGoesBackToTheUser() async throws {
         var chat = try grown(6, 150)
-        let model = SmallModel(8_192), before = chat.messages.map(\.content)
+        try store.save(chat)
+        let model = SmallModel(8_192), before = chat.messages.map(\.content), kept = chat
         do {
             try await ask(&chat, Self.prose(6, 6_000), model)
             XCTFail("it cannot be sent")
@@ -240,9 +246,16 @@ final class ChatShorteningTests: XCTestCase {
             XCTAssertTrue(said.contains("Shorten it or its attachments, or load a larger context."), said)
         }
         XCTAssertEqual(chat.messages.dropFirst().map(\.content), Array(before.dropFirst()), "it does not stand in the way of the next message")
+        XCTAssertFalse(Chat.took(before: kept, after: store.conversations.first { $0.id == chat.id }), "the app puts it back into the box")
         XCTAssertEqual(model.seen.count, 0)
         try await ask(&chat, "A short one.", model)
         XCTAssertTrue(model.last.hasSuffix("A short one."))
+        // The same as the first message of a chat.
+        var fresh = try store.create()
+        do { try await ask(&fresh, Self.prose(6, 6_000), model); XCTFail("it cannot be sent") } catch {}
+        try await ask(&fresh, "Hello?", model)
+        XCTAssertEqual(model.seen.last?.dropFirst().map(\.content), ["Hello?"])
+        XCTAssertEqual(fresh.title, "Hello?")
     }
 
     func testALongAnswerIsWholeWhenTheNextQuestionIsAboutIt() async throws {
@@ -320,6 +333,28 @@ final class ChatShorteningTests: XCTestCase {
     }
 
     // MARK: tools take room too
+
+    /// A message that takes more tokens than its length says is found too long after a summary was written. There is no
+    /// second summary: what fits beside the first one goes along, and what does not is told.
+    func testAMessageFoundTooLongAfterASummaryAsksForNoSecondOne() async throws {
+        let dense = String(repeating: "#", count: 3_000) + " What is this?"
+        for writes in [true, false] {
+            var chat = try grown(12, 400)
+            let model = SmallModel(8_192)
+            if !writes { model.notes = { _ in ModelReply(text: "") } }
+            let told = try await ask(&chat, dense, model)
+            XCTAssertEqual(model.summaries.count, 1, "one more request for a message at most")
+            XCTAssertEqual(model.turnedDown, 1)
+            XCTAssertEqual(model.seen.count, 2)
+            XCTAssertTrue(model.last.hasSuffix(dense))
+            XCTAssertTrue(model.last.contains(writes ? "Exact facts: Part 1001" : "The model wrote no summary of these messages."), "the summary goes along")
+            XCTAssertTrue(model.last.contains("Part 1012"), "and so does the last exchange")
+            if writes { XCTAssertFalse(model.last.contains("Part 1011")) }
+            XCTAssertEqual(told.last, writes ? "Some earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation." : ChatContext.noSummary)
+            XCTAssertEqual(chat.contextNote, told.last)
+            XCTAssertEqual(chat.messages.count, 27, "nothing leaves the conversation")
+        }
+    }
 
     func testToolsAreCounted() async throws {
         var chat = try store.create()

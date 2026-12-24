@@ -25,6 +25,7 @@ public struct ChatSummary: Codable, Equatable {
 struct ChatContext {
     static let fillsMost = "This message fills most of the context, so it was sent without the earlier ones. They stay in the conversation."
     static let didNotFit = "The earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation."
+    static let someDidNotFit = "Some earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation."
     static let noSummary = "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation."
     static let tooLong = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, or load a larger context. Nothing was removed."
     static func unmeasured(_ left: Int) -> String {
@@ -46,7 +47,8 @@ struct ChatContext {
     private var from = 1, remembers = false
     /// How the server's count of the last prompt compares with Mason's estimate of it.
     private var scale = 1.0
-    private var refusals = 0
+    /// Whether a summary was asked for already, and how often the server found the prompt too long.
+    private var asked = false, refusals = 0
     /// The two messages `join` made one of.
     private var joined: (older: ChatMessage, newer: ChatMessage)?
     /// About what the tool definitions take. Zero once a server turned them down.
@@ -151,6 +153,7 @@ struct ChatContext {
         guard let window else { return unmeasured(chat, starts: starts) }
         let whole = measured(chat)
         if under(whole, Int(Compaction.threshold * 100), chat) { return nil }
+        if asked { return withTheSummary(chat, starts: starts) }
 
         // The newest exchanges stay as they are, as far as they leave room for a summary of the rest.
         let longest = min(Compaction.summaryTokens, max(128, window / 8)), room = longest + window / 16
@@ -175,6 +178,7 @@ struct ChatContext {
         // A summary that is missing, or that no longer leaves room, is written again from the first message.
         var first = 1, prior = ""
         if let active { prior = active.text; if !prior.isEmpty, active.covered < through { first = active.covered } }
+        asked = true
         let text = try await summarize(chat, first, through, prior: prior, longest: longest, model: model)
         let words = ChatContext.words(chat.messages[1..<through], letters: min(8_000, window / 16 * PromptSize.perToken))
         let made = ChatSummary(covered: through, text: text, words: words)
@@ -188,7 +192,28 @@ struct ChatContext {
         chat.compactions = (chat.compactions ?? 0) + 1
         (from, remembers) = (first, true)
         onEvent(.compacted(Compacted(at: 0, before: whole, after: size(chat, from: first, summary: made))))
-        return text.isEmpty ? ChatContext.noSummary : nil
+        return ChatContext.told(made, first)
+    }
+
+    /// What the user is told when the conversation goes on from `start` behind this summary.
+    private static func told(_ summary: ChatSummary, _ start: Int) -> String? {
+        if summary.text.isEmpty { return noSummary }
+        return start > summary.covered ? someDidNotFit : nil
+    }
+
+    /// The server found the prompt longer than Mason did, with the summary just written for this message. It is not asked for
+    /// another one: as many of the exchanges after the summary go along as fit by the server's measure.
+    private mutating func withTheSummary(_ chat: ChatConversation, starts: [Int]) -> String? {
+        if let summary = chat.summary, summary.covered > 1, starts.contains(summary.covered) {
+            for start in starts where start >= summary.covered {
+                let takes = size(chat, from: start, summary: summary)
+                guard under(takes, ChatContext.fullPercent, chat) else { continue }
+                (from, remembers) = (start, true)
+                return ChatContext.told(summary, start)
+            }
+        }
+        (from, remembers) = (starts[starts.count - 1], false)
+        return ChatContext.didNotFit
     }
 
     /// What the next prompt takes: the server's count of the last one, and an estimate of what came since.

@@ -384,6 +384,8 @@ public:
     live::Turn chat_turn;
     /// Why the last answer did not arrive, until the next message is sent.
     std::string chat_problem;
+    /// The line over the message box of the chat in view, when nothing waits there (message_box::over_chat).
+    std::string chat_line() const;
     void select_chat(const std::string& id);
     /// Reads the chats again, so ones mason chat made or continued appear. Never while a reply is running.
     void reload_chats();

@@ -1,4 +1,5 @@
 #include "chat.hpp"
+#include "chat_context.hpp"
 #include "visuals.hpp"
 #include "step_out.hpp"
 
@@ -37,6 +38,9 @@ json conversation_json(const ChatConversation& conversation) {
     json result = {{"id", conversation.id}, {"title", conversation.title}, {"updated", conversation.updated}, {"messages", messages}};
     if (!conversation.model.empty()) result["model"] = conversation.model;
     if (conversation.prompt_tokens > 0) result["promptTokens"] = conversation.prompt_tokens;
+    if (conversation.prompt_estimate > 0) result["promptEstimate"] = conversation.prompt_estimate;
+    if (conversation.summary) result["summary"] = {{"covered", conversation.summary->covered}, {"text", conversation.summary->text}, {"words", conversation.summary->words}};
+    if (!conversation.notice.empty()) result["notice"] = conversation.notice;
     if (!conversation.archived.empty()) result["archived"] = archived;
     if (conversation.compactions > 0) result["compactions"] = conversation.compactions;
     if (!conversation.automatic_compaction) result["automaticCompaction"] = false;
@@ -52,6 +56,50 @@ json conversation_json(const ChatConversation& conversation) {
     return result;
 }
 
+/// Mason 2.38.2 and earlier put a summary in the place of the older messages and moved those to the archive. They stand in
+/// their places again, and the last summary goes on standing for what it was written from. Messages set aside without a
+/// summary stay in the archive: their places are not known.
+void bring_back(ChatConversation& conversation) {
+    static const std::string heading = "Summary of the earlier conversation (the original messages are archived):\n";
+    std::vector<ChatMessage>& messages = conversation.messages;
+    if (conversation.archived.empty() || messages.size() < 2 || !starts_with(messages[1].content, heading)) return;
+    std::vector<ChatMessage> all = std::move(conversation.archived);
+    all.insert(all.end(), std::make_move_iterator(messages.begin() + 1), std::make_move_iterator(messages.end()));
+    conversation.archived.clear();
+    messages.resize(1);
+    // From where an answer stood after each shortening to where it stands now.
+    std::vector<int> moves = {0};
+    for (ChatMessage& message : all) {
+        const bool heads = message.role == "user" && starts_with(message.content, heading);
+        // A summary before a question was put into it, and stays there: where it ends is not known.
+        const bool inside = heads && messages.back().role == "assistant" && messages.back().tool_calls.empty();
+        if (heads) {
+            moves.push_back(static_cast<int>(messages.size()) - (inside ? 1 : 2));
+            conversation.summary.reset();
+        }
+        if (heads && !inside) {
+            size_t question = messages.size() - 1;
+            while (question > 1 && messages[question].role != "user") question--;
+            conversation.summary = ChatSummary{question, trim(message.content.substr(heading.size())), {}};
+        } else {
+            messages.push_back(std::move(message));
+        }
+    }
+    if (!conversation.summary) conversation.prompt_tokens = 0;  // it was a count of the shortened conversation
+    // What was thought is kept with the place of its answer, which was counted anew after each shortening. When each of
+    // these new counts shows, the places are known; when one does not, none of them is.
+    size_t count = 0;
+    int before = 0;
+    for (Activity& step : conversation.steps) {
+        if (step.tool != "thinking") continue;
+        const int place = std::atoi(step.id.substr(step.id.rfind(':') + 1).c_str());
+        if (place <= before) count++;
+        before = place;
+        step.id = "thinking:" + std::to_string(place + moves[std::min(count, moves.size() - 1)]);
+    }
+    if (count + 1 != moves.size()) std::erase_if(conversation.steps, [](const Activity& step) { return step.tool == "thinking"; });
+}
+
 ChatConversation conversation_from_json(const json& value) {
     ChatConversation conversation;
     conversation.id = value.at("id").get<std::string>();
@@ -59,6 +107,11 @@ ChatConversation conversation_from_json(const json& value) {
     conversation.updated = value.value("updated", now_iso());
     conversation.model = value.value("model", "");
     conversation.prompt_tokens = value.value("promptTokens", 0);
+    conversation.prompt_estimate = value.value("promptEstimate", 0);
+    if (const auto summary = value.find("summary"); summary != value.end() && summary->is_object()) {
+        conversation.summary = ChatSummary{summary->value("covered", size_t{0}), summary->value("text", ""), summary->value("words", std::vector<std::string>{})};
+    }
+    conversation.notice = value.value("notice", "");
     conversation.compactions = value.value("compactions", 0);
     conversation.automatic_compaction = value.value("automaticCompaction", true);
     conversation.reasoning = thinking::level_of(value.value("reasoning", ""));
@@ -74,6 +127,7 @@ ChatConversation conversation_from_json(const json& value) {
     for (const json& item : value.value("steps", json::array())) {
         if (item.is_object()) conversation.steps.push_back({item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")});
     }
+    bring_back(conversation);
     return conversation;
 }
 
@@ -486,27 +540,6 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
     }
 }
 
-/// Shortens a long chat before its next answer: the newest messages stay word for word, four at most, and a summary
-/// stands for the rest. One that does not come is asked for once more. What still does not fit goes without its oldest
-/// part, so a message that fits by itself is always sent (docs/design/review-fixes.md §7, §9).
-bool shorten(Session& chat, ChatModel& model, int prompt_tokens, int window, const CancelToken& cancel) {
-    const int beside = std::max(0, prompt_tokens - compaction::next_prompt(0, chat.messages));  // the tools and the template
-    const size_t keep = compaction::beside_summary(chat.messages, 4, window);
-    bool shortened = false;
-    for (const bool smaller : {false, true}) {
-        try {
-            shortened = compaction::compact(chat, model, keep, cancel, smaller);
-            break;
-        } catch (const Cancelled&) {
-            throw;
-        } catch (const std::exception&) {
-            check_cancel(cancel);
-        }
-    }
-    if (!compaction::has_room(compaction::next_prompt(0, chat.messages) + beside, window) && compaction::keep_newest(chat, window, 1)) return true;
-    return shortened;
-}
-
 }  // namespace
 
 void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
@@ -522,7 +555,8 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
     if (typed.empty() && attachments.empty()) throw Error("Type a message first.");
     if (attachments.size() > ChatAttachment::kMaxPerMessage) throw Error("Attach at most " + std::to_string(ChatAttachment::kMaxPerMessage) + " files to one message.");
     const std::string content = compose(typed, attachments);
-    if (utf8_length(content) > 400000) throw Error("That message is too long for a chat.");
+    if (content.size() > ChatContext::kMostText) throw Error("That message is too long for a chat.");
+    const ChatConversation before = conversation;
     std::vector<ToolSpec> offered_tools = tools && tools->calls_tools && calls_tools(model) ? offered(conversation, *tools) : std::vector<ToolSpec>{};
     std::string prompt = std::string(offered_tools.empty() ? kSystemPrompt : kToolsPrompt) + "\n" + visuals::kPromptNote;
     if (!offered_tools.empty()) {
@@ -552,40 +586,31 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
     for (const ChatAttachment& file : attachments) {
         if (!file.image.empty()) message.images.push_back(file.image);
     }
-    // A request that was stopped leaves a question without an answer; the next message joins it, so turns keep alternating.
-    // A question too long to be sent with this one stays behind, or it would stop every later message too.
-    if (ChatMessage& last = conversation.messages.back(); last.role != "user") {
-        conversation.messages.push_back(message);
-    } else if (const int room = model.context_window(); room > 0 && !compaction::has_room(compaction::next_prompt(0, {conversation.messages.front(), last, message}), room)) {
-        conversation.archived.push_back(std::exchange(last, message));
-    } else {
-        last.content += "\n\n" + content;
-        last.images.insert(last.images.end(), message.images.begin(), message.images.end());
-    }
+    conversation.messages.push_back(std::move(message));
     conversation.model = model.name();
     store.save(conversation);
 
-    const int window = model.context_window();
-    // A chat shortened for a message that then gets no answer is as it was before, as it is in the store.
-    struct Whole {
-        ChatConversation& conversation;
-        std::optional<ChatConversation> before;
-        ~Whole() { if (before) conversation = std::move(*before); }
-    } whole{conversation, std::nullopt};
-    if (!conversation.automatic_compaction) {
-        if (compaction::full(conversation.prompt_tokens, window)) throw Error(compaction::kChatFullMessage);
-    } else if (const int prompt = compaction::next_prompt(conversation.prompt_tokens, conversation.messages); compaction::needed(prompt, window)) {
-        Session holder;
-        holder.messages = conversation.messages;
-        holder.archived = conversation.archived;
-        if (shorten(holder, model, prompt, window, cancel)) {
-            whole.before = conversation;
-            conversation.messages = holder.messages;
-            conversation.archived = holder.archived;
-            conversation.compactions++;
+    // A message the model can't take goes back to the user, so it does not stand in the way of the next one.
+    const auto give_back = [&] {
+        conversation = before;
+        try {
+            store.save(conversation);
+        } catch (const std::exception&) {
+            // The saved chat then has the question still.
         }
-        conversation.prompt_tokens = 0;
+    };
+    // A long conversation is shortened for the model and goes on (docs/design/review-fixes.md §25).
+    ChatContext context(conversation, model, offered_tools, tools ? tools->event : std::function<void(const AgentEvent&)>(), cancel);
+    if (context.join()) store.save(conversation);
+    try {
+        context.prepare();
+    } catch (const Cancelled&) {
+        throw;  // the question stays
+    } catch (const std::exception&) {
+        give_back();
+        throw;
     }
+    if (conversation.compactions != before.compactions || conversation.notice != before.notice) store.save(conversation);
     // Thinking is timed from its first word to the first word of the answer or tool call.
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> thinking_from, thinking_to;
@@ -625,22 +650,37 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         // After eight rounds of tools the model is sent none, and told to answer.
         const bool last = round >= kMaxToolRounds;
         std::vector<ToolSpec> sent = last ? std::vector<ToolSpec>{} : offered_tools;
-        std::vector<ChatMessage> asked = conversation.messages;
-        if (last && !offered_tools.empty()) asked.push_back({"system", "You have used every tool round for this message. Answer now from what you have.", {}, ""});
-        ModelReply reply;
-        try {
-            reply = model.stream(asked, sent, sink, cancel);
-        } catch (const ModelUnavailable& error) {
-            if (sent.empty() || !refuses_tools(error)) throw;
-            // The server will not take tools: remember it for this run, and ask once more without them.
-            mark_cannot_call_tools(model);
-            offered_tools.clear();
-            sent.clear();
-            conversation.messages.front().content = std::string(kSystemPrompt) + "\n" + visuals::kPromptNote + pinned;
-            reply = model.stream(conversation.messages, sent, sink, cancel);
+        std::optional<ModelReply> answered;
+        while (!answered) {
+            std::vector<ChatMessage> asked = context.request();
+            if (last && !offered_tools.empty()) asked.push_back({"system", "You have used every tool round for this message. Answer now from what you have.", {}, ""});
+            try {
+                answered = model.stream(asked, sent, sink, cancel);
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception& error) {
+                if (const auto refusal = prompt_size::refusal(error)) {
+                    // Larger than the context: the older messages give way.
+                    const std::string why = context.refused(*refusal);
+                    if (!why.empty() && round > 0) throw;
+                    if (!why.empty()) {
+                        give_back();
+                        throw Error(why + " " + tool_failure::words(error));
+                    }
+                    store.save(conversation);
+                    continue;
+                }
+                if (sent.empty() || !refuses_tools(error)) throw;
+                // The server will not take tools: remember it for this run, and ask once more without them.
+                mark_cannot_call_tools(model);
+                offered_tools.clear();
+                sent.clear();
+                context.without_tools();
+                conversation.messages.front().content = std::string(kSystemPrompt) + "\n" + visuals::kPromptNote + pinned;
+            }
         }
+        ModelReply reply = std::move(*answered);
         check_cancel(cancel);
-        whole.before.reset();
         keep_thinking(reply);
         if (reply.tool_calls.empty() && !sent.empty()) {
             WrittenCalls written = written_calls(reply.text, sent, model.template_markers(), reply.finish_reason == "length");
@@ -648,7 +688,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             reply.text = std::move(written.text);
         }
         read_arguments(reply);
-        if (reply.prompt_tokens > 0) conversation.prompt_tokens = reply.prompt_tokens;
+        if (reply.prompt_tokens > 0) context.counted(reply.prompt_tokens);
         if (reply.tool_calls.empty() || sent.empty()) {
             if (trim(reply.text).empty()) throw Error("The model returned an empty answer. Try again, or choose another model.");
             conversation.messages.push_back({"assistant", reply.text, {}, ""});
@@ -676,7 +716,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             conversation.steps.push_back(step);
             if (conversation.steps.size() > 400) conversation.steps.erase(conversation.steps.begin());
             // small-model-harness.md §2: the model's copy is sized to its window.
-            conversation.messages.push_back({"tool", result_budget::fit(call.name, result, window), {}, call.id});
+            conversation.messages.push_back({"tool", context.result(call.name, result), {}, call.id});
             store.save(conversation);
             if (tools->step) tools->step(step);
         }

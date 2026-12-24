@@ -49,6 +49,7 @@
 #include "documents.hpp"
 #include "updates.hpp"
 #include "chat.hpp"
+#include "message_box.hpp"
 #include "abilities.hpp"
 #include "step_out.hpp"
 #include "sandbox.hpp"
@@ -272,10 +273,11 @@ private:
                     if (item.running()) break;
                     printed_.insert(item.id);
                     if (say_rules_unread(item)) break;
-                    // A compaction is one muted line, as on Windows (small-model-harness.md §6).
+                    // A compaction is one muted line, as on Windows (small-model-harness.md §6). A longer note goes on under it.
                     if (item.state == kNoteState) {
                         if (item.text == trust::kLeftOut && !term::interactive) { say_left_out(); break; }
-                        term::line(paint(term::dim, "  ── " + item.text + " ──"));
+                        const std::vector<std::string> rows = term::fold(item.text, std::max(20, term::width() - 9));
+                        for (size_t at = 0; at < rows.size(); at++) term::line(paint(term::dim, (at == 0 ? "  ── " : "   ") + rows[at] + (at + 1 == rows.size() ? " ──" : "")));
                         break;
                     }
                     const std::string mark = item.state == "completed" ? paint(term::green, "✓") : paint(term::red, "✗");
@@ -4434,6 +4436,7 @@ private:
             feed.events.push_back(event);
         };
         with.step = [emit](const Activity& step) { emit({step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step}); };
+        with.event = emit;
         const CancelToken cancel = make_cancel();
         ChatConversation working = conversation_;
         const std::vector<ChatAttachment> files = attachments_;
@@ -4491,7 +4494,9 @@ private:
         term::set_rows({});
         term::set_status("");
         term::raw(false);
-        // Whatever happened, the store has the conversation as far as it got.
+        // Whatever happened, the store has the conversation as far as it got. The files of a message it did not take, such as
+        // one that is too long, wait for the next one.
+        if (!message_box::took(conversation_, &working)) attachments_ = files;
         conversation_ = working;
         if (could_call_tools && !chat::calls_tools(model)) {
             term::line(paint(term::yellow, std::string("  ") + chat::kNoTools) + paint(term::dim, " The message was sent without them; this chat's tools stay off until mason restarts."));

@@ -963,7 +963,7 @@ static void test_tool_refusal() {
     CHECK(!chat::refuses_tools(ModelUnavailable("The model server returned HTTP 500. tools are not supported", 500)));
     CHECK(!chat::refuses_tools(ModelUnavailable("The model server returned HTTP 400. context length exceeded", 400)));
 
-    // A plain 400 is the error the user sees, and tools stay on.
+    // A message the server finds too long comes back with the server's words, and tools stay on.
     struct TooLongModel : ChatModel {
         std::string id = "too-long-" + new_id();
         int calls = 0;
@@ -977,10 +977,10 @@ static void test_tool_refusal() {
     std::string shown;
     try {
         chat::send(other, "Hello", {}, too_long, store, nullptr, nullptr, &tools);
-    } catch (const ModelUnavailable& error) {
+    } catch (const Error& error) {
         shown = error.what();
     }
-    CHECK(shown.find("context length exceeded") != std::string::npos && too_long.calls == 1);
+    CHECK(shown.find("context length exceeded") != std::string::npos && too_long.calls == 1 && other.messages.empty());
     CHECK(chat::calls_tools(too_long) && !chat::offered(other, tools).empty());
     CHECK(!chat::refuses_tools(Error("tool")));  // not an answer from the server
 }
@@ -1224,7 +1224,7 @@ static void test_chat() {
     CHECK(second.messages.size() == 3 && second.messages[1].content.find("Hello?") != std::string::npos && second.messages[1].content.find("Still there?") != std::string::npos);
     CHECK_THROWS(chat::send(second, "   ", {}, answers, store, nullptr));
 
-    // A long chat is compacted before the next answer.
+    // A long chat is shortened for the model before the next answer. Every message stays in it (chat_shortening_tests.inc).
     ChatConversation busy = store.create();
     ScriptedModel four;
     for (int number = 1; number <= 4; number++) four.replies.push_back(say("Answer."));
@@ -1236,7 +1236,7 @@ static void test_chat() {
     chat::send(busy, "Question 5", {}, full, store, nullptr);
     bool continued = false;
     for (const ChatMessage& message : full.seen[1]) continued = continued || message.content.find("four questions were answered") != std::string::npos;
-    CHECK(busy.compactions == 1 && continued && !busy.archived.empty() && full.seen[1].back().content.find("Question 5") != std::string::npos);
+    CHECK(busy.compactions == 1 && continued && busy.archived.empty() && busy.messages.size() == 11 && full.seen[1].back().content.find("Question 5") != std::string::npos);
 
     store.remove(conversation.id);
     CHECK(ChatStore(box.home).conversations().size() == 2);
@@ -10507,6 +10507,7 @@ static void test_small_model_harness() {
 #include "apply_run_tests.inc"
 #include "trust_tests.inc"
 #include "sandbox_git_tests.inc"
+#include "chat_shortening_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10519,6 +10520,11 @@ int main(int argc, char** argv) {
         {"saved rules: in mason exec", test_choices_in_exec}, {"saved rules: Always in Chat", test_always_in_chat_not_saved},
         {"saved rules: edits in a run", test_rules_edits_in_runs}, {"saved rules: commands in a run", test_rules_commands_in_runs}, {"saved rules: a copy follows its project", test_rules_follow_the_project},
         {"visible text", test_visible_text}, {"visible text: a terminal", test_terminal_output},
+        {"long chats: twenty questions", test_chat_twenty_questions}, {"long chats: a question without an answer", test_chat_unanswered_question},
+        {"long chats: long messages", test_chat_long_messages}, {"long chats: large, small and unknown contexts", test_chat_other_contexts},
+        {"long chats: pages the model reads", test_chat_pages_fit}, {"long chats: the request for a summary", test_chat_summary_request},
+        {"long chats: what the user is told", test_chat_context_note}, {"long chats: the user's own words", test_chat_own_words},
+        {"long chats: saved by an earlier version", test_chat_of_an_earlier_version},
         {"visible text: a background run's question", test_background_question},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
         {"computer use: typing and what is in front", test_typing_stops_when_another_app_comes_to_the_front}, {"computer use: keys and what is in front", test_keys_stop_when_another_app_comes_to_the_front}, {"computer use: clicks and what is in front", test_clicks_stop_when_another_app_comes_to_the_front},

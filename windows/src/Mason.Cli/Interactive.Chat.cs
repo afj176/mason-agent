@@ -223,7 +223,7 @@ internal sealed partial class Interactive
                 var found = await client.ChatServer(profile!, key, cancellation.Token);
                 options.Reasoning = found.Reasoning ? CodeThinking.ForChat(options.Reasoning) : "default";
 
-                return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, value => note = value, cancellation.Token));
+                return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, host, value => note = value, cancellation.Token));
             });
             while (!preparing.IsCompleted)
             {

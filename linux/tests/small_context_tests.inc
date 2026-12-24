@@ -18,7 +18,7 @@ struct CountingModel : ScriptedModel {
             for (const ToolCall& call : message.tool_calls) characters += call.name.size() + call.arguments.size() + 40;
         }
         for (const ToolSpec& tool : tools) characters += tool.name.size() + tool.description.size() + tool.parameters.dump().size() + 40;
-        const bool digest = starts_with(messages.front().content, "You condense a coding session");
+        const bool digest = request_purpose() == "digest";
         const int prompt = static_cast<int>(static_cast<double>(characters) / per) + (digest ? 0 : fixed);
         if (prompt + 100 > window) {
             refused++;
@@ -48,7 +48,7 @@ void test_long_chat() {
         try {
             chat::send(chat, text, {}, model, chats, nullptr);
             return true;
-        } catch (const ModelUnavailable&) {
+        } catch (const Error&) {
             return false;
         }
     };
@@ -61,7 +61,7 @@ void test_long_chat() {
         model.sums_up = given.sums_up;
         int sent = 0;
         for (int number = 1; number <= 20; number++) sent += send(chat, model, "Question " + std::to_string(number) + " " + std::string(given.question, 'q'));
-        const bool right = sent == 20 && model.answered == 20 && model.refused == 0 && model.summaries > 0 && !chat.archived.empty();
+        const bool right = sent == 20 && model.answered == 20 && model.refused == 0 && model.summaries > 0 && chat.messages.size() == 41;
         if (!right) std::cerr << "  " << given.window << " tokens, questions of " << given.question << ": " << sent << " of 20 answered, " << model.refused << " refused, " << model.summaries << " summaries\n";
         CHECK(right);
         // What is newest goes along word for word, and the summary stands before it.
@@ -77,7 +77,7 @@ void test_long_chat() {
     CHECK(send(chat, model, "Read this: " + std::string(18000, 'r')) && model.refused == 0);
     CHECK(!send(chat, model, "And this: " + std::string(40000, 'r')) && model.refused == 1);
     CHECK(send(chat, model, "Never mind. What is next?") && model.refused == 1 && model.seen.back().back().content.find("And this") == std::string::npos);
-    CHECK(std::any_of(chat.archived.begin(), chat.archived.end(), [](const ChatMessage& message) { return starts_with(message.content, "And this: "); }));
+    CHECK(chat.messages.size() == 13 && chat.archived.empty());  // the one that fits none went back to the user
     // The same as the first message of a chat. A question that fits is still joined by the next one.
     ChatConversation fresh = chats.create();
     CHECK(!send(fresh, model, std::string(40000, 'r')) && send(fresh, model, "Hello?"));

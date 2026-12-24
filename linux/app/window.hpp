@@ -131,6 +131,8 @@ class ChatPage : public Gtk::Box {
 public:
     explicit ChatPage(Controller& controller);
     void refresh();
+    /// Whether the page itself says why the last message got no answer, in the conversation or over the message box.
+    bool says(const std::string& problem) const;
     /// Opens Settings: the Search settings link under a failed web search.
     std::function<void()> open_settings;
 
@@ -174,6 +176,9 @@ private:
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8}, gate_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_, gate_text_;
     Gtk::Button held_cancel_{"Cancel"}, gate_load_, gate_models_{"Open Models"};
+    /// What the model does not read of the conversation, or why a message is back in the box, in the same place
+    /// (docs/design/review-fixes.md §25).
+    Gtk::Label context_text_;
     models_view::SendGate gate_;
     void refresh_gate();
     /// The answer being written (docs/design/live-runs.md): the message sent and the live items, after the saved
@@ -181,7 +186,7 @@ private:
     std::unique_ptr<LiveView> live_view_;
     Gtk::Box* live_box_ = nullptr;
     Gtk::Box* approval_slot_ = nullptr;
-    std::string shown_chat_;
+    std::string shown_chat_, shown_last_;
     size_t shown_messages_ = 0;
     std::string live_shown_;
     bool pinned_ = true, scrolling_ = false;

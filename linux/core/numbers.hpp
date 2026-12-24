@@ -15,5 +15,7 @@ std::optional<double> decimal_number(const std::string& text);
 std::string fixed_text(double value, int places);
 /// The same without the zeros at the end: "0.8", "1240".
 std::string decimal_text(double value, int places);
+/// A count in a sentence: "12,345".
+std::string grouped_text(long long value);
 
 }  // namespace mason

@@ -30,6 +30,15 @@ std::string label(const std::string& level);
 constexpr const char* kUsage = "Use auto, off, low, medium or high.";
 }  // namespace thinking
 
+/// What stands for the older messages of a long chat when the model reads it (docs/design/review-fixes.md §25): the
+/// model's summary and, word for word, what the user wrote in them. The messages themselves stay in the conversation.
+struct ChatSummary {
+    size_t covered = 0;              ///< The index of the first message it does not stand for.
+    std::string text;                ///< The model's summary. Empty when it wrote none; the next one then starts again from the first message.
+    std::vector<std::string> words;  ///< The user's own words in those messages, oldest first.
+    bool operator==(const ChatSummary&) const = default;
+};
+
 /// Conversations are saved on this computer, one JSON file each, apart from coding sessions.
 struct ChatConversation {
     std::string id = new_id();
@@ -40,8 +49,11 @@ struct ChatConversation {
     std::string reasoning;              ///< off, low, medium or high; empty is Auto, which leaves it to the model.
     int max_tokens = 0;                 ///< The most tokens one answer may take; 0 leaves it to the server.
     std::string reference;              ///< Text the user pinned; the model is given it with every message.
-    int prompt_tokens = 0;
-    std::vector<ChatMessage> archived;  ///< Messages a compaction replaced with a summary, oldest first.
+    int prompt_tokens = 0;              ///< The server's count of the last prompt.
+    int prompt_estimate = 0;            ///< What Mason took that prompt for, which tells how to read the next estimate.
+    std::optional<ChatSummary> summary; ///< What the model reads in place of the older messages.
+    std::string notice;                 ///< What the user is told about how the last message was sent.
+    std::vector<ChatMessage> archived;  ///< Messages an earlier version set aside, where their place is not known.
     int compactions = 0;
     /// Which tools this conversation offers: the web and skills by default, MCP servers only when switched on.
     bool web = true, skills = true, mcp = false;
@@ -118,6 +130,8 @@ struct ChatTools {
     std::function<ChatAnswer(const ApprovalRequest&)> approve;
     /// Each step as it starts (state "running") and as it ends.
     std::function<void(const Activity&)> step;
+    /// What Mason does before it asks the model, such as shortening the conversation, as a run tells it (ChatContext).
+    std::function<void(const AgentEvent&)> event;
     /// Whether the connection can make native tool calls. Without it no tools are offered.
     bool calls_tools = true;
     /// For tests: how the web is reached instead of the network.
@@ -157,9 +171,12 @@ json reasoning_body(const std::string& level);
 void configure(ChatConversation& conversation, const std::string& reasoning, int max_tokens, const std::string& reference);
 /// The text sent for one message: what was typed, followed by each attached file in a fenced block.
 std::string compose(const std::string& text, const std::vector<ChatAttachment>& attachments);
+/// The line over the message box when the model does not read all of the conversation as it stands there; empty when it
+/// does.
+std::string context_note(const ChatConversation& conversation);
 /// Sends one message and appends the answer. The conversation is saved before the model is asked and again after,
-/// so a stopped or failed request keeps the question. A long conversation is compacted first when the model's
-/// context is nearly full.
+/// so a stopped or failed request keeps the question. A long conversation is shortened for the model first when its
+/// context is nearly full (ChatContext). A message that can't fit it goes back: the conversation is as it was before.
 /// With `tools`, the model may call the conversation's tools, at most 8 rounds per message, and then must answer.
 void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
           const std::function<void(const std::string&)>& on_text, const CancelToken& cancel = nullptr, const ChatTools* tools = nullptr);
