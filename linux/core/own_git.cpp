@@ -186,7 +186,8 @@ struct Own {
 };
 
 Own own(const std::string& root, const Call& call) {
-    const Result said = start(root, {"config", "--show-scope", "--null", "--get-regexp", R"(^(core\.hookspath|gpg\.(.+\.)?(program|defaultkeycommand)|hook\..+\.command)$)"}, {}, {.seconds = 30, .cancel = call.cancel});
+    // Asked the way the commit runs, without the hooks folder Mason sets for its other calls: that one would answer here.
+    const Result said = start(root, {"config", "--show-scope", "--null", "--get-regexp", R"(^(core\.hookspath|gpg\.(.+\.)?(program|defaultkeycommand)|hook\..+\.command)$)"}, {}, {.use = Use::Commit, .seconds = 30, .cancel = call.cancel});
     const std::map<std::string, std::string> usual = {{"gpg.openpgp.program", "gpg"}, {"gpg.x509.program", "gpgsm"}, {"gpg.ssh.program", "ssh-keygen"}};
     std::map<std::string, std::string> mine;
     std::set<std::string> replaced;

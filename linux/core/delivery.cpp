@@ -132,8 +132,9 @@ DeliveryReview review(const Workspace& workspace, const std::string& base) {
     against.parent = against.path = real(workspace.root());
     against.revision = reviewed.revision;
     size_t bytes = 0;
-    for (const std::string& path : experiments::changed(against)) {
-        for (const ExperimentHunk& hunk : experiments::hunks(against, path)) {
+    // What the user picks here becomes a commit, so its files go through their filters as with "git add".
+    for (const std::string& path : experiments::changed(against, own_git::Use::Add)) {
+        for (const ExperimentHunk& hunk : experiments::hunks(against, path, own_git::Use::Add)) {
             bytes += hunk.patch.size();
             reviewed.patches.push_back({path, hunk});
         }
@@ -155,8 +156,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     }
     if (patches.size() != selected.size()) throw Error("A chosen hunk changed. Review it again.");
     const Removed index{fs::temp_directory_path() / ("mason-delivery-" + new_id())};
-    const Removed file{fs::temp_directory_path() / ("mason-patch-" + new_id())};
-    experiments::git(workspace, {"read-tree", pinned}, index.path.string());
+    experiments::git(workspace, {"read-tree", pinned}, {.index = index.path.string()});
     // Hunks of one file share its header, so the file's later hunks are added without theirs.
     std::string combined;
     DeliveryDraft made;
@@ -170,11 +170,10 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
             made.paths.push_back(patch.path);
         }
     }
-    write_file_atomic(file.path, combined);
-    experiments::git(workspace, {"apply", "--cached", "--whitespace=nowarn", file.path.string()}, index.path.string());
-    const std::string tree = trim(experiments::git(workspace, {"write-tree"}, index.path.string()));
+    experiments::git(workspace, {"apply", "--cached", "--whitespace=nowarn", "-"}, {.input = combined, .index = index.path.string()});
+    const std::string tree = trim(experiments::git(workspace, {"write-tree"}, {.index = index.path.string()}));
     // The commit carries the user's own name, as any commit of theirs would.
-    made.commit = trim(experiments::git(workspace, {"commit-tree", tree, "-p", pinned, "-m", title}, "", false));
+    made.commit = trim(experiments::git(workspace, {"commit-tree", tree, "-p", pinned, "-m", title}, {}, false));
     try {
         made.repository = repository(experiments::git(workspace, {"remote", "get-url", "origin"}));
     } catch (const Error&) {
@@ -211,7 +210,7 @@ std::string publish(const Workspace& workspace, const DeliveryDraft& draft, cons
     }
     if (gh(workspace, {"api", "repos/" + draft.repository + "/commits/" + escaped, "--jq", ".sha"}) != draft.base_commit) throw Error(draft.base + " on GitHub has moved. Fetch it and review again.");
     // No force: a retry can only publish the same commit again.
-    experiments::git(workspace, {"push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch});
+    experiments::git(workspace, {"push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch}, {.use = own_git::Use::Push});
     std::string url;
     const json earlier = json::parse(gh(workspace, {"pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"}), nullptr, false);
     if (earlier.is_array() && !earlier.empty()) {

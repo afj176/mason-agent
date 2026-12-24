@@ -1981,8 +1981,7 @@ void Controller::background_apply(const std::string& id, const std::vector<std::
     std::thread([this, alive, id, paths, home] {
         std::string said;
         try {
-            const std::vector<std::string> done = background::apply(id, paths, home);
-            said = "Applied " + std::to_string(done.size()) + (done.size() == 1 ? " file" : " files") + " to this project: " + join(done, ", ") + ".";
+            said = background::apply(id, paths, home).words();
         } catch (const std::exception& error) {
             said = error.what();
         }

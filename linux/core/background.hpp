@@ -115,9 +115,16 @@ void cancel(const std::string& id, const fs::path& home);
 
 /// The files a finished run changed in its worktree, with +/− and hunk counts.
 std::vector<ChangedFile> changed_files(const BackgroundTask& task);
-/// Copies the chosen files' changes (all of them when `paths` is empty) from the worktree into the project, hunk by
-/// hunk. Returns the files applied. A hunk that no longer fits the project is refused and named.
-std::vector<std::string> apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home);
+/// What applying a run's files did: the files written, and for each one left alone a sentence that names it.
+struct Applied {
+    std::vector<std::string> done, left;
+    /// "Applied 2 files to this project: a.txt, b.txt.", then "Not applied: c.txt changed in the project since, …".
+    std::string words() const;
+};
+/// Copies the chosen files' changes (all of them when `paths` is empty) from the worktree into the project. A file is
+/// written only when every change in it fits (docs/design/review-fixes.md §24); one that does not is left as it is and
+/// named, and the others go on.
+Applied apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home);
 /// Removes the run's worktree and branch. Its record stays, marked discarded.
 void discard(const std::string& id, const fs::path& home);
 /// The files already applied from a run, and whether it was discarded.

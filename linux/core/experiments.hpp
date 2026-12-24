@@ -2,6 +2,7 @@
 // (uncommitted and untracked files included). Work there does not touch the project; a hunk that turns out well is
 // applied back by the user. Creating one is the user's own operation: the model cannot choose another workspace.
 #pragma once
+#include "own_git.hpp"
 #include "workspace.hpp"
 
 #include <ctime>
@@ -25,10 +26,9 @@ namespace experiments {
 
 extern const char* const kUsage;
 
-/// Runs git in `workspace` and returns what it printed, with nothing in the repository's own settings able to start a
-/// program. It is not sandboxed: a worktree lives outside the project. `index` names a private index file.
+/// Runs git in `workspace` through own_git and returns what it printed; Git's own words are thrown when it fails.
 /// `identity` false leaves a commit to carry the user's own name.
-std::string git(const Workspace& workspace, const std::vector<std::string>& arguments, const std::string& index = "", bool identity = true);
+std::string git(const Workspace& workspace, const std::vector<std::string>& arguments, const own_git::Call& call = {}, bool identity = true);
 
 /// A short name for a text's exact content (FNV-1a), so something that has changed is not taken for what it was.
 std::string fingerprint(const std::string& text);
@@ -49,13 +49,16 @@ void discard(const Experiment& experiment);
 std::pair<int, int> counts(const std::string& patch);
 /// Starts an experiment beside the project, in `PROJECT-NAME` on the branch `mason/NAME`.
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home);
-/// The files the experiment has changed since it began.
-std::vector<std::string> changed(const Experiment& experiment);
+/// The files the experiment has changed since it began. `use` is Add when they are for a commit the user asked for.
+std::vector<std::string> changed(const Experiment& experiment, own_git::Use use = own_git::Use::Look);
 /// One file's changes, a hunk at a time. A file that was added, deleted or changed mode comes as one piece.
-std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::string& path);
+std::vector<ExperimentHunk> hunks(const Experiment& experiment, const std::string& path, own_git::Use use = own_git::Use::Look);
 /// Applies one hunk to the project the experiment came from. Git checks the hunk's context first, and the user's
 /// index is left alone. The id is refused when the experiment has changed since the hunk was read.
 void apply(const Experiment& experiment, const std::string& path, const std::string& id);
+/// Applies everything the experiment changed in one file, or nothing: the file is written only when every change in it
+/// fits (docs/design/review-fixes.md §24). Otherwise it throws, naming the file.
+void apply_file(const Experiment& experiment, const std::string& path);
 
 /// The /experiment command, shared by the command line and the app. Returns what to tell the user.
 std::string command(const std::string& rest, const Workspace& workspace, const fs::path& home);

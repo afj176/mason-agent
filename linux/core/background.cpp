@@ -436,7 +436,14 @@ bool discarded(const std::string& id, const fs::path& home) {
     return fs::exists(folder(checked(id), home) / "discarded", ignored);
 }
 
-std::vector<std::string> apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home) {
+std::string Applied::words() const {
+    std::vector<std::string> said;
+    if (!done.empty()) said.push_back("Applied " + plural(static_cast<int>(done.size()), "file", "files") + " to this project: " + join(done, ", ") + ".");
+    for (const std::string& file : left) said.push_back("Not applied: " + file);
+    return join(said, "\n");
+}
+
+Applied apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home) {
     const auto found = task(checked(id), home);
     if (!found) throw Error("No task " + id + ".");
     if (!found->isolated()) throw Error("This run worked in the project folder, so its changes are already there.");
@@ -449,15 +456,16 @@ std::vector<std::string> apply(const std::string& id, const std::vector<std::str
         if (std::find(changed.begin(), changed.end(), path) == changed.end()) throw Error("The run did not change " + path + ".");
     }
     std::vector<std::string> done = applied(id, home);
-    std::vector<std::string> now;
+    Applied now;
     for (const std::string& path : wanted) {
         try {
-            for (const ExperimentHunk& hunk : experiments::hunks(experiment, path)) experiments::apply(experiment, path, hunk.id);
+            experiments::apply_file(experiment, path);
         } catch (const std::exception& error) {
-            if (!now.empty()) write_json(folder(id, home) / "applied.json", done);
-            throw Error("Applied " + std::to_string(now.size()) + (now.size() == 1 ? " file" : " files") + " before " + path + ", which does not fit the project as it is now: " + error.what());
+            const std::string why = error.what();
+            now.left.push_back(starts_with(why, path) ? why : path + " · " + why);
+            continue;
         }
-        now.push_back(path);
+        now.done.push_back(path);
         if (std::find(done.begin(), done.end(), path) == done.end()) done.push_back(path);
     }
     write_json(folder(id, home) / "applied.json", done);
@@ -719,8 +727,7 @@ std::string apply_text(const std::string& n, const BackgroundTask& run, const st
     } else {
         for (const ChangedFile& file : files) paths.push_back(file.path);
     }
-    const std::vector<std::string> done = apply(run.id, paths, home);
-    return "Applied " + plural(static_cast<int>(done.size()), "file", "files") + " to this project: " + join(done, ", ") + ".";
+    return apply(run.id, paths, home).words();
 }
 
 std::string discard_text(const std::string& n, const BackgroundTask& run, bool sure, const fs::path& home) {
