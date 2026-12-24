@@ -15,18 +15,14 @@ public sealed class ModelInUse
     public ModelInUse(string dataRoot)
     {
         root = dataRoot;
-        try
-        {
-            var path = Path.Combine(root, FileName);
-            if (File.Exists(path)) Id = System.Text.Json.JsonSerializer.Deserialize<Saved>(File.ReadAllText(path))?.Model;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+        try { Id = Mason.Code.CodeSavedFile.Read<Saved>(Path.Combine(root, FileName), "The model in use")?.Model; }
+        catch (IOException) { }
     }
     public void Use(Guid? model)
     {
         if (Id == model) return;
         Id = model;
-        try { Directory.CreateDirectory(root); File.WriteAllText(Path.Combine(root, FileName), System.Text.Json.JsonSerializer.Serialize(new Saved(model))); }
+        try { Mason.Code.ModelRecords.WriteAtomic(Path.Combine(root, FileName), System.Text.Json.JsonSerializer.Serialize(new Saved(model))); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // the choice still holds until Mason closes
         Changed?.Invoke();
     }

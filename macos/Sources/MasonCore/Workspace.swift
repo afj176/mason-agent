@@ -21,6 +21,8 @@ public struct MasonError: Error, CustomStringConvertible, LocalizedError {
     public static func unavailable(_ description: String) -> MasonError { var error = MasonError(description); error.modelUnavailable = true; return error }
     /// The HTTP status the model server answered with, when it answered with an error.
     public var httpStatus: Int?
+    /// What it answered with then, as it came; `description` holds only the server's words.
+    var answer: String?
     public static func http(_ status: Int, _ description: String) -> MasonError { var error = unavailable(description); error.httpStatus = status; return error }
     /// True when a path was rejected: outside the project, absolute, or naming excluded content.
     public var invalidPath = false
@@ -51,6 +53,9 @@ public struct SearchMatch: Equatable {
 /// refuses links that lead out of it, and never addresses credentials or dependency folders.
 public struct Workspace {
     public let root: URL
+    /// The project this folder belongs to: itself, or the one a background run has its copy of. What the user chose or wrote
+    /// down for a project is looked up under it, so it holds in the copy too.
+    public let project: String
 
     /// The only names refused by name are secrets: git's internals, private keys and .env files (harness-parity §1).
     /// What a listing or search leaves out comes from the project's ignore files (IgnoreRules), never from a list.
@@ -58,20 +63,27 @@ public struct Workspace {
     static let secretSuffixes = [".pem", ".key", ".pfx", ".p12", ".kdbx", ".keychain", ".keychain-db", ".mobileprovision"]
     public static let maxFileBytes = 2 * 1024 * 1024
 
-    public init(path: String) throws {
-        let url = URL(fileURLWithPath: realPath(URL(fileURLWithPath: path).standardizedFileURL.path))
+    public init(path: String, project: String? = nil) throws {
+        let url = URL(fileURLWithPath: Workspace.real(path))
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw MasonError("Open an existing project folder.")
         }
         root = url
+        self.project = project.map(Workspace.real) ?? url.path
     }
+    /// The folder a session works in, and the project that one belongs to.
+    public init(_ session: Session) throws { try self.init(path: session.workspace, project: session.project) }
+    private static func real(_ path: String) -> String { realPath(URL(fileURLWithPath: path).standardizedFileURL.path) }
 
     static func forbidden(_ name: String) -> Bool {
         let lower = name.lowercased()
-        return excludedFolders.contains(name) || lower == ".env" || lower.hasPrefix(".env.") || lower.hasPrefix("id_rsa") || lower.hasPrefix("id_ed25519")
+        return excludedFolders.contains(lower) || lower == ".env" || lower.hasPrefix(".env.") || lower.hasPrefix("id_rsa") || lower.hasPrefix("id_ed25519")
             || secretSuffixes.contains { lower.hasSuffix($0) }
     }
+
+    /// Names that no listing shows, whatever the ignore files say.
+    static func unlisted(_ name: String) -> Bool { forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" }
 
     /// The project-relative path for the ways small models name the project itself: "/", "/workspace",
     /// "/workspace/<rest>", "./", the absolute project folder and "<project folder>/<rest>". nil for any other path,
@@ -104,9 +116,8 @@ public struct Workspace {
             throw MasonError.rejected("Rejected path \"\(shown)\". Use a path relative to the project folder.")
         }
         let parts = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." }
-        guard !parts.contains(".."), !parts.contains(where: Workspace.forbidden) else {
-            throw MasonError.rejected("Rejected path \"\(shown)\". It is outside the project or addresses excluded content.")
-        }
+        let excluded = MasonError.rejected("Rejected path \"\(shown)\". It is outside the project or addresses excluded content.")
+        guard !parts.contains(".."), !parts.contains(where: Workspace.forbidden) else { throw excluded }
         let url = parts.reduce(root) { $0.appendingPathComponent($1) }
         // A link inside the project must not lead out of it. For a file that does not exist yet, check its nearest existing parent.
         var existing = url
@@ -115,6 +126,9 @@ public struct Workspace {
         guard real == root.path || real.hasPrefix(root.path + "/") else {
             throw MasonError.rejected("Rejected path \"\(shown)\". It follows a link out of the project.")
         }
+        // Nor may it lead to one of the names refused above, as `example.txt` can to `.env` and `settings` to `.git`.
+        let below = real.dropFirst(root.path.count).split(separator: "/").map(String.init)
+        guard !below.contains(where: Workspace.forbidden) else { throw excluded }
         return url
     }
 
@@ -137,8 +151,29 @@ public struct Workspace {
     public func write(_ relative: String, _ content: String) throws {
         let url = try resolve(relative)
         guard content.utf8.count <= Workspace.maxFileBytes else { throw MasonError("Refusing to write more than 2 MiB to \(relative).") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(content.utf8).write(to: url, options: .atomic)
+        try Workspace.put(Data(content.utf8), at: url)
+    }
+
+    /// Writes a file in one go. One that was there keeps its permissions, so a script stays executable.
+    static func put(_ data: Data, at url: URL) throws {
+        let files = FileManager.default, known = try? files.attributesOfItem(atPath: url.path)
+        try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        guard known?[.type] as? FileAttributeType == .typeRegular, let mode = known?[.posixPermissions] else { return }
+        try? files.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+
+    static func isExecutable(_ attributes: [FileAttributeKey: Any]) -> Bool { ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o100 != 0 }
+    func isExecutable(_ relative: String?) -> Bool {
+        guard let relative, let url = try? resolve(relative), let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return Workspace.isExecutable(attributes)
+    }
+
+    /// Everyone who may read the file may run it then, or nobody.
+    static func setExecutable(_ url: URL, _ on: Bool) {
+        let files = FileManager.default
+        guard let mode = ((try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue else { return }
+        try? files.setAttributes([.posixPermissions: on ? mode | (mode & 0o444) >> 2 : mode & ~0o111], ofItemAtPath: url.path)
     }
 
     /// A file's bytes, or nil when it does not exist. Used to compare and restore files of any kind.
@@ -149,9 +184,7 @@ public struct Workspace {
     }
 
     public func write(_ relative: String, data: Data) throws {
-        let url = try resolve(relative)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        try Workspace.put(data, at: resolve(relative))
     }
 
     public func delete(_ relative: String) throws {
@@ -162,32 +195,54 @@ public struct Workspace {
     /// Project-relative file paths in a stable order, skipping what the project's ignore files ignore and other version
     /// control folders. `truncated` is true when the limit cut the listing.
     public func files(under relative: String = ".", limit: Int = 2000) throws -> (paths: [String], truncated: Bool) {
+        var unused = WalkNotes()
+        return try files(under: relative, limit: limit, notes: &unused)
+    }
+
+    /// The same, with what is there and was not listed.
+    func files(under relative: String = ".", limit: Int, notes: inout WalkNotes) throws -> (paths: [String], truncated: Bool) {
         let ignore = IgnoreRules(root: root)
         let named = alias(relative) ?? relative
         let start = named == "." || named.isEmpty ? root : try resolve(named)
+        guard start == root || FileManager.default.fileExists(atPath: start.path) else { throw MasonError("\(relative) does not exist.") }
         var found: [String] = []
         // Each folder travels with its project-relative prefix, so the result never depends on how the system spells the root.
-        let startPrefix = start.path == root.path ? "" : String(start.path.dropFirst(root.path.count + 1)) + "/"
+        let startPrefix = start.path == root.path ? "" : Workspace.typed(String(start.path.dropFirst(root.path.count + 1)), in: root.path) + "/"
         var pending = [(start, startPrefix)]
         var truncated = false
         while let (folder, prefix) = pending.popLast(), !truncated {
             // Sort names once. Construct URLs only for folders and inspect links without following them.
             let directory = folder.path
-            let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
-            for name in entries.sorted() {
-                if Workspace.forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" { continue }
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { notes.leftOut.insert(String(prefix.dropLast())); continue }
+            for listed in entries.sorted() {
+                if Workspace.unlisted(listed) { continue }
                 var metadata = stat()
-                guard lstat(directory + "/" + name, &metadata) == 0 else { continue }
+                guard lstat(directory + "/" + listed, &metadata) == 0 else { notes.leftOut.insert(prefix + listed); continue }
+                let name = Workspace.typed(listed, in: directory)
                 let kind = metadata.st_mode & mode_t(S_IFMT)
                 let isFolder = kind == mode_t(S_IFDIR)
-                guard isFolder || kind == mode_t(S_IFREG) else { continue }
-                if ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) { continue }
+                guard isFolder || kind == mode_t(S_IFREG), !ignore.ignored(prefix + name, isFolder: isFolder, parentsChecked: true) else { notes.leftOut.insert(prefix + name); continue }
                 if isFolder { pending.append((folder.appendingPathComponent(name, isDirectory: true), prefix + name + "/")); continue }
-                if found.count >= limit { truncated = true; break }
+                if found.count >= limit {
+                    truncated = true
+                    notes.cut = (String(prefix.dropLast()), name); notes.unseen = Set(pending.map { String($0.1.dropLast()) })
+                    break
+                }
                 found.append(prefix + name)
             }
         }
         return (found.sorted(), truncated)
+    }
+
+    /// A name as people, models and Git write it. The folder of a Mac may list an "ü" as a "u" with its dots after it, and
+    /// patterns and ignore rules compare letter by letter. Only where the disk has one file under both.
+    private static func typed(_ name: String, in folder: String) -> String {
+        guard !name.utf8.allSatisfy({ $0 < 128 }) else { return name }
+        let composed = name.precomposedStringWithCanonicalMapping
+        var one = stat(), other = stat()
+        guard !composed.utf8.elementsEqual(name.utf8), lstat(folder + "/" + name, &one) == 0, lstat(folder + "/" + composed, &other) == 0,
+              one.st_dev == other.st_dev, one.st_ino == other.st_ino else { return name }
+        return composed
     }
 
     /// True when the path names a folder of the project ("." is the project itself).

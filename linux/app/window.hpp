@@ -24,6 +24,7 @@
 #include "keep.hpp"
 #include "live_view.hpp"
 #include "rich_view.hpp"
+#include "rule_widgets.hpp"
 
 #include <set>
 
@@ -37,6 +38,8 @@ Gtk::Widget* app_mark(const std::string& icon, const std::string& name, int size
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
+/// A notice at the bottom of the window. A long one wraps, so that a file it names can be read to the end.
+AdwToast* notice_toast(const std::string& text);
 /// Inline Markdown (bold, italic, code and web links) as Pango markup. Paths of the project's files become
 /// "mason-file:" links, which follow_file_links opens in Files.
 std::string inline_markup(const std::string& text);
@@ -44,6 +47,9 @@ std::string inline_markup(const std::string& text);
 void follow_file_links(Gtk::Label& label);
 /// A small label styled as secondary text.
 Gtk::Label* dim_label(const std::string& text);
+/// Wraps a label at its words, or at any character while its text is one that can't be broken at words
+/// (visuals::unbroken). For text that Mason didn't write: a reply, a request, a command, what a tool gave back.
+void wrap_text(Gtk::Label& label);
 /// Text that wraps and, unless told otherwise, can be selected with the pointer.
 Gtk::Label* text_label(const std::string& text, bool selectable = true);
 /// A tool's name as a person reads it: "read file".
@@ -55,7 +61,7 @@ Gtk::Widget* answer_view(const std::string& text);
 /// The same, with closed tables drawn by `table`.
 Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table);
 
-/// The Settings page: saved approvals, agents and commands, MCP servers, and schedules.
+/// The Settings page: saved rules, agents and commands, MCP servers, and schedules.
 class SettingsPage : public Gtk::ScrolledWindow {
 public:
     explicit SettingsPage(Controller& controller);
@@ -70,6 +76,7 @@ private:
     Gtk::Box page_{Gtk::Orientation::VERTICAL, 24};
     Gtk::Box content_{Gtk::Orientation::VERTICAL, 24};
     std::string shown_;  ///< A fingerprint of what is displayed, so unchanged state does not rebuild the page.
+    NewRule new_rule_;
     /// Appearance: light, dark or the system's, and the theme family with a light and dark preview of each.
     void build_appearance();
     void show_appearance();
@@ -104,7 +111,16 @@ private:
     void build_general();
     /// Settings › When Mason changes files: the default for new sessions, and committing after each run.
     void build_changes();
-    GtkWidget* updates_row_ = nullptr;
+    GtkWidget *updates_row_ = nullptr, *automatic_row_ = nullptr, *review_row_ = nullptr, *commit_row_ = nullptr, *steps_row_ = nullptr, *minutes_row_ = nullptr;
+    /// Under them: that what they show could not be read (docs/design/review-fixes.md §26).
+    GtkWidget *updates_unread_ = nullptr, *changes_unread_ = nullptr, *limits_unread_ = nullptr;
+    std::string web_unread_;
+    /// These rows are built once. They show what is saved now: the terminal can have changed it, a change can have been
+    /// refused, and a file that could not be read can be right again.
+    void show_saved();
+    bool showing_saved_ = false;
+    /// Changes the step limit or the time limit, or says why it can't.
+    void save_limit(const std::function<void(Preferences&)>& change);
     /// Settings › Web search (docs/design/search-providers.md §3): where web_search sends searches, the chosen
     /// provider's address or key, and Test. Rebuilt in place when the choice changes.
     void build_web_search();
@@ -126,6 +142,8 @@ class ChatPage : public Gtk::Box {
 public:
     explicit ChatPage(Controller& controller);
     void refresh();
+    /// Whether the page itself says why the last message got no answer, in the conversation or over the message box.
+    bool says(const std::string& problem) const;
     /// Opens Settings: the Search settings link under a failed web search.
     std::function<void()> open_settings;
 
@@ -139,6 +157,10 @@ private:
     Gtk::ScrolledWindow transcript_scroll_;
     Gtk::Box attachments_{Gtk::Orientation::HORIZONTAL, 6};
     Gtk::TextView draft_;
+    /// Whose box draft_ shows: what is typed there goes in the controller's `drafts` under this name.
+    std::string box_shown_;
+    bool showing_draft_ = false;
+    void show_draft();
     Gtk::Button attach_{"Attach…"}, send_{"Send"}, stop_{"Stop"};
     /// Output limit and pinned reference for the selected chat.
     Gtk::MenuButton options_;
@@ -164,7 +186,10 @@ private:
     /// (docs/design/small-model-harness.md §7), above the message box as in a session.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8}, gate_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_, gate_text_;
-    Gtk::Button gate_load_, gate_models_{"Open Models"};
+    Gtk::Button held_cancel_{"Cancel"}, gate_load_, gate_models_{"Open Models"};
+    /// What the model does not read of the conversation, or why a message is back in the box, in the same place
+    /// (docs/design/review-fixes.md §25).
+    Gtk::Label context_text_;
     models_view::SendGate gate_;
     void refresh_gate();
     /// The answer being written (docs/design/live-runs.md): the message sent and the live items, after the saved
@@ -172,7 +197,7 @@ private:
     std::unique_ptr<LiveView> live_view_;
     Gtk::Box* live_box_ = nullptr;
     Gtk::Box* approval_slot_ = nullptr;
-    std::string shown_chat_;
+    std::string shown_chat_, shown_last_;
     size_t shown_messages_ = 0;
     std::string live_shown_;
     bool pinned_ = true, scrolling_ = false;
@@ -205,6 +230,7 @@ private:
     void refresh_composer();
     void refresh_changes();
     void open_project();
+    void open_folder(const std::string& folder);
     /// The search box over sessions, projects, files, commands and chats (Ctrl+K), and going to what was chosen.
     void show_palette();
     void open_palette_item(const PaletteItem& item);
@@ -260,12 +286,17 @@ private:
     /// While a model loads: `Your message will send when the model is ready.` and Cancel, over the request box.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_;
+    Gtk::Button held_cancel_{"Cancel"};
     /// No model to answer (docs/design/small-model-harness.md §7): `No model is running.` with `Load <model>` and
     /// Open Models, or `Choose a model to start.` with Open Models, in the same box; Send is off meanwhile.
     Gtk::Box gate_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label gate_text_;
     Gtk::Button gate_load_, gate_models_{"Open Models"};
     models_view::SendGate gate_;
+    /// Why the session in view can only be read, when another mason has it open, with New session beside it.
+    Gtk::Box away_row_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label away_text_;
+    Gtk::Button away_new_{"New session"};
     /// The session header (48 px): title, "<project> · <branch>", Changes +N, Preview and ⋯.
     Gtk::Box session_header_{Gtk::Orientation::HORIZONTAL, 10};
     Gtk::Label header_title_, header_where_, header_added_;
@@ -381,6 +412,13 @@ private:
     Gtk::ScrolledWindow transcript_scroll_;
     Gtk::Box approval_slot_{Gtk::Orientation::VERTICAL, 0};
     Gtk::TextView draft_;
+    /// Whose box draft_ shows: what is typed there goes in the controller's `drafts` under this name.
+    std::string box_shown_;
+    bool showing_draft_ = false;
+    /// Puts the text of the session in view in draft_ when it is not there yet.
+    void show_draft();
+    /// Empties a session's box when its message has gone.
+    void clear_draft(const std::string& box);
     // ---- Access and Tools (access_tools.cpp): the request box's two chips, and the Add tools dialog ----
     /// The access chip (docs/design/access.md): pencil, the level's name, chevron. Its menu: WHAT MASON MAY DO with the
     /// five levels, then Internet, "Review changes when done", "Also commit after each run" and More access settings….
@@ -478,6 +516,14 @@ private:
     int context_window_ = 0;  ///< The model's context window, when the latest run reported it.
     /// Asks, once per project without Git, whether to initialise one or run in the project folder.
     void ask_git(const std::string& text);
+    /// The question before something that can't be taken back, such as deleting a session.
+    void ask_first(const Controller::Question& question);
+    /// trust_question.cpp: whether the user trusts a folder, before Mason works in it.
+    void ask_trust(const std::string& folder);
+    /// False when the session's folder has to be asked about first: the text stays in the box, and a yes presses `button`.
+    bool trusted_to_send(Gtk::Button& button);
+    /// Runs `work` now, or once the user has said that the session's folder is trusted.
+    void when_trusted(const std::function<void()>& work);
     /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
     sigc::connection background_timer_;
     Gtk::Label waiting_;
@@ -557,6 +603,15 @@ private:
     std::string pages_root_;  ///< The project the page server is for.
     std::string web_page_;    ///< The project page shown, or empty for a server's address.
     std::shared_ptr<preview::DevServer> dev_server_;
+    /// Starting one takes up to 45 seconds, on a thread of its own. The window waits for that thread when it closes and
+    /// owns what it started, so no server goes on running without Mason.
+    std::shared_ptr<preview::DevServer> server_started_;
+    StoppableThreads server_start_;
+    /// The question for the command that starts the server (trust_question.cpp), while it is open.
+    Gtk::Widget* web_question_ = nullptr;
+    void close_web_question();
+    void start_server();
+    void run_server(const std::string& folder, const std::string& workflow, const std::string& command, int port);
     std::optional<PreviewPick> picked_;
     void build_website();
     void refresh_website();
@@ -918,7 +973,7 @@ private:
     Gtk::Label notes_count_;
     Gtk::Revealer notes_revealer_;
     Gtk::Box notes_tray_{Gtk::Orientation::VERTICAL, 10};
-    Gtk::Label notes_running_;
+    Gtk::Label notes_running_, notes_unread_;
     Gtk::Entry notes_entry_, notes_about_entry_;
     Gtk::MenuButton notes_about_button_;
     Gtk::Popover notes_about_popover_;
@@ -935,6 +990,7 @@ private:
     std::vector<ProjectNote> notes_;
     std::vector<bool> notes_current_;
     std::string notes_root_;     ///< The project the notes are for.
+    std::string notes_problem_;  ///< Why they can't be shown, or empty.
     std::string notes_shown_;    ///< A fingerprint of the tray as shown.
     std::string notes_about_;    ///< The file the next note is about, or empty.
     std::string notes_editing_;  ///< The note being edited in place, or empty.

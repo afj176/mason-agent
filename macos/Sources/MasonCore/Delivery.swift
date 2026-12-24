@@ -43,20 +43,28 @@ public enum Delivery {
         return String(text[range])
     }
 
-    /// Everything the checkout has that the target branch does not, a hunk at a time, and the commit they were read against.
+    /// The top of the checkout, which a pull request names its files from; the project can be a folder inside it.
+    private static func top(_ workspace: Workspace) -> URL { OwnGit.top(workspace.root) ?? workspace.root }
+
+    /// Everything the project's checkout has that the target branch does not, a hunk at a time, and the commit they were read
+    /// against. When the project is a folder inside the checkout, only what is in that folder.
     public static func review(_ workspace: Workspace, base: String) async throws -> (revision: String, patches: [(path: String, hunk: ExperimentHunk)]) {
         try checkBranch(base)
+        let top = top(workspace), git = try await OwnGit(top)
+        let folder = top.path == workspace.root.path ? "" : try await OwnGit(workspace.root).prefix()
         var revision = ""
         for ref in ["refs/remotes/origin/" + base, "refs/heads/" + base] where revision.isEmpty {
-            revision = ((try? await Experiments.git(workspace, ["rev-parse", "--verify", ref + "^{commit}"])) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            revision = (try? await git.line(["rev-parse", "--verify", ref + "^{commit}"])) ?? ""
         }
         guard isCommit(revision) else { throw MasonError("There is no branch \(base) here, as origin/\(base) or locally.") }
-        let root = realPath(workspace.root.path)
+        let root = realPath(top.path)
         let against = Experiment(name: "", parent: root, path: root, branch: "", revision: revision, created: Date())
         var patches: [(path: String, hunk: ExperimentHunk)] = []
-        for path in try await Experiments.changed(against) {
-            for hunk in try await Experiments.hunks(against, path: path) { patches.append((path, hunk)) }
-            guard patches.count <= 128, patches.reduce(0, { $0 + $1.hunk.patch.utf8.count }) <= 1_500_000 else { throw MasonError("That is more than 128 hunks or 1.5 MB. Narrow the delivery to a smaller change.") }
+        // Read as the commit will hold them, so a file goes through the repository's filters.
+        let now = try await Experiments.changedNow(against, use: .add)
+        for path in now.paths where path.hasPrefix(folder) {
+            for hunk in try await Experiments.hunks(against, path: path, now: now) { patches.append((path, hunk)) }
+            guard patches.count <= 128, patches.reduce(0, { $0 + $1.hunk.bytes.count }) <= 1_500_000 else { throw MasonError("That is more than 128 hunks or 1.5 MB. Narrow the delivery to a smaller change.") }
         }
         return (revision, patches)
     }
@@ -65,33 +73,31 @@ public enum Delivery {
     public static func draft(_ workspace: Workspace, base: String, pinned: String, title: String, selected: Set<String>, home: URL = DataHome.url) async throws -> DeliveryDraft {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...120).contains(title.count), !title.contains("\n"), (1...128).contains(selected.count) else { throw MasonError("Choose reviewed hunks and a pull request title of up to 120 characters.") }
+        _ = try saved(home).toChange()
         let reviewed = try await review(workspace, base: base)
         guard reviewed.revision == pinned else { throw MasonError("\(base) moved since you reviewed. Review again.") }
         let patches = reviewed.patches.filter { selected.contains($0.hunk.id) }
         guard patches.count == selected.count else { throw MasonError("A chosen hunk changed. Review it again.") }
-        let index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-delivery-" + UUID().uuidString).path
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mason-patch-" + UUID().uuidString)
-        defer { for path in [index, index + ".lock", file.path] { try? FileManager.default.removeItem(atPath: path) } }
-        _ = try await Experiments.git(workspace, ["read-tree", pinned], index: index)
-        // Hunks of one file share its header, so the file's later hunks are added without theirs.
-        var combined = "", paths: [String] = []
+        let git = try await OwnGit(top(workspace)), index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-delivery-" + UUID().uuidString).path
+        defer { for path in [index, index + ".lock"] { try? FileManager.default.removeItem(atPath: path) } }
+        try await git.ask(["read-tree", pinned], index: index)
+        // Hunks of one file share its header, so it comes once.
+        var combined = Data(), paths: [String] = [], moved = 0
         for patch in patches {
-            if paths.last == patch.path {
-                guard let at = patch.hunk.patch.range(of: "\n@@ ") else { throw MasonError("A hunk of \(patch.path) could not be combined with the others.") }
-                combined += patch.hunk.patch[patch.hunk.patch.index(after: at.lowerBound)...]
-            } else {
-                combined += patch.hunk.patch
-                paths.append(patch.path)
-            }
+            let bytes = patch.hunk.bytes, isFirst = paths.last != patch.path
+            if isFirst { paths.append(patch.path); moved = 0 }
+            if PatchPlaces.isOnePiece(bytes) { combined += bytes; continue }
+            guard let start = PatchPlaces.starts(bytes).first, let placed = PatchPlaces.placed(bytes, moved: &moved) else { throw MasonError("A hunk of \(patch.path) could not be combined with the others.") }
+            if isFirst { combined += bytes[..<start] }
+            combined += placed
         }
-        try Data(combined.utf8).write(to: file)
-        _ = try await Experiments.git(workspace, ["apply", "--cached", "--whitespace=nowarn", file.path], index: index)
-        let tree = try await Experiments.git(workspace, ["write-tree"], index: index).trimmingCharacters(in: .whitespacesAndNewlines)
+        try await git.ask(["apply", "--cached", "--whitespace=nowarn", "-"], input: combined, index: index)
+        let tree = try await git.line(["write-tree"], index: index)
         // The commit carries the user's own name, as any commit of theirs would.
-        let commit = try await Experiments.git(workspace, ["commit-tree", tree, "-p", pinned, "-m", title], identity: false).trimmingCharacters(in: .whitespacesAndNewlines)
-        let remote = ((try? await Experiments.git(workspace, ["remote", "get-url", "origin"])) ?? "")
+        let commit = try await git.line(["commit-tree", tree, "-p", pinned, "-m", title])
+        let remote = (try? await git.line(["remote", "get-url", "origin"])) ?? ""
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let whole = patches.count == reviewed.patches.count
+        let whole = patches.count == reviewed.patches.count && top(workspace).path == workspace.root.path
         let listed: String = paths.map { "- " + $0 }.joined(separator: "\n")
         let scope = whole ? "This is every change in the checkout against \(base)." : "This is a selection of the checkout's changes."
         let body: String = "## Changes\n\n" + listed + "\n\n" + scope
@@ -102,24 +108,20 @@ public enum Delivery {
     }
 
     static func gh(_ workspace: Workspace, _ arguments: [String]) async throws -> String {
-        let printed = FileManager.default.temporaryDirectory.appendingPathComponent("mason-gh-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: printed) }
-        let result = try await Shell.run("gh " + arguments.map(Shell.quote).joined(separator: " ") + " > " + Shell.quote(printed.path), in: workspace, sandboxed: false, timeout: 60)
-        guard result.exitCode == 0, !result.timedOut else {
-            throw MasonError(result.exitCode == 127 ? "The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login" : "gh \(arguments.prefix(2).joined(separator: " ")) failed: " + result.output.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return String(decoding: (try? Data(contentsOf: printed)) ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let said = try await OwnGit(workspace.root).other("gh", arguments, seconds: 60) else { throw MasonError("The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login") }
+        guard said.code == 0 else { throw MasonError("gh \(arguments.prefix(2).joined(separator: " ")) failed: " + said.errors.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return said.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Pushes the draft's commit to its own new branch and opens a draft pull request. Returns the pull request's address.
     public static func publish(_ workspace: Workspace, _ draft: DeliveryDraft, home: URL = DataHome.url) async throws -> String {
         try checkBranch(draft.base); try checkBranch(draft.branch)
-        let origin = try repository(try await Experiments.git(workspace, ["remote", "get-url", "origin"]))
+        let git = try await OwnGit(workspace.root), origin = try repository(try await git.line(["remote", "get-url", "origin"]))
         guard isCommit(draft.commit), isCommit(draft.baseCommit), !draft.repository.isEmpty, draft.repository == origin else { throw MasonError("The checkout's GitHub repository is not the one this draft was made for.") }
         let tip = try await gh(workspace, ["api", "repos/" + draft.repository + "/commits/" + (draft.base.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? draft.base), "--jq", ".sha"])
         guard tip == draft.baseCommit else { throw MasonError("\(draft.base) on GitHub has moved. Fetch it and review again.") }
         // No force: a retry can only publish the same commit again.
-        _ = try await Experiments.git(workspace, ["push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch])
+        try await git.ask(["push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch], use: .push)
         let earlier = try await gh(workspace, ["pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"])
         var url = ""
         if let list = try? JSONSerialization.jsonObject(with: Data(earlier.utf8)) as? [[String: Any]], let first = list.first {
@@ -162,15 +164,14 @@ public enum Delivery {
 
     // MARK: the record of drafts
 
-    public static func load(home: URL = DataHome.url) -> [DeliveryDraft] {
-        guard let data = try? Data(contentsOf: home.appendingPathComponent("deliveries.json")) else { return [] }
-        return (try? JSONDecoder().decode([DeliveryDraft].self, from: data)) ?? []
-    }
+    static func saved(_ home: URL) -> SavedFile<[DeliveryDraft]> { SavedFile(home.appendingPathComponent("deliveries.json"), "The list of draft pull requests") }
+    public static func load(home: URL = DataHome.url) -> [DeliveryDraft] { (try? saved(home).read()) ?? [] }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     static func save(_ all: [DeliveryDraft], home: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try encoder.encode(all).write(to: home.appendingPathComponent("deliveries.json"), options: .atomic)
+        try saved(home).write(encoder.encode(all))
     }
 
     /// The project's current draft, if it has one.
@@ -199,7 +200,7 @@ public enum Delivery {
         }
         switch words.first?.lowercased() {
         case nil:
-            guard let draft = current(workspace, home: home) else { return ("No draft. /deliver review BASE shows what this checkout would deliver.", nil) }
+            guard let draft = current(workspace, home: home) else { return (problem(home: home) ?? "No draft. /deliver review BASE shows what this checkout would deliver.", nil) }
             return (described(draft), nil)
         case "review":
             guard words.count == 2 else { throw MasonError("Use /deliver review BASE, for example /deliver review main.") }
@@ -215,10 +216,10 @@ public enum Delivery {
             let made = try await draft(workspace, base: words[1], pinned: reviewed.revision, title: words.dropFirst(3).joined(separator: " "), selected: chosen, home: home)
             return ("Drafted " + described(made), nil)
         case "publish":
-            guard let draft = current(workspace, home: home) else { throw MasonError("No draft. Make one with /deliver draft.") }
+            guard let draft = current(workspace, home: home) else { throw MasonError(problem(home: home) ?? "No draft. Make one with /deliver draft.") }
             return ("Published as a draft pull request: " + (try await publish(workspace, draft, home: home)), nil)
         case "feedback":
-            guard let draft = current(workspace, home: home) else { throw MasonError("No draft. Make one with /deliver draft.") }
+            guard let draft = current(workspace, home: home) else { throw MasonError(problem(home: home) ?? "No draft. Make one with /deliver draft.") }
             let found = try await feedback(workspace, draft)
             if found.observations.isEmpty { return ("Nothing to act on at \(found.url): no failed checks, requested changes or review comments.", nil) }
             let text = "\(found.observations.count) thing\(found.observations.count == 1 ? "" : "s") to act on at \(found.url):\n" + found.observations.joined(separator: "\n")

@@ -4,6 +4,7 @@
 
 #include "discover_page.hpp"
 #include "models_parts.hpp"
+#include "rule_widgets.hpp"
 #include "style.hpp"
 
 namespace mason::app {
@@ -144,7 +145,7 @@ ThinkingButton::ThinkingButton(Controller& controller, bool in_chat) : controlle
 void ThinkingButton::refresh() {
     // Thinking belongs to the conversation; without a model that thinks there is nothing to choose.
     set_visible(!folded_ && controller_.model_thinks());
-    set_sensitive(in_chat_ ? !controller_.chat_running : !controller_.running);
+    set_sensitive(in_chat_ ? !controller_.answering_here() : !controller_.running);
     std::vector<Entry> entries;
     for (const thinking::Choice& choice : thinking::choices()) entries.push_back({choice.key, choice.label, in_chat_ ? choice.chat : choice.code});
     const std::string level = controller_.thinking(in_chat_);
@@ -325,7 +326,7 @@ void ModelMenu::refresh() {
 
 std::string image_card_print(const Controller& controller) {
     const std::optional<model_card::ImageModel> found = controller.image_model();
-    return "images|" + controller.running_session + "|" + controller.selection + "|" + controller.starting_path + "|" + controller.endpoint_name + "|" +
+    return "images|" + controller.running_session + "|" + controller.starting_path + "|" + controller.endpoint_name + "|" +
            (found ? found->model.path + std::to_string(found->context) : "");
 }
 
@@ -343,12 +344,9 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
     auto* words = column(3);
     words->set_hexpand(true);
     words->set_valign(Gtk::Align::CENTER);
-    const bool elsewhere = !controller.running_session.empty() && controller.running_session != controller.selection;
-    const std::string about = elsewhere ? " · " + controller.running_title() : "";
     auto buttons = [&] {
         auto* row = parts::row(16);
         row->set_valign(Gtk::Align::CENTER);
-        if (elsewhere) row->append(*button("Go to it", [&controller] { soon([&controller] { controller.go_to_running(); }); }));
         return row;
     };
     if (!controller.starting_path.empty()) {
@@ -358,7 +356,7 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
             if (model.path == controller.starting_path) name = model_card::display_name(model);
         }
         card->append(*pose_picture(pose::loading_model, 48, "loading"));
-        words->append(*wrapped("Loading " + name + about, {"mp-strong"}));
+        words->append(*wrapped("Loading " + name, {"mp-strong"}));
         words->append(*wrapped("This request carries on when it's ready.", {"mp-muted"}));
         card->append(*words);
         auto* row = buttons();
@@ -367,12 +365,13 @@ Gtk::Widget* image_card(Controller& controller, const ApprovalRequest& request) 
         return placed;
     }
     const std::optional<model_card::ImageModel> found = controller.image_model();
-    words->append(*wrapped((controller.endpoint_name.empty() ? "This model" : controller.endpoint_name) + " can't read images" + about, {"mp-strong"}));
+    words->append(*wrapped((controller.endpoint_name.empty() ? "This model" : controller.endpoint_name) + " can't read images", {"mp-strong"}));
     words->append(*wrapped(model_card::image_ask(request.detail, found), {"mp-muted"}));
     card->append(*words);
     auto* row = buttons();
-    row->append(*button("Keep going without", [&controller] { soon([&controller] { controller.answer_images(false); }); }));
-    if (found) row->append(*button("Switch model", [&controller] { soon([&controller] { controller.switch_for_images(); }); }, true));
+    const auto counts = answers_count(*card);
+    row->append(*button("Keep going without", [&controller, counts] { if (counts()) soon([&controller] { controller.answer_images(false); }); }));
+    if (found) row->append(*button("Switch model", [&controller, counts] { if (counts()) soon([&controller] { controller.switch_for_images(); }); }, true));
     else row->append(*button("Open Models", [&controller] { soon([&controller] { controller.models_requested.emit(); }); }, true));
     card->append(*row);
     return placed;

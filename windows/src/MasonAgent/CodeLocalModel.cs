@@ -36,8 +36,31 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var server = await Server(client, cancellation); Verify(server);
         var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(server,reasoning),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
         var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages):CodeJsonProtocol.Project(messages);
-        var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
+        var count = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable."), request);
         return new(count.Prompt, count.Context, count.Available, profile.Model);
+    }
+    /// <summary>What a prompt the server turned down taught (docs/design/review-fixes.md §9): how much more it counts than Mason
+    /// measured, or how much a picture takes, which stands in no text that is counted, and how large its context is when that is
+    /// less than it said.</summary>
+    sealed record Taught(double Scale, int Picture, int Window);
+    Taught? learned;
+    /// <summary>A count, put right with what the server taught.</summary>
+    ChatTokenBudget Known(ChatTokenBudget count, IReadOnlyList<AiMessage> request) => learned is not { } taught ? count : count with
+    {
+        Prompt = (int)Math.Min(int.MaxValue / 2, count.Prompt * taught.Scale + request.Sum(m => (double)(m.Images?.Count ?? 0)) * taught.Picture),
+        Context = Math.Min(count.Context, taught.Window)
+    };
+    async Task Learn(CodePromptRefusal refused, IReadOnlyList<CodeMessage> messages, CancellationToken cancellation)
+    {
+        learned = null;
+        lock (serverGate) server = null; // it may have started again with another context
+        CodeContextUsage counted;
+        try { counted = await Measure(messages, false, cancellation); }
+        catch (Exception e) when (e is HttpRequestException or InvalidOperationException or InvalidDataException or JsonException) { return; }
+        int window = Math.Min(counted.Context, refused.Window ?? counted.Context), pictures = messages.Sum(m => m.Images?.Count ?? 0);
+        // It did not fit, whatever was counted.
+        double missing = Math.Max(0, Math.Max(refused.Prompt ?? 0, window + 1d) - counted.Prompt);
+        learned = pictures == 0 ? new(1 + missing / Math.Max(1, counted.Prompt), 0, window) : new(1, (int)Math.Ceiling(missing / pictures), window);
     }
     public async Task<CodeDigest> Summarize(IReadOnlyList<CodeMessage> messages, CancellationToken cancellation)
     {
@@ -48,12 +71,14 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         string rejectedHash = "";
         for (int attempt = 1; attempt <= 2; attempt++)
         {
-            var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding digest measurement is unavailable.");
+            var measured = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding digest measurement is unavailable."), request);
             int output = Math.Min(CodeContext.DigestOutput(measured.Context), measured.Available);
             if (output < 256) throw new InvalidOperationException("The digest retry cannot fit its measured context. No checkpoint was committed.");
             var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
             var text = new StringBuilder();
-            var result = await client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server);
+            var result = await Reply(() => client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server));
+            // Nothing, or only thinking: the caller asks once more (docs/design/review-fixes.md §7).
+            if (result == null || CodeThinkSplitter.Words(text.ToString()).Length == 0) return new("", attempt, rejectedHash);
             InferenceCompleted?.Invoke(result);
             var feedback = ChatCompletionFeedback.From(result, plan);
             if (feedback.State == "Complete") return new(text.ToString(), attempt, rejectedHash);
@@ -66,6 +91,15 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         throw new InvalidOperationException("Coding digest retry bound exhausted.");
     }
     public async Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
+    {
+        try { return await Step(messages, onMessage, cancellation); }
+        catch (Exception error) when (CodePromptRefusal.Of(error) != null)
+        {
+            // The run shortens the conversation and asks once more, with a count that agrees with the server's.
+            await Learn(CodePromptRefusal.Of(error)!, messages, cancellation); throw;
+        }
+    }
+    async Task<CodeAction> Step(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation);
@@ -95,19 +129,19 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), compactNewFile: repairing);
         }
         var request = CodeJsonProtocol.Project(messages);
-        var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
+        var measured = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable."), request);
         // A per-action output cap bounds structured tool arguments; it is explicit rather than an automatic history truncation.
         int output = Math.Min(8192, measured.Available);
         if (output < 128) throw new InvalidOperationException("Less than 128 action tokens remain after context preparation. Compact manually or load a larger context; history is retained.");
         var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
-        budget($"{plan.Prompt:N0} / {plan.Context:N0} context · action output ≤ {output:N0}");
+        budget($"{measured.Prompt:N0} / {measured.Context:N0} context · action output ≤ {output:N0}");
         var buffer = new StringBuilder(); string shown = "", toolLabel = ""; int lastDisplay = -1;
         bool headerRead = false;
         var generation = Stopwatch.StartNew();
         progress?.Invoke("Waiting for local model · first response data");
         // The live turn (live-runs.md): the message shows as it streams, the tool row as soon as its name is complete.
         var sink = CodeLive.Sink.Value; var live = sink == null ? null : new CodeActionStream(sink);
-        var result = await client.StreamChat(profile, key, request, output, chunk =>
+        var result = await Reply(() => client.StreamChat(profile, key, request, output, chunk =>
         {
             buffer.Append(chunk);
             live?.Feed(chunk);
@@ -134,15 +168,29 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 }
             }
             catch (JsonException) { /* Incomplete JSON is expected while streaming; final parse remains strict. */ }
-        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server);
+        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server));
+        if (result == null) return CodeAction.Empty;
         InferenceCompleted?.Invoke(result);
-        var completion = ChatCompletionFeedback.From(result, plan);
-        if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
-            ? $"The model exhausted its {output:N0}-token action budget. Split the work into smaller complete tool calls."
-            : completion.Detail, buffer.ToString());
-        try { return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary }; }
+        if (string.IsNullOrWhiteSpace(buffer.ToString())) return CodeAction.Empty;
+        try
+        {
+            // docs/design/review-fixes.md §6: the calls that were complete run; the one the reply stopped inside of does not.
+            if (CodeWrittenJson.Calls(buffer.ToString(), result.FinishReason == "length") is { } begun) return begun with { PerformanceSummary = result.PerformanceSummary };
+            var completion = ChatCompletionFeedback.From(result, plan);
+            if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
+                ? $"The model exhausted its {output:N0}-token action budget. Split the work into smaller complete tool calls."
+                : completion.Detail, buffer.ToString());
+            return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary };
+        }
+        catch (InvalidDataException nothing) when (nothing.Message == CodeProtocol.NothingSaid) { return CodeAction.Empty; }
         catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         { throw new CodeResponseException("Invalid action JSON: " + error.Message, buffer.ToString()); }
+    }
+    /// <summary>One reply, or null when it held nothing or only thinking: the run asks again (docs/design/review-fixes.md §7).</summary>
+    static async Task<AiChatResult?> Reply(Func<Task<AiChatResult>> ask)
+    {
+        try { return await ask(); }
+        catch (Exception nothing) when (nothing is ChatEmptyReplyException or ChatNoFinalAnswerException) { return null; }
     }
     /// <summary>Servers and models that rejected tools[] (agent-loop.md §4), so later steps go straight to the JSON format.</summary>
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string,bool> ToolsRejected=new(StringComparer.Ordinal);
@@ -152,11 +200,11 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(server,reasoning),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
-        var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
+        var measured=Known(await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable."),request);
         // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).
         int output=measured.Available;if(output<128)throw new InvalidOperationException("Native coding context is full. Compact or load a larger context; nothing was removed.");
         var plan=await client.PlanChat(profile,key,request,output,options,server,ct);
-        budget($"{plan.Prompt:N0} / {plan.Context:N0} context · native tools · output ≤ {output:N0}");
+        budget($"{measured.Prompt:N0} / {measured.Context:N0} context · native tools · output ≤ {output:N0}");
         var text=new StringBuilder();var thinking=new StringBuilder();var clock=Stopwatch.StartNew();int last=-1;
         progress?.Invoke("Waiting for local model · native tool response");
         void Status(string phase)
@@ -165,7 +213,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             progress?.Invoke($"{phase} · {clock.Elapsed:mm\\:ss}");
         }
         var sink=CodeLive.Sink.Value;CodeActionStream? streamedArguments=null;
-        var result=await client.StreamChat(profile,key,request,output,part=>
+        var result=await Reply(()=>client.StreamChat(profile,key,request,output,part=>
         {
             // A reply is never refused for its length (docs/design/harness-parity.md §5).
             text.Append(part);
@@ -173,25 +221,30 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             Status("Generating response");
         },ct,part=>
         {
-            thinking.Append(part);if(thinking.Length>100_000)throw new CodeResponseException("Native reasoning exceeded the retained resource bound.","");
+            thinking.Append(part);
             sink?.Reasoning(part);
             Status("Reasoning before the next action");
         },options,server,count=>Status($"Generating tool arguments · {count:N0} characters"),
-        name=>{if(sink!=null)streamedArguments=new CodeActionStream(sink,argumentsOnly:true,tool:name);},part=>streamedArguments?.Feed(part));
+        name=>{if(sink!=null)streamedArguments=new CodeActionStream(sink,argumentsOnly:true,tool:name);},part=>streamedArguments?.Feed(part)));
+        var thought=thinking.Length==0?null:thinking.ToString();
+        if(result==null)return CodeAction.Empty with { ReasoningContent=thought };
         InferenceCompleted?.Invoke(result);
-        if(result.ObservedModel!=profile.Model)throw new InvalidDataException("Native response model identity did not match the selected model; no action was accepted.");
-        var completion=ChatCompletionFeedback.From(result,plan);
-        // agent-loop.md §17: a closing answer (words, no call started) that ran out of room is kept as far as it got,
-        // and the run says it was cut short instead of failing.
-        if(completion.State!="Complete"&&result.FinishReason=="length"&&result.ToolCalls.Count==0&&result.UnreadableToolCall==null&&streamedArguments==null&&
-            !result.RecoveredToolCall&&text.ToString().Trim() is {Length:>0} partial)
+        // Servers may give the model another name in their replies. Whether this model is still there is asked before the next step.
+        if(result.ObservedModel is {Length:>0} named&&named!=profile.Model)lock(serverGate)this.server=null;
+        // docs/design/review-fixes.md §6: the calls of a reply that stopped at its length limit are read like any other's.
+        // The complete ones run; the one it stopped inside of is marked and goes back to the model.
+        if(result.ToolCalls.Count==0&&result.UnreadableToolCall==null)
         {
-            onMessage(partial);
-            return new CodeAction(partial,null,default){ CutShort=true,ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary };
+            if(string.IsNullOrWhiteSpace(text.ToString()))return CodeAction.Empty with { ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary };
+            // agent-loop.md §17: a closing answer (words, no call started) that ran out of room is kept as far as it got,
+            // and the run says it was cut short instead of failing.
+            if(result.FinishReason=="length")
+            {
+                var partial=text.ToString().Trim();
+                onMessage(partial);
+                return new CodeAction(partial,null,default){ CutShort=true,ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary };
+            }
         }
-        if(completion.State!="Complete")throw new CodeResponseException(result.FinishReason == "length"
-            ? $"The model exhausted its {output:N0}-token native action budget. Split the work into smaller complete tool calls."
-            : completion.Detail,text.ToString());
         try
         {
             // harness-parity §3: a call written as text that could not be read goes back to the model with the reason.
@@ -202,14 +255,19 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             {
                 JsonElement arguments=default;
                 if(call!=null){using var parsed=JsonDocument.Parse(call.Arguments.Length==0?"{}":call.Arguments,new JsonDocumentOptions { MaxDepth=16 });arguments=parsed.RootElement.Clone();}
-                return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } }));
+                return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } })) with { Unfinished=call?.Cut==true };
             }
             // A call read from the text: the words before it are the message, the call itself is not shown again.
-            var said=result.RecoveredToolCall?ToolCallRecovery.Before(text.ToString(),server.CallMarkers):text.ToString();
-            var action=Envelope(result.ToolCalls.FirstOrDefault(),said);
-            var more=result.ToolCalls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
+            var said=result.BeforeToolCall??text.ToString();
+            // finish ends the request, so beside other calls it waits: the model answers once it has read their results.
+            var calls=result.ToolCalls.Where(c=>c.Name!="finish").ToArray();
+            if(calls.Length==0)calls=result.ToolCalls.OrderBy(c=>c.Cut).Take(1).ToArray();
+            // One the reply stopped inside of has nothing to run; the model is asked for it again.
+            if(calls is [{Cut:true,Name:"finish"}])throw new CodeResponseException(CodeCutCallException.Words,text.ToString());
+            var action=Envelope(calls.FirstOrDefault(),said);
+            var more=calls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
             if(said.Length>0)onMessage(said);
-            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
+            return action with { ReasoningContent=thought,PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
         }
         catch(Exception error)when(error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         {throw new CodeResponseException("Invalid native coding action: "+error.Message,text+"\n"+string.Join("\n",result.ToolCalls.Select(t=>t.Arguments)));}
@@ -330,7 +388,8 @@ public static class CodeNativeProtocol
         if(root.ValueKind!=JsonValueKind.Object||!root.TryGetProperty("result",out var result))return Fields(content);
         var text=result.ValueKind==JsonValueKind.String?result.GetString()!:result.GetRawText();
         var state=root.TryGetProperty("state",out var s)&&s.ValueKind==JsonValueKind.String?s.GetString():null;
-        if(state is not (null or "Completed"))text=state+": "+text;
+        // Some results begin with how it ended themselves.
+        if(state is not (null or "Completed")&&!text.StartsWith(state+":",StringComparison.OrdinalIgnoreCase))text=state+": "+text;
         if(root.TryGetProperty("mason_note",out var note)&&note.ValueKind==JsonValueKind.String&&note.GetString() is {Length:>0} said)text+="\n"+said;
         return text;
     }

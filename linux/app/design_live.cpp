@@ -5,17 +5,18 @@
 #include "window.hpp"
 
 #include "browser.hpp"
+#include "loopback_gate.hpp"
 #include "computer.hpp"
 #include "design.hpp"
 #include "theme.hpp"
 #include "web.hpp"
+#include "rx.hpp"
 
 #include <unistd.h>
 
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <regex>
 #include <thread>
 
 #ifdef MASON_HAVE_WEBKIT
@@ -25,7 +26,6 @@
 namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
-GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr);
 GtkWidget* scaled_frame_view(GtkWidget* view, int width, int height, double scale);
 void set_frame_scale(GtkWidget* view, int width, int height, double scale);
 #endif
@@ -325,8 +325,8 @@ std::vector<design::Frame> MainWindow::design_frames(const design::Snapshot& sna
     for (const auto& [path, partial] : state->drawing()) {
         if (snapshot.find(path)) continue;
         const bool frame = design::is_frame_path(path, snapshot.folder) || design::is_frame_path(path, "design");
-        static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
-        if (!frame || std::regex_search(path, variant)) continue;
+        static const rx::regex variant("\\.v[0-9]+\\.(html?|svg)$", rx::regex::icase);
+        if (!frame || rx::regex_search(path, variant)) continue;
         frames.push_back(design::placed_frame(path, partial, snapshot, design_graph_));
     }
     return frames;
@@ -449,7 +449,6 @@ void MainWindow::refresh_design_thumbs() {
     if (!design_play_pages_ && fs::is_directory(fs::path(root) / snapshot->folder, failure)) design_play_pages_ = std::make_shared<browser::PageServer>(Workspace((fs::path(root) / snapshot->folder).string()));
     for (DesignThumb& thumb : design_thumbs_) {
         if (!thumb.view) continue;
-        WebKitWebView* web = WEBKIT_WEB_VIEW(thumb.view);
         const auto partial = drawing.find(thumb.path);
         const design::Frame* on_disk = snapshot->find(thumb.path);
         const design::Frame sized = on_disk ? *on_disk : partial != drawing.end() ? design::drawing_frame(thumb.path, partial->second) : design::Frame{};
@@ -465,11 +464,11 @@ void MainWindow::refresh_design_thumbs() {
         if (partial != drawing.end()) {
             const std::string cut = design::partial_frame(partial->second);
             if (cut.empty() || cut == thumb.loaded) continue;
-            webkit_web_view_load_html(web, cut.c_str(), base.empty() ? nullptr : base.c_str());
+            show_html(thumb.view, cut, base);
             thumb.loaded = cut;
         } else if (on_disk && thumb.loaded != "file:" + on_disk->size() + std::to_string(snapshot->frames.size())) {
             if (base.empty()) continue;
-            webkit_web_view_load_uri(web, base.c_str());
+            show_address(thumb.view, base);
             thumb.loaded = "file:" + on_disk->size() + std::to_string(snapshot->frames.size());
         }
     }
@@ -840,14 +839,19 @@ void MainWindow::build_compare_view() {
     auto* fix = live_button(design::kFixDifferences, true);
     fix->set_sensitive(!controller_.running && !comparison->list.empty());
     fix->signal_clicked().connect([this, result = *comparison] {
-        Glib::signal_idle().connect_once([this, result] {
+        Glib::signal_idle().connect_once([this, result] { when_trusted([this, result] {
             // The list, with both pictures, as a new request.
+            const auto attached = controller_.draft().pictures;
             controller_.attach_image(result.frame_png.string());
             controller_.attach_image(result.built_png.string());
-            controller_.send(design::fix_request(result));
-            design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
+            if (!controller_.send(design::fix_request(result))) {
+                controller_.draft().pictures = attached;
+                refresh_composer();
+                return;
+            }
+            if (controller_.running) design_build_turn_ = controller_.live_turn_id.empty() ? "latest" : controller_.live_turn_id;
             if (design::DesignState* now = controller_.design_state()) now->set_comparison(std::nullopt);
-        });
+        }); });
     });
     buttons->append(*right);
     buttons->append(*fix);
@@ -1125,10 +1129,20 @@ void MainWindow::design_send_adjustments() {
     design::DesignState* state = controller_.design_state();
     if (!state || controller_.running) return;
     const std::vector<design::Adjustment> list = state->adjustments();
-    if (list.empty()) return;
+    const Session* session = controller_.session();
+    if (list.empty() || !session || !controller_.trusts(session->workspace, [this] { design_send_adjustments(); })) return;
     const std::string text = design::adjustments_request(list);
-    const auto finish = [this](const std::string& request) {
-        controller_.send(request);
+    const auto finish = [this, box = controller_.box()](const std::string& request, const std::string& before_png, const std::string& after_png) {
+        // The pictures take a moment. When another session is in view by then, or a request runs, the adjustments wait here.
+        if (controller_.box() != box || controller_.running) return;
+        const auto attached = controller_.draft().pictures;
+        if (!before_png.empty()) controller_.attach_picture("before.png", data_url(before_png));
+        if (!after_png.empty()) controller_.attach_picture("after.png", data_url(after_png));
+        if (!controller_.send(request)) {
+            controller_.draft().pictures = attached;
+            refresh_composer();
+            return;
+        }
         if (design::DesignState* now = controller_.design_state()) now->clear_adjustments();
         design_selected_.clear();
     };
@@ -1145,20 +1159,14 @@ void MainWindow::design_send_adjustments() {
         run_script(view, hide, [this, view, show, text, finish](std::string) {
             snapshot_view(view, [this, view, show, text, finish](std::string before_png) {
                 run_script(view, show, [this, view, text, finish, before_png](std::string) {
-                    snapshot_view(view, [this, text, finish, before_png](std::string after_png) {
-                        for (const auto& [when, png] : {std::pair<const char*, std::string>{"before", before_png}, {"after", after_png}}) {
-                            if (png.empty() || controller_.request_images.size() >= 5) continue;
-                            controller_.request_images.emplace_back(std::string(when) + ".png", data_url(png));
-                        }
-                        finish(text);
-                    });
+                    snapshot_view(view, [text, finish, before_png](std::string after_png) { finish(text, before_png, after_png); });
                 });
             });
         });
         return;
     }
 #endif
-    finish(text);
+    finish(text, "", "");
 }
 
 // ---- §4 a design system read from the project -----------------------------------------------------------------------------
@@ -1364,7 +1372,7 @@ Gtk::Widget* MainWindow::design_history_strip(const design::Frame& frame) {
                 const std::string text = design::version_text(root, frame.path, version.file);
                 const std::string inside_path = frame.path.substr(std::min(frame.path.size(), design::folder_of(session->workspace).size() + 1));
                 const std::string base = design_play_pages_ ? design_play_pages_->address_of(inside_path) : "";
-                webkit_web_view_load_html(WEBKIT_WEB_VIEW(view), text.c_str(), base.empty() ? nullptr : base.c_str());
+                show_html(view, text, base);
             } catch (const std::exception&) {
             }
             auto* clip = Gtk::make_managed<Gtk::ScrolledWindow>();
@@ -1639,8 +1647,8 @@ void MainWindow::design_capture_page() {
             const Workspace workspace(project);
             std::string stem = fs::path(page).stem().string();
             if (starts_with(page, "http://") || starts_with(page, "https://")) {
-                static const std::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)", std::regex::icase);
-                if (!std::regex_search(page, local)) throw Error("Mason captures pages on this computer only: a project page, or the address of its preview.");
+                static const rx::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]+)?(/|$)", rx::regex::icase);
+                if (!rx::regex_search(page, local)) throw Error("Mason captures pages on this computer only: a project page, or the address of its preview.");
                 stem = "page";
             }
             if (stem.empty()) stem = "page";
@@ -1688,11 +1696,13 @@ std::string MainWindow::design_compose(const std::string& text) {
         const json captured = json::parse(design_draw_elements_.empty() ? "{}" : design_draw_elements_, nullptr, false);
         const bool same = captured.is_object() && captured.value("frame", "") == frame;
         const std::vector<design::Element> elements = same && captured.contains("elements") ? design::elements_of(captured["elements"]) : std::vector<design::Element>{};
-        out += "\n\nThe user drew on " + frame + ": " + design::describe_marks(marks, elements) + ".";
-        if (same && !design_draw_png_.empty() && controller_.request_images.size() < 5) {
+        // A message that came back to the box has it already.
+        const std::string drawn = "The user drew on " + frame + ": " + design::describe_marks(marks, elements) + ".";
+        if (out.find(drawn) == std::string::npos) out += "\n\n" + drawn;
+        if (same && !design_draw_png_.empty()) {
             if (const std::optional<design::Picture> picture = design::decode_png(design_draw_png_)) {
                 const double scale = picture->width / std::max(1.0, captured.value("width", 1.0));
-                controller_.request_images.emplace_back("drawing-" + fs::path(frame).stem().string() + ".png", data_url(design::encode_png(design::with_marks(*picture, marks, scale, frame_ink()))));
+                controller_.attach_picture("drawing-" + fs::path(frame).stem().string() + ".png", data_url(design::encode_png(design::with_marks(*picture, marks, scale, frame_ink()))));
             }
         }
         if (const Session* session = controller_.session()) design_marks_sent_ = session->id;
@@ -1831,7 +1841,7 @@ void MainWindow::design_capture_drawing() {
     const design::Frame* found = snapshot ? snapshot->find(frame) : nullptr;
     const int width = found ? found->width : 1440;
     run_script(view, "window.__masonOutline && window.__masonOutline([]); window.__masonElements ? window.__masonElements() : '[]'", [this, view, frame, width](std::string elements) {
-        const json list = json::parse(elements.empty() ? "[]" : elements, nullptr, false);
+        const json list = outside_json(elements.empty() ? "[]" : elements);
         design_draw_elements_ = json{{"frame", frame}, {"width", width}, {"elements", list.is_array() ? list : json::array()}}.dump();
         snapshot_view(view, [this](std::string png) { design_draw_png_ = png; });
     });
@@ -1930,7 +1940,7 @@ void MainWindow::build_play_view() {
     }), nullptr);
     if (design_play_pages_) {
         const std::string inside = design_play_trail_.back().substr(std::min(design_play_trail_.back().size(), snapshot->folder.size() + 1));
-        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), design_play_pages_->address_of(inside).c_str());
+        show_address(view, design_play_pages_->address_of(inside));
     }
     auto* clip = Gtk::make_managed<Gtk::ScrolledWindow>();
     clip->set_policy(Gtk::PolicyType::EXTERNAL, Gtk::PolicyType::EXTERNAL);

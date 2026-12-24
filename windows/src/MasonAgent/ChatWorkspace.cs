@@ -20,9 +20,12 @@ public sealed record ChatArtifact(string Name, string Kind, string Content, Chat
 public static class ChatContent
 {
     static readonly Regex Heading = new(@"^(#{1,6})\s+(.+)$", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    /// <summary>A line that ends the paragraph above it: a code block, a heading or a quote.</summary>
+    static bool EndsParagraph(string line) => line.TrimStart() is var text && (text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith('#') || text.StartsWith('>'));
     public static List<ChatBlock> Blocks(string markdown)
     {
-        var lines = markdown.Replace("\r", "").Split('\n'); var blocks = new List<ChatBlock>();
+        // A lone \r is a line break too: messages typed in Chat were saved with it.
+        var lines = markdown.ReplaceLineEndings("\n").Split('\n'); var blocks = new List<ChatBlock>();
         for (int i = 0; i < lines.Length && blocks.Count < 500; i++)
         {
             var line = lines[i]; if (string.IsNullOrWhiteSpace(line)) continue;
@@ -33,8 +36,8 @@ public static class ChatContent
                 while (++i < lines.Length && !lines[i].TrimStart().StartsWith("```", StringComparison.Ordinal)) code.AppendLine(lines[i]);
                 blocks.Add(new("code", code.ToString().TrimEnd(), language, info, before)); continue;
             }
-            if (Heading.Match(line) is { Success: true } match) { blocks.Add(new("h" + match.Groups[1].Length, match.Groups[2].Value)); continue; }
-            if (i + 1 < lines.Length && line.Contains('|') && Regex.IsMatch(lines[i + 1], @"^\s*\|?\s*:?-{3,}:?\s*\|", RegexOptions.None, TimeSpan.FromSeconds(1)))
+            if (Mason.Code.RichText.First(Heading, line) is { Success: true } match) { blocks.Add(new("h" + match.Groups[1].Length, match.Groups[2].Value)); continue; }
+            if (i + 1 < lines.Length && line.Contains('|') && Mason.Code.RichTables.StartsRule(lines[i + 1]))
             {
                 var table = new StringBuilder(line + "\n" + lines[++i]);
                 while (i + 1 < lines.Length && lines[i + 1].Contains('|') && !string.IsNullOrWhiteSpace(lines[i + 1])) table.Append('\n').Append(lines[++i]);
@@ -43,7 +46,7 @@ public static class ChatContent
             if (line.StartsWith('>')) { blocks.Add(new("quote", line.TrimStart('>', ' '))); continue; }
             if (Mason.Code.MarkdownList.IsItem(line)) { int end = Mason.Code.MarkdownList.End(lines, i); blocks.Add(new("list", string.Join('\n', lines[i..end]))); i = end - 1; continue; }
             var paragraph = new StringBuilder(line);
-            while (i + 1 < lines.Length && !string.IsNullOrWhiteSpace(lines[i + 1]) && !Regex.IsMatch(lines[i + 1], @"^\s*(```|#|>)", RegexOptions.None, TimeSpan.FromSeconds(1)) && !Mason.Code.MarkdownList.IsItem(lines[i + 1]) && !lines[i + 1].Contains('|')) paragraph.Append('\n').Append(lines[++i]);
+            while (i + 1 < lines.Length && !string.IsNullOrWhiteSpace(lines[i + 1]) && !EndsParagraph(lines[i + 1]) && !Mason.Code.MarkdownList.IsItem(lines[i + 1]) && !lines[i + 1].Contains('|')) paragraph.Append('\n').Append(lines[++i]);
             blocks.Add(new("text", paragraph.ToString()));
         }
         return blocks;
@@ -68,7 +71,7 @@ public static class ChatContent
                 result.Add(new($"{name} · {++index} · {turn.At.ToLocalTime():t}", kind, block.Text));
             }
         }
-        result.AddRange(conversation.DraftAttachments.Select(a => new ChatArtifact(a.Name, a.Kind, a.Text, a)));
+        result.AddRange(conversation.BoxAttachments.Select(a => new ChatArtifact(a.Name, a.Kind, a.Text, a)));
         return result;
     }
     public static DataTable Table(string text, string kind)

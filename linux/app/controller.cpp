@@ -14,9 +14,11 @@
 #include "discover_state.hpp"
 #include "documents.hpp"
 #include "background.hpp"
+#include "background_command.hpp"
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "delivery.hpp"
 #include "experiments.hpp"
 #include "network.hpp"
@@ -24,6 +26,10 @@
 #include "access.hpp"
 #include "updates.hpp"
 #include "step_out.hpp"
+#include "session_lock.hpp"
+#include "visible.hpp"
+#include "trust.hpp"
+#include "project_command.hpp"
 
 #include <gio/gio.h>
 #include <fstream>
@@ -35,23 +41,48 @@
 
 namespace mason::app {
 
+namespace {
+constexpr const char* kStillGoing = "This run is still going in the background. Watch it here, or stop it first in Settings › Background.";
+constexpr const char* kOpenThere = "This session is open in another Mason. Close it there before you delete it.";
+}  // namespace
+
 Controller::Controller() {
     dispatcher_.connect(sigc::mem_fun(*this, &Controller::drain));
     try {
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        trust::first_start(data_home());
         store_ = std::make_unique<SessionStore>();
         // The list from the session index: each session is read whole when it is opened (session()).
         sessions_ = store_->listing();
+        // The newest one that can be read is shown first.
+        for (size_t left = sessions_.size(); left > 0 && !sessions_.empty() && !readable(sessions_.front().id); left--) {
+        }
         if (!sessions_.empty()) selection = sessions_.front().id;
+        open_ = std::make_unique<OpenSessions>(*store_);
+        look_at_session(false);
+        // Connected before the window is, so what it draws is already opened.
+        changed.connect([this] { if (selection != looked_at_) look_at_session(false); });
     } catch (const std::exception& error) {
         const std::string message = error.what();
         post([this, message] { notice.emit("Mason could not open its data folder: " + message); });
     }
     try {
         chat_store_ = std::make_unique<ChatStore>();
-        chats_ = chat_store_->conversations();
+        chats_ = chat_store_->all();
         if (!chats_.empty()) chat_selection = chats_.front().id;
     } catch (const std::exception&) {
         // Chat stays empty when its folder cannot be opened; the coding sessions are unaffected.
+    }
+    if (store_) {
+        std::set<std::string> boxes;
+        for (const Session& item : sessions_) boxes.insert(item.id);
+        for (const ChatConversation& item : chats_) boxes.insert(message_box::of_chat(item.id));
+        try {
+            drafts = message_box::load(store_->home() / "drafts.json", boxes);
+        } catch (const std::exception&) {
+            // It can't be opened. The boxes start empty.
+        }
+        drafts_saved_ = message_box::saved(drafts, held);
     }
     runtime_path = llama::find();
     refresh_downloads();
@@ -68,6 +99,7 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    keep_drafts();
     if (discover_) discover_->stop();
     // The design watchers stop before anything they post to goes.
     design_states_.clear();
@@ -84,13 +116,6 @@ Controller::~Controller() {
     if (chat_cancel_) chat_cancel_->store(true);
     if (schedule_cancel_) schedule_cancel_->store(true);
     schedule_timer_.disconnect();
-    {
-        // A request waiting for an approval must not wait forever.
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_ = false;
-        chat_answer_ = ChatAnswer::No;
-    }
-    approval_answered_.notify_all();
     if (plan_cancel_) plan_cancel_->store(true);
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
@@ -107,6 +132,8 @@ Controller::~Controller() {
     if (schedule_thread_.joinable()) schedule_thread_.join();
     if (mcp_thread_.joinable()) mcp_thread_.join();
     loaded_.clear();
+    // Every thread that saves has ended: another mason can open the sessions now.
+    if (store_) store_->leave();
     // When I quit: the verified update installs as Mason closes, and Mason is not reopened.
     if (update.on_quit && update.stage == UpdateStage::Ready) install_update(false);
 }
@@ -207,7 +234,7 @@ void Controller::flush_feed() {
             }
             case AgentEvent::Kind::FollowUp: {
                 // The previous request is finished: show it as it ended, and the follow-up as the request now running.
-                Session shown = *event.session;
+                Session shown = store_->with_changes(*event.session);
                 Turn turn;
                 turn.request = event.text;
                 turn.first_activity = shown.activities.size();
@@ -254,6 +281,33 @@ Session* Controller::whole(const std::string& id) const {
     return nullptr;
 }
 
+void Controller::look_at_session(bool say) {
+    if (!open_) return;
+    looked_at_ = selection;
+    const OpenSessions::View view = open_->show(selection, running ? running_session : "");
+    if (view.changed) replace(*view.changed);
+    const std::string before = elsewhere;
+    elsewhere = !view.elsewhere ? "" : works_in_background(selection) ? kStillGoing : session_lock::kReading;
+    if (say && (view.changed || elsewhere != before)) changed.emit();
+}
+
+bool Controller::works_in_background(const std::string& id) const { return store_ && background::works_on(id, store_->home()); }
+
+bool Controller::claim(const std::string& id) {
+    std::optional<Session> changed_there;
+    if (!open_ || !open_->claim(id, changed_there)) {
+        notice.emit(session_lock::kReading);
+        return false;
+    }
+    if (changed_there) replace(*changed_there);
+    return true;
+}
+
+const Session* Controller::editable() {
+    const Session* current = session();
+    return current && claim(current->id) ? session() : nullptr;
+}
+
 void Controller::relist() {
     // The store lists summaries; a session already read whole here stays whole unless the list has a newer save.
     std::vector<Session> listed = store_->listing();
@@ -282,7 +336,8 @@ void Controller::replace(const Session& session) {
 }
 
 void Controller::fork_session(const std::string& turn_id, bool restore_files) {
-    const Session* current = session();
+    // Putting files back changes this session too; without it only its copy is new.
+    const Session* current = restore_files ? editable() : session();
     if (!current || !store_ || running) return;
     try {
         Session source = *current;
@@ -294,7 +349,7 @@ void Controller::fork_session(const std::string& turn_id, bool restore_files) {
         replace(source);
         replace(made.session);
         selection = made.session.id;
-        forked_request = made.request;
+        drafts.put_back(made.session.id, {made.request});
         if (restore_files) restored_at = std::chrono::steady_clock::now();
         notice.emit(made.session.detail);
     } catch (const std::exception& error) {
@@ -325,6 +380,7 @@ void Controller::set_thinking(const std::string& choice, bool in_chat) {
         notice.emit("Thinking can change when the running request ends.");
         return;
     }
+    if (!(current = editable())) return;
     Session updated = *current;
     updated.reasoning = *level;
     keep(updated);
@@ -332,7 +388,10 @@ void Controller::set_thinking(const std::string& choice, bool in_chat) {
 
 const std::vector<std::string>& Controller::project_files() {
     const Session* current = session();
-    const std::string root = current ? current->workspace : "";
+    return files_of(current ? current->workspace : "");
+}
+
+const std::vector<std::string>& Controller::files_of(const std::string& root) {
     const auto now = std::chrono::steady_clock::now();
     if (root != project_files_root_ || now - project_files_read_ > std::chrono::seconds(5)) {
         project_files_root_ = root;
@@ -359,7 +418,7 @@ mason::file_mentions::Marks Controller::file_marks() {
 }
 
 void Controller::remove_reference(const std::string& path) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || running) return;
     Session updated = *current;
     const auto found = std::find(updated.references.begin(), updated.references.end(), path);
@@ -384,6 +443,8 @@ void Controller::fork_into_worktree(const std::string& name) {
         fork.network = current->network;
         fork.reasoning = current->reasoning;
         fork.messages = current->messages;
+        fork.earlier = current->earlier;
+        fork.pending_note = current->pending_note;
         for (const Turn& turn : current->turns) {
             if (turn.undone) continue;
             Turn copied;
@@ -393,6 +454,7 @@ void Controller::fork_into_worktree(const std::string& name) {
             copied.finished = turn.finished;
             copied.notes = turn.notes;
             copied.first_activity = 0;
+            copied.first_message = turn.first_message;
             fork.turns.push_back(std::move(copied));
         }
         fork.title = slug;
@@ -484,7 +546,10 @@ void Controller::retry_save(const std::string& id) {
 
 void Controller::keep(Session& session) {
     try {
-        store_->save(session);
+        // A run works on a copy of its own and saves that one: what the user changes meanwhile has to be in it too.
+        const auto shown = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == session.id; });
+        if (running && session.id == running_session && shown != sessions_.end()) store_->change_during_run(*shown, session);
+        else store_->save(session);
         // A write of this session that failed in the background is said now; the newest copy is kept for the next.
         if (const std::string failed = store_->take_write_error(session.id); !failed.empty()) notice.emit(failed);
     } catch (const std::exception& error) {
@@ -495,7 +560,7 @@ void Controller::keep(Session& session) {
 }
 
 bool Controller::add_comment(const std::string& path, const DiffLine& row, const std::string& note) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_) return false;
     try {
         if (current->comments.size() >= review::kLimit) throw Error("At most " + std::to_string(review::kLimit) + " comments can wait at once.");
@@ -510,7 +575,7 @@ bool Controller::add_comment(const std::string& path, const DiffLine& row, const
 }
 
 void Controller::remove_comment(const std::string& id) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_) return;
     Session updated = *current;
     updated.comments.erase(std::remove_if(updated.comments.begin(), updated.comments.end(), [&](const ReviewComment& item) { return item.id == id; }), updated.comments.end());
@@ -549,7 +614,7 @@ design::DesignState* Controller::design_state() {
 }
 
 bool Controller::add_design_comment(const std::string& frame, const std::string& selector, const std::string& text, const std::string& description, double x, double y, const std::string& note) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || trim(note).empty()) return false;
     try {
         if (current->comments.size() >= review::kLimit) throw Error("At most " + std::to_string(review::kLimit) + " comments can wait at once.");
@@ -571,7 +636,7 @@ bool Controller::design_busy() {
 }
 
 bool Controller::design_change(const std::function<void(Session&)>& change) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || design_busy()) return false;
     try {
         Session updated = *current;
@@ -586,7 +651,7 @@ bool Controller::design_change(const std::function<void(Session&)>& change) {
 }
 
 std::string Controller::open_reply_page(const std::string& html, int reply) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || design_busy()) return "";
     try {
         Session updated = *current;
@@ -601,7 +666,7 @@ std::string Controller::open_reply_page(const std::string& html, int reply) {
 }
 
 void Controller::design_text_edit(const std::string& frame, const std::string& before, const std::string& after) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || before == after) return;
     if (design_busy()) return;
     try {
@@ -619,22 +684,8 @@ void Controller::design_text_edit(const std::string& frame, const std::string& b
     }
 }
 
-void Controller::keep_design_knob(const std::string& file, const std::string& variable, const std::string& value) {
-    const Session* current = session();
-    if (!current || !store_) return;
-    if (design_busy()) return;
-    try {
-        Session updated = *current;
-        design::keep_knob(Workspace(updated.workspace), updated, file, variable, value);
-        keep(updated);
-        if (design::DesignState* state = design_state()) state->reload({file});
-    } catch (const std::exception& error) {
-        notice.emit(error.what());
-    }
-}
-
 void Controller::keep_design_variant(const std::string& original, const std::string& chosen) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || design_busy()) return;
     try {
         Session updated = *current;
@@ -650,11 +701,9 @@ void Controller::keep_design_variant(const std::string& original, const std::str
 }
 
 void Controller::run_design_variants(const std::string& frame, int count, const std::string& direction) {
-    if (running || !session()) return;
-    run_work_ = [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); };
-    send(design::variants_request(frame, count, direction));
-    // A send that did not start (no model yet) leaves nothing behind for the next request.
-    if (!running) run_work_ = nullptr;
+    if (!session() || !trusts(session()->workspace, [this, frame, count, direction] { run_design_variants(frame, count, direction); })) return;
+    submit(design::variants_request(frame, count, direction),
+           [frame, count, direction](Agent& agent, Session& working, const CancelToken& cancel) { agent.run_variants(working, frame, count, direction, cancel); });
 }
 
 bool Controller::open_handed_off(const std::string& file) {
@@ -663,15 +712,18 @@ bool Controller::open_handed_off(const std::string& file) {
         std::ifstream in(file, std::ios::binary);
         if (!in) throw Error("Cannot read " + file + ".");
         const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        const json parsed = json::parse(data, nullptr, false);
+        const json parsed = outside_json(data);
         std::string id;
         if (parsed.is_object()) {
             const json& inner = parsed.contains("session") && parsed["session"].is_object() ? parsed["session"] : parsed;
             if (inner.contains("id") && inner["id"].is_string()) id = inner["id"].get<std::string>();
         }
-        relist();
-        const bool known = !id.empty() && std::any_of(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
-        if (!known) {
+        // The terminal saved it last, and perhaps made it after the app started: the app shows what it said, and both
+        // go on with it.
+        if (const std::optional<Session> latest = store_->reload(id)) {
+            open_->share(id);
+            replace(*latest);
+        } else {
             std::string workspace;
             if (parsed.is_object()) {
                 const json& inner = parsed.contains("session") && parsed["session"].is_object() ? parsed["session"] : parsed;
@@ -680,9 +732,6 @@ bool Controller::open_handed_off(const std::string& file) {
             Session made = transfer::import_session(data, *store_, workspace);
             replace(made);
             id = made.id;
-        } else if (std::optional<Session> fresh = store_->load(id)) {
-            // The terminal saved it last: read it again so the app shows what it said.
-            replace(*fresh);
         }
         selection.clear();
         select(id);
@@ -694,7 +743,7 @@ bool Controller::open_handed_off(const std::string& file) {
 }
 
 bool Controller::answer_suggestion(const std::string& choice) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || running || current->suggested_note.empty()) return false;
     try {
         const Workspace workspace(current->workspace);
@@ -712,7 +761,7 @@ bool Controller::answer_suggestion(const std::string& choice) {
 
 void Controller::review_changes() {
     const Session* current = session();
-    if (!current || !store_ || running || reviewing || !milestone_busy.empty()) return;
+    if (!current || !store_ || running || reviewing || !milestone_busy.empty() || !(current = editable())) return;
     if (!endpoint) {
         notice.emit("No model is running. Open Models to start one.");
         return;
@@ -737,8 +786,8 @@ void Controller::review_changes() {
         if (!*alive) return;
         post([this, found, problem, id = working.id] {
             reviewing = false;
-            const Session* latest = whole(id);
-            if (problem.empty() && latest && !found.comments.empty()) {
+            const Session* latest = problem.empty() && !found.comments.empty() && claim(id) ? whole(id) : nullptr;
+            if (latest) {
                 Session updated = *latest;
                 for (const ReviewComment& item : found.comments) {
                     if (updated.comments.size() < review::kLimit) updated.comments.push_back(item);
@@ -774,7 +823,7 @@ std::vector<std::string> Controller::workflow_names() const {
 }
 
 bool Controller::put_milestone(const Milestone& item) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_) return false;
     try {
         Session updated = *current;
@@ -788,7 +837,7 @@ bool Controller::put_milestone(const Milestone& item) {
 }
 
 void Controller::remove_milestone(const std::string& id) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_) return;
     Session updated = *current;
     updated.milestones = milestones::remove(id, updated.milestones);
@@ -796,22 +845,28 @@ void Controller::remove_milestone(const std::string& id) {
 }
 
 void Controller::check_milestone(const std::string& id, const std::string& observation) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || !store_ || !milestone_busy.empty()) return;
     const auto found = std::find_if(current->milestones.begin(), current->milestones.end(), [&](const Milestone& item) { return item.id == id; });
     if (found == current->milestones.end()) return;
     const bool automatic = current->permission == Permission::Auto;
-    const bool allowed = auto_or_full(current->permission) || ApprovalRules(store_->home(), current->workspace).allows("run_workflow", "workflow " + found->workflow);
+    bool allowed = false;
+    try {
+        allowed = project_command::may_check(found->workflow, Workspace(current->workspace), *current, store_->home());
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return;
+    }
     if (plan_thread_.joinable()) plan_thread_.join();
     milestone_busy = id;
     plan_cancel_ = make_cancel();
     changed.emit();
     const auto alive = alive_;
-    plan_thread_ = std::thread([this, alive, item = *found, plan = current->milestones, folder = current->workspace, session_id = current->id, allowed, automatic, observation, cancel = plan_cancel_] {
+    plan_thread_ = std::thread([this, alive, item = *found, plan = current->milestones, folder = current->workspace, project = current->project, session_id = current->id, allowed, automatic, observation, cancel = plan_cancel_] {
         std::optional<MilestoneReceipt> receipt;
         std::string problem;
         try {
-            receipt = milestones::check(Workspace(folder), item, plan, allowed, automatic, observation, cancel);
+            receipt = milestones::check(Workspace(folder, project), item, plan, allowed, automatic, observation, cancel);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
@@ -820,8 +875,8 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
         post([this, receipt, problem, session_id, id = item.id] {
             milestone_busy.clear();
             // The session may have moved on while the workflow ran; only the receipt is added.
-            const Session* latest = whole(session_id);
-            if (receipt && latest) {
+            const Session* latest = receipt && claim(session_id) ? whole(session_id) : nullptr;
+            if (latest) {
                 Session updated = *latest;
                 for (Milestone& each : updated.milestones) {
                     if (each.id == id) each.receipt = receipt;
@@ -836,24 +891,45 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
 
 void Controller::select(const std::string& id) {
     if (selection == id) return;
+    if (!readable(id)) {
+        notice.emit(store_->unreadable_words().empty() ? "That session is gone." : store_->unreadable_words());
+        changed.emit();
+        return;
+    }
     selection = id;
     changed.emit();
 }
+
+bool Controller::readable(const std::string& id) {
+    const auto listed = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (listed == sessions_.end() || !listed->partial || whole(id)) return true;
+    relist();
+    return false;
+}
+
+std::string Controller::unreadable_sessions() const { return store_ ? store_->unreadable_words() : ""; }
 
 void Controller::new_session(const std::string& folder) {
     if (!store_) return;
     const Session* current = session();
     const std::string path = !folder.empty() ? folder : current ? current->workspace : "";
-    if (path.empty()) return;
+    if (path.empty() || !trusts(path, [this, path] { new_session(path); })) return;
     try {
         const Workspace workspace(path);
-        // Reuse an untouched session rather than collecting empty ones.
+        // Reuse an untouched session rather than collecting empty ones; one that another mason has open is left to it, and
+        // one with a message in its box, or waiting for a model, is not empty.
+        std::vector<std::string> empty;
         for (const Session& item : sessions_) {
-            if (item.workspace == workspace.root() && item.turn_count() == 0) {
-                selection = item.id;
-                changed.emit();
-                return;
-            }
+            if (item.workspace == workspace.root() && item.turn_count() == 0 && !drafts.has(item.id) && !held.holds(item.id)) empty.push_back(item.id);
+        }
+        for (const std::string& id : empty) {
+            std::optional<Session> changed_there;
+            if (!open_->claim(id, changed_there)) continue;
+            if (changed_there) replace(*changed_there);
+            if (changed_there && !changed_there->turns.empty()) continue;
+            selection = id;
+            changed.emit();
+            return;
         }
         Session created = store_->create(workspace.root(), Permission::ReviewEdits);
         // A new session starts at Ask before changes, with "Review changes when done" from Settings (docs/design/access.md).
@@ -867,13 +943,39 @@ void Controller::new_session(const std::string& folder) {
     changed.emit();
 }
 
+bool Controller::may_delete(const std::string& id) {
+    if ((running && id == running_session) || works_in_background(id)) notice.emit("Stop the run before deleting this session.");
+    else if (store_ && store_->elsewhere(id)) notice.emit(kOpenThere);
+    else return true;
+    return false;
+}
+
+void Controller::delete_session(const std::string& id) {
+    const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (found == sessions_.end() || !may_delete(id)) return;
+    asks_first.emit({"Delete coding session?",
+                     found->title + "\n" + found->workspace + "\n\nDeletes this session's conversation, activity, checkpoints and saved change history. Workspace files stay on disk; deleting a session does not undo its edits.",
+                     "Delete session", [this, id] { remove_session(id); }});
+}
+
 void Controller::remove_session(const std::string& id) {
-    if (running && id == selection) {
-        notice.emit("Stop the run before deleting this session.");
+    // It may have started to work, or was opened elsewhere, while the question was open.
+    if (!may_delete(id)) return;
+    try {
+        if (store_) store_->remove(id);
+    } catch (const std::exception&) {
+        notice.emit(kOpenThere);
         return;
     }
-    if (store_) store_->remove(id);
-    sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; }), sessions_.end());
+    drafts.forget(id);
+    held.forget(id);
+    const auto gone = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
+    if (gone != sessions_.end()) {
+        const std::string project = gone->listed_under();
+        sessions_.erase(gone);
+        // With its last session a project leaves the list, and Mason asks again when it comes back.
+        if (std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.listed_under() == project; })) trust::forget(project, home());
+    }
     if (selection == id) selection = sessions_.empty() ? "" : sessions_.front().id;
     changed.emit();
 }
@@ -882,7 +984,7 @@ void Controller::set_internet(int index) {
     const Session* current = session();
     if (!current || running || !store_) return;
     const std::string value = access_tools::network_value(index);
-    if (current->network == value) return;
+    if (current->network == value || !(current = editable())) return;
     Session updated = *current;
     updated.network = value;
     keep(updated);
@@ -924,7 +1026,7 @@ void Controller::test_web_search(std::function<void(const web::SearchCheck&)> do
 
 void Controller::set_permission(Permission permission) {
     const Session* current = session();
-    if (!current || running || !store_ || (current->permission == permission && current->ask_only == (permission == Permission::ReadOnly))) return;
+    if (!current || running || !store_ || (current->permission == permission && current->ask_only == (permission == Permission::ReadOnly)) || !(current = editable())) return;
     Session updated = *current;
     updated.permission = permission;
     updated.ask_only = permission == Permission::ReadOnly;
@@ -943,6 +1045,9 @@ void Controller::set_level(access_tools::Level level) {
     Session updated = *current;
     access_tools::apply(updated, level);
     if (updated.ask_only == current->ask_only && updated.permission == current->permission) return;
+    if (!(current = editable())) return;
+    updated = *current;
+    access_tools::apply(updated, level);
     keep(updated);
 }
 
@@ -960,6 +1065,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     // Some of these run git, so they work off the main thread and report back.
     if (name == "/network") {
         // The choice is this session's, so it is made here, where the session is kept.
+        if (!(current = editable())) return;
         Session updated = *current;
         std::string said;
         try {
@@ -975,7 +1081,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     if (name == "/sandbox") {
         try {
-            notice.emit(sandbox::command(rest, home, folder));
+            notice.emit(sandbox::command(rest, home, current->listed_under()));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
@@ -984,6 +1090,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     if (name == "/access") {
         // Changes and Internet are this session's, like /network.
+        if (!(current = editable())) return;
         Session updated = *current;
         std::string said;
         try {
@@ -1017,7 +1124,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         // /skills new opens an editor on the command line; here it is the New skill… flow of the Add tools dialog.
         if (verb == "new") { add_tools_requested.emit("skills"); return; }
         try {
-            notice.emit(skills::command(rest, Workspace(folder), home));
+            notice.emit(skills::command(rest, Workspace(folder, current->project), home));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
@@ -1026,10 +1133,10 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     }
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const std::string model_path = loaded_.in_use() ? loaded_.in_use()->model.path : "";
-    std::thread([this, alive, name, rest, folder, home, target, automatic, permission, model_path] {
+    std::thread([this, alive, name, rest, folder, project = current->project, home, target, automatic, permission, model_path, from = box()] {
         std::string said, request;
         try {
-            const Workspace workspace(folder);
+            const Workspace workspace(folder, project);
             if (name == "/experiment" || name == "/experiments") said = experiments::command(rest, workspace, home);
             else if (name == "/deliver") {
                 const delivery::Said answer = delivery::command(rest, workspace, home);
@@ -1054,25 +1161,29 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         } catch (const std::exception& error) {
             said = error.what();
         }
-        post([this, alive, said, request] {
+        post([this, alive, name, said, request, from] {
             if (!*alive) return;
-            notice.emit(said);
-            // Feedback to act on is put in the request box for the user to send.
-            if (!request.empty()) draft_suggested.emit(request);
+            notice.emit(said + (name == "/remote" && drop_removed_servers() ? " Its model was in use, so no model is in use now." : ""));
+            // Feedback to act on is put in the session's message box for the user to send.
+            if (!request.empty()) {
+                drafts.put_back(from, {request});
+                if (from == box()) draft_suggested.emit();
+            }
             // What the command changed shows on the Settings page at once.
             changed.emit();
         });
     }).detach();
 }
 
-void Controller::send(const std::string& text) {
+bool Controller::send(const std::string& text) {
     const std::string input = trim(text);
     const Session* current = session();
     // Comments pinned to lines are a request of their own, with or without typed text.
-    if (running || !current || !store_ || (input.empty() && current->comments.empty())) return;
+    if (busy_elsewhere() || running || !current || !store_ || (input.empty() && current->comments.empty())) return false;
+    if (!trusts(current->workspace, [this, text] { send(text); })) return false;
     // Two commands act on the session itself. Any other /name is a custom command, which the engine expands.
     const std::string lowered = to_lower(input);
-    if (lowered == "/compact") { compact(); return; }
+    if (lowered == "/compact") { compact(); return true; }
     if (lowered == "/compact auto" || starts_with(lowered, "/compact auto ")) {
         try {
             const auto [on, said] = compaction::auto_text(lowered.substr(13), current->automatic_compaction);
@@ -1081,21 +1192,21 @@ void Controller::send(const std::string& text) {
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
-        return;
+        return true;
     }
-    if (lowered == "/mcp") { show_mcp_servers(); return; }
+    if (lowered == "/mcp") { show_mcp_servers(); return true; }
     if (lowered == "/mcp import") {
         try {
             notice.emit(mcp::import_project(current->workspace, store_->home()));
         } catch (const std::exception& error) {
             notice.emit(error.what());
         }
-        return;
+        return true;
     }
     if (lowered == "/schedule" || lowered == "/schedules" || starts_with(lowered, "/schedule ")) {
         const size_t space = input.find(' ');
         schedule_command(space == std::string::npos ? "" : trim(input.substr(space)));
-        return;
+        return true;
     }
     {
         // Commands that act on the project or on Mason itself, shared with the command line.
@@ -1103,48 +1214,60 @@ void Controller::send(const std::string& text) {
         const std::string word = lowered.substr(0, space);
         if (word == "/bg") {
             const std::string rest = space == std::string::npos ? "" : trim(input.substr(space));
+            background::BgCommand asked;
+            try {
+                const Workspace project(current->workspace);
+                asked = background::read_bg_command(rest, background::all(&project, store_->home()).size());
+            } catch (const std::exception& error) {
+                // What was typed stays in the box, to be put right.
+                notice.emit(error.what());
+                return false;
+            }
             // "/bg REQUEST" is the same as Run in the background; the rest (list, allow, apply…) is the shared command.
-            const std::vector<std::string> parts = split(rest, ' ', false);
-            static const std::set<std::string> verbs = {"", "list", "help", "allow", "deny", "open", "apply", "discard", "stop"};
-            if (!parts.empty() && !verbs.count(to_lower(parts[0])) && to_lower(parts[0]) != "--here" && to_lower(parts[0]) != "--init") run_in_background(rest);
-            else host_command(word, rest);
-            return;
+            if (asked.verb != "start" || !asked.git.empty()) {
+                host_command(word, rest);
+                return true;
+            }
+            if (!asked.doubtful) return run_in_background(asked.request);
+            // It stays in the box until the user says that it is a request.
+            asks_first.emit({"There is no /bg " + asked.request, "Start it as a request?", "Start", [this, request = asked.request, from = box()] {
+                                 if (from != box() || !run_in_background(request)) return;
+                                 drafts[from].text.clear();
+                                 draft_suggested.emit();
+                             }, false});
+            return false;
         }
         static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
-        if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
+        if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return true; }
     }
     if (lowered == "/roles" || lowered == "/role" || starts_with(lowered, "/roles ") || starts_with(lowered, "/role ")) {
         notice.emit(model_words::kOneModel);
-        return;
+        return true;
     }
     if (lowered == "/thinking" || lowered == "/reasoning" || starts_with(lowered, "/thinking ") || starts_with(lowered, "/reasoning ")) {
         const size_t space = input.find(' ');
         if (space == std::string::npos) notice.emit("Thinking: " + thinking::label(current->reasoning) + ". " + thinking::kUsage);
         else set_thinking(trim(input.substr(space)), false);
-        return;
+        return true;
     }
-    if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
-    if (!endpoint && !starting_path.empty()) {
-        // The model is loading: the message is held and sent when it is ready.
-        held_message = text;
-        held_in_chat_ = false;
-        changed.emit();
-        return;
-    }
-    if (!endpoint) {
-        no_model.emit();
-        return;
-    }
+    if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return true; }
+    return submit(text);
+}
+
+bool Controller::may_start(const std::string& id) {
     // A background run's session can be continued here once it has finished, not while its worker still writes it.
-    try {
-        for (const auto& [run, state] : background::all(nullptr, store_->home())) {
-            if (state.session == current->id && state.active()) {
-                notice.emit("This run is still going in the background. Watch it here, or stop it first in Settings › Background.");
-                return;
-            }
-        }
-    } catch (const std::exception&) {
+    if (works_in_background(id)) {
+        notice.emit(kStillGoing);
+        return false;
     }
+    return claim(id);
+}
+
+bool Controller::begin(const message_box::Outgoing& message) {
+    if (running || !endpoint || !store_ || !whole(message.box) || !may_start(message.box)) return false;
+    const Session* current = whole(message.box);
+    const std::string input = trim(message.message.text), lowered = to_lower(input);
+    if (!current || (input.empty() && current->comments.empty())) return false;
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
@@ -1155,10 +1278,9 @@ void Controller::send(const std::string& text) {
     // Show the request at once; the engine's copy replaces it when the run ends.
     Session working = *current;
     // Pictures from Attach image go with this request, as @image.png does.
-    for (const auto& image : request_images) working.pending_images.push_back(image.second);
-    request_images.clear();
+    for (const auto& image : message.message.pictures) working.pending_images.push_back(image.second);
     // Files named as @path join the session's references, so the model gets their contents (at most six).
-    if (!mason::file_mentions::attach(working, input, project_files()).empty()) {
+    if (!mason::file_mentions::attach(working, input, files_of(working.workspace)).empty()) {
         try {
             store_->save(working);
         } catch (const std::exception&) {
@@ -1173,6 +1295,8 @@ void Controller::send(const std::string& text) {
             Turn turn;
             turn.request = review::request(input, shown.comments);
             answering_pins = design::comments(shown);
+            // They went with this request; what is pinned from now on waits for the next one.
+            shown.comments.clear();
             turn.first_activity = shown.activities.size();
             live_turn_id = turn.id;
             shown.turns.push_back(std::move(turn));
@@ -1181,29 +1305,18 @@ void Controller::send(const std::string& text) {
         replace(shown);
     }
     run_cancel_ = make_cancel();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_.reset();
-    }
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const auto alive = alive_;
     run_endpoint_ = target;
     // Variants (or other host work) replace the plain request for this one run.
-    auto work = std::move(run_work_);
-    run_work_ = nullptr;
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, work]() mutable {
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, message, before = working.turns.size()]() mutable {
         try {
             OpenAIClient model(target);
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
-                    post([this, request] { approval = request; notification.emit("Mason needs your approval", request.title); });
-                    std::unique_lock<std::mutex> guard(approval_lock_);
-                    approval_answered_.wait(guard, [&] { return approval_answer_.has_value(); });
-                    const bool allow = *approval_answer_;
-                    approval_answer_.reset();
-                    return allow;
+                    return question_.ask(request, [this] { post([this] { show_question(question_, approval); }); }).value_or(false);
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
             agent.offers_model_switch = true;
@@ -1213,7 +1326,7 @@ void Controller::send(const std::string& text) {
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
-            if (work) work(agent, working, cancel);
+            if (message.work) message.work(agent, working, cancel);
             else agent.run(working, input, cancel);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }
         } catch (const std::exception& error) {
@@ -1226,16 +1339,24 @@ void Controller::send(const std::string& text) {
         if (!*alive) return;
         SessionStore::flush();
         const auto save_error = store_->take_write_error(working.id);
-        post([this, working, save_error] {
+        post([this, working, save_error, message, before]() mutable {
             approval.reset();
             if (!computer_app.empty()) {
                 computer_app.clear();
                 computer_changed.emit("");
             }
+            // One that could not begin is not in the session: what was typed and attached goes back to its box.
+            const bool begun = message_box::took(message, before, working);
+            if (!begun) working.pending_images.clear();
+            end_run(working);
             replace(working);
             const std::optional<EndingStyle> look = working.ending ? ending_style(working.ending->code) : std::nullopt;
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
+            if (!begun) {
+                held.give_back(drafts, message);
+                if (message.box == box()) draft_suggested.emit();
+            }
             if (!save_error.empty()) save_failed.emit(working.id, save_error);
             waiting_follow_ups = 0;
             // What was not given to the model is queued as the next request now; no caption stays.
@@ -1247,13 +1368,24 @@ void Controller::send(const std::string& text) {
             live_activities.clear();
             paused_model_.reset();
             start_waiting();
+            send_held();
         });
     });
     changed.emit();
+    return true;
 }
 
-void Controller::follow_up(const std::string& text, bool steer) {
-    if (!running || trim(text).empty() || approval) return;
+void Controller::end_run(Session& session) {
+    // Its name, comments and plan as the user left them while it ran (docs/design/review-fixes.md §19).
+    try {
+        store_->end_run(session);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+}
+
+bool Controller::follow_up(const std::string& text, bool steer) {
+    if (!running_here() || trim(text).empty() || approval) return false;
     try {
         std::lock_guard<std::mutex> guard(agent_lock_);
         if (!active_agent_) throw Error("This request cannot take a follow-up. Wait for it to finish, or stop it.");
@@ -1263,9 +1395,10 @@ void Controller::follow_up(const std::string& text, bool steer) {
         if (steer) waiting_steers.sent(text);
     } catch (const std::exception& error) {
         notice.emit(error.what());
-        return;
+        return false;
     }
     changed.emit();
+    return true;
 }
 
 void Controller::run_queued() {
@@ -1278,11 +1411,7 @@ std::string Controller::running_title() const {
     for (const Session& item : sessions_) {
         if (item.id == running_session) return utf8_length(item.title) > 40 ? utf8_prefix(item.title, 39) + "…" : item.title;
     }
-    return "the running request";
-}
-
-void Controller::go_to_running() {
-    if (!running_session.empty()) select(running_session);
+    return "";
 }
 
 void Controller::stop() {
@@ -1313,30 +1442,33 @@ void Controller::ask_commands_again() {
     changed.emit();
 }
 
-void Controller::answer(bool allow, const std::string& always_prefix) {
+void Controller::allow_always(const std::string& typed) {
+    if (!approval || !store_) return;
+    // The session that asked need not be the one in view.
+    const Session* current = nullptr;
+    for (const Session& item : sessions_) {
+        if (item.id == running_session) current = &item;
+    }
+    if (!current) current = session();
+    if (current) ApprovalRules(store_->home(), current->listed_under()).add(approval->files.empty() ? approval->tool : saved_rules::kEdits, typed);
+    answer(true);
+}
+
+void Controller::answer(bool allow) {
     if (!approval) return;
-    if (allow && !always_prefix.empty() && store_) {
-        // The rule is for the project of the session that asked, which need not be the one in view.
-        const Session* current = nullptr;
-        for (const Session& item : sessions_) {
-            if (item.id == running_session) current = &item;
-        }
-        if (!current) current = session();
-        if (current) {
-            try {
-                ApprovalRules(store_->home(), current->workspace).add(approval->tool, always_prefix);
-            } catch (const std::exception& error) {
-                notice.emit(error.what());
-            }
-        }
-    }
+    question_.answer(approval->number, allow);
     approval.reset();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_ = allow;
-    }
-    approval_answered_.notify_all();
     changed.emit();
+}
+
+template <typename Answer>
+void Controller::show_question(const OpenQuestion<Answer>& question, std::optional<ApprovalRequest>& card) {
+    const std::shared_ptr<const ApprovalRequest> asked = question.now();
+    if (asked && card && card->number == asked->number) return;
+    card.reset();
+    if (!asked) return;
+    card = *asked;
+    notification.emit("Mason needs your approval", visible::line(asked->title));
 }
 
 // ---- chat ------------------------------------------------------------------------------------------------------
@@ -1349,7 +1481,7 @@ const ChatConversation* Controller::chat() const {
 }
 
 void Controller::select_chat(const std::string& id) {
-    if (chat_running || id == chat_selection) return;
+    if (id == chat_selection) return;
     chat_selection = id;
     changed.emit();
 }
@@ -1360,8 +1492,9 @@ void Controller::reload_chats() {
     const std::string print = disk_print({chat_store_->folder()}, 1);
     if (print == chats_print_) return;
     chats_print_ = print;
+    const std::string unreadable = unreadable_chats();
     chat_store_->reload();
-    std::vector<ChatConversation> fresh = chat_store_->conversations();
+    std::vector<ChatConversation> fresh = chat_store_->all();
     // Only a change on disk is shown; the selected chat follows its newer version, or the newest when it is gone.
     auto same = [](const std::vector<ChatConversation>& a, const std::vector<ChatConversation>& b) {
         if (a.size() != b.size()) return false;
@@ -1370,21 +1503,31 @@ void Controller::reload_chats() {
         }
         return true;
     };
-    if (same(fresh, chats_)) return;
+    if (same(fresh, chats_) && unreadable_chats() == unreadable) return;
     chats_ = std::move(fresh);
     const bool kept = std::any_of(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == chat_selection; });
     if (!kept) chat_selection = chats_.empty() ? "" : chats_.front().id;
     changed.emit();
 }
 
+void Controller::read_chats() {
+    std::vector<ChatConversation> fresh = chat_store_->all();
+    // The one being answered stays as it was: its question and what is written so far are drawn under it as they come.
+    for (ChatConversation& item : fresh) {
+        const auto shown = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& chat) { return chat.id == item.id; });
+        if (chat_running && item.id == running_chat && shown != chats_.end()) item = *shown;
+    }
+    chats_ = std::move(fresh);
+}
+
 void Controller::configure_chat(const std::string& reasoning, int max_tokens, const std::string& reference) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running) return;
+    if (!current || !chat_store_ || answering_here()) return;
     ChatConversation updated = *current;
     try {
         chat::configure(updated, reasoning, max_tokens, reference);
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1393,14 +1536,19 @@ void Controller::configure_chat(const std::string& reasoning, int max_tokens, co
 }
 
 void Controller::new_chat() {
-    if (!chat_store_ || chat_running) return;
-    // Reuse an untouched chat rather than collecting empty ones.
+    if (!chat_store_) return;
+    // Reuse an untouched chat rather than collecting empty ones. One with a message in its box, waiting for a model or
+    // being answered is not empty.
     for (const ChatConversation& item : chats_) {
-        if (item.messages.size() <= 1) { chat_selection = item.id; changed.emit(); return; }
+        const std::string its_box = message_box::of_chat(item.id);
+        if (item.messages.size() > 1 || drafts.has(its_box) || held.holds(its_box) || (chat_running && item.id == running_chat)) continue;
+        chat_selection = item.id;
+        changed.emit();
+        return;
     }
     try {
         const ChatConversation created = chat_store_->create();
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = created.id;
         changed.emit();
     } catch (const std::exception& error) {
@@ -1408,40 +1556,33 @@ void Controller::new_chat() {
     }
 }
 
+void Controller::delete_chat(const std::string& id) {
+    const auto found = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == id; });
+    if (found == chats_.end()) return;
+    if (chat_running && id == running_chat) { notice.emit("Stop the answer before deleting this chat."); return; }
+    asks_first.emit({"Delete this chat?", "“" + found->title + "” and its messages will be removed from this computer.", "Delete", [this, id] { remove_chat(id); }});
+}
+
 void Controller::remove_chat(const std::string& id) {
     if (!chat_store_) return;
-    if (chat_running && id == chat_selection) { notice.emit("Stop the answer before deleting this chat."); return; }
+    if (chat_running && id == running_chat) { notice.emit("Stop the answer before deleting this chat."); return; }
+    drafts.forget(message_box::of_chat(id));
+    held.forget(message_box::of_chat(id));
     chat_store_->remove(id);
-    chats_ = chat_store_->conversations();
+    read_chats();
     if (chat_selection == id) chat_selection = chats_.empty() ? "" : chats_.front().id;
     changed.emit();
 }
 
-void Controller::attach_image(const std::string& path) {
-    if (request_images.size() >= 5) { notice.emit("Attach at most 5 images to one request."); return; }
-    try {
-        if (documents::kind_of(path) != "image") throw Error(fs::path(path).filename().string() + " is not an image Mason can send (png, jpg, gif or webp).");
-        std::error_code failure;
-        if (fs::file_size(path, failure) > 10 * 1024 * 1024) throw Error(fs::path(path).filename().string() + " is larger than 10 MB.");
-        const std::string name = fs::path(path).filename().string();
-        for (const auto& existing : request_images) {
-            if (existing.first == name) return;
-        }
-        request_images.emplace_back(name, documents::data_url(path, read_file(path)));
-        changed.emit();
-    } catch (const std::exception& error) {
-        notice.emit(error.what());
-    }
-}
-
 void Controller::attach_to_chat(const std::string& path) {
-    if (chat_attachments.size() >= ChatAttachment::kMaxPerMessage) { notice.emit("Attach at most 5 files to one message."); return; }
+    std::vector<ChatAttachment>& files = chat_draft().files;
+    if (files.size() >= ChatAttachment::kMaxPerMessage) { notice.emit("Attach at most 5 files to one message."); return; }
     try {
         ChatAttachment file = ChatAttachment::from_file(path);
-        for (const ChatAttachment& existing : chat_attachments) {
+        for (const ChatAttachment& existing : files) {
             if (existing.name == file.name) return;
         }
-        chat_attachments.push_back(std::move(file));
+        files.push_back(std::move(file));
         changed.emit();
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1449,45 +1590,53 @@ void Controller::attach_to_chat(const std::string& path) {
 }
 
 void Controller::detach_from_chat(const std::string& name) {
-    chat_attachments.erase(std::remove_if(chat_attachments.begin(), chat_attachments.end(), [&](const ChatAttachment& file) { return file.name == name; }), chat_attachments.end());
+    std::erase_if(chat_draft().files, [&](const ChatAttachment& file) { return file.name == name; });
     changed.emit();
 }
 
-void Controller::send_chat(const std::string& text) {
-    const ChatConversation* current = chat();
-    if (!current || chat_running || !chat_store_) return;
-    if (trim(text).empty() && chat_attachments.empty()) return;
-    if (!endpoint && !starting_path.empty()) {
-        held_message = text;
-        held_in_chat_ = true;
-        changed.emit();
-        return;
+bool Controller::send_chat(const std::string& text) {
+    if (!chat() || !chat_store_ || (trim(text).empty() && chat_draft().files.empty())) return false;
+    if (chat_running) {
+        // One chat is answered at a time. What was typed here stays here.
+        const auto other = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == running_chat; });
+        if (!answering_here()) notice.emit(message_box::chat_busy(other == chats_.end() ? "" : other->title));
+        return false;
     }
-    if (!endpoint) {
+    const bool loading = !endpoint && !starting_path.empty();
+    if (!endpoint && !loading) {
         no_model.emit();
-        return;
+        return false;
     }
+    message_box::Outgoing message{chat_box(), {text, {}, std::exchange(chat_draft().files, {})}};
+    if (loading) {
+        held.hold(std::move(message));
+        changed.emit();
+        return true;
+    }
+    if (begin_chat(message)) return true;
+    chat_draft().files = std::move(message.message.files);
+    return false;
+}
+
+bool Controller::begin_chat(const message_box::Outgoing& message) {
+    const auto current = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return message_box::of_chat(item.id) == message.box; });
+    if (chat_running || !endpoint || !chat_store_ || current == chats_.end()) return false;
     if (chat_thread_.joinable()) chat_thread_.join();
     chat_running = true;
+    running_chat = current->id;
     chat_turn.start();
     chat_problem.clear();
     chat_steps.clear();
     chat_approval.reset();
-    chat_sending = trim(text);
-    for (const ChatAttachment& file : chat_attachments) chat_sending += (chat_sending.empty() ? "" : "\n") + std::string("📎 ") + file.name;
+    chat_sending = trim(message.message.text);
+    for (const ChatAttachment& file : message.message.files) chat_sending += (chat_sending.empty() ? "" : "\n") + std::string("📎 ") + file.name;
     chat_cancel_ = make_cancel();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        chat_answer_.reset();
-    }
-    const std::vector<ChatAttachment> files = chat_attachments;
-    chat_attachments.clear();
     const ModelEndpoint target = *endpoint;
     chat_endpoint_ = target;
     const CancelToken cancel = chat_cancel_;
     const fs::path home = store_ ? store_->home() : data_home();
-    changed.emit();
-    chat_thread_ = std::thread([this, working = *current, text, files, target, cancel, home]() mutable {
+    chat_thread_ = std::thread([this, before = *current, message, target, cancel, home] {
+        ChatConversation working = before;
         std::string problem;
         try {
             OpenAIClient model(target);
@@ -1495,18 +1644,15 @@ void Controller::send_chat(const std::string& text) {
             tools.home = home;
             tools.calls_tools = chat::calls_tools(model);
             // A question waits for the user's answer on the card in the conversation; stopping the chat answers no.
-            tools.approve = [this, cancel](const ApprovalRequest& request) {
-                post([this, request] { chat_approval = request; changed.emit(); notification.emit("Mason needs your approval", request.title); });
-                std::unique_lock<std::mutex> guard(approval_lock_);
-                approval_answered_.wait(guard, [&] { return chat_answer_.has_value() || is_cancelled(cancel); });
-                const ChatAnswer answer = chat_answer_.value_or(ChatAnswer::No);
-                chat_answer_.reset();
-                return answer;
+            tools.approve = [this, cancel](ApprovalRequest request) {
+                request.over = [cancel] { return is_cancelled(cancel); };
+                return chat_question_.ask(std::move(request), [this] { post([this] { show_question(chat_question_, chat_approval); }); }).value_or(ChatAnswer::No);
             };
             tools.step = [this](const Activity& step) {
                 AgentEvent event{step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step};
                 feed(true, event);
             };
+            tools.event = [this](const AgentEvent& event) { feed(true, event); };
             StreamSink sink;
             sink.text = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Text, piece, {}}); };
             sink.reasoning = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Reasoning, piece, {}}); };
@@ -1522,15 +1668,18 @@ void Controller::send_chat(const std::string& text) {
                 event.lines = lines;
                 feed(true, event);
             };
-            chat::send(working, text, files, model, *chat_store_, sink, cancel, &tools);
+            chat::send(working, message.message.text, message.message.files, model, *chat_store_, sink, cancel, &tools);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
         }
-        post([this, problem] {
-            // The store has the conversation as far as it got: with the answer, or with the question alone.
-            chats_ = chat_store_->conversations();
+        post([this, problem, before, message] {
+            // The store has the conversation as far as it got: with the answer, or with the question alone. A message it did
+            // not take, such as one that is too long, is back in its box.
             chat_running = false;
+            read_chats();
+            const auto after = std::find_if(chats_.begin(), chats_.end(), [&](const ChatConversation& item) { return item.id == before.id; });
+            if (!message_box::took(before, after == chats_.end() ? nullptr : &*after)) drafts.put_back(message);
             chat_turn.finish();
             chat_steps.clear();
             chat_approval.reset();
@@ -1539,8 +1688,11 @@ void Controller::send_chat(const std::string& text) {
             changed.emit();
             if (!problem.empty()) notice.emit(problem);
             start_waiting();
+            send_held();
         });
     });
+    changed.emit();
+    return true;
 }
 
 void Controller::stop_chat() {
@@ -1550,28 +1702,23 @@ void Controller::stop_chat() {
 
 void Controller::answer_chat(ChatAnswer answer) {
     if (!chat_approval) return;
+    chat_question_.answer(chat_approval->number, answer);
     chat_approval.reset();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        chat_answer_ = answer;
-    }
-    approval_answered_.notify_all();
     changed.emit();
 }
 
 bool Controller::chat_calls_tools() const {
-    if (!endpoint) return true;
-    return chat::calls_tools(OpenAIClient(*endpoint));
+    return !endpoint || chat::calls_tools(*endpoint);
 }
 
 void Controller::set_chat_tool(const std::string& group, bool on) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running) return;
+    if (!current || !chat_store_ || answering_here()) return;
     ChatConversation updated = *current;
     try {
         chat::set_tool(updated, group, on);
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1580,7 +1727,7 @@ void Controller::set_chat_tool(const std::string& group, bool on) {
 }
 
 void Controller::compact() {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || running || !store_) return;
     if (current->messages.size() <= 2) { notice.emit("There is nothing to compact yet."); return; }
     if (!endpoint) { notice.emit("Compaction needs a running model. Open Models to start one."); return; }
@@ -1609,18 +1756,25 @@ void Controller::compact() {
         } catch (const std::exception& error) {
             message = error.what();
         }
-        post([this, working, done, message] {
-            if (done) replace(working);
+        post([this, working, done, message]() mutable {
+            // Without a summary the session stays as it is shown.
+            const Session* shown = done ? nullptr : whole(working.id);
+            if (shown) working = *shown;
+            if (done || shown) {
+                end_run(working);
+                replace(working);
+            }
             running = false;
             live.finish();
             changed.emit();
             notice.emit(message);
+            send_held();
         });
     });
 }
 
 void Controller::set_automatic_compaction(const std::string& id, bool on) {
-    if (running || !store_) return;
+    if (running || !store_ || !claim(id)) return;
     const Session* found = whole(id);
     if (!found) return;
     Session updated = *found;
@@ -1637,12 +1791,12 @@ void Controller::set_automatic_compaction(const std::string& id, bool on) {
 
 void Controller::set_chat_automatic_compaction(bool on) {
     const ChatConversation* current = chat();
-    if (!current || !chat_store_ || chat_running || current->automatic_compaction == on) return;
+    if (!current || !chat_store_ || answering_here() || current->automatic_compaction == on) return;
     ChatConversation updated = *current;
     updated.automatic_compaction = on;
     try {
         chat_store_->save(updated);
-        chats_ = chat_store_->conversations();
+        read_chats();
         chat_selection = updated.id;
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -1661,6 +1815,7 @@ void Controller::choose_agent(const std::string& name) {
         notice.emit("Agents: " + join(names, ", ") + ". Type /agent NAME to use one, or /agent none for the default." + (current->agent.empty() ? "" : " Current: " + current->agent + "."));
         return;
     }
+    if (!(current = editable())) return;
     Session updated = *current;
     const std::string wanted = to_lower(name);
     if (wanted == "none" || wanted == "default" || wanted == "off") {
@@ -1684,7 +1839,12 @@ void Controller::schedule_command(const std::string& arguments) {
     if (starts_with(to_lower(arguments), "run ")) {
         const std::string name = trim(arguments.substr(4));
         bool known = false;
-        for (const Schedule& item : schedules::load(store_->home())) known = known || to_lower(item.name) == to_lower(name);
+        try {
+            for (const Schedule& item : schedules::read_list(store_->home())) known = known || to_lower(item.name) == to_lower(name);
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+            return;
+        }
         if (!known) { notice.emit("No schedule named " + name + "."); return; }
         notice.emit("Running " + name + " now, unattended. Its session appears in the sidebar when it finishes.");
         run_due_schedules(name);
@@ -1716,12 +1876,13 @@ void Controller::run_due_schedules(const std::string& only) {
     const CancelToken cancel = schedule_cancel_;
     const auto alive = alive_;
     const std::string program = mason_program();
-    schedule_thread_ = std::thread([this, chosen, cancel, alive, program] {
+    schedule_thread_ = std::thread([this, chosen, cancel, alive, program, when_due = only.empty()] {
         for (const Schedule& schedule : chosen) {
             if (is_cancelled(cancel)) break;
             // A due schedule starts a background run, the same way Run in the background does.
-            const std::string outcome = schedules::start(schedule, store_->home(), program);
+            const std::string outcome = schedules::start(schedule, store_->home(), program, when_due);
             if (!*alive) return;
+            if (outcome.empty()) continue;  // mason --run-due has this one
             const std::string name = schedule.name;
             post([this, name, outcome] {
                 relist();
@@ -1734,15 +1895,48 @@ void Controller::run_due_schedules(const std::string& only) {
     });
 }
 
+bool Controller::trusts(const std::string& folder, std::function<void()> then, std::function<void()> kept) {
+    // A folder that isn't there has nothing to trust: what it is for says that it is missing.
+    std::error_code failure;
+    if (trust::trusted(folder, home()) || !fs::is_directory(folder, failure)) return true;
+    // One question at a time.
+    if (trust_then_) {
+        if (kept) kept();
+        return false;
+    }
+    trust_folder_ = trust::project_of(folder, home());
+    trust_then_ = std::move(then);
+    trust_kept_ = std::move(kept);
+    trust_question.emit(trust_folder_);
+    return false;
+}
+
+void Controller::answer_trust(bool yes) {
+    if (!trust_then_) return;
+    const auto then = std::exchange(trust_then_, nullptr), kept = std::exchange(trust_kept_, nullptr);
+    if (!yes) {
+        if (kept) kept();
+        return;
+    }
+    if (const std::string note = trust::accept(trust_folder_, home()); !note.empty()) notice.emit(note);
+    then();
+}
+
 std::string Controller::mason_program() const { return (fs::path(background::own_program()).parent_path() / "mason").string(); }
 
-void Controller::run_in_background(const std::string& text, const std::string& git) {
+bool Controller::run_in_background(const std::string& text, const std::string& git) {
     const Session* current = session();
     const std::string input = trim(text);
-    if (!current || !store_ || input.empty()) return;
+    if (!current || !store_ || input.empty()) return false;
+    // After a no the request is in the message box: the field it was typed in may be empty by now.
+    const auto kept = [this, input, from = box()] {
+        drafts.put_back(from, {input});
+        draft_suggested.emit();
+    };
+    if (!trusts(current->workspace, [this, text, git] { run_in_background(text, git); }, kept)) return false;
     if (!endpoint) {
         no_model.emit();
-        return;
+        return false;
     }
     const fs::path home = store_->home();
     std::string answer = git;
@@ -1752,43 +1946,48 @@ void Controller::run_in_background(const std::string& text, const std::string& g
             // Asked once per project: the answer "run in this folder" is remembered.
             if (!background::runs_here(workspace, home)) {
                 git_question.emit(input);
-                return;
+                return true;
             }
             answer = "here";
         }
         if (git == "here") background::remember_here(workspace, home);
     } catch (const std::exception& error) {
         notice.emit(error.what());
-        return;
+        return false;
     }
     const std::string folder = current->workspace, program = mason_program();
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const ModelEndpoint target = *endpoint;
     const auto alive = alive_;
     notice.emit("Starting in the background: copying the project into its own worktree");
-    std::thread([this, alive, input, answer, folder, program, permission, target, home] {
+    std::thread([this, alive, input, answer, folder, program, permission, target, home, from = box()] {
         std::string said;
+        bool started = false;
         try {
             said = background::start_command(input, answer, Workspace(folder), target, permission, program, home);
+            started = true;
         } catch (const std::exception& error) {
             said = error.what();
         }
         if (!*alive) return;
-        post([this, said] {
+        post([this, said, started, input, from] {
+            if (!started) drafts.put_back(from, {input});
             notice.emit(said);
             changed.emit();
         });
     }).detach();
+    return true;
 }
 
-void Controller::background_answer(const std::string& id, bool allow, int choice) {
+void Controller::background_answer(const std::string& id, const std::string& request, bool allow, int choice) {
     if (!store_) return;
     try {
         const TaskStatus state = background::status(id, store_->home());
         if (!state.approval) throw Error("This run is not waiting for your OK.");
-        background::decide(id, state.approval->id, allow, store_->home(), choice);
+        if (state.approval->id != request) throw Error("This run asks something else now. Look at it again.");
+        background::decide(id, request, allow, store_->home(), choice);
         const bool chosen = choice >= 0 && static_cast<size_t>(choice) < state.approval->choices.size();
-        notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + state.approval->title);
+        notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + visible::line(state.approval->title));
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }
@@ -1802,8 +2001,7 @@ void Controller::background_apply(const std::string& id, const std::vector<std::
     std::thread([this, alive, id, paths, home] {
         std::string said;
         try {
-            const std::vector<std::string> done = background::apply(id, paths, home);
-            said = "Applied " + std::to_string(done.size()) + (done.size() == 1 ? " file" : " files") + " to this project: " + join(done, ", ") + ".";
+            said = background::apply(id, paths, home).words();
         } catch (const std::exception& error) {
             said = error.what();
         }
@@ -1855,12 +2053,12 @@ void Controller::open_background(const std::string& id) {
 
 void Controller::poll_background() {
     if (!store_) return;
-    // Every second: nothing is read or parsed unless the runs' folder, or the open background session, changed on disk.
+    // A session that is open elsewhere, such as a background run's, is followed as it goes, and opened here once it is
+    // free.
+    look_at_session(true);
+    // Every second: nothing is read or parsed unless the runs' folder changed on disk.
     {
-        const Session* open = session();
-        std::vector<fs::path> watched = {store_->home() / "background-tasks"};
-        if (open && starts_with(open->title, "Background: ")) watched.push_back(store_->folder() / (open->id + ".json"));
-        const std::string print = disk_print(watched, 2) + (running ? "r" : "-");
+        const std::string print = disk_print({store_->home() / "background-tasks"}, 2) + (running ? "r" : "-");
         if (print == background_print_) return;
         background_print_ = print;
     }
@@ -1893,13 +2091,6 @@ void Controller::poll_background() {
     } catch (const std::exception&) {
     }
     if (added) changed.emit();
-    // While a background run's session is open here, it is read again to watch it live.
-    const Session* current = session();
-    if (running || !current || !starts_with(current->title, "Background: ")) return;
-    if (const std::optional<Session> fresh = store_->reload(current->id); fresh && fresh->updated != current->updated) {
-        replace(*fresh);
-        changed.emit();
-    }
 }
 
 void Controller::discover_mcp(const std::string& name) {
@@ -1938,6 +2129,10 @@ void Controller::discover_mcp(const std::string& name) {
 
 void Controller::show_mcp_servers() {
     if (!store_) return;
+    if (const std::string unread = mcp::problem(store_->home()); !unread.empty()) {
+        notice.emit(unread);
+        return;
+    }
     // Servers are registered for every project in Mason's data folder; the mason command manages them.
     const std::vector<McpServer> servers = mcp::enabled(store_->home());
     // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
@@ -1953,12 +2148,15 @@ void Controller::show_mcp_servers() {
         return;
     }
     std::string text;
-    for (const McpServer& server : servers) text += server.name + ": " + (server.tools.empty() ? std::string("no tools allowed yet") : join(server.tools, ", ")) + "\n";
+    for (const McpServer& server : servers) {
+        text += server.name + ": " + (server.tools.empty() ? std::string("no tools allowed yet") : join(server.tools, ", ")) + "\n";
+        if (!server.env.empty()) text += "  environment: " + mcp::variable_names(server) + "\n";
+    }
     notice.emit(text + "\nEvery call asks first. Manage servers with /mcp in the mason command." + import_hint);
 }
 
 void Controller::undo(bool redo) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || running || !store_) return;
     Session updated = *current;
     try {
@@ -1970,7 +2168,9 @@ void Controller::undo(bool redo) {
         replace(updated);
         restored_at = std::chrono::steady_clock::now();
         std::string message = std::to_string(result->restored.size()) + (result->restored.size() == 1 ? " file " : " files ") + (redo ? "reapplied." : "put back.");
+        if (!result->saved.empty()) message += " " + result->saved;
         if (!result->skipped.empty()) message += " Changed since and left alone: " + join(result->skipped, ", ") + ".";
+        if (!result->kept.empty()) message += " Could not be put back: " + result->kept + ".";
         notice.emit(message);
     } catch (const std::exception& error) {
         notice.emit(error.what());
@@ -2016,6 +2216,7 @@ void Controller::run_task(Task& task, const std::string& label, TaskWork work) {
 void Controller::after_switch() {
     // The request that waits because its model can't read images carries on with whichever model is in use now.
     if (image_ask() && endpoint && !(*endpoint == run_endpoint_)) answer_images(true);
+    send_held();
     changed.emit();
 }
 
@@ -2058,6 +2259,19 @@ void Controller::use_loaded(const std::string& path) {
     preferences.save();
     load_failure.clear();
     after_switch();
+}
+
+bool Controller::drop_removed_servers() {
+    servers.erase(std::remove_if(servers.begin(), servers.end(), [](const RunningServer& server) { return !may_connect(server.endpoint.url); }), servers.end());
+    if (!endpoint || may_connect(endpoint->url)) return false;
+    Preferences preferences = Preferences::load();
+    if (preferences.last_endpoint == endpoint) {
+        preferences.last_endpoint.reset();
+        preferences.save();
+    }
+    endpoint.reset();
+    endpoint_name.clear();
+    return true;
 }
 
 void Controller::show_in_use() {
@@ -2139,7 +2353,7 @@ void Controller::read_memory_now() {
             // While a model loads it fills the memory: the reading from before says what it will have.
             if (!starting_path.empty() && memory.usable()) return;
             const bool moved = now.device != memory.device || now.devices != memory.devices || now.engine != memory.engine || std::abs(now.total_bytes - memory.total_bytes) > 0.04 * kGiB ||
-                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB;
+                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB || now.prompt_bytes != memory.prompt_bytes;
             memory = now;
             if (moved) memory_changed.emit();
         }, false);
@@ -2450,6 +2664,8 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         notice.emit(name + " can't be loaded. " + model.verdict() + ".");
         return;
     }
+    // The build is gone when the terminal installed another one and that has answered since.
+    if (std::error_code missing; !runtime_path.empty() && !fs::exists(runtime_path, missing)) runtime_path = llama::find();
     // Transformers weights run through Python, not llama.cpp.
     if (runtime_path.empty() && !model.transformers) {
         notice.emit("Install llama.cpp first; it runs GGUF models.");
@@ -2500,7 +2716,6 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
         starting_path.clear();
         starting_stage.clear();
         load_percent = -1;
-        held_message.clear();
         if (!endpoint && before) {
             endpoint = before;
             endpoint_name = before_name;
@@ -2508,10 +2723,12 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
             show_in_use();
         }
         read_memory_now();
-        // The newer choice that cancelled this one starts now.
-        if (auto next = std::exchange(next_load_, nullptr)) {
-            next();
-        } else if (image_ask()) {
+        // The newer choice that cancelled this one starts now, and what waited for a model waits for that one. Otherwise it
+        // goes back where it was typed.
+        const auto next = std::exchange(next_load_, nullptr);
+        if (next) next();
+        if (starting_path.empty()) held.give_back(drafts);
+        if (!next && image_ask()) {
             // The request still waits: the model it was using comes back for it.
             if (endpoint) after_switch();
             else if (const auto back = std::exchange(paused_model_, std::nullopt)) start_model(back->model, back->settings);
@@ -2566,7 +2783,11 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
                                      before->second.cache.layers == started->cache.layers;
                 preferences.setups[model.path] = {started->context, started->cpu_only, started->cache, by_hand};
             }
-            preferences.save();
+            try {
+                preferences.save(remember);
+            } catch (const std::exception& error) {
+                notice.emit(error.what());
+            }
             if (in_use) model_ready_now();
             // Started at a smaller size than asked, because the larger one did not fit (docs/design/run-fixes.md §3).
             if (!started->note.empty()) notice.emit(started->note);
@@ -2638,7 +2859,8 @@ void Controller::trash_model(const LocalModel& model) {
 }
 
 void Controller::install_runtime() {
-    // With a llama.cpp already here this is the update, which keeps the old build and offers to reload.
+    // With a llama.cpp already here this is the update, which keeps the old build until the new one has answered, and offers
+    // to reload.
     if (!runtime_path.empty()) {
         update_runtime();
         return;
@@ -2826,23 +3048,23 @@ void Controller::run_download(const UnfinishedDownload& job) {
     const fs::path folder = home();
     download = first;
     run_task(download_task_, "Downloading " + job.name, [this, job, alive, folder](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        const auto began = std::chrono::steady_clock::now();
-        const int64_t had = job.done();
+        // The speed is that of the connection there is now: it leaves out the bytes a resume found on disk, and a wait
+        // starts the measure again.
+        auto began = std::chrono::steady_clock::now();
+        int64_t had = job.done();
         auto last = began - std::chrono::seconds(1);
-        auto report = [&](int64_t done, int64_t all) {
+        DownloadState state;
+        state.name = job.name;
+        state.key = job.key();
+        state.done = had;
+        state.total = job.total();
+        auto show = [&] {
             const auto now = std::chrono::steady_clock::now();
-            if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
-            DownloadState state;
-            state.name = job.name;
-            state.key = job.key();
-            state.done = done;
-            state.total = all;
-            state.fraction = all > 0 ? static_cast<double>(state.done) / static_cast<double>(all) : 0;
-            // The speed counts this session's bytes only, not the ones a resume found on disk.
+            state.fraction = state.total > 0 ? static_cast<double>(state.done) / static_cast<double>(state.total) : 0;
             const double seconds = std::chrono::duration<double>(now - began).count();
             state.bytes_per_second = seconds > 1 ? static_cast<double>(std::max<int64_t>(0, state.done - had)) / seconds : 0;
-            state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
+            state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(state.total - state.done) / state.bytes_per_second : -1;
             post([this, state] {
                 if (!download) return;
                 const bool pausing = download->pausing;
@@ -2850,8 +3072,20 @@ void Controller::run_download(const UnfinishedDownload& job) {
                 download->pausing = pausing;
             });
         };
+        auto report = [&](int64_t done, int64_t all) {
+            if (done < state.done) had = done;
+            state.done = done;
+            state.total = all;
+            if (std::chrono::steady_clock::now() - last >= std::chrono::milliseconds(250) && *alive) show();
+        };
+        auto note = [&](const std::string& text) {
+            state.note = text;
+            began = std::chrono::steady_clock::now();
+            had = state.done;
+            if (*alive) show();
+        };
         try {
-            downloads::run(job, report, cancel, folder);
+            downloads::run(job, report, cancel, folder, downloads::Source(), note);
         } catch (const Cancelled&) {
             return [this] {
                 download.reset();

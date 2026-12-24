@@ -86,7 +86,7 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
         }
         int context=Math.Clamp(query.Context,0,20);
         var paths=Files(query.Under,query.Glob,ct);
-        Dictionary<string,HashSet<int>>? byRipgrep=UseRipgrep && Ripgrep() is {} rg?RipgrepMatches(rg,query,paths,ct):null;
+        Dictionary<string,HashSet<int>>? byRipgrep=UseRipgrep && Ripgrep(scope.Root) is {} rg?RipgrepMatches(rg,query,paths,ct):null;
         var output=new List<CodeGrepLine>();int seen=0;
         foreach(var path in paths)
         {
@@ -162,17 +162,9 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
         return paths;
     }
 
-    /// <summary>rg.exe on PATH, or one bundled beside Mason; null when there is none.</summary>
-    internal static string? Ripgrep()=>ripgrep.Value;
-    static readonly Lazy<string?> ripgrep=new(()=>
-    {
-        foreach(var folder in new[]{AppContext.BaseDirectory,Path.Combine(AppContext.BaseDirectory,"tools")}.Concat((Environment.GetEnvironmentVariable("PATH")??"").Split(Path.PathSeparator,StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)))
-        {
-            try{var candidate=Path.Combine(folder.Trim('"'),"rg.exe");if(File.Exists(candidate))return candidate;}
-            catch(ArgumentException){}
-        }
-        return null;
-    });
+    /// <summary>The rg.exe bundled with Mason, or the first on PATH that isn't the project's own; null when there is none.</summary>
+    internal static string? Ripgrep(string? project)=>bundled.Value??CodePrograms.Known("rg.exe",project);
+    static readonly Lazy<string?> bundled=new(()=>new[]{"rg.exe",Path.Combine("tools","rg.exe")}.Select(name=>Path.Combine(AppContext.BaseDirectory,name)).FirstOrDefault(File.Exists));
 
     /// <summary>The matching line numbers ripgrep finds in exactly these files, run directly (no shell) in batches that
     /// stay within the command-line limit.</summary>

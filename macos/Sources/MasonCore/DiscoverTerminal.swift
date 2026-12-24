@@ -27,8 +27,10 @@ public enum DiscoverText {
         }
     }
     /// The text without Mason's own colours.
-    static func bare(_ styled: String) -> String { styled.contains("\u{1B}") ? DiscoverRx.replace(styled, "\u{1B}\\[[0-9;]*m", "") : styled }
-    static func columns(_ styled: String) -> Int { bare(styled).unicodeScalars.reduce(0) { $0 + columns($1) } }
+    static func bare(_ styled: String) -> String {
+        styled.unicodeScalars.contains { $0 == "\u{1B}" || $0 == Visible.mark } ? DiscoverRx.replace(styled, "[\u{1B}\(Visible.mark)]\\[[0-9;]*m", "") : styled
+    }
+    public static func columns(_ styled: String) -> Int { bare(styled).unicodeScalars.reduce(0) { $0 + columns($1) } }
     /// Plain text cut to a width.
     static func cut(_ text: String, _ width: Int) -> String {
         if columns(text) <= width { return text }
@@ -222,7 +224,7 @@ public final class DiscoverLines {
         var bar = "", sum = 0.0, at = 0
         for part in parts {
             sum += part.share
-            let to = min(width, max(at, Int((sum * Double(width)).rounded())))
+            let to = min(width, max(at, Int(bounded: (sum * Double(width)).rounded())))
             bar += ink.paint(part.ink, String(repeating: "━", count: to - at))
             at = to
         }
@@ -230,7 +232,7 @@ public final class DiscoverLines {
     }
     /// "━━━━━━━━──  83%, 0.1 of 0.1 GB · 38 MB/s".
     public func progress(_ download: DiscoverDownload, _ width: Int) -> String {
-        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(download.fraction * 100))%, " + ModelsWords.downloadLine(done: download.received, total: download.total, bytesPerSecond: download.bytesPerSecond))
+        bar(width, [(download.fraction, ink.accent)]) + "  " + ink.faint("\(Int(bounded: download.fraction * 100))%, " + download.line)
     }
 
     /// How a build sits here and, with `says`, that it is on this computer, with the numbers and words of the model card.
@@ -366,6 +368,10 @@ public struct DiscoverDownload: Equatable {
     public var received: Int64
     public var total: Int64
     public var bytesPerSecond: Double?
-    public init(name: String, received: Int64, total: Int64, bytesPerSecond: Double? = nil) { self.name = name; self.received = received; self.total = total; self.bytesPerSecond = bytesPerSecond }
+    /// Why nothing arrives right now.
+    public var note: String?
+    public init(name: String, received: Int64, total: Int64, bytesPerSecond: Double? = nil, note: String? = nil) { self.name = name; self.received = received; self.total = total; self.bytesPerSecond = bytesPerSecond; self.note = note }
     public var fraction: Double { total > 0 ? min(1, max(0, Double(received) / Double(total))) : 0 }
+    /// "0.1 of 0.1 GB · 38 MB/s", or why nothing arrives: "Connection lost. Trying again in 8 seconds."
+    public var line: String { note ?? ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond) }
 }

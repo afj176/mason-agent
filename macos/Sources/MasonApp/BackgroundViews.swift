@@ -58,28 +58,37 @@ struct BackgroundRow: View {
     let task: MasonCore.BackgroundTask
     let status: TaskStatus
     let review: () -> Void
+    /// When its question came into view. An answer counts from a moment later, as on every card.
+    @State private var since = Date()
 
     var body: some View {
         let pill = BackgroundTasks.pill(status)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            BackgroundPill(text: pill)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(task.name).lineLimit(1)
-                Text(BackgroundTasks.stateLine(task, status, outcome: BackgroundTasks.outcome(task.id, home: model.dataHome)))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                BackgroundPill(text: pill)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.name).lineLimit(1)
+                    Text(status.approval != nil ? BackgroundTasks.workplace(task) : BackgroundTasks.stateLine(task, status, outcome: BackgroundTasks.outcome(task.id, home: model.dataHome)))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                if let approval = status.approval {
+                    Button("Allow") { answer(approval, allow: true) }
+                    Button("Deny") { answer(approval, allow: false) }
+                }
+                if pill == "Done" { Button("Review") { review() }.help("Choose the files to apply") }
+                if status.session != nil { Button("Open") { model.openBackgroundSession(task.id) }.help("Watch the run in its session") }
+                if status.active { Button("Stop") { stop() } }
             }
-            Spacer(minLength: 4)
-            if let approval = status.approval {
-                Button("Allow") { answer(approval, allow: true) }.help(approval.title)
-                Button("Deny") { answer(approval, allow: false) }
-            }
-            if pill == "Done" { Button("Review") { review() }.help("Choose the files to apply") }
-            if status.session != nil { Button("Open") { model.openBackgroundSession(task.id) }.help("Watch the run in its session") }
-            if status.active { Button("Stop") { stop() } }
+            // It is answered here, so all of the question stands here (docs/design/review-fixes.md §22).
+            if let approval = status.approval { BackgroundQuestion(asked: approval) }
         }
+        .onAppear { since = Date() }
+        .onChange(of: status.approval?.id) { since = Date() }
     }
 
     func answer(_ approval: TaskApproval, allow: Bool) {
+        guard Date().timeIntervalSince(since) >= QuestionLine.glance, !model.keyHeldDown else { return }
         do { try BackgroundTasks.decide(task.id, request: approval.id, allow: allow, home: model.dataHome) } catch { model.notice = model.describe(error) }
         model.refreshBackground()
     }
@@ -215,24 +224,34 @@ struct BackgroundDoneCard: View {
     }
 }
 
+/// All of what a run asks: the command or the edit, a command's shell and folder, and why or what changes.
+struct BackgroundQuestion: View {
+    let asked: TaskApproval
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CommandBox(text: asked.title)
+            if let place = asked.place {
+                Text(Visible.line(place)).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if !asked.detail.isEmpty { ScrolledText(text: asked.detail, size: 11, lines: 11).foregroundStyle(.secondary) }
+        }
+    }
+}
+
 /// In a background run's session: what the run is waiting on, with Allow and Deny. The answer goes to the run's
 /// worker, as /bg allow and /bg deny do.
 struct BackgroundApprovalCard: View {
     @EnvironmentObject var model: AppModel
     let task: MasonCore.BackgroundTask
     let approval: TaskApproval
+    /// When this question came into view. An answer counts from a moment later, as on every card.
+    @State private var since = Date()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(BackgroundTasks.needsOK, systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
-            Text(approval.title).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(6)
-            if !approval.detail.isEmpty {
-                ScrollView {
-                    Text(approval.detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }
-                .frame(maxHeight: 160)
-            }
+            BackgroundQuestion(asked: approval)
             HStack {
                 Button("Allow") { answer(true) }.keyboardShortcut(.defaultAction)
                 Spacer()
@@ -243,9 +262,12 @@ struct BackgroundApprovalCard: View {
         .background(Brand.caution.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.5)))
         .padding(.horizontal, 16).padding(.top, 8)
+        .onAppear { since = Date() }
+        .onChange(of: approval.id) { since = Date() }
     }
 
     func answer(_ allow: Bool) {
+        guard Date().timeIntervalSince(since) >= QuestionLine.glance, !model.keyHeldDown else { return }
         do { try BackgroundTasks.decide(task.id, request: approval.id, allow: allow, home: model.dataHome) } catch { model.notice = model.describe(error) }
         model.refreshBackground()
     }

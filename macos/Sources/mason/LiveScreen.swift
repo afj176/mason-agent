@@ -12,6 +12,8 @@ final class LiveScreen: @unchecked Sendable {
     let started: Date
     /// Whether any answer text was printed, so the caller does not print the answer again.
     private(set) var answered = false
+    /// The first half of a line break, when a piece of the answer ended with it: it waits for the second.
+    private var returned = false
     /// The lines a finished call prints; by default its mark and words.
     var describe: ((Activity, LiveItem) -> [String])?
     private enum Printed { case nothing, text, row }
@@ -68,7 +70,9 @@ final class LiveScreen: @unchecked Sendable {
                 // Output that is not a terminal: the text exactly as it arrived.
                 if !lines.isEmpty { Term.frame(print: lines, live: []); lines = [] }
                 if last != .text { Term.emit("\n") }
-                Term.emit(text)
+                let whole = (returned && last == .text ? "\r" : "") + text
+                returned = whole.unicodeScalars.last == "\r"
+                Term.emit(returned ? String(whole.unicodeScalars.dropLast()) : whole)
                 last = .text; answered = true
             case .lines(let block):
                 if last != .text { lines.append("") }
@@ -88,7 +92,9 @@ final class LiveScreen: @unchecked Sendable {
             case .marker(let text):
                 // The same muted line as Windows: "  ── Context compacted · 26k → 14k ──".
                 if last == .text { lines.append("") }
-                lines.append(Term.paint(Term.dim, "  ── " + text + " ──"))
+                // A whole sentence about a chat is wrapped and stands without the dashes.
+                if text.count > 60 { lines += Term.wrap(text, max(30, Term.width - 4)).map { Term.paint(Term.dim, "  " + $0) } }
+                else { lines.append(Term.paint(Term.dim, "  ── " + text + " ──")) }
                 last = .row
             case .partial:
                 break
@@ -172,14 +178,15 @@ final class LiveScreen: @unchecked Sendable {
                 let time = LiveScreen.seconds(item.elapsed(now: now))
                 let words = Term.clip(item.text, max(10, width - 12))
                 lines.append("  " + Term.paint(Term.accent, spinner(now)) + " " + words + Term.paint(Term.dim, "  " + time))
-                if let tail = item.output.split(separator: "\n").last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                // A program that draws its line again starts it over with a return.
+                if let tail = item.output.split(whereSeparator: \.isNewline).last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                     lines.append(Term.paint(Term.dim, Term.clip("    │ " + String(tail), width)))
                 }
             default: break
             }
         }
         if let draft, !draft.isEmpty {
-            lines.append(Term.paint(Term.dim, Term.clip("  " + spinner(now) + " Enter queues · start with ! to steer  › " + draft, width)))
+            lines.append(Term.paint(Term.dim, Term.clip("  " + spinner(now) + " " + draft, width)))
             return lines
         }
         // One phase phrase (live-runs.md, "One activity line"): Getting ready, Thinking, Writing, Working or Checking, never a row's

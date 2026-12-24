@@ -131,7 +131,7 @@ private:
     std::string files_part_shown_, engine_part_shown_, engine_beside_shown_;
     /// What a moving download changes: these words and bars, and nothing else.
     SegmentBar *panel_bar_ = nullptr, *engine_bar_ = nullptr;
-    Gtk::Label *panel_line_ = nullptr, *disk_title_ = nullptr, *disk_text_ = nullptr, *engine_work_ = nullptr;
+    Gtk::Label *panel_line_ = nullptr, *panel_note_ = nullptr, *disk_title_ = nullptr, *disk_text_ = nullptr, *engine_work_ = nullptr;
     Gtk::Box* engine_notice_ = nullptr;
     void build_panels(Gtk::Box& body);
     void refresh_panels();
@@ -169,7 +169,7 @@ private:
     Gtk::Switch usual_;
     Gtk::Button* again_ = nullptr;
     SegmentBar* download_bar_ = nullptr;
-    Gtk::Label* download_line_ = nullptr;
+    Gtk::Label *download_line_ = nullptr, *download_note_ = nullptr;
     void build_files(Gtk::Box& body);
     void refresh_files();
     void build_folders();

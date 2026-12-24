@@ -288,16 +288,14 @@ struct FileReader: View {
 final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var problem = ""
     let view: WKWebView
+    private let gate: LoopbackGate
     private var pages: PagePreview?
 
     override init() {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        gate = LoopbackGate(configuration)
         view = WKWebView(frame: .zero, configuration: configuration)
         super.init()
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
-            if let rules { self?.view.configuration.userContentController.add(rules) }
-        }
         view.navigationDelegate = self
     }
 
@@ -308,7 +306,7 @@ final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
             let served = try pages ?? PagePreview(workspace: folder)
             pages = served
             guard let url = URL(string: served.address(of: path)) else { problem = "\(path) could not be shown."; return }
-            view.load(URLRequest(url: url))
+            gate.load { [view] in _ = view.load(URLRequest(url: url)) }
         } catch {
             problem = "The project's pages could not be served."
         }
@@ -318,7 +316,7 @@ final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
 
     func stop() {
         view.stopLoading()
-        view.loadHTMLString("", baseURL: nil)
+        gate.load { [view] in _ = view.loadHTMLString("", baseURL: nil) }
         pages?.stop(); pages = nil
     }
 
@@ -335,7 +333,11 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
     @Published var picking = false
     @Published var serving = false
     @Published var busy = false
+    /// The command that starts the project's server, while the user is asked about it, and what a yes starts.
+    @Published private(set) var question: (ask: ApprovalRequest, command: String, workflow: String, port: Int, session: UUID)?
     let view: WKWebView
+    /// A page here may load only from this computer: its own requests to other hosts are blocked too.
+    private let gate: LoopbackGate
     /// The project page shown, or empty when a server's address is shown.
     var page = ""
     private var pages: PagePreview?
@@ -344,14 +346,10 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
 
     override init() {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.addUserScript(WKUserScript(source: SitePreview.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        gate = LoopbackGate(configuration)
         view = WKWebView(frame: .zero, configuration: configuration)
         super.init()
-        // A page here may load only from this computer: its own requests to other hosts are blocked too.
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
-            if let rules { self?.view.configuration.userContentController.add(rules) }
-        }
         configuration.userContentController.add(self, name: "mason")
         view.navigationDelegate = self
     }
@@ -368,7 +366,7 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
         guard workspace != root else { return }
         pages?.stop(); pages = nil
         stopServer()
-        root = workspace; page = ""; picked = nil; note = ""
+        root = workspace; page = ""; picked = nil; note = ""; question = nil
         guard let folder = try? Workspace(path: workspace), let made = try? PagePreview(workspace: folder) else { note = "The project's pages could not be served."; return }
         pages = made
         if folder.exists("index.html") { open("index.html") } else { note = "Type the path of an HTML page in this project, or start its development server." }
@@ -382,14 +380,14 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
             guard let url = URL(string: text), WebsiteState.loopback(url) else { note = "The Website panel shows this project's pages and servers on this computer (127.0.0.1 or localhost), not the web."; return }
             page = ""
             note = "Showing \(text)."
-            view.load(URLRequest(url: url))
+            gate.load { [view] in _ = view.load(URLRequest(url: url)) }
             return
         }
         guard let folder = try? Workspace(path: root), folder.exists(text), ["html", "htm"].contains((text as NSString).pathExtension.lowercased()),
               let pages, let url = URL(string: pages.address(of: text)) else { note = "\(text) is not an HTML page in this project."; return }
         page = text
         note = "Showing \(text)."
-        view.load(URLRequest(url: url))
+        gate.load { [view] in _ = view.load(URLRequest(url: url)) }
     }
 
     func togglePick() {
@@ -410,20 +408,41 @@ final class WebsiteState: NSObject, ObservableObject, WKScriptMessageHandler, WK
         }
     }
 
-    func startServer(workflow: String, port: String) {
+    /// The command is one of the project's own, so it starts once a rule, the access level or the user allowed it
+    /// (docs/design/review-fixes.md §4).
+    func startServer(workflow: String, port: String, for session: Session) {
         guard !busy, let folder = try? Workspace(path: root) else { return }
         guard !workflow.isEmpty, let number = Int(port) else { note = "Name the workflow that starts the server, and the port it listens on."; return }
+        question = nil
+        do {
+            switch try ProjectCommand.server(workflow, in: folder, session: session) {
+            case .starts(let command): run(command, of: workflow, port: number, in: folder)
+            case .refused: note = ProjectCommand.refusedWords
+            case .asks(let ask, let command): question = (ask, command, workflow, number, session.id); note = ""
+            }
+        } catch { note = (error as? MasonError)?.description ?? error.localizedDescription }
+    }
+
+    private func run(_ command: String, of workflow: String, port: Int, in folder: Workspace) {
         busy = true
         note = "Starting \(workflow) with your account, and waiting for port \(port)…"
         Task {
             do {
-                let started = try await SitePreview.DevServer(workspace: folder, workflow: workflow, port: number)
+                let started = try await SitePreview.DevServer(workspace: folder, workflow: workflow, command: command, port: port)
                 server = started
                 serving = true
                 open(started.address)
             } catch { note = (error as? MasonError)?.description ?? error.localizedDescription }
             busy = false
         }
+    }
+
+    func answer(allow: Bool) {
+        guard let asked = question, let folder = try? Workspace(path: root) else { return }
+        question = nil
+        guard allow else { note = "The server was not started."; return }
+        ProjectCommand.allowServer(asked.command, session: asked.session)
+        if !busy { run(asked.command, of: asked.workflow, port: asked.port, in: folder) }
     }
 
     func stopServer() {
@@ -467,7 +486,7 @@ struct WebsitePanel: View {
     var conversation: [PreviewItem] {
         var seen: Set<String> = [], items: [PreviewItem] = []
         for turn in session.turns {
-            for item in PreviewItem.items(in: turn.answer, changes: turn.undone ? [] : turn.changes) where seen.insert(item.id).inserted { items.append(item) }
+            for item in PreviewItem.items(in: turn.answer, changes: turn.listed) where seen.insert(item.id).inserted { items.append(item) }
         }
         return items
     }
@@ -493,6 +512,13 @@ struct WebsitePanel: View {
         }
     }
 
+    func startServer() {
+        let start = { [state, session, name = workflow.trimmingCharacters(in: .whitespaces), number = port.trimmingCharacters(in: .whitespaces)] in
+            state.startServer(workflow: name, port: number, for: session)
+        }
+        if model.trusts(session.workspace, then: { _ in start() }) { start() }
+    }
+
     var website: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -510,10 +536,19 @@ struct WebsitePanel: View {
                 HStack {
                     TextField("Workflow", text: $workflow).textFieldStyle(.roundedBorder).help("A workflow in mason.workflows.json that starts the project's server")
                     TextField("Port", text: $port).textFieldStyle(.roundedBorder).frame(width: 70)
-                    Button(state.serving ? "Stop" : "Start") {
-                        if state.serving { state.stopServer() } else { state.startServer(workflow: workflow.trimmingCharacters(in: .whitespaces), port: port.trimmingCharacters(in: .whitespaces)) }
+                    Button(state.serving ? "Stop" : "Start") { if state.serving { state.stopServer() } else { startServer() } }
+                        .disabled(state.busy)
+                }
+            }
+            if let asked = state.question?.ask {
+                VStack(alignment: .leading, spacing: 8) {
+                    CommandBox(text: asked.title)
+                    if !asked.place.isEmpty { Text(Visible.line(asked.place)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle) }
+                    Text(Visible.text(asked.detail)).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Allow once") { state.answer(allow: true) }.buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                        Button("Decline") { state.answer(allow: false) }.buttonStyle(ShellButtonStyle(size: 13))
                     }
-                    .disabled(state.busy)
                 }
             }
             if !state.note.isEmpty {
@@ -546,7 +581,7 @@ extension AppModel {
 
     /// Runs one of the commands the app shares with the command line, and shows what it says.
     func hostCommand(_ name: String, _ rest: String, in session: Session) {
-        guard let workspace = try? Workspace(path: session.workspace) else { notice = "The project folder is no longer available."; return }
+        guard let workspace = try? Workspace(session) else { notice = "The project folder is no longer available."; return }
         let home = store?.folder.deletingLastPathComponent() ?? DataHome.url
         let automatic = session.permission.allowsAuto && !session.askOnly
         // Background runs belong to the project, also when this session is a background run's worktree.
@@ -559,13 +594,12 @@ extension AppModel {
                     let said = try await Delivery.command(rest, workspace: workspace, home: home)
                     notice = said.text
                     // Feedback to act on is put in the request box for the user to send.
-                    if let request = said.request { draft = request }
+                    if let request = said.request { drafts.putBack(request, in: .session(session.id)) }
                 case "/task", "/tasks": notice = try await BackgroundTasks.taskCommand(rest, workspace: project, endpoint: endpoint, permission: automatic ? .auto : (session.askOnly ? .readOnly : session.permission), program: masonProgram, home: home)
                 case "/bg":
                     // A run in a folder without Git asks first, as the Run in the background button does.
-                    let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
-                    let first = rest.split(separator: " ").first.map { $0.lowercased() } ?? ""
-                    if !verbs.contains(first), !BackgroundTasks.isRepository(project) {
+                    let read = try BackgroundCommand.read(rest, of: BackgroundTasks.all(workspace: project, home: home).count)
+                    if read.verb == .start, !read.doubtful, !BackgroundTasks.isRepository(project) {
                         backgroundAsk = rest
                         backgroundAsking = true
                         return
@@ -590,7 +624,7 @@ extension AppModel {
                     notice = try ToolRows.command(rest, session: self.session ?? session, workspace: workspace, home: home)
                     toolsRevision += 1
                 case "/access":
-                    guard var current = self.session, current.id == session.id else { return }
+                    guard self.session?.id == session.id, var current = editable() else { return }
                     notice = Access.command(rest, session: &current, home: home)
                     save(current)
                 case "/update":

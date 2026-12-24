@@ -2,6 +2,7 @@
 
 #include "agent.hpp"
 #include "sandbox.hpp"
+#include "saved_file.hpp"
 #include "shell.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -22,29 +24,39 @@ namespace mason {
 
 namespace {
 
-bool send_all(int descriptor, const char* data, size_t size) {
+/// Waits until a socket can be read, or written. False when that takes too long, or once `stop` can be read: the relay ends.
+bool ready(int descriptor, short events, int stop, int milliseconds) {
+    pollfd waiting[2] = {{descriptor, events, 0}, {stop, POLLIN, 0}};
+    int found = 0;
+    while ((found = poll(waiting, 2, milliseconds)) < 0 && errno == EINTR) {}
+    return found > 0 && waiting[1].revents == 0;
+}
+
+bool send_all(int descriptor, int stop, const char* data, size_t size) {
     size_t sent = 0;
     while (sent < size) {
-        const ssize_t count = ::send(descriptor, data + sent, size - sent, MSG_NOSIGNAL);
-        if (count <= 0) return false;
-        sent += static_cast<size_t>(count);
+        const ssize_t count = ::send(descriptor, data + sent, size - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (count > 0) sent += static_cast<size_t>(count);
+        else if (count == 0 || (errno != EAGAIN && errno != EINTR) || !ready(descriptor, POLLOUT, stop, 120000)) return false;
     }
     return true;
 }
 
-bool send_all(int descriptor, const std::string& text) { return send_all(descriptor, text.data(), text.size()); }
+bool send_all(int descriptor, int stop, const std::string& text) { return send_all(descriptor, stop, text.data(), text.size()); }
 
-/// Carries bytes both ways until one side closes, two minutes pass in silence, or the limit is reached.
-long long pump(int a, int b, long long moved, long long limit) {
-    pollfd waiting[2] = {{a, POLLIN, 0}, {b, POLLIN, 0}};
+/// Carries bytes both ways until one side closes, two minutes pass in silence, the limit is reached or the relay ends.
+long long pump(int a, int b, long long moved, long long limit, int stop = -1) {
+    pollfd waiting[3] = {{a, POLLIN, 0}, {b, POLLIN, 0}, {stop, POLLIN, 0}};
     char chunk[32 * 1024];
     while (moved < limit) {
-        if (poll(waiting, 2, 120000) <= 0) break;
+        const int found = poll(waiting, 3, 120000);
+        if (found < 0 && errno == EINTR) continue;
+        if (found <= 0 || waiting[2].revents != 0) break;
         bool ended = false;
         for (int side = 0; side < 2 && !ended; side++) {
             if (waiting[side].revents == 0) continue;
             const ssize_t count = recv(waiting[side].fd, chunk, sizeof chunk, 0);
-            if (count <= 0 || !send_all(side == 0 ? b : a, chunk, static_cast<size_t>(count))) ended = true;
+            if (count <= 0 || !send_all(side == 0 ? b : a, stop, chunk, static_cast<size_t>(count))) ended = true;
             else moved += count;
         }
         if (ended) break;
@@ -73,12 +85,34 @@ std::vector<RelayAddress> lookup(const std::string& host) {
     return found;
 }
 
-int connected(const RelayAddress& target) {
+/// Looks a name up while the relay lives. The system's lookup can't be stopped and may take half a minute, so it has a
+/// thread of its own, which knows nothing of the relay and is left behind when the relay ends first.
+std::vector<RelayAddress> looked_up(const std::string& host, int stop) {
+    struct Found {
+        std::mutex lock;
+        std::condition_variable there;
+        std::optional<std::vector<RelayAddress>> addresses;
+    };
+    const auto found = std::make_shared<Found>();
+    std::thread([found, host] {
+        std::vector<RelayAddress> addresses = lookup(host);
+        const std::lock_guard<std::mutex> hold(found->lock);
+        found->addresses = std::move(addresses);
+        found->there.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> hold(found->lock);
+    while (!found->there.wait_for(hold, std::chrono::milliseconds(50), [&] { return found->addresses.has_value(); })) {
+        pollfd ending{stop, POLLIN, 0};
+        if (poll(&ending, 1, 0) > 0) return {};
+    }
+    return *found->addresses;
+}
+
+/// Connects within 15 seconds, unless the relay ends before that.
+int connected(const RelayAddress& target, int stop) {
     const bool six = target.bytes.size() == 16;
-    const int descriptor = socket(six ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int descriptor = socket(six ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (descriptor < 0) return -1;
-    timeval timeout{15, 0};
-    setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     int result = -1;
     if (six) {
         sockaddr_in6 address{};
@@ -93,7 +127,13 @@ int connected(const RelayAddress& target) {
         std::memcpy(&address.sin_addr, target.bytes.data(), 4);
         result = connect(descriptor, reinterpret_cast<sockaddr*>(&address), sizeof address);
     }
+    if (result != 0 && errno == EINPROGRESS && ready(descriptor, POLLOUT, stop, 15000)) {
+        int problem = 0;
+        socklen_t size = sizeof problem;
+        if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &problem, &size) == 0 && problem == 0) result = 0;
+    }
     if (result != 0) { close(descriptor); return -1; }
+    fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) & ~O_NONBLOCK);
     return descriptor;
 }
 
@@ -155,18 +195,27 @@ namespace network_settings {
 
 const char* const kHelp = "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off";
 
+namespace {
+constexpr const char* kComputer = "The internet setting of this computer";
+constexpr const char* kProjects = "The internet settings of your projects";
+/// What network.json says; "ask" when nothing was chosen, or by a word Mason doesn't know.
+std::string mode_from(const json& saved) {
+    const json value = saved_file::object(saved);
+    const std::string word = value.contains("mode") && !value["mode"].is_null() ? value["mode"].get<std::string>() : "";
+    return word == "offline" || word == "off" ? "off" : word == "web" ? "web" : "ask";
+}
+}  // namespace
+
 std::string mode(const fs::path& home) {
-    std::error_code failure;
-    if (!fs::exists(home / "network.json", failure)) return "ask";
+    // "off" may be what a file says that can't be read, so it counts as off until then (docs/design/review-fixes.md §26).
     try {
-        const json value = json::parse(read_file(home / "network.json"), nullptr, false);
-        const json saved = value.is_object() && value.contains("mode") ? value["mode"] : json();
-        const std::string word = saved.is_string() ? saved.get<std::string>() : "";
-        return word == "offline" ? "off" : word == "web" ? "web" : "ask";
+        return saved_file::read(home / "network.json", kComputer, mode_from);
     } catch (const std::exception&) {
-        return "ask";
+        return "off";
     }
 }
+
+std::string computer_problem(const fs::path& home) { return saved_file::problem(home / "network.json", kComputer, mode_from); }
 
 std::string mode(const Session& session, const fs::path& home) {
     // "default" is what the access picker saved for web only before 2.19.
@@ -187,32 +236,22 @@ std::string project_key(const std::string& project) {
 
 std::string project_mode(const fs::path& home, const std::string& project) {
     if (project.empty()) return "";
-    std::error_code failure;
-    if (!fs::exists(home / "network-projects.json", failure)) return "";
-    try {
-        const json value = json::parse(read_file(home / "network-projects.json"), nullptr, false);
-        const std::string key = project_key(project);
-        if (!value.is_object() || !value.contains(key) || !value[key].is_string()) return "";
-        const std::string word = value[key].get<std::string>();
-        return word == "ask" || word == "web" || word == "off" ? word : "";
-    } catch (const std::exception&) {
-        return "";
-    }
+    const json value = saved_file::read_or_nothing(home / "network-projects.json", saved_file::object);
+    const std::string key = project_key(project);
+    if (!value.contains(key) || !value[key].is_string()) return "";
+    const std::string word = value[key].get<std::string>();
+    return word == "ask" || word == "web" || word == "off" ? word : "";
 }
+
+std::string projects_problem(const fs::path& home) { return saved_file::problem(home / "network-projects.json", kProjects, saved_file::object); }
 
 void set_project(const fs::path& home, const std::string& project, const std::string& mode) {
     if (project.empty()) return;
     if (!mode.empty() && mode != "ask" && mode != "web" && mode != "off") throw Error("Use ask, web or off.");
-    json value = json::object();
-    try {
-        const json read = json::parse(read_file(home / "network-projects.json"), nullptr, false);
-        if (read.is_object()) value = read;
-    } catch (const std::exception&) {
-    }
+    json value = saved_file::to_change(home / "network-projects.json", kProjects, saved_file::object);
     if (mode.empty()) value.erase(project_key(project));
     else value[project_key(project)] = mode;
-    fs::create_directories(home);
-    write_file_atomic(home / "network-projects.json", value.dump(2));
+    saved_file::write(home / "network-projects.json", value.dump(2), kProjects, saved_file::object);
 }
 
 const std::array<const char*, 3>& modes() {
@@ -232,14 +271,22 @@ std::string describe(const std::string& mode) {
 }
 
 void set_computer(const fs::path& home, const std::string& mode) {
+    if (mode != "ask" && mode != "default" && mode != "web" && mode != "off") throw Error("Use ask, web, off or default.");
+    const fs::path file = home / "network.json";
+    saved_file::to_change(file, kComputer, mode_from);
     if (mode == "ask" || mode == "default") {
         std::error_code ignored;
-        fs::remove(home / "network.json", ignored);
+        fs::remove(file, ignored);
         return;
     }
-    if (mode != "web" && mode != "off") throw Error("Use ask, web, off or default.");
     fs::create_directories(home);
-    write_file_atomic(home / "network.json", json{{"mode", mode == "web" ? "web" : "offline"}}.dump());
+    saved_file::write(file, json{{"mode", mode == "web" ? "web" : "offline"}}.dump(), kComputer, mode_from);
+}
+
+std::string chat_note(const fs::path& home) {
+    const std::string unread = home.empty() ? "" : computer_problem(home);
+    if (!unread.empty()) return "Saved with this conversation. " + unread + " It counts as off, so Web stays off.";
+    return !home.empty() && web(home) ? "" : "The internet is off on this computer, so the web tools are not offered. Change it in Settings, under Internet.";
 }
 
 bool asks(const fs::path& home) { return mode(home) == "ask"; }
@@ -251,39 +298,37 @@ bool web(const Session& session, const fs::path& home) { return (session.permiss
 
 void forget(const fs::path& home, const std::string& workspace, const std::string& host) {
     ApprovalRules saved(home, workspace);
+    saved.may_change();
     for (size_t index = saved.rules().size(); index-- > 0;) {
         if (saved.rules()[index].tool == "network" && to_lower(saved.rules()[index].prefix) == to_lower(host)) saved.remove(index);
     }
 }
 
-std::set<std::string> chat_hosts(const fs::path& home) {
+namespace {
+constexpr const char* kChatHosts = "The sites always allowed in Chat";
+std::set<std::string> hosts_from(const json& saved) {
     std::set<std::string> hosts;
-    std::error_code failure;
-    if (!fs::exists(home / "chat-hosts.json", failure)) return hosts;
-    const json value = json::parse(read_file(home / "chat-hosts.json"), nullptr, false);
-    if (!value.is_array()) return hosts;
-    for (const json& item : value) {
-        if (item.is_string()) hosts.insert(to_lower(item.get<std::string>()));
-    }
+    for (const json& item : saved_file::list(saved)) hosts.insert(to_lower(item.get<std::string>()));
     return hosts;
 }
-
-namespace {
 void save_chat_hosts(const fs::path& home, const std::set<std::string>& hosts) {
-    fs::create_directories(home);
-    write_file_atomic(home / "chat-hosts.json", json(std::vector<std::string>(hosts.begin(), hosts.end())).dump(1));
+    saved_file::write(home / "chat-hosts.json", json(std::vector<std::string>(hosts.begin(), hosts.end())).dump(1), kChatHosts, hosts_from);
 }
 }  // namespace
 
+std::set<std::string> chat_hosts(const fs::path& home) { return saved_file::read_or_nothing(home / "chat-hosts.json", hosts_from); }
+
+std::string chat_hosts_problem(const fs::path& home) { return saved_file::problem(home / "chat-hosts.json", kChatHosts, hosts_from); }
+
 void allow_in_chat(const fs::path& home, const std::string& host) {
-    std::set<std::string> hosts = chat_hosts(home);
+    std::set<std::string> hosts = saved_file::to_change(home / "chat-hosts.json", kChatHosts, hosts_from);
     if (hosts.size() >= 512) throw Error("At most 512 hosts can be always allowed in Chat.");
     hosts.insert(network_policy::host(host, 443));
     save_chat_hosts(home, hosts);
 }
 
 void forget_in_chat(const fs::path& home, const std::string& host) {
-    std::set<std::string> hosts = chat_hosts(home);
+    std::set<std::string> hosts = saved_file::to_change(home / "chat-hosts.json", kChatHosts, hosts_from);
     hosts.erase(to_lower(host));
     save_chat_hosts(home, hosts);
 }
@@ -294,7 +339,7 @@ std::set<std::string> always_allowed(const fs::path& home, const std::string& wo
     std::set<std::string> hosts;
     const ApprovalRules saved(home, workspace);
     for (const ApprovalRules::Rule& rule : saved.rules()) {
-        if (rule.tool == "network") hosts.insert(to_lower(rule.prefix));
+        if (rule.tool == "network" && rule.allow) hosts.insert(to_lower(rule.prefix));
     }
     return hosts;
 }
@@ -318,9 +363,13 @@ std::string session_command(const std::string& rest, Session& session, const fs:
     const std::string now = mode(session, home);
     std::string said = "This session: " + describe(now);
     if (now != "off") said += " An answer lasts for that request; Always keeps a host for this project.";
-    said += "\nThe computer's setting is " + mode(home) + ".";
-    const std::set<std::string> allowed = always_allowed(home, session.workspace);
+    const std::string unread_computer = computer_problem(home);
+    said += "\n" + (unread_computer.empty() ? "The computer's setting is " + mode(home) + "." : unread_computer + " It counts as off.");
+    const std::set<std::string> allowed = always_allowed(home, session.listed_under());
     if (!allowed.empty()) said += "\nAlways allowed in this project: " + join(std::vector<std::string>(allowed.begin(), allowed.end()), ", ");
+    for (const std::string& unread : {ApprovalRules(home, session.listed_under()).problem(), projects_problem(home)}) {
+        if (!unread.empty()) said += "\n" + unread;
+    }
     return said;
 }
 
@@ -333,20 +382,23 @@ std::string command(const std::string& rest, const fs::path& home) {
                "/network computer off       New sessions and Chat have no internet\n"
                "/network computer default   Back to ask";
     }
-    const std::string now = mode(home);
-    return "On this computer, new sessions start with: " + describe(now) + (now == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+    const std::string now = mode(home), unread = computer_problem(home);
+    return (unread.empty() ? "On this computer, new sessions start with: " + describe(now) + (now == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.")
+                           : unread + " It counts as off, so new sessions and Chat have no web tools.") +
            "\nOnly HTTPS to public hosts is reachable: not this computer, not your local network, not plain HTTP.";
 }
 
 }  // namespace network_settings
 
-NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only)
-    : approve_(std::move(approve)), resolve_(resolve ? resolve : Resolve(lookup)), custom_resolve_(static_cast<bool>(resolve)), public_only_(public_only) {
+NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only) : approve_(std::move(approve)), resolve_(std::move(resolve)), public_only_(public_only) {
     folder_ = fs::temp_directory_path() / ("mason-relay-" + new_id().substr(0, 12));
     fs::create_directories(folder_);
     ::chmod(folder_.c_str(), 0700);
     listener_ = unix_socket(socket_path().string(), true);
-    if (listener_ < 0) {
+    stop_ = eventfd(0, EFD_CLOEXEC);
+    if (listener_ < 0 || stop_ < 0) {
+        if (listener_ >= 0) close(listener_);
+        if (stop_ >= 0) close(stop_);
         std::error_code ignored;
         fs::remove_all(folder_, ignored);
         throw Error("The network relay could not start.");
@@ -356,12 +408,16 @@ NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only)
 
 NetworkRelay::~NetworkRelay() {
     {
-        std::lock_guard<std::mutex> guard(lock_);
-        stopped_ = true;
+        const std::lock_guard<std::mutex> guard(lock_);
+        over_->store(true);
     }
-    shutdown(listener_, SHUT_RDWR);
-    close(listener_);
+    changed_.notify_all();
+    const uint64_t one = 1;
+    if (write(stop_, &one, sizeof one) < 0) {}
     if (thread_.joinable()) thread_.join();
+    for (Connection& connection : connections_) connection.thread.join();
+    close(listener_);
+    close(stop_);
     std::error_code ignored;
     fs::remove_all(folder_, ignored);
 }
@@ -381,47 +437,92 @@ void NetworkRelay::allow(const std::string& key) {
     decided_[to_lower(key)] = true;
 }
 
+void NetworkRelay::forget_declined() {
+    std::lock_guard<std::mutex> guard(lock_);
+    std::erase_if(decided_, [](const auto& item) { return !item.second; });
+}
+
+void NetworkRelay::command_began() {
+    const std::lock_guard<std::mutex> guard(lock_);
+    if (commands_++ == 0 && over_->load()) over_ = make_cancel();
+}
+
+void NetworkRelay::command_ended() {
+    std::set<std::string> unanswered;
+    {
+        const std::lock_guard<std::mutex> guard(lock_);
+        if (--commands_ > 0) return;
+        over_->store(true);
+        unanswered = asking_;
+    }
+    changed_.notify_all();
+    // The command's result says why it did not get there.
+    for (const std::string& host : unanswered) record("not answered in time: " + host);
+}
+
 void NetworkRelay::serve() {
-    while (true) {
+    while (ready(listener_, POLLIN, stop_, -1)) {
         const int client = accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
         if (client < 0) {
-            std::lock_guard<std::mutex> guard(lock_);
-            if (stopped_) return;
+            // Too many files are open, say. It is tried again in a moment.
+            ready(-1, 0, stop_, 100);
             continue;
         }
-        // Each tunnel has its own thread; it ends with its connection, and holds nothing of the relay's once that is gone.
-        std::thread([this, client] { handle(client); }).detach();
+        CancelToken over;
+        {
+            const std::lock_guard<std::mutex> guard(lock_);
+            over = over_;
+        }
+        connections_.remove_if([](Connection& earlier) {
+            if (!earlier.ended) return false;
+            earlier.thread.join();
+            return true;
+        });
+        Connection& made = connections_.emplace_back();
+        try {
+            // Each connection has its own thread, which ends with it.
+            made.thread = std::thread([this, client, over, &made] {
+                try { handle(client, over); } catch (const std::exception&) {}
+                close(client);
+                made.ended = true;
+            });
+        } catch (const std::system_error&) {
+            connections_.pop_back();
+            close(client);
+        }
     }
 }
 
-bool NetworkRelay::allowed(const std::string& host) {
-    // One question at a time, and one answer for each host while this relay lives.
-    std::lock_guard<std::mutex> one(asking_);
-    {
-        std::lock_guard<std::mutex> guard(lock_);
-        const auto earlier = decided_.find(host);
-        if (earlier != decided_.end()) return earlier->second;
-    }
-    const bool answer = approve_ && approve_(host);
-    std::lock_guard<std::mutex> guard(lock_);
-    decided_[host] = answer;
+std::optional<bool> NetworkRelay::allowed(const std::string& host, const CancelToken& over) {
+    const WaitClock::Wait waiting(waits_);
+    std::unique_lock<std::mutex> guard(lock_);
+    // One question for each host, however many connections want it, and one answer while this relay lives.
+    changed_.wait(guard, [&] { return over->load() || !asking_.count(host); });
+    if (const auto earlier = decided_.find(host); earlier != decided_.end()) return earlier->second;
+    if (over->load()) return std::nullopt;
+    asking_.insert(host);
+    guard.unlock();
+    std::optional<bool> answer;
+    try { answer = approve_ ? approve_(host, over) : false; } catch (const std::exception&) {}
+    guard.lock();
+    asking_.erase(host);
+    if (answer) decided_[host] = *answer;
+    guard.unlock();
+    changed_.notify_all();
     return answer;
 }
 
-void NetworkRelay::handle(int client) {
-    timeval timeout{15, 0};
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+void NetworkRelay::handle(int client, const CancelToken& over) {
     std::string head;
     char buffer[2048];
     size_t end = std::string::npos;
     while (head.size() < 8192 && (end = head.find("\r\n\r\n")) == std::string::npos) {
-        const ssize_t count = recv(client, buffer, sizeof buffer, 0);
-        if (count <= 0) { close(client); return; }
+        const ssize_t count = ready(client, POLLIN, stop_, 15000) ? recv(client, buffer, sizeof buffer, 0) : -1;
+        if (count <= 0) return;
         head.append(buffer, static_cast<size_t>(count));
     }
     auto refuse = [&](const std::string& status, const std::string& reason) {
-        send_all(client, "HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + std::to_string(reason.size() + 1) + "\r\n\r\n" + reason + "\n");
-        close(client);
+        send_all(client, stop_, "HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + std::to_string(reason.size() + 1) + "\r\n\r\n" + reason + "\n");
     };
     const std::vector<std::string> words = split(head.substr(0, head.find("\r\n")), ' ', false);
     if (end == std::string::npos || words.size() != 3 || !starts_with(words[2], "HTTP/")) {
@@ -457,16 +558,18 @@ void NetworkRelay::handle(int client) {
         record("refused: " + utf8_prefix(authority, 80));
         return refuse("403 Forbidden", error.what());
     }
-    if (!allowed(key)) {
+    const std::optional<bool> answer = allowed(key, over);
+    if (!answer) return;  // nobody waits for it any more
+    if (!*answer) {
         record("denied by you: " + key);
         return refuse("403 Forbidden", "The user did not allow " + key + ".");
     }
     // The name is looked up here, outside the sandbox, and only a public address is connected to.
     int upstream = -1;
-    for (RelayAddress target : resolve_(name)) {
-        if (!custom_resolve_) target.port = port;
+    for (RelayAddress target : resolve_ ? resolve_(name) : looked_up(name, stop_)) {
+        if (!resolve_) target.port = port;
         if (public_only_ && !network_policy::is_public(target.bytes)) continue;
-        upstream = connected(target);
+        upstream = connected(target, stop_);
         break;
     }
     if (upstream < 0) {
@@ -475,7 +578,7 @@ void NetworkRelay::handle(int client) {
     }
     std::string early = head.substr(end + 4);
     if (tunnel) {
-        send_all(client, "HTTP/1.1 200 Connection established\r\n\r\n");
+        send_all(client, stop_, "HTTP/1.1 200 Connection established\r\n\r\n");
     } else {
         // The request goes on in origin form, one request per connection, without anything meant for the proxy.
         std::string forwarded = words[0] + " " + path + " " + words[2] + "\r\n";
@@ -489,9 +592,8 @@ void NetworkRelay::handle(int client) {
     }
     // Anything the client sent after the request's head already belongs to the exchange.
     long long moved = static_cast<long long>(early.size());
-    if (early.empty() || send_all(upstream, early)) moved = pump(client, upstream, moved, 4LL * 1024 * 1024 * 1024);
+    if (early.empty() || send_all(upstream, stop_, early)) moved = pump(client, upstream, moved, 4LL * 1024 * 1024 * 1024, stop_);
     close(upstream);
-    close(client);
     record("allowed: " + key + ", " + std::to_string(moved) + " bytes");
 }
 

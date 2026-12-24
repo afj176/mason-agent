@@ -268,10 +268,10 @@ public struct DesignState: Equatable, Sendable {
     static func svgSize(_ text: String) -> (Int, Int)? {
         guard let tag = Rx.first(#"<svg\b[^>]*>"#, in: text, options: [.caseInsensitive])?.first else { return nil }
         if let box = Rx.first(#"viewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']"#, in: tag, options: [.caseInsensitive]),
-           let width = Double(box[1]), let height = Double(box[2]), width > 0, height > 0 { return (Int(width.rounded()), Int(height.rounded())) }
+           let width = Double(box[1]), let height = Double(box[2]), width > 0, height > 0 { return (Int(bounded: width.rounded()), Int(bounded: height.rounded())) }
         if let width = Rx.first(#"\swidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']"#, in: tag).flatMap({ Double($0[1]) }),
            let height = Rx.first(#"\sheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']"#, in: tag).flatMap({ Double($0[1]) }), width > 0, height > 0 {
-            return (Int(width.rounded()), Int(height.rounded()))
+            return (Int(bounded: width.rounded()), Int(bounded: height.rounded()))
         }
         return nil
     }
@@ -279,7 +279,7 @@ public struct DesignState: Equatable, Sendable {
     /// DESIGN.md's first `# ` heading, without "design system" said again: "# Kiln design system" → Kiln.
     public static func systemName(fromDesign text: String) -> String? {
         guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("# ") }) else { return nil }
-        var name = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        var name = line.dropFirst(2).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         name = name.replacingOccurrences(of: #"(?i)\s*[-—:·]?\s*design\s+system\s*$"#, with: "", options: .regularExpression)
         name = name.replacingOccurrences(of: #"(?i)^design\s+system\s*[-—:·]?\s*"#, with: "", options: .regularExpression)
         name = name.trimmingCharacters(in: .whitespaces)
@@ -382,18 +382,17 @@ public struct DesignState: Equatable, Sendable {
 
     // MARK: the design system in use, saved per project
 
-    static func choicesFile(_ home: URL) -> URL { home.appendingPathComponent("design-systems.json") }
+    static func choices(_ home: URL) -> SavedFile<[String: String]> { SavedFile(home.appendingPathComponent("design-systems.json"), "The saved design systems") }
 
     public static func savedSystem(_ workspace: Workspace, home: URL = DataHome.url) -> String? {
-        guard let data = try? Data(contentsOf: choicesFile(home)), let saved = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        let saved = (try? choices(home).read()) ?? [:]
         return saved[workspace.root.path]
     }
 
     public static func chooseSystem(_ folder: String, workspace: Workspace, home: URL = DataHome.url) throws {
-        var saved = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: choicesFile(home)))) ?? [:]
+        var saved = try choices(home).toChange() ?? [:]
         saved[workspace.root.path] = folder
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(saved).write(to: choicesFile(home), options: .atomic)
+        try choices(home).write(JSONEncoder().encode(saved))
     }
 }
 
@@ -590,7 +589,7 @@ public enum DesignComments {
         let text = (comment.element ?? comment.quote).replacingOccurrences(of: "\n", with: " ")
         let what = comment.elementDescription.map { "the \($0)" } ?? "an element"
         return "On \(comment.path), \(what) (selector `\(comment.selector ?? "")`" + (text.isEmpty ? "" : ", text “\(text)”")
-            + ", at \(Int(comment.x ?? 0)),\(Int(comment.y ?? 0))): \(comment.note)"
+            + ", at \(Int(bounded: comment.x ?? 0)),\(Int(bounded: comment.y ?? 0))): \(comment.note)"
     }
 }
 
@@ -645,10 +644,10 @@ public enum DesignTextEdit {
     }
 }
 
-/// Changes made in the Design tab (Edit text, Keep on knobs, Keep this one) are file changes of the session, so
-/// Changes, Undo run and Rewind cover them (§4.7). They join the latest request's changes, merged per file as the
-/// model's own writes are, since they are made on what that request drew; a session with no request yet gets a turn
-/// of its own named by what was done.
+/// Changes made in the Design tab (Edit text, Keep on knobs, Keep this one) are file changes of the session, so the
+/// Changes list, Undo file and Undo all cover them (§4.7). They are kept beside the latest request's own, merged per file
+/// as the model's writes are: they are yours, so Undo run and Rewind leave them (docs/design/review-fixes.md §2). A session
+/// with no request yet gets a turn of its own named by what was done.
 public enum DesignRecord {
     /// Said when the Design tab is asked to change files while a run works on the session.
     public static let busy = "Mason is working on this session. Change the design when the run ends."
@@ -662,10 +661,11 @@ public enum DesignRecord {
         session.pendingNote = note.contains(header) ? note + "\n" + item : note + "\n\n" + header + "\n" + item
     }
 
-    /// The files' text now; nil for a file that does not exist.
-    public static func read(_ workspace: Workspace, _ paths: [String]) -> [String: String?] {
+    /// The files' text before a change; nil for a file that does not exist. One that is there and can't be read is an error
+    /// before anything is written: Undo could not bring back what is in it, and would remove the file as a new one.
+    public static func read(_ workspace: Workspace, _ paths: [String]) throws -> [String: String?] {
         var found: [String: String?] = [:]
-        for path in paths { found[path] = workspace.exists(path) ? (try? workspace.read(path)) : nil }
+        for path in paths { found[path] = try workspace.exists(path) ? workspace.read(path) : nil }
         return found
     }
 
@@ -677,19 +677,17 @@ public enum DesignRecord {
             let old = before[path] ?? nil
             let new: String? = workspace.exists(path) ? (try? workspace.read(path)) : nil
             guard old != new else { continue }
+            let change = FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil, yours: true)
             if session.turns.isEmpty {
                 var turn = Turn(request: note, firstActivity: session.activities.count)
                 turn.started = Date(); turn.finished = Date()
+                turn.firstMessage = session.messages.count
+                turn.changes = [change]
                 session.turns.append(turn)
-            }
-            let last = session.turns.count - 1
-            if let index = session.turns[last].changes.firstIndex(where: { $0.path == path }) {
-                session.turns[last].changes[index].after = new ?? ""
-                session.turns[last].changes[index].afterBlob = nil
-                session.turns[last].changes[index].afterMissing = new == nil ? true : nil
-            } else {
-                session.turns[last].changes.append(FileChange(path: path, before: old, after: new ?? "", afterMissing: new == nil ? true : nil))
-            }
+            } else { session.turns[session.turns.count - 1].add(yours: change) }
+            let turn = session.turns[session.turns.count - 1].id
+            // That you kept or undid the file was said of how it was before this.
+            session.decisions?.removeAll { $0.path == path && $0.turn == turn }
             changed.append(path)
             // A user change of a frame is a version of it, and the frame is not checked until Mason looks again
             // (design-live.md §1, §5).
@@ -706,7 +704,7 @@ public enum DesignRecord {
     public static func textEdit(_ session: inout Session, workspace: Workspace, frame: String, old: String, new: String, selector: String, description: String,
                                 x: Double = 0, y: Double = 0) throws -> DesignTextEdit.Outcome {
         let path = DesignState.normalize(frame)
-        let before = read(workspace, [path])
+        let before = try read(workspace, [path])
         let outcome = try DesignTextEdit.apply(workspace, frame: path, old: old, new: new, selector: selector, description: description, x: x, y: y)
         DesignTextEdit.record(outcome, in: &session)
         if case .written(let note) = outcome { record(&session, workspace: workspace, before: before, paths: [path], note: note) }
@@ -715,8 +713,11 @@ public enum DesignRecord {
 
     /// Keep on knobs, recorded: each changed value written into the frame or tokens.css.
     public static func keepKnobs(_ session: inout Session, workspace: Workspace, values: [(DesignKnob, String)], frame: DesignFrame, state: DesignState) throws -> [String] {
-        let files = [frame.path] + (state.system?.tokensFile.map { [$0] } ?? [])
-        let before = read(workspace, files)
+        // Only the files these knobs are in have to be readable.
+        var files: [String] = []
+        if values.contains(where: { $0.0.source == .frame }) { files.append(frame.path) }
+        if let tokens = state.system?.tokensFile, values.contains(where: { $0.0.source == .tokens }) { files.append(tokens) }
+        let before = try read(workspace, files)
         var lines: [String] = []
         for (knob, value) in values {
             let file = try DesignKnobs.keep(workspace, knob: knob, value: value, frame: frame, state: state)
@@ -732,7 +733,7 @@ public enum DesignRecord {
         let pick = DesignState.normalize(chosen)
         guard let original = state.frame(pick)?.variantOf else { throw MasonError("\(pick) is not a variant.") }
         let involved = [original] + state.frames.filter { $0.variantOf == original }.map(\.path)
-        let before = read(workspace, involved)
+        let before = try read(workspace, involved)
         // What Keep this one replaces is saved as versions first, so nothing a variant did is lost (design-live.md §5).
         for path in involved { if let text = before[path] ?? nil { DesignVersions.save(workspace, frame: path, content: text, who: path == pick ? "mason" : "you", request: DesignWords.keepThisOne) } }
         let moves = try DesignVariants.keep(workspace, chosen: pick, state: state)
@@ -829,9 +830,9 @@ public enum DesignInline {
 
     /// The command line's copy of an ```svg block: .mason/out/reply-N.svg (a free name). Returns the path shown.
     public static func saveSVG(_ block: Block, workspace: Workspace) throws -> String {
-        let folder = workspace.root.appendingPathComponent(".mason/out")
+        let folder = try workspace.resolve(".mason/out")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let file = DesignExport.free("reply-\(block.number).svg", in: folder)
+        let file = DesignExport.free("reply-\(block.number).svg", in: folder, mark: "-")
         try still(block.text, complete: true).write(to: file, atomically: true, encoding: .utf8)
         return ".mason/out/" + file.lastPathComponent
     }
@@ -941,10 +942,10 @@ public struct DesignCard: Equatable, Sendable {
     /// The frame Open in Design focuses.
     public var focus: String?
 
-    /// The frames a run wrote that are still there.
+    /// The frames a run wrote, and those you changed after it, that are still there.
     public static func framesWritten(_ turn: Turn, state: DesignState) -> [DesignFrame] {
         guard !turn.undone else { return [] }
-        return turn.changes.filter { !$0.deleted }.compactMap { state.frame($0.path) }
+        return turn.listed.filter { !$0.deleted }.compactMap { state.frame($0.path) }
     }
 
     /// True when the run also changed files that are not frames, so Ready to review shows below.
@@ -970,7 +971,7 @@ public struct DesignCard: Equatable, Sendable {
             cards.append(card)
         }
         if !turn.undone, let system = state.systems.first(where: { system in
-            [system.designFile, system.tokensFile].compactMap { $0 }.allSatisfy { file in turn.changes.contains { $0.path == file && !$0.deleted } } && system.designFile != nil && system.tokensFile != nil
+            [system.designFile, system.tokensFile].compactMap { $0 }.allSatisfy { file in turn.listed.contains { $0.path == file && !$0.deleted } } && system.designFile != nil && system.tokensFile != nil
         }) {
             let tokens = system.tokensFile.flatMap { try? workspace?.read($0) }.map(DesignState.tokens) ?? state.tokens
             var card = DesignCard(kind: .system, headline: DesignWords.made(system.name), line: DesignWords.madeLine, action: DesignWords.open)
@@ -1325,7 +1326,7 @@ public enum DesignFrameScript {
     public static let readScroll = "[window.scrollX || 0, window.scrollY || 0]"
     public static func scroll(_ point: [Double]) -> String? {
         guard point.count == 2, point.allSatisfy({ $0.isFinite }), point != [0, 0] else { return nil }
-        return "window.scrollTo(\(Int(point[0])), \(Int(point[1])));"
+        return "window.scrollTo(\(Int(bounded: point[0])), \(Int(bounded: point[1])));"
     }
 
     static func quoted(_ text: String) -> String {

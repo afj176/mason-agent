@@ -45,6 +45,9 @@ public static partial class CodeDesignRender
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException) { return []; }
     }
 
+    /// <summary>How long the preview may take for one step, such as opening the page. Checks shorten it.</summary>
+    internal static TimeSpan Patience { get; set; } = TimeSpan.FromSeconds(20);
+
     static bool Loopback(Uri uri) => uri.Scheme is "http" or "https" && (uri.IsLoopback || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A page at the frame's size: a project file in the sandbox (as frames are), or a loopback preview URL with
@@ -62,17 +65,31 @@ public static partial class CodeDesignRender
         await using var context = await browser.NewContextAsync(new() { ViewportSize = new() { Width = w, Height = h }, ServiceWorkers = ServiceWorkerPolicy.Block, AcceptDownloads = false });
         await context.RouteAsync("**/*", async route =>
         {
-            if (Uri.TryCreate(route.Request.Url, UriKind.Absolute, out var u) && (Loopback(u) || u.Scheme is "data" or "blob")) await route.ContinueAsync();
-            else try { await route.AbortAsync(); } catch (PlaywrightException) { }
+            if (!Uri.TryCreate(route.Request.Url, UriKind.Absolute, out var u)) u = null;
+            if (u?.Scheme is "data" or "blob") await route.ContinueAsync();
+            // The browser itself reaches no address at all, this computer's included, so the preview's files are fetched for it.
+            else try { if (u != null && await Fetch(route, u) is { } answer) await route.FulfillAsync(new() { Response = answer }); else await route.AbortAsync(); } catch (PlaywrightException) { }
         });
         var page = await context.NewPageAsync();
-        page.SetDefaultTimeout(20000);
-        await page.GotoAsync(url.ToString(), new() { WaitUntil = WaitUntilState.Load, Timeout = 20000 });
+        page.SetDefaultTimeout((float)Patience.TotalMilliseconds);
+        await page.GotoAsync(url.ToString(), new() { WaitUntil = WaitUntilState.Load });
         try { await page.EvaluateAsync("() => document.fonts ? document.fonts.ready.then(() => true) : true"); } catch (PlaywrightException) { }
         await page.WaitForTimeoutAsync(400);
         var shot = await page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
         string elements = "[]"; try { elements = await page.EvaluateAsync<string>(ElementsScript); } catch (PlaywrightException) { }
         return (shot, Elements(elements));
+    }
+
+    /// <summary>The preview's answer to a request; null when the address, or one it redirects to, is not on this computer.</summary>
+    static async Task<IAPIResponse?> Fetch(IRoute route, Uri url)
+    {
+        for (int hops = 0; hops < 6 && Loopback(url); hops++)
+        {
+            var answer = await route.FetchAsync(new() { Url = url.ToString(), MaxRedirects = 0 });
+            if (answer.Status is not (301 or 302 or 303 or 307 or 308) || !answer.Headers.TryGetValue("location", out var next)) return answer;
+            url = new Uri(url, next);
+        }
+        return null;
     }
 
     static readonly ConcurrentDictionary<string, Process> previews = new(StringComparer.OrdinalIgnoreCase);
@@ -83,13 +100,15 @@ public static partial class CodeDesignRender
         catch (Exception e) when (e is SocketException or OperationCanceledException or IOException) { return false; }
     }
 
-    /// <summary>Starts the project's preview from its launch file when nothing answers on its port yet, and waits for it.</summary>
-    static async Task EnsurePreview(string workspace, (string Url, string? Command, string[] Arguments, int Port) launch, CancellationToken ct)
+    /// <summary>Starts the project's preview from its launch file when nothing answers on its port yet and the user lets it,
+    /// and waits for it.</summary>
+    static async Task EnsurePreview(string workspace, (string Url, string? Command, string[] Arguments, int Port) launch, Func<string, string[], Task<bool>> mayStart, CancellationToken ct)
     {
         if (launch.Port <= 0 || await Answers(launch.Port, ct)) return;
         if (launch.Command is not { Length: > 0 } command) throw new IOException("The preview is not running.");
         if (!previews.TryGetValue(workspace, out var running) || running.HasExited)
         {
+            if (!await mayStart(command, launch.Arguments)) throw new IOException("The preview was not started.");
             var start = new ProcessStartInfo(CodeCommand.ResolveExecutable(command, workspace)) { WorkingDirectory = workspace, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var a in launch.Arguments) start.ArgumentList.Add(a);
             var process = Process.Start(start) ?? throw new IOException("The preview did not start.");
@@ -110,9 +129,10 @@ public static partial class CodeDesignRender
     /// <summary>Compare: the frame and the built page at the frame's size, region by region. The built page is the page the
     /// run named or the one matching the frame's name, from the launch file's preview or as a project file. Throws
     /// InvalidOperationException with the empty-state words when there is no page to open.</summary>
-    /// <param name="startPreview">The app's Compare may start the launch file's preview; the agent's own check never
-    /// starts commands: it uses a preview already listening, else the project's page as a static file.</param>
-    public static async Task<DesignCompareResult> Compare(string workspace, string frame, string? namedPage, CancellationToken ct, bool startPreview = true)
+    /// <param name="mayStart">Asked before the launch file's preview is started, with its program and arguments. Without it
+    /// nothing is started, as in the agent's own check: that uses a preview already listening, else the project's page as a
+    /// static file.</param>
+    public static async Task<DesignCompareResult> Compare(string workspace, string frame, string? namedPage, CancellationToken ct, Func<string, string[], Task<bool>>? mayStart = null)
     {
         frame = CodeDesign.Normalize(frame);
         var folder = CodeDesign.FolderOf(workspace) ?? CodeDesign.Folder;
@@ -120,15 +140,15 @@ public static partial class CodeDesignRender
         var (w, h) = SizeOf(workspace, frame, null);
         var file = DesignCompare.MatchingPage(workspace, frame, namedPage);
         var launch = DesignCompare.Launch(workspace);
-        if (!startPreview && launch is { } listening && (listening.Port <= 0 || !await Answers(listening.Port, ct)) && file != null) launch = null;
+        if (mayStart == null && launch is { } listening && (listening.Port <= 0 || !await Answers(listening.Port, ct)) && file != null) launch = null;
         string target, label, shown;
         if (launch is { } l)
         {
             var path = file != null ? DesignCompare.ServedPath(file) : namedPage is { Length: > 0 } && namedPage.StartsWith('/') ? namedPage : "/" + (Path.GetFileNameWithoutExtension(frame) is "home" or "index" ? "" : Path.GetFileNameWithoutExtension(frame));
             target = l.Url + path; shown = path == "/" ? "/" : path;
             label = new Uri(target).Authority + path;
-            if (!startPreview && (l.Port <= 0 || !await Answers(l.Port, ct))) throw new InvalidOperationException(CodeDesign.Words.CompareEmpty);
-            try { await EnsurePreview(workspace, l, ct); }
+            if (mayStart == null && (l.Port <= 0 || !await Answers(l.Port, ct))) throw new InvalidOperationException(CodeDesign.Words.CompareEmpty);
+            try { if (mayStart != null) await EnsurePreview(workspace, l, mayStart, ct); }
             catch (Exception e) when (e is IOException or TimeoutException or System.ComponentModel.Win32Exception or InvalidOperationException) { throw new InvalidOperationException(CodeDesign.Words.CompareEmpty, e); }
         }
         else if (file != null) { target = file; shown = "/" + file; label = file; }
@@ -141,7 +161,8 @@ public static partial class CodeDesignRender
         var (framePng, frameElements) = await Shoot(browser, workspace, frame, w, h, deadline.Token);
         (byte[] Png, IReadOnlyList<DesignElement> Elements) built;
         try { built = await Shoot(browser, workspace, target, w, h, deadline.Token); }
-        catch (PlaywrightException e) { throw new InvalidOperationException(CodeDesign.Words.CompareEmpty, e); }
+        // A server that takes the request and never answers ends in the second one.
+        catch (Exception e) when (e is PlaywrightException or TimeoutException) { throw new InvalidOperationException(CodeDesign.Words.CompareEmpty, e); }
         var a = DesignPng.Decode(framePng); var b = DesignPng.Decode(built.Png);
         var regions = DesignCompare.Regions(a, b);
         var diffs = DesignCompare.Differences(regions, frameElements, built.Elements);
@@ -149,10 +170,15 @@ public static partial class CodeDesignRender
         return new(frame, shown, label, w, h, framePng, built.Png, DesignCompare.DifferencePicture(a, b, shownRegions), diffs);
     }
 
+    /// <summary>Compare as the user opens it: the project's preview server may be started once the user lets it
+    /// (docs/design/review-fixes.md §4).</summary>
+    public static Task<DesignCompareResult> Compare(string settingsRoot, CodeSession session, string frame, string? namedPage, Func<CodeApproval, CancellationToken, Task<bool>> ask, CancellationToken ct) =>
+        Compare(session.Workspace, frame, namedPage, ct, (command, arguments) => CodeProjectCommand.Preview(settingsRoot, session, command, arguments, ask, ct));
+
     /// <summary>Saves Compare's two pictures under .mason/out/design/ and returns their paths (for Fix the differences).</summary>
     public static (string Frame, string Built) SaveCompare(string workspace, DesignCompareResult result)
     {
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var stem = CodeDesign.StemOf(result.Frame);
         File.WriteAllBytes(Path.Combine(dir, stem + "-frame.png"), result.FramePng);
@@ -171,7 +197,7 @@ public static partial class CodeDesignRender
             await v.Page.EvaluateAsync("(svg) => { const d = document.createElement('div'); d.innerHTML = svg; document.documentElement.appendChild(d.firstChild); }", svg);
             return await v.Page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Clip = new() { X = 0, Y = 0, Width = w, Height = h } });
         }, ct);
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var name = CodeDesign.StemOf(frame) + "-drawing.png";
         await File.WriteAllBytesAsync(Path.Combine(dir, name), png, ct);
@@ -199,7 +225,7 @@ public static partial class CodeDesignRender
             await v.Page.WaitForTimeoutAsync(60);
             return (one, await Crop());
         }, ct);
-        var dir = Path.Combine(workspace, ".mason", "out", "design");
+        var dir = CodePaths.InMason(workspace, "out", "design");
         Directory.CreateDirectory(dir);
         var stem = CodeDesign.StemOf(frame) + "-adjust-" + number;
         await File.WriteAllBytesAsync(Path.Combine(dir, stem + "-before.png"), before, ct);

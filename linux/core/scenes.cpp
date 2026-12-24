@@ -1,9 +1,11 @@
 #include "scenes.hpp"
 #include "computer.hpp"
+#include "numbers.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
-#include <regex>
 #include <set>
 #include <tuple>
 
@@ -76,15 +78,12 @@ std::string base_name(const std::string& path) {
 }
 
 /// The last number a pattern's first or second group matched, as the summary at the end of the output wins.
-std::optional<int> last_count(const std::string& output, const std::regex& pattern) {
+std::optional<int> last_count(const std::string& output, const rx::regex& pattern) {
     std::optional<int> best;
-    for (auto it = std::sregex_iterator(output.begin(), output.end(), pattern); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(output.begin(), output.end(), pattern); it != rx::sregex_iterator(); ++it) {
         for (size_t group = 1; group < it->size(); group++) {
             if (!(*it)[group].matched) continue;
-            try {
-                best = std::stoi((*it)[group].str());
-            } catch (const std::exception&) {
-            }
+            if (const auto count = whole_number((*it)[group].str())) best = count;
             break;
         }
     }
@@ -95,13 +94,13 @@ bool failure_line(const std::string& line) {
     for (const char* glyph : {"✗", "✕", "×", "✘", "● "}) {
         if (starts_with(line, glyph)) return true;
     }
-    static const std::regex pattern(R"(^(?:FAIL\b|FAILED\b|ERROR\b|error(?:\s+[A-Za-z]+\d+)?:|[\w./\\-]+\(\d+(?:,\d+)?\):\s*error|AssertionError|Traceback|npm ERR!))", std::regex::icase);
-    return std::regex_search(line, pattern);
+    static const rx::regex pattern(R"(^(?:FAIL\b|FAILED\b|ERROR\b|error(?:\s+[A-Za-z]+\d+)?:|[\w./\\-]+\(\d+(?:,\d+)?\):\s*error|AssertionError|Traceback|npm ERR!))", rx::regex::icase);
+    return rx::regex_search(line, pattern);
 }
 
 bool summary_line(const std::string& line) {
-    static const std::regex pattern(R"(^(?:Tests?:|Test Suites:|Failed!\s+-|FAILED \(|=+.*(?:passed|failed)))", std::regex::icase);
-    return std::regex_search(line, pattern);
+    static const rx::regex pattern(R"(^(?:Tests?:|Test Suites:|Failed!\s+-|FAILED \(|=+.*(?:passed|failed)))", rx::regex::icase);
+    return rx::regex_search(line, pattern);
 }
 
 }  // namespace
@@ -233,41 +232,41 @@ CommandSummary command(const Activity& activity) {
     CommandSummary summary;
     std::string output = replace_all(activity.result, "\r\n", "\n");
     // Mason writes "exit N" on the first line of a command's result.
-    static const std::regex exit_line(R"(^exit (-?\d+)\n?)");
-    std::smatch match;
-    if (std::regex_search(output, match, exit_line)) {
-        try {
-            summary.exit_code = std::stoi(match[1].str());
-        } catch (const std::exception&) {
-        }
+    static const rx::regex exit_line(R"(^exit (-?\d+)\n?)");
+    rx::smatch match;
+    if (rx::regex_search(output, match, exit_line)) {
+        summary.exit_code = whole_number(match[1].str());
         output = match.suffix().str();
     }
     summary.output = output;
     summary.truncated = output.find("[Output clipped at 64 KiB.]") != std::string::npos || output.find(" KiB omitted …]") != std::string::npos || activity.result.size() >= 8000;
 
-    static const std::regex passed(R"((\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+))", std::regex::icase);
-    static const std::regex failed_count(R"((\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+))", std::regex::icase);
+    static const rx::regex passed(R"((\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+))", rx::regex::icase);
+    static const rx::regex failed_count(R"((\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+))", rx::regex::icase);
     summary.passed = last_count(output, passed);
     summary.failed = last_count(output, failed_count);
 
     std::vector<std::string> lines = split(output, '\n');
     // Python's unittest prints "Ran 6 tests in 0.002s" then "OK" or "FAILED (failures=1, errors=1)".
     if (!summary.passed) {
-        static const std::regex ran(R"(^Ran (\d+) tests? in )");
-        static const std::regex broken(R"(^FAILED \(([^)]*)\))");
-        static const std::regex part(R"((failures|errors)=(\d+))");
+        static const rx::regex ran(R"(^Ran (\d+) tests? in )");
+        static const rx::regex broken(R"(^FAILED \(([^)]*)\))");
+        static const rx::regex part(R"((failures|errors)=(\d+))");
         std::optional<int> total;
         int bad = 0;
         for (const std::string& line : lines) {
-            if (std::regex_search(line, match, ran)) total = std::stoi(match[1].str());
-            else if (std::regex_search(line, match, broken)) {
+            if (rx::regex_search(line, match, ran)) total = whole_number(match[1].str());
+            else if (rx::regex_search(line, match, broken)) {
                 bad = 0;
                 const std::string inside = match[1].str();
-                for (auto it = std::sregex_iterator(inside.begin(), inside.end(), part); it != std::sregex_iterator(); ++it) bad += std::stoi((*it)[2].str());
+                for (auto it = rx::sregex_iterator(inside.begin(), inside.end(), part); it != rx::sregex_iterator(); ++it) {
+                    const int count = whole_number((*it)[2].str()).value_or(0);
+                    bad += std::min(count, std::numeric_limits<int>::max() - bad);
+                }
             }
         }
         if (total) {
-            summary.passed = *total - bad;
+            summary.passed = std::max(0, *total - bad);
             if (!summary.failed && bad > 0) summary.failed = bad;
         }
     }

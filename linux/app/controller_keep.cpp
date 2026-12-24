@@ -22,7 +22,7 @@ bool Controller::review_when_done() const {
 }
 
 void Controller::set_review_when_done(bool on) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || running) return;
     Session updated = *current;
     access_tools::set_review_when_done(updated, on);
@@ -46,7 +46,7 @@ void Controller::set_keep_defaults(const mason::keep::Defaults& chosen) {
 }
 
 void Controller::set_changes_mode(mason::keep::Mode mode) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || running) return;
     Session updated = *current;
     mason::keep::set_mode(updated, mode);
@@ -54,7 +54,7 @@ void Controller::set_changes_mode(mason::keep::Mode mode) {
 }
 
 void Controller::set_commit_after_run(bool on) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current || running) return;
     Session updated = *current;
     updated.commit_after_run = on;
@@ -158,46 +158,46 @@ void apply(Controller& controller, const Session* current, bool running, Operati
 
 void Controller::keep_file(const std::string& path) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::keep_file(s, where, path); }, [this](Session& s) { keep(s); }, [](const std::string&) {}, false, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::keep_file(s, where, path); }, [this](Session& s) { keep(s); }, [](const std::string&) {}, false, restored_at);
 }
 
 void Controller::keep_all() {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::keep_all(s, where); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, false, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::keep_all(s, where); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, false, restored_at);
 }
 
 void Controller::undo_file(const std::string& path) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_file(s, where, path); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::undo_file(s, where, path); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
 void Controller::undo_all() {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_all(s, where); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::undo_all(s, where); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
 void Controller::undo_part(const std::string& path, size_t hunk) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_part(s, where, path, hunk); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::undo_part(s, where, path, hunk); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
 void Controller::undo_run(const std::string& turn_id) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_run(s, where, turn_id); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::undo_run(s, where, turn_id); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
 void Controller::keep_these(const std::vector<std::string>& paths) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::keep_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, false, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::keep_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, false, restored_at);
 }
 
 void Controller::undo_these(const std::vector<std::string>& paths) {
     const fs::path where = home_or_default(home());
-    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+    apply(*this, editable(), running, [&](Session& s) { return mason::keep::undo_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
 std::optional<std::string> Controller::rewind(const std::string& turn_id, mason::keep::Rewind what) {
-    const Session* current = session();
+    const Session* current = editable();
     if (!current) return std::nullopt;
     if (running) {
         notice.emit("Stop the run first, then rewind.");
@@ -211,7 +211,7 @@ std::optional<std::string> Controller::rewind(const std::string& turn_id, mason:
     const std::string request = current->turns[index].request;
     const fs::path where = home_or_default(home());
     bool done = false;
-    apply(*this, current, running, [&](Session& s) { done = true; return mason::keep::rewind(s, where, index, what); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, what != mason::keep::Rewind::Conversation, restored_at);
+    apply(*this, current, running, [&](Session& s) { const mason::keep::Outcome outcome = mason::keep::rewind(s, where, index, what); done = true; return outcome; }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, what != mason::keep::Rewind::Conversation, restored_at);
     if (!done) return std::nullopt;
     return request;
 }
@@ -219,6 +219,7 @@ std::optional<std::string> Controller::rewind(const std::string& turn_id, mason:
 void Controller::rename_session(const std::string& id, const std::string& title) {
     const std::string name = trim(title);
     if (name.empty()) return;
+    if (!claim(id)) return;
     for (const Session& item : sessions_) {
         if (item.id != id) continue;
         Session updated = item;

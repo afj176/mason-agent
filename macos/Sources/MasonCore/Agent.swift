@@ -11,6 +11,17 @@ public struct ApprovalRequest {
     public var choices: [String] = []
     /// For a command: the shell and the folder, under the command (small-model-harness.md §4): "zsh · in src".
     public var place: String = ""
+    /// What makes this the same question again within a run when the tool and the subject do not say it all: an edit's text,
+    /// a command's folder, a call's arguments (SameQuestion, docs/design/review-fixes.md §8). Never shown.
+    public var exact: String = ""
+    /// What the saved rules read (docs/design/review-fixes.md §1): a command, or the files an edit touches. Without
+    /// either, a rule is the start of `subject`.
+    public var command: RuleCommand?
+    public var files: [String]?
+    /// What "Always allow…" would save. Nil when no rule could answer this question, and then it isn't offered.
+    public var offer: String?
+    /// Whether a rule saved while this question waited in line answers it now; nil when it doesn't.
+    var settled: (() -> Bool?)?
 
     /// "zsh · in src", or "zsh · in the project" for the project folder.
     public static func place(shell: String, directory: String?) -> String {
@@ -60,6 +71,11 @@ public enum AgentEvent {
     /// The conversation was compacted to make room: one muted line in the thread (small-model-harness.md §6). Sent
     /// again with the same id once the model's own count of the new prompt is known.
     case compacted(Compacted)
+    /// The folder isn't trusted and nobody could be asked: parts of the project were left out (Trust.leftOut).
+    case leftOut
+    /// The project's saved rules or its workflows can't be read: what is said about it, once in a run
+    /// (docs/design/review-fixes.md §1, §7).
+    case rulesUnread(String)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -70,133 +86,51 @@ public struct ApprovalRules {
         public init(tool: String, prefix: String, deny: Bool? = nil) { self.tool = tool; self.prefix = prefix; self.deny = deny }
     }
     let file: URL
+    /// What is in the file, for the words when it can't be read.
+    let what: String
     public private(set) var rules: [Rule] = []
+    /// Set when the file is there but can't be read as rules. None answers then, none can be added, and the file stays as
+    /// it is (docs/design/review-fixes.md §1).
+    public private(set) var isUnreadable = false
 
-    public init(home: URL = DataHome.url, workspace: String) {
+    /// The folder with the rules of every project.
+    public static func folder(_ home: URL) -> URL { home.appendingPathComponent("approval-rules") }
+
+    public init(home: URL = DataHome.url, workspace: String, what: String = "This project's saved rules") {
+        self.what = what
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in workspace.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
-        file = home.appendingPathComponent("approval-rules").appendingPathComponent(String(hash, radix: 16) + ".json")
-        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Rule].self, from: data) { rules = saved }
+        file = ApprovalRules.folder(home).appendingPathComponent(String(hash, radix: 16) + ".json")
+        guard let data = try? Data(contentsOf: file) else {
+            isUnreadable = access(file.path, F_OK) == 0 || errno != ENOENT
+            return
+        }
+        // After a power cut a file can be there without its content: that is no file.
+        if data.allSatisfy({ [0, 9, 10, 13, 32].contains($0) }) { return }
+        let saved = try? JSONDecoder().decode([Rule].self, from: data)
+        // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
+        isUnreadable = saved?.contains { $0.tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true
+        if let saved, !isUnreadable { rules = saved }
     }
-    public func allows(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == true }
-    /// True when a saved rule refuses this request: it is declined without asking.
-    public func denies(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == false }
     public mutating func add(tool: String, prefix: String, deny: Bool = false) throws {
         let trimmed = prefix.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.count <= 400 else { throw MasonError("A rule needs 1–400 characters to match.") }
-        rules.removeAll { $0.tool == tool && $0.prefix == trimmed }
-        rules.append(Rule(tool: tool, prefix: trimmed, deny: deny ? true : nil))
+        try add(Rule(tool: tool, prefix: trimmed, deny: deny ? true : nil))
+    }
+    /// Keeps a rule under the tool's current name. It replaces one for the same, also one saved under an older name.
+    public mutating func add(_ rule: Rule) throws {
+        let tool = Agent.offeredName(rule.tool)
+        rules.removeAll { Agent.offeredName($0.tool) == tool && $0.prefix == rule.prefix }
+        rules.append(Rule(tool: tool, prefix: rule.prefix, deny: rule.deny))
         try persist()
     }
     public mutating func remove(at index: Int) throws { rules.remove(at: index); try persist() }
+    /// Another project's rules in place of these.
+    mutating func replace(with other: ApprovalRules) throws { rules = other.rules; try persist() }
     func persist() throws {
+        try mayChange()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(rules).write(to: file, options: .atomic)
-    }
-    /// The broadest sensible rule to offer for "Always allow": for a command, the first part's program and its first
-    /// argument when that is not an option ("dotnet build", "git status", "npm test"), never a cd; the folder for a file.
-    public static func suggestion(tool: String, subject: String) -> String {
-        if commandTools.contains(tool) {
-            guard let part = (parts(subject) ?? [words(subject)]).first(where: { !$0.isEmpty && !changesDirectory($0) }) else { return subject.trimmingCharacters(in: .whitespaces) }
-            let name = program(part[0])
-            return part.count > 1 && !part[1].hasPrefix("-") ? name + " " + part[1] : name
-        }
-        if let slash = subject.lastIndex(of: "/") { return String(subject[...slash]) }
-        return subject
-    }
-
-    // MARK: commands (small-model-harness.md §3)
-
-    /// Tools whose subject is a command line, matched part by part.
-    static let commandTools: Set<String> = ["run_shell", "run_command", "start_job", "start_terminal"]
-    /// Tools whose rules stand for one another: a rule saved for run_shell also answers run_command.
-    static let runTools: Set<String> = ["run_shell", "run_command"]
-
-    /// true: a rule allows it; false: a rule refuses it; nil: ask the user.
-    static func decide(_ rules: [Rule], tool: String, subject: String) -> Bool? {
-        guard commandTools.contains(tool) else {
-            // A rule saved under an older name answers for the tool that name now runs as (§3).
-            let applying = rules.filter { Agent.offeredName($0.tool) == Agent.offeredName(tool) && !$0.prefix.isEmpty && subject.hasPrefix($0.prefix) }
-            if applying.contains(where: { $0.deny == true }) { return false }
-            return applying.isEmpty ? nil : true
-        }
-        let mine = rules.filter { $0.tool == tool || (runTools.contains(tool) && runTools.contains($0.tool)) }
-        // A part with $( or a backtick could run anything: it always asks.
-        guard let parts = parts(subject) else { return nil }
-        // Any refused part refuses the command.
-        if parts.contains(where: { part in mine.contains { $0.deny == true && matches($0.prefix, part) } }) { return false }
-        // It runs without asking only when every part is allowed.
-        guard !parts.isEmpty else { return nil }
-        return parts.allSatisfy({ part in mine.contains { $0.deny != true && matches($0.prefix, part) } }) ? true : nil
-    }
-
-    /// A rule matches a part when its words start the part's words: "dotnet build" matches "dotnet build -c Release",
-    /// not "dotnet buildx". The program is compared by name, so "/usr/local/bin/dotnet build" is "dotnet build".
-    static func matches(_ rule: String, _ part: [String]) -> Bool {
-        let wanted = words(rule)
-        guard !wanted.isEmpty, wanted.count <= part.count else { return false }
-        for index in wanted.indices {
-            let have = index == 0 ? program(part[0]) : part[index], want = index == 0 ? program(wanted[0]) : wanted[index]
-            guard have == want else { return false }
-        }
-        return true
-    }
-
-    /// The program's own name, without its folder.
-    static func program(_ word: String) -> String {
-        let trimmed = word.hasSuffix("/") ? String(word.dropLast()) : word
-        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
-    }
-
-    static func changesDirectory(_ part: [String]) -> Bool { ["cd", "pushd", "popd"].contains(part.first.map(program) ?? "") }
-
-    /// The command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
-    /// cd parts dropped; nil when the command has $( or a backtick outside single quotes.
-    public static func parts(_ command: String) -> [[String]]? {
-        var parts: [[String]] = [], current = ""
-        var quote: Character?
-        let characters = Array(command)
-        func close() {
-            let found = words(current)
-            current = ""
-            if !found.isEmpty, !changesDirectory(found) { parts.append(found) }
-        }
-        var index = 0
-        while index < characters.count {
-            let character = characters[index]
-            let next: Character? = index + 1 < characters.count ? characters[index + 1] : nil
-            defer { index += 1 }
-            if quote == "'" { if character == "'" { quote = nil }; current.append(character); continue }
-            if character == "`" || (character == "$" && next == "(") { return nil }
-            if quote == "\"" { if character == "\"" { quote = nil }; current.append(character); continue }
-            if character == "\\", let next { current.append(character); current.append(next); index += 1; continue }
-            if character == "\"" || character == "'" { quote = character; current.append(character); continue }
-            if character == ";" || character == "\n" || character == "\r" || character == "\r\n" { close(); continue }
-            if character == "|" { close(); if next == "|" { index += 1 }; continue }
-            if character == "&" {
-                // 2>&1 and &> are redirections, not separators.
-                let previous: Character? = index > 0 ? characters[index - 1] : nil
-                if previous == ">" || previous == "<" || next == ">" { current.append(character); continue }
-                close(); if next == "&" { index += 1 }; continue
-            }
-            current.append(character)
-        }
-        close()
-        return parts
-    }
-
-    /// A part's words, with quotes taken off.
-    static func words(_ text: String) -> [String] {
-        var words: [String] = [], current = ""
-        var quote: Character?, started = false
-        for character in text {
-            if let open = quote { if character == open { quote = nil } else { current.append(character) }; continue }
-            if character == "\"" || character == "'" { quote = character; started = true; continue }
-            if character.isWhitespace { if started || !current.isEmpty { words.append(current); current = ""; started = false }; continue }
-            current.append(character)
-        }
-        if started || !current.isEmpty { words.append(current) }
-        return words
     }
 }
 
@@ -219,11 +153,11 @@ public final class Agent {
     }
     /// Saves the step limit for every later request (the app's settings and the CLI's /steps); kept within 1–500.
     /// nil saves no limit.
-    public static func saveStepLimit(_ steps: Int?) {
+    public static func saveStepLimit(_ steps: Int?) throws {
         var preferences = Preferences.load()
         preferences.stepLimit = steps.map { min(stepRange.upperBound, max(stepRange.lowerBound, $0)) }
         preferences.stepLimitChosen = true
-        preferences.save()
+        try preferences.save()
     }
     /// --max-steps N: a step limit of 1–500 for this run.
     public static func maxSteps(_ given: String) throws -> Int {
@@ -273,10 +207,10 @@ public final class Agent {
         minutes.flatMap { $0 > 0 ? TimeInterval(min(timeRange.upperBound, $0) * 60) : nil }
     }
     /// Saves the time limit for later requests (Settings and the CLI's /time); nil removes it.
-    public static func saveTimeLimit(minutes: Int?) {
+    public static func saveTimeLimit(minutes: Int?) throws {
         var preferences = Preferences.load()
         preferences.timeLimitMinutes = minutes.flatMap { $0 > 0 ? min(timeRange.upperBound, $0) : nil }
-        preferences.save()
+        try preferences.save()
     }
     /// The words for the time limit, for Settings and the CLI.
     public static func timeLimitWords(_ limit: TimeInterval?) -> String {
@@ -359,10 +293,11 @@ public final class Agent {
     }
     /// "/continue": the pause card's Continue, and the command line's.
     public static func isContinue(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/continue" }
-    /// Whether a session's latest request paused at its step or time limit and can go on with a fresh budget.
+    /// Whether a session's latest request paused and can go on from where it stopped.
     public static func continuable(_ session: Session) -> Bool {
-        // A model server that kept dropping the step pauses too (harness-parity §2): Continue asks it again.
-        ["step_limit", "time_limit", "model_dropped"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
+        // A model server that kept dropping the step pauses too (harness-parity §2), and so does a model that sent no
+        // answer: Continue asks it again.
+        ["step_limit", "time_limit", "model_dropped", "empty_reply"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
     }
     /// Whether write_file over an existing file needs its text seen first (§3). Scripted tests written before the rule
     /// turn it off; nothing else does.
@@ -384,13 +319,20 @@ public final class Agent {
     /// How long one request may run, in seconds, before Mason pauses it as the user's stop would; nil (the default)
     /// is no limit. Time spent waiting for the user does not count (agent-loop.md §8). Tests set their own.
     public var timeLimit: TimeInterval? = Agent.savedTimeLimit()
-    /// Seconds of this request spent waiting for the user, and when the current wait began.
+    /// Seconds of this request spent waiting for the user, when the current wait began, and how many questions are open:
+    /// a command's question about a host can come while another one waits.
     private var waitedForUser: TimeInterval = 0
     private var waitingSince: Date?
+    private var questionsOpen = 0
     /// Runs `body` as time spent waiting for the user: it does not count toward the time limit.
     func waitingForUser<T>(_ body: () async -> T) async -> T {
-        withInbox { waitingSince = Date() }
-        defer { withInbox { if let since = waitingSince { waitedForUser += Date().timeIntervalSince(since) }; waitingSince = nil } }
+        withInbox { questionsOpen += 1; waitingSince = waitingSince ?? Date() }
+        defer {
+            withInbox {
+                questionsOpen -= 1
+                if questionsOpen == 0, let since = waitingSince { waitedForUser += Date().timeIntervalSince(since); waitingSince = nil }
+            }
+        }
         return await body()
     }
     /// Seconds of work since `started`, leaving out time spent waiting for the user.
@@ -399,6 +341,8 @@ public final class Agent {
     }
     /// Set when the running request's time limit expired, so its stop ends as time_limit rather than the user's stop.
     private var expired = false
+    /// What a step that was running then says.
+    var stoppedWords: String { withInbox { expired } ? "Stopped at the request's time limit." : "Stopped by the user." }
     /// Whether the latest tool call failed because Workspace rejected its path.
     var rejectedPath = false
     /// Set when the latest call was refused (policy, unknown tool) or its arguments did not parse: the rest of its
@@ -420,12 +364,29 @@ public final class Agent {
     }
     /// The user's home, where ~/.mason/AGENTS.md, ~/.mason/hooks.json and ~/.claude live. Tests give their own.
     public var userHome = URL(fileURLWithPath: NSHomeDirectory())
+    /// Mason's data folder, with what the user trusts and set up. Nil is the one the session is kept in.
+    public var trustHome: URL?
+    /// Whether this request's folder is trusted (docs/design/review-fixes.md §4). Without that, the parts of the project
+    /// that act by themselves are left out.
+    var trusted = false
+    /// The files this request's instructions brought in.
+    var imports = Imports(project: "/", trusted: false)
+    /// Set once the user was told that something was left out.
+    var saidLeftOut = false
+    /// Set once the user was told that the saved rules can't be read.
+    var saidRulesUnread = false
+    /// Set once the user was told that the project's workflows can't be read.
+    var saidWorkflowsUnread = false
+    /// Set once the user was told that the language servers they named can't be read.
+    var saidServersUnread = false
     /// This request's hooks (harness-parity §12): the user's, and the project's once allowed.
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.
     var hookAllows = false, hookDenied = false, hookContext = ""
     /// Set when Mason answered the running call's ask itself (Full access, all commands this session): its step note.
     var allowedNote: String?
+    /// The saved rule that refused the current call: what its step shows, and what the model hears.
+    var refusal: (shown: String, said: String)?
     /// Times a Stop hook sent the model back to work in this request (at most three).
     var stopBlocks = 0
     /// Pictures read_file returned in this step, sent after the step's results (harness-parity §13).
@@ -499,7 +460,7 @@ public final class Agent {
     public var choose: ((ApprovalRequest) async -> Int?)?
     let emit: (AgentEvent) -> Void
     /// The project as last read, so each command only re-reads the files that changed.
-    var snapshot: [String: Snapshot.Entry] = [:]
+    var snapshot: Snapshot.Files = [:]
     var home: URL { store.folder.deletingLastPathComponent() }
     /// Follow-ups that arrive while a request runs, from whichever thread the user interface is on.
     private let inboxLock = NSLock()
@@ -542,7 +503,7 @@ public final class Agent {
     public var unattended = false
     /// What was answered for a command or host during this run (agent-loop.md §12): a refusal always, an approval
     /// when nobody is watching, so a tool that retries is not asked about again.
-    let runAnswers = RunAnswers()
+    var runAnswers = RunAnswers()
     /// Whether the model already suggested a note in this request; it may suggest one per request.
     var noteSuggested = false
     /// The project's policy, read when a request starts.
@@ -573,24 +534,38 @@ public final class Agent {
         if let turn = session.turns.last { emit(.progress(turn)) }
     }
 
-    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto or Full access.
+    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, in Auto and at Full access.
+    /// Below those the ones before a check are asked about, once the request changed something to check.
     /// A skipped hook is distinct from a successful one, even if neither has a failure to hand back.
-    func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> (failure: String?, ranAll: Bool) {
-        guard policy?.hooks == true, session.permission.allowsAuto, !session.askOnly, !hooksNeedSandbox || session.permission == .fullAccess || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else {
+    func runHooks(_ event: String, in workspace: Workspace, session: inout Session) async -> (failure: String?, ranAll: Bool) {
+        let asks = event == "beforeVerify" && helperScope == nil && session.turns.last?.changes.isEmpty == false
+        guard policy?.hooks == true, session.permission != .readOnly, !session.askOnly, session.permission.allowsAuto || asks,
+              !hooksNeedSandbox || session.permission != .auto || Shell.sandboxAvailable else { return (nil, false) }
+        guard let found = try? ProjectWorkflows.load(workspace) else {
+            sayWorkflowsUnread(&session, workspace)  // It can be damaged during the run.
             return (nil, false)
         }
+        let marked = found.workflows.filter { $0.value.events.contains(event) }.sorted { $0.key < $1.key }
+        guard trusted || marked.isEmpty else { sayLeftOut(&session); return (nil, false) }
         var failures: [String] = [], ran = false, skipped = false
+        let changed: Snapshot.Files = marked.isEmpty ? [:] : asLeft(workspace, session)
         // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
-        defer { if ran { forgetRewrittenSeen(workspace) } }
-        for (name, workflow) in found.workflows.sorted(by: { $0.key < $1.key }) where workflow.events.contains(event) {
+        defer { if ran { forgetRewrittenSeen(workspace); noteRewrites(of: changed, workspace: workspace, session: &session) } }
+        for (name, workflow) in marked {
             do { try policy?.check("run_workflow", workflow: name) } catch {
                 skipped = true
                 continue
             }
+            guard await mayRun(name, workflow, session: &session) else { skipped = true; continue }
             emit(.status("Running the \(name) hook"))
             ran = true
             // At Full access commands run outside the sandbox, the project's workflows too.
-            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox && session.permission == .auto) else { failures.append("The hook \(name) could not run."); continue }
+            let sandboxed = hooksNeedSandbox && session.permission == .auto
+            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, home: settingsHome, journal: home) else {
+                // One that Stop ended says nothing about the project.
+                if Task.isCancelled { return (nil, false) }
+                failures.append("The hook \(name) could not run."); continue
+            }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
         return (failures.isEmpty ? nil : failures.joined(separator: "\n"), ran && !skipped)
@@ -610,36 +585,33 @@ public final class Agent {
 
     /// In Auto with "ask when needed" on, the relay for this request; otherwise commands have no network.
     func relay(_ session: Session) -> NetworkRelay? {
-        guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: home) else { return nil }
+        guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: settingsHome) else { return nil }
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
-            let always = NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace)
-            network = try? NetworkRelay(approve: { host in
-                // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
-                if always.contains(host) { return true }
-                // A host refused earlier in this run is not asked about again (agent-loop.md §12).
+            let home = settingsHome, project = session.listedProject
+            network = try? NetworkRelay(ask: { [weak self] host in
                 let key = "network\n" + host
-                if let known = remembered[key] { return known }
-                // The relay's thread waits here while the user is asked on the agent's side.
-                let answered = DispatchSemaphore(value: 0)
-                let answer = Answer()
-                Task {
-                    // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
-                    let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
-                    let name = host.split(separator: ":").first.map(String.init) ?? host
-                    answer.allowed = await ask(ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
-                                                               detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
-                                                               subject: host))
-                    answered.signal()
-                }
-                answered.wait()
-                if !answer.allowed || remembersAllowed { remembered[key] = answer.allowed }
-                return answer.allowed
+                // A host the user chose to always allow for this project is not asked about again (the rule names it exactly),
+                // nor is one refused earlier in this run (agent-loop.md §12).
+                let settled = { () -> Bool? in ApprovalRules(home: home, workspace: project).site(host) ?? remembered[key] }
+                if let known = settled() { return known }
+                // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
+                let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
+                let name = host.split(separator: ":").first.map(String.init) ?? host
+                var request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
+                                              detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
+                                              subject: host, offer: ApprovalRules(home: home, workspace: project).offer(host))
+                // While it waits in line, the card before it can answer it.
+                request.settled = settled
+                let allowed = await self?.waitingForUser { [request] in await ask(request) } ?? false
+                // The command has ended first. That is no "no" of the user's, so the next command asks again.
+                if !allowed, Task.isCancelled { return nil }
+                if !allowed || remembersAllowed { remembered[key] = allowed }
+                return allowed
             })
         }
         return network
     }
-    final class Answer: @unchecked Sendable { var allowed = false }
 
     /// Answers given during one run for a tool and its subject (a command, a host), safe to read from the relay's thread.
     final class RunAnswers: @unchecked Sendable {
@@ -647,7 +619,8 @@ public final class Agent {
         private var answers: [String: Bool] = [:]
         /// The key for a plain yes/no approval that names its subject; nil for a question with named answers.
         static func key(_ request: ApprovalRequest) -> String? {
-            request.choices.isEmpty && !request.subject.isEmpty ? request.tool + "\n" + request.subject : nil
+            guard request.choices.isEmpty, !request.subject.isEmpty else { return nil }
+            return request.tool + "\n" + (request.exact.isEmpty ? request.subject : request.exact)
         }
         subscript(key: String) -> Bool? {
             get { lock.lock(); defer { lock.unlock() }; return answers[key] }
@@ -725,9 +698,9 @@ public final class Agent {
     /// Mason's tools and, with MCP servers registered, the mcp_* tools and each allowed tool as a native function: what
     /// the model is offered. A stdio server is only started for its schemas once the user let Mason start it.
     func offeredTools() async -> [ToolSpec] {
-        let servers = Mcp.enabled(home: home)
+        let servers = Mcp.enabled(home: settingsHome)
         guard !servers.isEmpty else { return Agent.tools }
-        let native = await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
+        let native = await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: settingsHome) })
         return Agent.tools + Agent.mcpTools + native.map { Mcp.spec($0.server, $0.tool) }
     }
 
@@ -779,7 +752,7 @@ public final class Agent {
         // The built-in skills whose test this request matches (harness-like-codex-claude.md §2).
         if !skills.isEmpty { parts.append(BuiltinSkills.context(skills).trimmingCharacters(in: .newlines)) }
         if let plan = session.milestones, !plan.isEmpty { parts.append(Milestones.context(workspace, plan: plan)) }
-        if let notes = ProjectNotes.context(home: home, workspace: workspace) { parts.append(notes) }
+        if let notes = ProjectNotes.context(home: settingsHome, workspace: workspace) { parts.append(notes) }
         if let plan = session.planSteps, !plan.isEmpty { parts.append("Your plan so far (update it with update_plan):\n" + PlanStep.text(plan)) }
         return "[Context for this request]\n" + parts.joined(separator: "\n\n") + "\n[End of context]\n\n"
     }
@@ -841,6 +814,23 @@ public final class Agent {
             return steering
         }
     }
+    /// Puts them into the conversation (agent-loop.md §7). Returns whether there were any.
+    private func takeSteering(into session: inout Session) -> Bool {
+        let steering = takeSteering()
+        if steering.isEmpty { return false }
+        for message in steering {
+            // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
+            let said = Agent.steerLead + message.text
+            if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
+            else { session.messages.append(ChatMessage(role: "user", content: said)) }
+            // The thread shows it under the request with "Steered while working".
+            if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
+            emit(.steered(message.text))
+        }
+        forgetRefusals()
+        persist(session)
+        return true
+    }
 
     /// Sends a session's thinking level with its requests (docs/design/models-page.md, "Thinking"). Each run gets its
     /// own client, so this never reaches another session's requests. The choice is made once per run: Auto plans with
@@ -873,13 +863,13 @@ public final class Agent {
             }
         }
         await Agent.applyThinking(session.reasoning, to: model, home: home)
-        var input = request
+        var input = request, queued: FollowUp?
         if request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/queue" {
             guard let next = Agent.nextFollowUp(session) else {
                 session.state = "Failed"; session.detail = "No messages are queued."; session.ending = RunEnding(code: "failed"); return
             }
             session.pendingInput?.removeAll { $0.id == next.id }
-            input = next.text
+            input = next.text; queued = next
         }
         withInbox { accepting = true }
         while true {
@@ -888,6 +878,7 @@ public final class Agent {
             withInbox { waitedForUser = 0; waitingSince = nil }
             let turn = Task { [self] () -> Session in var working = start; await self.runTurn(&working, request: text); return working }
             withInbox { activeTurn = turn }
+            if computerRun.escape.pressed { turn.cancel() }
             // A time limit, when the user set one. Time waiting for the user does not count; when the rest runs out,
             // the request stops as the user's stop would, and says why.
             let timer = Task { [self] in
@@ -904,7 +895,7 @@ public final class Agent {
             }
             session = await withTaskCancellationHandler { await turn.value } onCancel: { turn.cancel() }
             timer.cancel()
-            let stopping = Task.isCancelled, state = session.state, waiting = Agent.nextFollowUp(session)
+            let stopping = Task.isCancelled || computerRun.escape.pressed, state = session.state, waiting = Agent.nextFollowUp(session)
             let (arrived, next, continuing): ([FollowUp], FollowUp?, Bool) = withInbox {
                 activeTurn = nil
                 let arrived = inbox; inbox = []
@@ -918,6 +909,9 @@ public final class Agent {
                 session.pendingInput?.removeAll { $0.id == next.id }
                 input = next.text
             }
+            // A queued message whose request couldn't begin is still waiting.
+            if let given = queued, session.turns.count == start.turns.count { session.pendingInput = [given] + (session.pendingInput ?? []) }
+            queued = nil
             if session.pendingInput?.isEmpty == true { session.pendingInput = nil }
             if !arrived.isEmpty || continuing { persist(session) }
             if !continuing {
@@ -935,6 +929,15 @@ public final class Agent {
             emit(.status(next?.steer == true ? "Steering" : "Starting the queued message"))
         }
     }
+
+    /// The words of a message whose request ended before it began, for the box they were typed in: the session doesn't have
+    /// them. nil when it does, and for a command.
+    public static func unsent(_ text: String, before: Session, after: Session) -> String? {
+        after.turns.count == before.turns.count && !text.hasPrefix("/") ? text : nil
+    }
+
+    /// Ends the turn that runs now, from any thread: Esc while Mason uses an app.
+    func stopTurn() { withInbox { activeTurn }?.cancel() }
 
     /// Everything about follow-ups is read and changed under one lock.
     private func withInbox<T>(_ body: () -> T) -> T {
@@ -967,9 +970,16 @@ public final class Agent {
             session.ending = RunEnding(code: code, kept: session.turns.count > turnsBefore ? Agent.keptFiles(session.turns[session.turns.count - 1]) : 0)
             if session.turns.count > turnsBefore { session.turns[session.turns.count - 1].finished = Date() }
         }
-        guard let workspace = try? Workspace(path: session.workspace) else {
+        guard let workspace = try? Workspace(session) else {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
         }
+        // What the user switched off or wrote down for this project holds in every request: when that can't be read, none
+        // begins (docs/design/review-fixes.md §26).
+        do {
+            policy = try Policies.read(home: settingsHome, workspace: workspace.project)
+            _ = try ProjectNotes.saved(home: settingsHome, workspace: workspace.project).read()
+        } catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
+        languages.use(home: settingsHome, journal: home)
         // Pin the required checks before the first tool runs. Removing or changing a gate cannot waive it.
         func gates() -> [String: ProjectWorkflows.Workflow]? {
             try? ProjectWorkflows.load(workspace).workflows.filter { $0.value.events.contains("beforeVerify") }
@@ -979,36 +989,39 @@ public final class Agent {
         var invalidJSON = false
         var verified = false
         let autoCommit = helperScope == nil && session.commitAfterRun == true && session.background == nil
-        let dirty = autoCommit ? await Keeping.dirtyPaths(workspace) : []
-        var checked: [String: Snapshot.Entry]?
+        let commit = autoCommit ? RunCommit(workspace, home: home) : nil, commitStart = await commit?.begin(&session, resuming: resuming)
+        var checked: Snapshot.Files?
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
         let comments = resuming ? [] : session.comments ?? []
         do { try Review.validate(workspace, comments: comments) }
         catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
         let input = resuming ? session.turns[session.turns.count - 1].request : Review.request(request, comments: comments)
         guard !input.isEmpty, input.count <= 16_000 else {
-            session.state = "Failed"; session.detail = "Describe a request in 1–16,000 characters."; end("failed", &session); return
+            session.detail = input.isEmpty ? "Describe a request in 1–16,000 characters."
+                : "A message has at most 16,000 characters, and this one has \(ResultBudget.grouped(input.count)). Put the long part in a file and name the file instead."
+            session.state = "Failed"; end("failed", &session); return
         }
         session.comments = nil
         // Start a design marks this request as design work: the design skill and view_design from its first step (run-fixes.md §6).
         let designMarked = session.designNext == true
         session.designNext = nil
         if session.title == "New session" { session.title = input.count > 55 ? String(input.prefix(55)) + "…" : input }
-        let servers = Mcp.enabled(home: home)
-        policy = Policies.load(home: home, workspace: workspace.root.path)
+        let servers = Mcp.enabled(home: settingsHome)
+        trusted = trusts(session)
+        imports = Imports(project: workspace.root.path, trusted: trusted, home: userHome.path)
         // Each allowed MCP tool is also a native function with the server's own schema (harness-parity §11).
         // A stdio server is started for its schemas only when the user already let Mason start it (harness-parity §11).
-        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
+        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: settingsHome) })
         mcpNative = [:]
         for item in native { mcpNative[Mcp.nativeName(item.server.name, item.tool.name)] = item }
-        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: present != nil, home: home, aboutPage: Agent.aboutAPage(input, session: session))
-            + (helperScope == nil ? Agent.computerTools(for: session, home: home, available: computerDesktop != nil) : []) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: home)
+        let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, presents: present != nil, home: settingsHome, aboutPage: Agent.aboutAPage(input, session: session))
+            + (helperScope == nil ? Agent.computerTools(for: session, home: home, available: computerDesktop != nil) : []) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: settingsHome)
         // A tool the user's policy switches off is not offered at all.
         // A helper does its one task: it cannot start a helper, ask the user, suggest notes or show things in the app.
         let helperless: Set<String> = helperScope == nil ? [] : ["delegate_task", "ask_user", "request_access", "suggest_note", "open_file", "open_preview"]
         let off = Set((policy?.disabledTools ?? []).map(Agent.offeredName))
         let allowed = everything.filter { !off.contains($0.name) && !helperless.contains($0.name) }
-        let skills = Skills.list(workspace, home: home)
+        let skills = Skills.list(workspace, home: settingsHome)
         // Specialised tools are loaded a group at a time, so the model is not sent every definition with every
         // step. A group the prompt already points the model at starts loaded.
         enabledGroups = []
@@ -1033,21 +1046,23 @@ public final class Agent {
         }
         // The user's and the project's instructions (harness-parity §4); a subfolder's come with the first tool result there.
         instructionFolders = []
-        if helperScope == nil, let instructions = ProjectInstructions.base(workspace, home: userHome.path) { prompt += "\n\n" + instructions }
+        if helperScope == nil, let instructions = ProjectInstructions.base(workspace, imports: imports) { prompt += "\n\n" + instructions }
+        var leftOut = imports.leftOut
         if session.messages.first?.role == "system" { session.messages[0].content = prompt }
-        else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0) }
+        else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0); TurnPlaces.inserted(&session, at: 0) }
         // Hooks (harness-parity §12): the user's run as they are; the project's are asked about once, and again
         // whenever they change.
         hooks = []; stopBlocks = 0
         if helperScope == nil {
             var found = Hooks.load(project: workspace.root, home: userHome)
+            if !trusted, found.contains(where: \.project) { found.removeAll { $0.project }; leftOut = true }
             let listed = found.filter(\.project).map { $0.event + ($0.matcher.isEmpty ? "" : " (\($0.matcher))") + ": " + $0.command }
             if !listed.isEmpty {
-                let fingerprint = Hooks.fingerprint(found), dataHome = store.folder.deletingLastPathComponent()
-                if !Hooks.approved(workspace.root.path, fingerprint: fingerprint, home: dataHome) {
+                let fingerprint = Hooks.fingerprint(found)
+                if !Hooks.approved(workspace.root.path, fingerprint: fingerprint, home: settingsHome) {
                     let detail = "The project's hook files ask Mason to run these commands with your account, at every access level:\n" + listed.joined(separator: "\n")
                     if await self.allowed(ApprovalRequest(tool: "hooks", title: "Run this project's hooks", detail: detail, subject: "hooks:" + fingerprint), session: &session) {
-                        Hooks.approve(workspace.root.path, fingerprint: fingerprint, home: dataHome)
+                        Hooks.approve(workspace.root.path, fingerprint: fingerprint, home: home)
                     } else {
                         found.removeAll { $0.project }
                     }
@@ -1056,7 +1071,7 @@ public final class Agent {
             hooks = found
         }
         if unattended, session.permission == .workspaceEdits, hooks.isEmpty, !SessionAllow.commands(session.id),
-           ApprovalRules(home: home, workspace: session.workspace).rules.isEmpty {
+           !savedRules(session).rules.contains(where: { $0.deny != true && !$0.isIdle && ($0.tool == "*" || CommandRules.isCommandTool($0.tool)) }) {
             runOffered.removeAll { SessionAllow.isCommand($0.name) }
             runAllowed.removeAll { SessionAllow.isCommand($0.name) }
             offeredNames.removeAll { SessionAllow.isCommand($0) }
@@ -1071,7 +1086,7 @@ public final class Agent {
                 session.pendingNote = nil
             }
         } else {
-            let prepared = Customization.prepare(home: home, session: session, input: input)
+            let prepared = Customization.prepare(home: settingsHome, session: session, input: input)
             // Files named with @path join the session's references; their contents go with the request, which is unchanged.
             let files = helperScope == nil || input.contains("@") ? (try? workspace.files(limit: 5000).paths) ?? [] : []
             if input.contains("@") { FileMentions.attach(&session, request: input, files: files) }
@@ -1098,6 +1113,7 @@ public final class Agent {
                     // Refused: the request shows, but nothing goes to the model.
                     var refused = Turn(request: input, firstActivity: session.activities.count)
                     refused.started = Date()
+                    refused.firstMessage = session.messages.count
                     session.turns.append(refused)
                     session.state = "Stopped"
                     session.detail = "A UserPromptSubmit hook refused this request" + (submitted.reason.isEmpty ? "." : ": " + submitted.reason)
@@ -1115,15 +1131,20 @@ public final class Agent {
             let context = helperScope == nil ? requestContext(session, workspace: workspace, skills: builtin, matches: matches) : ""
             var message = ChatMessage(role: "user", content: context + (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced + pictures.note + hookNote)
             if !pictures.images.isEmpty { message.images = pictures.images }
+            var started = Turn(request: input, firstActivity: session.activities.count)
+            started.firstMessage = session.messages.count
             session.messages.append(message)
             session.pendingNote = nil
-            var started = Turn(request: input, firstActivity: session.activities.count)
             started.started = Date()
             started.skills = builtin.isEmpty ? nil : builtin
             let design = comments.filter(\.isDesign)
             started.answering = design.isEmpty ? nil : design
+            started.commitStart = commitStart
             session.turns.append(started)
         }
+        if leftOut { sayLeftOut(&session) }
+        sayRulesUnread(&session)
+        sayWorkflowsUnread(&session, workspace)
         session.state = "Running"; session.detail = ""
         persist(session)
         do {
@@ -1134,7 +1155,8 @@ public final class Agent {
             var lookAsked: [String: Int] = [:], compared = false
             pendingAsk = nil
             noteSuggested = false
-            runAnswers.clear()
+            // A helper works with what its run was told (docs/design/review-fixes.md §8).
+            if helperScope == nil { forgetRefusals() }
             // An answer the model gave before Mason handed something back; it stays as a note of that turn.
             var answered: String?
             var heldAnswer: String?
@@ -1148,12 +1170,18 @@ public final class Agent {
             var unchangedReads: [String: (result: String, count: Int)] = [:]
             // Set when the closing summary stopped at the output limit (agent-loop.md §17).
             var cutShort = false
+            // Empty replies in a row, and whether the run pauses because of them.
+            var empties = 0, noAnswer = false
+            // After a summary that did not come, the prompt size from which it is asked for again (§7).
+            var summaryAgainAt = 0
             // Failed calls since the last one that succeeded, and rejected paths in a row: a model that cannot get
             // past the same failure, or cannot name a path inside the project, is stuck.
             var failures: [Failure] = [], rejectedPaths = 0
             var stuck: String?
+            // A request that was stopped while a hook looked at it has its place in the thread by now, and ends here.
+            try Task.checkCancellation()
             // With hooks on, the project's afterPlan workflows run before any work.
-            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session).failure {
+            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: &session).failure {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
             var window = await model.contextWindow()
@@ -1161,6 +1189,8 @@ public final class Agent {
             modelSwitched = false
             // The compaction whose "after" waits for the model's count of the next prompt.
             var measuring: UUID?
+            // Set while a prompt the server refused as too long for its context is shortened and asked again.
+            var tooLong: Error?
             // No step limit unless the user set one, or the run is unattended (§1).
             let limit = effectiveStepLimit, began = Date()
             var step = 0
@@ -1172,22 +1202,32 @@ public final class Agent {
                     window = await model.contextWindow()
                     session.contextWindow = window
                 }
+                // Messages the user sent while the model worked go in before this call, and count for its size.
+                if takeSteering(into: &session) { failures = [] }
+                let promptSize = PromptSize.next(session, tools: runOffered)
                 if !session.compactsAutomatically {
-                    // Off: never summarized by itself; a full context stops the run, with the originals kept.
-                    if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
-                } else if Compaction.needed(session, window: window) {
-                    emit(.check(LiveWords.compacting))
-                    emit(.modelCallStarted("compaction"))
+                    // Off: never summarized by itself; a full context stops the run, with the originals kept. That it is full
+                    // only a count can say.
+                    if session.promptTokens != nil, Compaction.full(promptTokens: promptSize, window: window) { throw MasonError(Compaction.fullMessage) }
+                } else if Compaction.needed(promptTokens: promptSize, window: window), promptSize >= summaryAgainAt || !Compaction.hasRoom(promptTokens: promptSize, window: window) {
                     let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
                     // Old tool results are cleared first; a summary is written only when that is not enough (run-fixes.md §3).
-                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window)
-                    if !done.isEmpty {
+                    let done = try await Compaction.makeRoom(&session, model: model, keep: 6, window: window, tools: runOffered, begin: {
+                        emit(.check(LiveWords.compacting))
+                        emit(.modelCallStarted("compaction"))
+                    }, tell: { emit(.status($0)) })
+                    if done == "kept" {
+                        // The conversation still fits as it is; it is tried again once it has grown.
+                        summaryAgainAt = promptSize + (window ?? 0) / 20
+                    } else if !done.isEmpty {
+                        summaryAgainAt = 0
                         // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
-                        let mark = Compacted(at: session.activities.count, before: promptBefore,
-                                             after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)),
-                                             cleared: done == "cleared")
+                        var after = Compacted.estimate(before: promptSize, textBefore: textBefore, textAfter: Compaction.textSize(session.messages))
+                        // Without a count both sizes are what the whole prompt is taken for, and no better one may come.
+                        if promptBefore == nil { after = PromptSize.next(session, tools: runOffered) }
+                        let mark = Compacted(at: session.activities.count, before: promptBefore ?? promptSize, after: after, cleared: done == "cleared")
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
                         measuring = mark.id
                         emit(.compacted(mark))
@@ -1195,21 +1235,10 @@ public final class Agent {
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
                     }
-                    else { session.promptTokens = nil }
-                }
-                // Messages the user sent while the model worked go in before this call (agent-loop.md §7).
-                let steering = takeSteering()
-                if !steering.isEmpty {
-                    for message in steering {
-                        // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
-                        let said = Agent.steerLead + message.text
-                        if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
-                        else { session.messages.append(ChatMessage(role: "user", content: said)) }
-                        // The thread shows it under the request with "Steered while working".
-                        if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
-                        emit(.steered(message.text))
-                    }
-                    persist(session)
+                    // Nothing older is left to shorten. What the server refused would be refused again.
+                    else if let tooLong { throw tooLong }
+                    // One sent while the conversation was shortened goes with this call too.
+                    if takeSteering(into: &session) { failures = [] }
                 }
                 // The same tools, byte for byte, on every step (agent-loop.md §15).
                 let offered = runOffered
@@ -1223,14 +1252,28 @@ public final class Agent {
                 // When a limit applies, the model sees it at the end of the step's context; the line is never saved.
                 var sent = session.messages
                 if let line = Agent.limitsLine(step: step, of: limit, worked: workedSince(began), of: timeLimit) { Agent.addStepNote(line, to: &sent) }
-                var reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
-                    thinking.see(delta)
-                    switch delta {
-                    case .text(let text): emit(.text(text))
-                    case .reasoning(let text): emit(.reasoning(text))
-                    case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
-                    case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                if empties > 0 { Agent.addStepNote(Agent.emptyReply, to: &sent) }
+                var reply: ModelReply
+                do {
+                    reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
+                        thinking.see(delta)
+                        switch delta {
+                        case .text(let text): emit(.text(text))
+                        case .reasoning(let text): emit(.reasoning(text))
+                        case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
+                        case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                        }
                     }
+                    tooLong = nil
+                } catch {
+                    // Mason cannot count every prompt before it is sent. One the server refuses as too long is shortened and
+                    // asked once more (docs/design/review-fixes.md §9).
+                    guard tooLong == nil, let refusal = PromptSize.refusal(error) else { throw error }
+                    if !session.compactsAutomatically { throw MasonError(Compaction.fullMessage) }
+                    tooLong = error
+                    window = PromptSize.learn(refusal, &session, window: window, tools: runOffered)
+                    step -= 1 // The model did not see it.
+                    continue
                 }
                 if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
                 // The thinking stays with the reply, for the conversation to show above it.
@@ -1246,18 +1289,19 @@ public final class Agent {
                 // A call the model wrote as text instead of through the tool-call channel is recovered, in the format
                 // its chat template uses (harness-parity §3). One that cannot be read goes back with the reason.
                 if reply.toolCalls.isEmpty {
-                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered + runAllowed.filter { spec in !offered.contains { $0.name == spec.name } } + Agent.acceptedSpecs, markers: await model.toolCallMarkers())
+                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered + runAllowed.filter { spec in !offered.contains { $0.name == spec.name } } + Agent.acceptedSpecs, markers: await model.toolCallMarkers(), lengthLimit: reply.finishReason == "length")
                     // A reply in the fallback protocol (§4) says its message and lists its calls; that is how a model
                     // whose server takes no tool definitions calls tools, so it is not a catch.
                     let protocolled = ToolCallRecovery.protocolReply(reply.text)
                     if !written.calls.isEmpty {
                         reply.toolCalls = written.calls
                         unreadableCalls = 0
-                        if let protocolled { reply.text = protocolled.message }
-                        else { caught("recovered_call", "Read " + written.calls.map(\.name).joined(separator: ", ") + " written as text.", session: &session) }
+                        // Only the words before the calls are kept: a call is not shown again as text.
+                        reply.text = protocolled?.message ?? written.before
+                        if protocolled == nil { caught("recovered_call", "Read " + written.calls.map(\.name).joined(separator: ", ") + " written as text.", session: &session) }
                     } else if let protocolled, protocolled.calls.isEmpty, written.problem == nil {
                         reply.text = protocolled.message
-                    } else if let problem = written.problem ?? protocolled.map({ "Your reply calls " + $0.calls.map(\.0).joined(separator: ", ") + ", which is not one of the offered tools. Use one of: " + offeredNames.joined(separator: ", ") + "." }) {
+                    } else if let problem = written.problem ?? protocolled.map({ Agent.notOffered($0.calls.map(\.0), offered: offeredNames) }) {
                         unreadableCalls += 1
                         guard unreadableCalls <= Agent.unreadableRetries else {
                             throw MasonError("The model's tool call could not be read after \(Agent.unreadableRetries + 1) tries: " + problem)
@@ -1268,8 +1312,14 @@ public final class Agent {
                         continue
                     }
                 }
+                PromptSize.count(reply.promptTokens, &session)
+                if measuring != nil {
+                    // Still over three quarters right after a summary: the next one waits until the conversation has grown.
+                    let took = PromptSize.next(session, tools: runOffered)
+                    if Compaction.needed(promptTokens: took, window: window) { summaryAgainAt = took + (window ?? 0) / 20 }
+                }
                 if let tokens = reply.promptTokens {
-                    session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens)
+                    peakPrompt = max(peakPrompt, tokens)
                     // The first prompt after a compaction is its real "after".
                     if let id = measuring, !session.turns.isEmpty, let index = session.turns[session.turns.count - 1].compacted?.firstIndex(where: { $0.id == id }) {
                         session.turns[session.turns.count - 1].compacted?[index].after = tokens
@@ -1277,6 +1327,16 @@ public final class Agent {
                     }
                 }
                 measuring = nil
+                if reply.isEmpty {
+                    empties += 1
+                    if empties > Agent.emptyRetries { noAnswer = true; break }
+                    caught("format", "The model sent an empty reply; Mason asked it again.", session: &session)
+                    emit(.status("The model's reply was empty · asking again · \(empties)/\(Agent.emptyRetries)"))
+                    persist(session)
+                    continue
+                }
+                empties = 0
+                reply.readCalls()
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
                 // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
                 if let held = heldAnswer {
@@ -1292,14 +1352,12 @@ public final class Agent {
                     cutShort = true
                 }
                 if reply.toolCalls.isEmpty {
-                    let cut = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let lastComplete = session.turns[session.turns.count - 1].notes?.last?.text ?? ""
-                    session.turns[session.turns.count - 1].answer = cutShort ? (cut.isEmpty ? lastComplete : reply.text) + "\n\n" + Agent.cutShortNote : reply.text
+                    session.turns[session.turns.count - 1].answer = cutShort ? reply.text + "\n\n" + Agent.cutShortNote : reply.text
                     answered = reply.text
                     // A Stop hook may send the model back to work, with its reason (at most three times a request).
                     if !hooks.isEmpty, stopBlocks < 3 {
-                        let stop = await Hooks.run(hooks, event: "Stop", input: ["stop_hook_active": stopBlocks > 0, "last_assistant_message": reply.text],
-                                                   project: workspace.root, sessionId: session.id.uuidString)
+                        let stop = await askHooks("Stop", input: ["stop_hook_active": stopBlocks > 0, "last_assistant_message": reply.text], workspace: workspace, session: &session)
+                        try Task.checkCancellation()
                         if stop.deny {
                             stopBlocks += 1
                             caught("hook", "A Stop hook asked the model to keep going.", session: &session)
@@ -1326,7 +1384,7 @@ public final class Agent {
                     // and the differences are the run's check, given once.
                     if helperScope == nil, !compared, !session.askOnly, let named = DesignCompare.builtFrame(input), BrowserCheck.findBrowser() != nil {
                         compared = true
-                        let state = DesignState.load(workspace, home: home)
+                        let state = DesignState.load(workspace, home: settingsHome)
                         let changed = session.turns.last?.changes.filter { !$0.deleted }.map(\.path) ?? []
                         if let frame = state.find(named), let page = DesignCompare.page(answer: reply.text, changes: changed, frame: frame.path, root: state.root) {
                             emit(.check(DesignWords.compareHeader(frame.name, page: DesignCompare.route(page))))
@@ -1359,7 +1417,8 @@ public final class Agent {
                             session.verification = "Project verification unavailable or changed"
                         } else if required?.isEmpty == false {
                             let before = Snapshot.capture(workspace)
-                            let result = await runHooks("beforeVerify", in: workspace, session: session)
+                            let result = await runHooks("beforeVerify", in: workspace, session: &session)
+                            try Task.checkCancellation()
                             if let failure = result.failure {
                                 session.verification = "Project verification failed"
                                 caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
@@ -1398,7 +1457,7 @@ public final class Agent {
                     if let checked, !invalidJSON {
                         let final = Snapshot.capture(workspace)
                         if final.complete, gates() == required, Snapshot.changes(from: checked, to: final.entries).isEmpty,
-                           let turn = session.turns.last, Keeping.stillAsRunLeft(turn, workspace: workspace).skipped.isEmpty {
+                           let turn = session.turns.last, Keeping.stillAsRunLeft(turn, workspace: workspace).skipped.allSatisfy({ turn.commitStart?.holds($0) == true }) {
                             verified = true
                             session.verification = "Project verification passed"
                         }
@@ -1464,14 +1523,14 @@ public final class Agent {
                     pendingChecks.removeAll()
                     var result = await perform(call, in: workspace, session: &session)
                     for path in Agent.paths(of: call) {
-                        if let more = ProjectInstructions.folders(toward: path, in: workspace, included: &instructionFolders, home: userHome.path) { result += "\n\n" + more }
+                        if let more = ProjectInstructions.folders(toward: path, in: workspace, included: &instructionFolders, imports: imports) { result += "\n\n" + more }
                     }
+                    if imports.leftOut { sayLeftOut(&session) }
                     // PreToolUse context, then the PostToolUse hooks (harness-parity §12).
                     if !hookContext.isEmpty { result += "\n[From the PreToolUse hook:] " + hookContext }
                     if !hooks.isEmpty, !hookDenied {
                         let given = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
-                        let after = await Hooks.run(hooks, event: "PostToolUse", subject: call.name, input: ["tool_name": call.name, "tool_input": given, "tool_response": String(result.prefix(32000))],
-                                                    project: workspace.root, sessionId: session.id.uuidString)
+                        let after = await askHooks("PostToolUse", call.name, input: ["tool_name": call.name, "tool_input": given, "tool_response": String(result.prefix(32000))], workspace: workspace, session: &session)
                         if after.deny { result += "\n[A PostToolUse hook flagged this: " + after.reason + "]" }
                         if !after.context.isEmpty { result += "\n[From the PostToolUse hook:] " + after.context }
                     }
@@ -1486,7 +1545,7 @@ public final class Agent {
                     }
                     streak.append(Attempt(result: result, waited: ["poll_job", "terminal_status"].contains(call.name) && Date().timeIntervalSince(started) >= 1))
                     // After an edit, the project's afterEdit hooks say at once whether it broke something.
-                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: session).failure {
+                    if ["edit_file", "write_file", "apply_edits", "apply_patch"].contains(call.name), !result.hasPrefix("Error:"), let failure = await runHooks("afterEdit", in: workspace, session: &session).failure {
                         result += "\n[" + failure + "]"
                     }
                     // The 3rd and 4th identical calls with the same result: they ran, and the model hears so each time,
@@ -1515,6 +1574,7 @@ public final class Agent {
                     session.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(result, tool: call.name, window: window), toolCallId: call.id))
                     // A call that was refused, did not parse, needs the user or was declined ends the batch: the calls
                     // after it in the same response are answered as not run (harness-speed.md §2).
+                    if !readOnly { await commit?.look(&session) }
                     let endsBatch = batchStop || state == .denied || pendingAsk != nil
                     if endsBatch {
                         for rest in reply.toolCalls.dropFirst(index + 1) {
@@ -1528,8 +1588,8 @@ public final class Agent {
                 if !stepImages.isEmpty {
                     // read_file's pictures by name; computer's screenshot last.
                     let files = stepImages.map(\.path).filter { $0 != Agent.screenshotImage }
-                    let words = (files.isEmpty ? "" : "The images read_file returned: " + files.joined(separator: ", ") + ".")
-                        + (files.count < stepImages.count ? (files.isEmpty ? "" : " ") + "The screenshot computer returned." : "")
+                    var words = files.isEmpty ? "" : "The images read_file returned: \(files.joined(separator: ", "))."
+                    if files.count < stepImages.count { words += (files.isEmpty ? "" : " ") + "The screenshot computer returned." }
                     var shown = ChatMessage(role: "user", content: words)
                     shown.images = stepImages.map(\.url)
                     session.messages.append(shown)
@@ -1550,6 +1610,9 @@ public final class Agent {
                 // The model cannot get past one failure, or cannot name a path inside the project: its doing, not Mason's.
                 session.state = "Stopped"; session.detail = stuck
                 end("model_stuck", &session)
+            } else if noAnswer {
+                session.state = "Stopped"; session.detail = Agent.emptyReplies
+                end("empty_reply", &session)
             } else if let repeated {
                 // The model looped, not Mason: the request stops there, what already landed stands, and it is never a failure.
                 end("model_loop", &session)
@@ -1566,7 +1629,7 @@ public final class Agent {
                 session.state = "Stopped"; session.detail = "Paused after \(limit ?? step) steps. Continue goes on with a fresh step budget."
                 end("step_limit", &session)
             }
-        } catch is CancellationError {
+        } catch is CancellationError where Task.isCancelled {
             session.state = "Stopped"
             if withInbox({ expired }) {
                 session.detail = "Mason paused this request at its \(max(1, Int(((timeLimit ?? 0) / 60).rounded())))-minute time limit. Completed edits and receipts are kept."
@@ -1581,37 +1644,27 @@ public final class Agent {
             session.detail = "The model server kept dropping this step (" + error.description + "). Continue asks it again."
             end("model_dropped", &session)
         } catch {
-            session.state = "Failed"; session.detail = (error as? MasonError)?.description ?? error.localizedDescription
-            end((error as? MasonError)?.modelUnavailable == true ? "model_unavailable" : "failed", &session)
+            // A request that was given up although nobody pressed Stop: the model's server, not the user, ended it.
+            let gaveUp = error is CancellationError
+            session.state = "Failed"; session.detail = gaveUp ? "The model stopped answering before it finished its response." : ToolFailure.words(error)
+            end(gaveUp || (error as? MasonError)?.modelUnavailable == true ? "model_unavailable" : "failed", &session)
         }
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
         session.seenFiles = Agent.seenHashes(seen)
-        // Also commit after each run: what this run changed and still has, in the project's Git repository.
-        let wantsCommit = autoCommit
-            && session.turns.count > turnsBefore && session.turns.last?.changes.isEmpty == false
-        let canCommit = session.state == "Completed" && !Task.isCancelled && !invalidJSON
-            && (verified || (session.verification == nil && required?.isEmpty == true && gates() == required))
-        if wantsCommit && !canCommit { emit(.status("Automatic commit skipped")) }
+        // A commit after the run waits for the project's own check, when there is one.
+        let isChecked = verified || (session.verification == nil && required?.isEmpty == true && gates() == required)
         if let status = session.verification {
             session.detail = [session.detail, status].filter { !$0.isEmpty }.joined(separator: " ")
             emit(.status(status))
         }
-        if wantsCommit && canCommit,
-           let turn = session.turns.last, Agent.keptFiles(turn) > 0 {
-            let kept = Keeping.stillAsRunLeft(turn, workspace: workspace)
-            let paths = kept.paths.filter { dirty?.contains($0) == false }
-            if paths.count != kept.paths.count { emit(.status("Skipped files with pre-existing or unknown Git changes")) }
-            do {
-                if !kept.skipped.isEmpty { emit(.status("Not committed, changed since the run: " + kept.skipped.joined(separator: ", "))) }
-                if let said = try await Keeping.commit(workspace, paths: paths, message: Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: paths)) {
-                    session.detail = session.detail.isEmpty ? said : session.detail + " " + said
-                    emit(.status(said))
-                }
-            } catch {
-                let said = (error as? MasonError)?.description ?? error.localizedDescription
-                session.detail = session.detail.isEmpty ? said : session.detail + " " + said
-            }
+        // The status line goes when the run ends, so the session keeps the words (Session.finishedNote). A request that ended in
+        // another way says why it did.
+        if let commit, session.state == "Completed", session.turns.count > turnsBefore {
+            let held = isChecked && !invalidJSON ? nil : RunCommit.unchecked(invalidJSON: invalidJSON, verification: session.verification)
+            let said = await commit.words(&session, held: held) { withInbox { expired } ? "Couldn't commit: the request reached its time limit." : "Not committed: you stopped the run." }
+            session.detail = [session.detail, said].filter { !$0.isEmpty }.joined(separator: " ")
+            if !said.isEmpty { emit(.status(said)) }
         }
         persist(session)
         // The model's track record learns from every run.
@@ -1629,6 +1682,7 @@ public final class Agent {
             while insertAt < session.messages.count, session.messages[insertAt].role == "tool" { insertAt += 1 }
             for call in message.toolCalls ?? [] where !answered.contains(call.id) {
                 session.messages.insert(ChatMessage(role: "tool", content: "Not run: the request was stopped first.", toolCallId: call.id), at: insertAt)
+                TurnPlaces.inserted(&session, at: insertAt)
                 answered.insert(call.id); insertAt += 1
             }
             index += 1
@@ -1649,8 +1703,14 @@ public final class Agent {
         // Computer use: the app asked for or read, or the actions in order.
         if call.name == "request_app_access" || call.name == "app_find", let app = text("app") { return app }
         if call.name == "computer", let list = arguments["actions"] as? [[String: Any]] { return list.compactMap { $0["action"] as? String }.prefix(6).joined(separator: ", ") }
-        let named = text("command") ?? text("path") ?? text("query") ?? text("pattern") ?? text("name") ?? text("id") ?? text("question") ?? text("reason")
+        var named: String?
+        for key in ["command", "path", "query", "pattern", "name", "id", "question", "reason"] where named == nil { named = text(key) }
         return call.name == "suggest_note" ? (text("text") ?? "") : named ?? [text("server"), text("tool") ?? text("uri")].compactMap { $0 }.joined(separator: "/")
+    }
+
+    /// What the model is told when it calls a tool that isn't offered.
+    static func notOffered(_ names: [String], offered: [String]) -> String {
+        "Your reply calls \(names.joined(separator: ", ")), which is not one of the offered tools. Use one of: \(offered.joined(separator: ", "))."
     }
 
     /// A call's tool and arguments compared as parsed JSON, so spacing and key order do not make two calls differ.
@@ -1727,7 +1787,8 @@ public final class Agent {
             let failure = Failure(key: key, tool: call.name, path: arguments["path"] as? String, result: result)
             failures.append(failure)
             let same = failures.filter { prior in
-                prior.key == failure.key || (prior.tool == failure.tool && prior.result == failure.result && prior.path != nil && prior.path == failure.path)
+                // Saying no to several edits of one file is the user's choice, not a model that is stuck (docs/design/review-fixes.md §8).
+                prior.key == failure.key || (state == .failed && prior.tool == failure.tool && prior.result == failure.result && prior.path != nil && prior.path == failure.path)
             }
             if same.count >= 3 { return sameFailureDetail }
         }
@@ -1759,9 +1820,7 @@ public final class Agent {
     }
 
     func perform(_ given: ToolCall, in workspace: Workspace, session: inout Session) async -> String {
-        // Almost-JSON arguments (a fence, a trailing comma, a missing bracket) are repaired (harness-parity §3).
         let parsed = (try? JSONSerialization.jsonObject(with: Data(given.arguments.utf8))) as? [String: Any]
-            ?? ToolCallRecovery.repair(given.arguments).flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
         var arguments = parsed ?? [:]
         // An accepted older name runs as its offered tool and its step line shows the offered name; an offered tool
         // whose older form is still accepted is carried out by that form's code (§3).
@@ -1780,30 +1839,33 @@ public final class Agent {
         session.activities.append(activity)
         emit(.activityStarted(activity))
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
-        allowedNote = nil
+        allowedNote = nil; refusal = nil
         func finish(_ state: Activity.State, _ message: String) -> String {
+            // Stop takes back the question that is open. Nobody said no, so the model doesn't read one when it goes on.
+            let stopped = state == .denied && refusal == nil && Task.isCancelled
+            let state = stopped ? .failed : state
+            // Refused by a saved rule: the model hears which one, and the step names it.
+            let ruled = state == .denied ? refusal : nil, message = ruled?.said ?? (stopped ? stoppedWords : message)
             let result = unattended && state == .denied && message.hasPrefix("The user ")
                 ? "Approval unavailable in this unattended run. Do not retry." : message
             activity.state = state; activity.result = String(result.prefix(8000))
-            if state != .denied { activity.allowedBy = allowedNote }
+            activity.allowedBy = state == .denied ? ruled?.shown : allowedNote
             session.activities[session.activities.count - 1] = activity
             emit(.activityFinished(activity))
             return state == .completed ? result : "Error: " + result
         }
         let readOnly = session.askOnly || session.permission == .readOnly
-        // Arguments that are not a JSON object cannot be run; the rest of the response is not run either (§2).
-        if parsed == nil, !call.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            batchStop = true
-            return finish(.failed, "The arguments of this \(given.name) call are not a valid JSON object, so it was not run. Send the call again with valid JSON arguments.")
-        }
+        // A call the reply stopped inside of, or whose arguments are not a JSON object, is not run, and neither is the rest
+        // of the response (docs/design/review-fixes.md §6).
+        if let why = given.notRun { batchStop = true; return finish(.failed, why) }
         do {
             // A tool switched off is off under every name it is known by.
             do { for name in Set([shown, given.name]).sorted() { try policy?.check(name, workflow: text("name")) } } catch { batchStop = true; throw error }
             // PreToolUse hooks may refuse the call, allow it without asking, or add context (harness-parity §12).
             hookAllows = false; hookDenied = false; hookContext = ""
             if !hooks.isEmpty {
-                let before = await Hooks.run(hooks, event: "PreToolUse", subject: given.name, input: ["tool_name": given.name, "tool_input": arguments],
-                                             project: workspace.root, sessionId: session.id.uuidString)
+                let before = await askHooks("PreToolUse", given.name, input: ["tool_name": given.name, "tool_input": arguments], workspace: workspace, session: &session)
+                try Task.checkCancellation()
                 if before.deny {
                     hookDenied = true
                     return finish(.denied, "A PreToolUse hook refused this call" + (before.reason.isEmpty ? "." : ": " + before.reason))
@@ -1820,6 +1882,10 @@ public final class Agent {
             if let scope = helperScope, call.name == "apply_patch",
                Agent.paths(of: call).contains(where: { !scope.contains(Agent.scopePath($0, workspace: workspace)) }) {
                 return finish(.denied, HelperWords.outsideScope(scope))
+            }
+            // An edit of the ignore rules may hide files that a later command changes: what the project holds is read first.
+            if !readOnly, ActivityScenes.edits.contains(call.name), (Agent.paths(of: call) + [text("path") ?? ""]).contains(where: { $0.hasSuffix("ignore") }) {
+                snapshot = await projectBefore(workspace).entries
             }
             switch call.name {
             case "find_symbol":
@@ -1887,7 +1953,7 @@ public final class Agent {
                 var scope: (path: String?, glob: String?) = (nil, nil)
                 if call.name == "search_next" {
                     guard let last = lastSearch else { throw MasonError("search_next continues a search_files call, and this request has not made one.") }
-                    guard let cursor = (arguments["cursor"] as? String).flatMap({ Int($0) }) ?? (arguments["cursor"] as? Int), cursor > 0 else { throw MasonError("search_next needs the cursor the search returned.") }
+                    guard let cursor = Agent.integer(arguments["cursor"]), cursor > 0 else { throw MasonError("search_next needs the cursor the search returned.") }
                     query = last.query; skip = cursor; scope = (last.path, last.glob)
                 } else {
                     if let refused = Agent.outsideProject(text("path"), workspace: workspace) { throw MasonError(refused) }
@@ -1913,6 +1979,7 @@ public final class Agent {
             case "edit_file", "write_file":
                 if readOnly { throw MasonError(AccessLevel.planWrite) }
                 guard let path = text("path") else { throw MasonError("\(call.name) needs a path.") }
+                if let said = refused(files: [Agent.scopePath(path, workspace: workspace)], session) { return finish(.denied, said) }
                 if let written = text(call.name == "edit_file" ? "new_text" : "content"), Agent.escapedTwice(path, written) { throw MasonError(Agent.escapedTwiceMessage) }
                 let key = Agent.scopePath(path, workspace: workspace)
                 let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
@@ -1944,14 +2011,15 @@ public final class Agent {
                     after = content
                 }
                 if session.permission == .reviewEdits {
-                    let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path), session: &session)) {
+                    let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                         return finish(.denied, "The user declined this edit. Do not retry it; ask what they want instead.")
                     }
+                    try stillAsShown([(path, before)], workspace: workspace, session: &session)
                 }
                 try workspace.write(path, after)
                 seen[key] = after
-                record(path: path, before: before, after: after, session: &session)
+                record(path: key, before: before, after: after, session: &session)
                 let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
                 return finish(.completed, Agent.changeResult(before == nil ? "Created" : "Edited", path: path, before: before, after: after, loose: loose, region: call.name == "edit_file") + said)
             case "update_plan":
@@ -1976,29 +2044,32 @@ public final class Agent {
                 let limit = Shell.timeout(arguments)
                 // The approval shows where it runs and its real time limit (agent-loop.md §11).
                 let folder = workspace.root.path + (text("directory").map { $0.isEmpty || $0 == "." ? "" : "/" + $0 } ?? "")
+                let asked = RuleCommand(command, shell: .of(Shell.path), folder: folder, project: workspace.root.path)
+                if let said = refused(asked, session) { return finish(.denied, said) }
                 // The title is the command as the model wrote it; the shell and the folder go on the line under it.
                 let place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: text("directory"))
+                let same = SameQuestion.command(command, in: text("directory"), workspace: workspace)
                 if outside {
                     let detail = StepOut.detail(text("reason") ?? "", directory: folder, limit: limit)
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place, exact: same, command: asked), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 } else if !sandboxed {
                     let detail = "Runs with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place, exact: same, command: asked), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 }
                 emit(.status(sandboxed ? "Running sandboxed command" : "Running command"))
                 // The project is read before and after, so whatever the command changed can be shown and undone.
-                let before = Snapshot.capture(workspace, previous: snapshot)
+                let before = await projectBefore(workspace)
                 var result: CommandResult
                 let through = sandboxed ? relay(session) : nil, heard = through?.receipts.count ?? 0
                 // The output shows in the call's row as it arrives.
                 let running = activity.id, tell = emit
                 let show: @Sendable (Data) -> Void = { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }
                 var sandboxNote: String?, ranOutside = false
-                do { result = try await Shell.run(runnable, in: workspace, sandboxed: sandboxed, timeout: limit, network: through, project: session.listedProject, home: home, onOutput: show) }
+                do { result = try await Shell.run(runnable, in: workspace, sandboxed: sandboxed, timeout: limit, network: through, project: session.listedProject, home: settingsHome, journal: home, onOutput: show) }
                 catch {
                     // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                     guard sandboxed, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -2037,8 +2108,8 @@ public final class Agent {
                 return finish(result.timedOut ? .failed : .completed, output)
             case "mcp_tools", "mcp_resources", "mcp_read", "mcp_call":
                 // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.
-                guard let name = text("server"), let server = Mcp.enabled(home: home).first(where: { $0.name == name }) else {
-                    throw MasonError("No MCP server named \(text("server") ?? "") is registered. Registered: " + Mcp.enabled(home: home).map(\.name).joined(separator: ", "))
+                guard let name = text("server"), let server = Mcp.enabled(home: settingsHome).first(where: { $0.name == name }) else {
+                    throw MasonError("No MCP server named \(text("server") ?? "") is registered. Registered: " + Mcp.enabled(home: settingsHome).map(\.name).joined(separator: ", "))
                 }
                 if !(await mcpHostAllowed(server, session: &session)) {
                     return finish(.denied, "The user did not allow \(server.remoteHost ?? ""). Do not retry it; ask what they want instead.")
@@ -2047,12 +2118,13 @@ public final class Agent {
                     guard let tool = text("tool"), server.tools.contains(tool) else { throw MasonError("Choose one of the tools allowed for \(server.name): " + server.tools.joined(separator: ", ")) }
                     guard let parsed = try? JSONSerialization.jsonObject(with: Data((text("arguments_json") ?? "{}").utf8)) as? [String: Any] else { throw MasonError("arguments_json must be a JSON object.") }
                     let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
-                    if !(await allowed(ApprovalRequest(tool: call.name, title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: server.name + "/" + tool), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: call.name, title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: server.name + "/" + tool, exact: SameQuestion.call(server.name + "/" + tool, parsed)), session: &session)) {
                         return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                     }
                     Mcp.rememberStart(server, home: home)
                     emit(.status("Calling \(server.name) / \(tool)"))
-                    return finish(.completed, try await Mcp.request(server, .call(tool: tool, arguments: parsed), home: home))
+                    let result = try await Mcp.call(server, tool: tool, arguments: parsed, home: settingsHome)
+                    return finish(result.failed ? .failed : .completed, result.text)
                 }
                 let uri = text("uri")
                 if call.name == "mcp_read", uri == nil { throw MasonError("mcp_read needs a uri.") }
@@ -2065,7 +2137,7 @@ public final class Agent {
                     Mcp.rememberStart(server, home: home)
                 }
                 let operation: Mcp.Operation = call.name == "mcp_read" ? .read(uri: uri ?? "") : call.name == "mcp_resources" ? .resources(all: false) : .tools(all: false)
-                return finish(.completed, try await Mcp.request(server, operation, home: home))
+                return finish(.completed, try await Mcp.request(server, operation, home: settingsHome))
             case _ where call.name.hasPrefix("mcp__"):
                 guard let native = mcpNative[call.name] else { throw MasonError("\(call.name) is not an MCP tool Mason may call now.") }
                 if !(await mcpHostAllowed(native.server, session: &session)) {
@@ -2074,11 +2146,12 @@ public final class Agent {
                 // The arguments as the model sent them: project path corrections are for Mason's own tools.
                 let given = parsed ?? [:]
                 let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: given, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
-                if !(await allowed(ApprovalRequest(tool: "mcp_call", title: "Call \(native.server.name) / \(native.tool.name)", detail: native.server.transport + "\n" + shown, subject: native.server.name + "/" + native.tool.name), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: "mcp_call", title: "Call \(native.server.name) / \(native.tool.name)", detail: native.server.transport + "\n" + shown, subject: native.server.name + "/" + native.tool.name, exact: SameQuestion.call(native.server.name + "/" + native.tool.name, given)), session: &session)) {
                     return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                 }
                 emit(.status("Calling \(native.server.name) / \(native.tool.name)"))
-                return finish(.completed, try await Mcp.request(native.server, .call(tool: native.tool.name, arguments: given), home: home))
+                let result = try await Mcp.call(native.server, tool: native.tool.name, arguments: given, home: settingsHome)
+                return finish(result.failed ? .failed : .completed, result.text)
             default:
                 if let (state, result) = try await performExtra(call, arguments: arguments, in: workspace, session: &session) { return finish(state, result) }
                 if let (state, result) = try await performComputer(call, arguments: arguments, session: &session) {
@@ -2089,11 +2162,9 @@ public final class Agent {
                 batchStop = true
                 throw MasonError("Unknown tool \(given.name). Use one of: " + offeredNames.joined(separator: ", "))
             }
-        } catch is CancellationError {
-            return finish(.failed, "Stopped by the user.")
         } catch {
             rejectedPath = (error as? MasonError)?.invalidPath == true
-            return finish(.failed, (error as? MasonError)?.description ?? error.localizedDescription)
+            return finish(.failed, Task.isCancelled ? stoppedWords : ToolFailure.words(error))
         }
     }
 
@@ -2104,26 +2175,37 @@ public final class Agent {
         return labels.isEmpty ? nil : labels
     }
 
-    /// Asks the user unless a saved project rule already allows it.
+    /// Asks the user unless a saved project rule already answers. One that refuses comes before everything else.
     func allowed(_ request: ApprovalRequest, session: inout Session) async -> Bool {
+        let rules = judged(request, session)
+        if rules.answer == .deny { return false }
         // A PreToolUse hook that allowed the call answers for the user.
         if hookAllows, request.tool != "hooks" { return true }
-        let saved = ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace)
-        if saved.denies(tool: request.tool, subject: request.subject) { return false }
         // Full access answers every ask but a project's hooks, which come from the project's files (board A); "Allow
         // all commands this session" answers the asks that run a command (board B). Deny rules refused above.
         if let note = Agent.answeredWithoutAsking(request, session: session) { allowedNote = note; return true }
-        if saved.allows(tool: request.tool, subject: request.subject) { return true }
+        if rules.answer == .allow, let rule = rules.rule { allowedNote = rule.allowed; return true }
+        // What was answered in this run is not asked again, and nobody is told they are needed.
+        let key = RunAnswers.key(request)
+        if let key, let known = runAnswers[key] { return known }
         if !hooks.isEmpty {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
                                 project: URL(fileURLWithPath: session.workspace), sessionId: session.id.uuidString)
+            if Task.isCancelled { return false }
         }
-        let key = RunAnswers.key(request)
-        if let key, let known = runAnswers[key] { return known }
         session.state = "Awaiting review"
         persist(session)
-        let answer = await waitingForUser { await approve(request) }
+        var question = request
+        question.offer = rules.offer
+        // While it waits in line, a rule saved on the card before it can answer.
+        let project = session.listedProject, workspace = session.workspace, home = settingsHome, settled = SettledByRule()
+        question.settled = { settled.answer(ApprovalRules(home: home, workspace: project).judge(request, project: workspace)) }
+        let answer = await waitingForUser { [question] in await approve(question) }
         session.state = "Running"
+        if let rule = settled.rule {
+            if rule.deny == true { refuse(rule, request) } else { allowedNote = rule.allowed }
+            return answer
+        }
         if let key, !answer || unattended { runAnswers[key] = answer }
         return answer
     }
@@ -2139,89 +2221,31 @@ public final class Agent {
     /// apply_patch (harness-parity §6): every file is worked out and checked before any is written; the same
     /// staleness check, review and undo as edit_file.
     func applyPatch(_ patch: String, workspace: Workspace, session: inout Session) async throws -> (Activity.State, String) {
-        let ops: [ApplyPatch.FileOp]
-        do { ops = try ApplyPatch.parse(patch) } catch let invalid as ApplyPatch.Invalid { throw MasonError(invalid.description) }
-        struct Planned { var path: String; var before: String?; var after: String? }
-        var planned: [Planned] = []
-        for op in ops {
-            let key = Agent.scopePath(op.path, workspace: workspace)
-            let before: String? = workspace.exists(op.path) ? try workspace.read(op.path) : nil
-            if let before, let saw = seen[key], saw != before {
-                seen[key] = before
-                throw MasonError(FileTools.staleMessage(path: op.path, current: before, near: nil))
-            }
-            switch op.kind {
-            case .add:
-                guard before == nil else { throw MasonError("\(op.path) already exists; change it with *** Update File. Nothing was changed.") }
-                planned.append(Planned(path: op.path, before: nil, after: op.lines.joined(separator: "\n") + "\n"))
-            case .delete:
-                guard let before else { throw MasonError("\(op.path) does not exist. Nothing was changed.") }
-                planned.append(Planned(path: op.path, before: before, after: nil))
-            case .update:
-                guard let before else { throw MasonError("\(op.path) does not exist; create it with *** Add File. Nothing was changed.") }
-                let after: String
-                do { after = try ApplyPatch.apply(op, to: before) } catch let invalid as ApplyPatch.Invalid {
-                    seen[key] = before
-                    throw MasonError(invalid.description + " Nothing was changed.")
-                }
-                if let to = op.moveTo, Agent.scopePath(to, workspace: workspace) != key {
-                    guard !workspace.exists(to) else { throw MasonError("\(to) already exists. Nothing was changed.") }
-                    _ = try workspace.resolve(to)
-                    planned.append(Planned(path: op.path, before: before, after: nil))
-                    planned.append(Planned(path: to, before: nil, after: after))
-                } else {
-                    planned.append(Planned(path: op.path, before: before, after: after))
-                }
-            }
-        }
+        if let said = refused(files: PatchPlan.named(patch).map { Agent.scopePath($0, workspace: workspace) }, session) { return (.denied, said) }
+        let planned = try PatchPlan(patch, workspace: workspace, seen: &seen).files
         if session.permission == .reviewEdits {
-            var rows: [String] = []
-            for file in planned {
-                rows.append((file.after == nil ? "Delete " : file.before == nil ? "Create " : "Edit ") + file.path)
-                if let after = file.after { rows += Diff.lines(before: file.before, after: after).filter { $0.kind != .same }.prefix(40).map { "\($0.kind.rawValue) \($0.text)" } }
-            }
-            let title = planned.count == 1 ? (planned[0].after == nil ? "Delete " : planned[0].before == nil ? "Create " : "Edit ") + planned[0].path : "Patch \(planned.count) files"
-            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.prefix(120).joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", ")), session: &session)) {
+            let rows = EditRows.of(planned.map { ($0.title, $0.before, $0.after) })
+            let title = planned.count == 1 ? planned[0].title : "Patch \(planned.count) files"
+            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch), files: planned.map(\.key)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
+            try stillAsShown(planned.filter { !$0.isRenamed }.map { ($0.path, $0.before) }, workspace: workspace, session: &session)
         }
-        var said: [String] = []
-        for file in planned {
-            let key = Agent.scopePath(file.path, workspace: workspace)
-            if let after = file.after {
-                try workspace.write(file.path, after)
-                seen[key] = after
-                record(path: file.path, before: file.before, after: after, session: &session)
-                said.append(Agent.changeResult(file.before == nil ? "Created" : "Edited", path: file.path, before: file.before, after: after, loose: false))
-            } else {
-                try workspace.delete(file.path)
-                seen[key] = nil
-                recordDeleted(path: file.path, before: file.before, session: &session)
-                said.append("Deleted \(file.path).")
-            }
-        }
+        let said = try writePatch(planned, workspace: workspace, session: &session)
         var notes = ""
         for file in planned { if let after = file.after { notes += await languageNote(path: file.path, text: after, workspace: workspace, session: &session) } }
         return (.completed, said.joined(separator: "\n") + notes)
     }
 
     func recordDeleted(path: String, before: String?, session: inout Session) {
-        let turn = session.turns.count - 1
-        if let index = session.turns[turn].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turn].changes[index].after = ""
-            session.turns[turn].changes[index].afterBlob = nil
-            session.turns[turn].changes[index].afterMissing = true
-        } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: "", afterMissing: true)) }
+        let over = session.startsOver(path)
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: "", afterMissing: true, startsOver: over))
     }
 
     /// Keeps the first "before" of each file per request, so undo returns to the state the request started from.
     func record(path: String, before: String?, after: String, session: inout Session) {
-        let turn = session.turns.count - 1
-        if let index = session.turns[turn].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turn].changes[index].after = after
-            session.turns[turn].changes[index].afterBlob = nil
-            session.turns[turn].changes[index].afterMissing = nil
-        } else { session.turns[turn].changes.append(FileChange(path: path, before: before, after: after)) }
+        let over = session.startsOver(path)
+        session.turns[session.turns.count - 1].add(FileChange(path: path, before: before, after: after, made: before == nil ? true : nil, startsOver: over))
         designWrote(path, text: after, session: &session)
         // A write by the model raises the design change at once, before the folder watcher hears of it (§9.1).
         DesignHub.shared.post(workspace: session.workspace, paths: [path])
@@ -2238,11 +2262,28 @@ public final class Agent {
         DesignVersions.save(workspace, frame: clean, content: text, who: "mason", request: session.turns.last?.request ?? "")
     }
 
-    /// Records what a command created, changed or deleted, and returns the paths. Text is kept in the session like an
-    /// edit; anything binary or over the text limit goes to the blob store.
-    func recordCommandChanges(since before: [String: Snapshot.Entry], in workspace: Workspace, session: inout Session) -> [String] {
+    /// The project as it is before a step that may change any file. Git is asked once a run which files it keeps although an
+    /// ignore rule matches them.
+    func projectBefore(_ workspace: Workspace) async -> (entries: Snapshot.Files, complete: Bool) {
+        if snapshot.kept == nil { snapshot.kept = await OwnGit.keptThoughIgnored(workspace.root) }
+        return Snapshot.capture(workspace, previous: snapshot)
+    }
+
+    /// Records what a command created, changed or deleted, and returns the paths.
+    func recordCommandChanges(since before: Snapshot.Files, in workspace: Workspace, session: inout Session) -> [String] {
         let after = Snapshot.capture(workspace, previous: before)
         snapshot = after.entries
+        let paths = record(Snapshot.changes(from: before, to: after.entries), byCommand: true, session: &session)
+        session.turns[session.turns.count - 1].note(unread: snapshot)
+        // What the model saw of a file a command changed is no longer its text; the result names the file instead.
+        for path in paths { seen[path] = nil }
+        if !paths.isEmpty { searchFiles = nil; searchResume = nil }
+        return paths
+    }
+
+    /// Adds these changes to the request's, and returns the paths. Text is kept in the session like an edit; anything binary
+    /// or over the text limit goes to the blob store.
+    func record(_ changes: [Snapshot.Change], byCommand: Bool?, session: inout Session) -> [String] {
         let blobs = BlobStore(home: home)
         func split(_ data: Data?) -> (text: String?, blob: String?) {
             guard let data else { return (nil, nil) }
@@ -2251,64 +2292,55 @@ public final class Agent {
         }
         let turn = session.turns.count - 1
         var paths: [String] = []
-        for change in Snapshot.changes(from: before, to: after.entries) {
+        for change in changes {
             let new = split(change.after)
             if change.after != nil, new.text == nil, new.blob == nil { continue }   // could not be saved, so it cannot be undone
-            if let index = session.turns[turn].changes.firstIndex(where: { $0.path == change.path }) {
-                session.turns[turn].changes[index].byCommand = true
-                session.turns[turn].changes[index].after = new.text ?? ""
-                session.turns[turn].changes[index].afterBlob = new.blob
-                session.turns[turn].changes[index].afterMissing = change.after == nil ? true : nil
-            } else {
-                let old = split(change.before)
-                if change.before != nil, old.text == nil, old.blob == nil { continue }
-                session.turns[turn].changes.append(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
-                                                              afterMissing: change.after == nil ? true : nil, byCommand: true))
-            }
+            // What the request itself left is kept already. Anything else is a version you saved since.
+            let known = session.turns[turn].changes.first { $0.path == change.path }, over = session.startsOver(change.path)
+            let old: (text: String?, blob: String?)
+            if change.before != nil, let known, known.left(change.before) { old = (known.after, known.afterBlob) } else { old = split(change.before) }
+            if change.before != nil, old.text == nil, old.blob == nil { continue }
+            session.turns[turn].add(FileChange(path: change.path, before: old.text, after: new.text ?? "", beforeBlob: old.blob, afterBlob: new.blob,
+                                               afterMissing: change.after == nil ? true : nil, byCommand: byCommand, made: change.before == nil ? change.made : nil, startsOver: over,
+                                               executable: change.executable && (change.before == nil || change.after == nil) ? true : nil))
             paths.append(change.path)
             if let text = new.text, change.after != nil { designWrote(change.path, text: text, session: &session) }
         }
-        // What the model saw of a file a command changed is no longer its text; the result names the file instead.
-        for path in paths { seen[path] = nil }
-        if !paths.isEmpty { searchFiles = nil; searchResume = nil }
         return paths
     }
 
-    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = [] }
+    /// `skipped` were changed again since; `left` could not go back, or may be the user's own. Of `restored`, `saved` are now
+    /// as the user saved them while the request worked.
+    public struct UndoResult { public var restored: [String] = []; public var skipped: [String] = []; public var left: [NotPutBack] = []; public var saved: [String] = [] }
 
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it.
     /// A file changed again since is left alone and reported.
     public static func undoLatest(_ session: inout Session, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
-        guard let index = session.turns.lastIndex(where: { !$0.changes.isEmpty && $0.undone == redo }) else { return nil }
+        guard let index = redo ? session.nextToRedo() : session.nextToUndo() else { return nil }
         return try undoRun(&session, turn: session.turns[index].id, store: store, redo: redo)
     }
 
     /// UndoRun(turn): puts back every file one request changed (or, with `redo`, reapplies them), as the result card's
     /// Undo run does. A file the user already undid on its own is not touched again; a file changed since is left alone.
     public static func undoRun(_ session: inout Session, turn: UUID, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
-        guard let index = session.turns.firstIndex(where: { $0.id == turn }), !session.turns[index].changes.isEmpty, session.turns[index].undone == redo else { return nil }
-        let workspace = try Workspace(path: session.workspace)
-        let blobs = BlobStore(home: store.folder.deletingLastPathComponent())
-        var result = UndoResult()
-        let undoneAlone = Set((session.decisions ?? []).filter { $0.turn == turn && $0.state == Keeping.State.undone.rawValue }.map(\.path))
-        for change in session.turns[index].changes {
-            if !redo, undoneAlone.contains(change.path) { result.restored.append(change.path); continue }
-            // nil means "the file does not exist" on that side, so errors are kept apart from nil here.
-            let before: Data?, after: Data?, current: Data?
-            do { before = try change.beforeBytes(blobs); after = try change.afterBytes(blobs); current = try workspace.data(change.path) }
-            catch { result.skipped.append(change.path); continue }
-            let expected = redo ? before : after
-            let target = redo ? after : before
-            guard current == expected else { result.skipped.append(change.path); continue }
-            if let target { try workspace.write(change.path, data: target) } else { try workspace.delete(change.path) }
-            result.restored.append(change.path)
-        }
+        guard let index = session.turns.firstIndex(where: { $0.id == turn }), session.turns[index].undone == redo else { return nil }
+        let unread = redo ? nil : session.turns[index].unread
+        guard !session.turns[index].changes.isEmpty || unread != nil else { return nil }
+        let undoneAlone = redo ? [] : Set((session.decisions ?? []).filter { $0.turn == turn && $0.state == Keeping.State.undone.rawValue }.map(\.path))
+        let started = session.turns[index].started
+        let moved = PutBack.move(session.turns[index].changes.filter { !undoneAlone.contains($0.path) }.map { ($0, started) }, redo: redo,
+                                 blobs: Keeping.blobs(store), in: try Workspace(path: session.workspace))
+        let back = undoneAlone.union(moved.done)
+        let named = Set(moved.changed + moved.left.map(\.path)), more = PutBack.changed(unread, in: session.workspace).filter { !named.contains($0.path) }
+        let result = UndoResult(restored: session.turns[index].changes.map(\.path).filter(back.contains), skipped: moved.changed, left: moved.left + more, saved: moved.saved)
         session.turns[index].undone = !redo
+        session.followDesign(index, went: back)
+        session.turns[index].undoNumber = redo ? nil : (session.turns.compactMap(\.undoNumber).max() ?? 0) + 1
         // Reapplied files are to decide again; undone ones need no decision.
         let paths = Set(session.turns[index].changes.map(\.path))
         session.decisions = session.decisions?.filter { !($0.turn == turn && paths.contains($0.path)) }
         let note = redo ? "The user reapplied the changes of an earlier request." : "The user undid the file changes of the request \"\(session.turns[index].request.prefix(200))\"."
-        session.pendingNote = note + " Read affected files again before relying on what you saw earlier."
+        if !paths.isEmpty { session.pendingNote = note + " Read affected files again before relying on what you saw earlier." }
         try store.save(session)
         return result
     }

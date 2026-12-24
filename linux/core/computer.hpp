@@ -37,7 +37,10 @@ struct Settings {
     bool enabled = false;
     std::vector<Entry> always_allowed, denied;
     bool show_hidden_after = true;
+    /// Off, and no apps, when they can't be read; `problem` says so then, and `to_change` and `save` refuse.
     static Settings load(const fs::path& home);
+    static Settings to_change(const fs::path& home);
+    static std::string problem(const fs::path& home);
     void save(const fs::path& home) const;
     bool is_always(const std::string& id) const;
     bool is_denied(const std::string& id) const;
@@ -49,6 +52,9 @@ inline constexpr const char* kPassword = "Didn't type into a password box. Ask t
 inline constexpr const char* kMasonItself = "Mason can't use its own window.";
 inline constexpr const char* kStopped = "Stopped: the user pressed Esc.";
 inline constexpr const char* kBusy = "Another session is using the computer.";
+/// Its answers. Wait is the last, which is what Esc and closing a question pick.
+inline constexpr const char* kTakeOver = "Stop it and continue";
+inline constexpr const char* kWait = "Wait";
 inline constexpr const char* kWarnCommands = "Can run commands on your computer.";
 inline constexpr const char* kWarnFiles = "Can open, change, or delete any file, and run apps and scripts.";
 inline constexpr const char* kWarnSettings = "Can change system settings.";
@@ -68,6 +74,10 @@ std::string click_only(const std::string& app);
 std::string elevated(const std::string& app);
 std::string screen_changed(int x, int y);
 std::string outside(int x, int y);
+/// "Outlook is in front now, not Paint. Take a new screenshot."; `now` is empty when nothing is.
+std::string in_front_instead(const std::string& app, const std::string& now);
+/// " Mason stopped after 32 of 300 characters.", or nothing when it had not begun.
+std::string stopped_after(size_t done, size_t all, const std::string& what);
 /// "Let Mason use Paint?"
 std::string ask_title(const std::string& app);
 /// The card's limit line for a level, or empty for Full.
@@ -126,7 +136,8 @@ public:
     virtual ~Driver() = default;
     /// Why the computer cannot be used right now (no display, no portal session), or empty.
     virtual std::string unavailable() = 0;
-    /// Where the driver keeps what it must remember between sessions (the Wayland portal's restore token).
+    /// Where the driver keeps what it must remember between sessions (the Wayland portal's restore token), and where the
+    /// lock says who uses the computer.
     virtual void set_home(const fs::path&) {}
     virtual std::vector<Display> displays() = 0;
     /// The display in physical pixels, with every window `shown` refuses covered.
@@ -172,6 +183,11 @@ std::shared_ptr<Driver> system();
 std::vector<std::string> keysyms(const std::string& chord);
 /// "ctrl+s" → "Ctrl+S" for the step line.
 std::string key_label(const std::string& chord);
+/// The text in the pieces it is typed in: a few characters each, a Tab or Enter always the last of its piece, since what
+/// is in front, or which field, can change after one (docs/design/review-fixes.md §23).
+std::vector<std::string> typed_pieces(const std::string& text);
+/// Enter, Tab and Esc are how one leaves a password box; any other key would type into it.
+bool leaves_password_box(const std::vector<std::string>& keys);
 
 // ---- the tools ----
 /// The four tools (§11.2): none while computer use is off; at Plan only looking.
@@ -184,11 +200,12 @@ struct Lock {
     std::string session;
 };
 std::optional<Lock> lock_holder(const fs::path& home);
-bool take_lock(const fs::path& home, const std::string& session);
+/// Takes the computer for a session when no other has it. With `force` ("Stop it and continue") it is taken from the
+/// session that has it, which finds out before its next step.
+bool take_lock(const fs::path& home, const std::string& session, bool force = false);
+/// Whether the session still has it: another one may have taken it over.
+bool holds_lock(const fs::path& home, const std::string& session);
 void release_lock(const fs::path& home, const std::string& session);
-/// Asks the session that holds the lock to stop (Stop it and continue).
-void ask_holder_to_stop(const fs::path& home);
-bool stop_asked(const fs::path& home, const std::string& session);
 
 /// What one `computer` call did, for the model and for the thread.
 struct Outcome {
@@ -202,8 +219,8 @@ struct Outcome {
     bool busy = false;               ///< Another session holds the computer.
 };
 
-/// One request's use of the computer: the latest screenshot and its scale, the display picked, the apps hidden,
-/// the Esc watch and the strip. Made at the first computer call of a request and finished when the request ends.
+/// One request's use of the computer: the lock, the latest screenshot and its scale, the display picked, the apps
+/// hidden, the Esc watch and the strip. Made at the first computer call of a request and finished when the request ends.
 class Run {
 public:
     /// `asker` asks the user a question with choices and returns the chosen index (or -1 for none).
@@ -221,14 +238,17 @@ public:
     /// app_find: controls with their centres in screenshot pixels.
     std::string find(const json& arguments, const std::string& session_unused = "");
     /// app_act: press or set a control from the latest app_find. Returns the step line in `step`.
-    std::string act(const json& arguments, bool plan, std::string& step);
+    std::string act(const json& arguments, bool plan, std::string& step, const CancelToken& cancel = nullptr);
     /// request_app_access, answered from the lists or by asking. `allowed_level` says what was granted.
     std::string request(const json& arguments, bool unattended, std::string& step, std::string& app_name);
-    /// Shows the hidden apps again (when the settings say so), stops watching Esc and hides the strip.
+    /// Shows the hidden apps again (when the settings say so), stops watching Esc, lets go of the computer and hides the
+    /// strip.
     void finish();
     bool esc_pressed() const { return escaped_->load(); }
     /// Called when the user presses Esc: the agent stops the run.
     std::function<void()> on_escape;
+    /// Told when the run waits for another session to be done with the computer, and when it goes on.
+    std::function<void(const std::string&)> on_status;
     /// The app Mason is using now, for the strip.
     const std::string& using_app() const { return strip_app_; }
     /// How many screenshots this run saved, for shot-NNNN.png.
@@ -254,6 +274,10 @@ private:
     bool allowed(const App& app) const;
     /// Whether an app's window may show in a screenshot.
     bool shows(const App& app) const;
+    /// Before each call that acts: the computer is this session's until the request ends, unless another one takes it
+    /// over. False when it stays with the session that has it.
+    bool take_turn(const CancelToken& cancel);
+    /// Once it is this session's: hides the other apps and listens for Esc.
     void start();
     Image capture_frame();
     std::pair<int, int> to_screen(int x, int y) const;

@@ -160,18 +160,22 @@ public sealed record ModelDeclaration
         return null;
     }
 
-    /// <summary>Asks a running server what it declares. llama.cpp first, then Ollama, then LM Studio; null when none answer.</summary>
-    public static async Task<ModelDeclaration?> Fetch(HttpClient http, string endpoint, string modelId, CancellationToken ct)
+    /// <summary>Asks a running server what it declares. llama.cpp first, then Ollama, then LM Studio; null when none answer.
+    /// Each question carries the server's key (docs/design/review-fixes.md §21).</summary>
+    public static async Task<ModelDeclaration?> Fetch(HttpClient http, string endpoint, string modelId, CancellationToken ct, string key = "")
     {
         var root = new Uri(endpoint.TrimEnd('/') + "/");
         // A connection's endpoint may already end in /v1; /props lives at the server root.
         var server = root.AbsolutePath.TrimEnd('/').EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ? new Uri(root, "../") : root;
-        async Task<string?> Get(Uri uri)
+        async Task<string?> Ask(string path, object? body = null)
         {
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-                using var response = await http.GetAsync(uri, timeout.Token).ConfigureAwait(false);
+                using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, new Uri(server, path));
+                if (RemoteModelServers.KeyFor(request.RequestUri!, key) is { Length: > 0 } sent) request.Headers.Authorization = new("Bearer", sent); // §15: only to the host it was entered for
+                if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, "application/json");
+                using var response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) return null;
                 var text = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
                 return text.Length > 4_000_000 ? null : text;
@@ -180,17 +184,11 @@ public sealed record ModelDeclaration
         }
         try
         {
-            var props = await Get(new Uri(server, "props")).ConfigureAwait(false);
+            var props = await Ask("props").ConfigureAwait(false);
             if (props != null && props.TrimStart().StartsWith('{') && (props.Contains("\"modalities\"") || props.Contains("\"chat_template_caps\"")))
-                return FromLlamaCpp(props, await Get(new Uri(server, "v1/models")).ConfigureAwait(false));
-            try
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-                using var show = await http.PostAsync(new Uri(server, "api/show"), new StringContent(JsonSerializer.Serialize(new { model = modelId }), System.Text.Encoding.UTF8, "application/json"), timeout.Token).ConfigureAwait(false);
-                if (show.IsSuccessStatusCode) { var text = await show.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false); if (text.Contains("\"capabilities\"")) return FromOllama(text); }
-            }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException) { }
-            if (await Get(new Uri(server, "api/v0/models")).ConfigureAwait(false) is { } lm && FromLmStudio(lm, modelId) is { } studio) return studio;
+                return FromLlamaCpp(props, await Ask("v1/models").ConfigureAwait(false));
+            if (await Ask("api/show", new { model = modelId }).ConfigureAwait(false) is { } shown && shown.Contains("\"capabilities\"")) return FromOllama(shown);
+            if (await Ask("api/v0/models").ConfigureAwait(false) is { } lm && FromLmStudio(lm, modelId) is { } studio) return studio;
         }
         catch (JsonException) { }
         return null;

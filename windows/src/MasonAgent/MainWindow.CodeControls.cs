@@ -41,7 +41,7 @@ public sealed partial class MainWindow
             bool running = codeOperation != null;
             var automatic = new ToggleSwitch { Header = "Automatic compaction", IsOn = session.AutomaticCompaction, IsEnabled = !running };
             automatic.Toggled += (_, _) => { session.AutomaticCompaction = automatic.IsOn; save(); };
-            var compact = Button("Compact now", async (_, _) => { if (compactCodeContext != null) await compactCodeContext(); }); compact.IsEnabled = !running && session.Messages.Count > 0;
+            var compact = Button("Compact now", async (_, _) => { if (compactCodeContext != null) await compactCodeContext(); }); compact.IsEnabled = session.Messages.Count > 0;
             var body = Stack(Text("Coding context", 19), CodeNote("Checkpoints shorten model context. The full conversation, original requests, tool receipts, approvals and file snapshots remain in this session."), automatic, Row(compact));
             var active = CodeContext.Active(session);
             if (active == null) body.Children.Add(CodeNote("No verified checkpoint yet. Context is measured with the selected model's tokenizer before every action."));
@@ -95,9 +95,7 @@ public sealed partial class MainWindow
     FrameworkElement CodeGitViewer(CodeSession session, CodeViewerEntry entry, Action<string, string> open)
     {
         var message = CodeNote("Reading repository status…"); var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        Button reload = null!; reload = Button("Git status", async (_, _) => {
-            if(await new ContentDialog{XamlRoot=root.XamlRoot,Title="Read full Git status?",Content="Git runs under your Windows account and may run filters configured by this repository.",PrimaryButtonText="Inspect",CloseButtonText="Cancel"}.ShowAsync()==ContentDialogResult.Primary)await Load(true);
-        });
+        Button reload = null!; reload = Button("Git status", async (_, _) => await Load(true));
         var body = Vertical(Toolbar(Text("Repository", 19), reload), CodeScroll(Stack(message, content)));
         body.Padding = new Thickness(14, 12, 14, 0);
         body.Loaded += async (_, _) => await Load();

@@ -90,17 +90,25 @@ public sealed partial class CodeStore
         return Summaries.Where(r => SameProject(r.ListedUnder, project.Workspace)).ToArray();
     }
 
+    /// <summary>The rows mason lists for a folder, and finds by their number: its sessions with a request and the one in use,
+    /// newest first, and the runs it started in the background, wherever they work.</summary>
+    public IReadOnlyList<CodeSessionSummary> Numbered(string folder, Guid current) =>
+        Summaries.Where(r => SameProject(r.ListedUnder, folder) && (r.Talked || r.Id == current)).Take(20).ToArray();
+
     /// <summary>The summaries, newest first, or null when there is no index or it no longer matches the sessions on
-    /// disk (a session added or removed by an older Mason); the caller then lists sessions the slow way.</summary>
-    public static IReadOnlyList<CodeSessionSummary>? ReadIndex(string root)
+    /// disk (a session added or removed by an older Mason, or one that can't be read); the caller then opens the store.
+    /// Without <paramref name="whole"/>, the summaries there are.</summary>
+    public static IReadOnlyList<CodeSessionSummary>? ReadIndex(string root, bool whole = true)
     {
         var full = Path.GetFullPath(root);
         var file = Path.Combine(full, IndexFile);
         try
         {
-            if (!File.Exists(file)) return null;
-            var rows = JsonSerializer.Deserialize(File.ReadAllBytes(file), CodeSessionIndexJson.Default.ListCodeSessionSummary);
-            if (rows == null) return null;
+            // It may be another terminal's, which saves it as it works.
+            if (CodeSavedFile.Text(file) is not { } text) return null;
+            var rows = JsonSerializer.Deserialize(text, CodeSessionIndexJson.Default.ListCodeSessionSummary);
+            if (rows == null || rows.Any(row => row?.Title == null)) return null;
+            if (!whole) return rows.OrderByDescending(r => r.Updated).ToArray();
             var folder = Path.Combine(full, "code-sessions");
             int onDisk = Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.json").Count() : 0;
             return onDisk == rows.Count ? rows.OrderByDescending(r => r.Updated).ToArray() : null;

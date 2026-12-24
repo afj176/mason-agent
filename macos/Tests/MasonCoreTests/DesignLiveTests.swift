@@ -438,6 +438,43 @@ final class DesignLiveTests: XCTestCase {
 
     // MARK: Versions (§5)
 
+    /// A repository can bring its own list of versions. What it names besides Mason's versions is neither opened nor
+    /// deleted, and nothing is read or written where a link leads out of the project.
+    func testAListOfVersionsThatCameWithTheProjectLeadsNowhereElse() throws {
+        let files = FileManager.default, outside = folder.deletingLastPathComponent().appendingPathComponent("outside")
+        func there(_ name: String) -> Bool { files.fileExists(atPath: outside.appendingPathComponent(name).path) }
+        try files.createDirectory(at: outside.appendingPathComponent("years"), withIntermediateDirectories: true)
+        try "the only copy".write(to: outside.appendingPathComponent("years/thesis.txt"), atomically: true, encoding: .utf8)
+        try "mine".write(to: outside.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let own = "20250101-000000-000-you.html", up = "../../../../outside/"
+        let named = [up + "years", up + "notes.txt", outside.appendingPathComponent("notes.txt").path, up + own] + (0..<51).map { "x\($0).html" } + [own]
+        let list = try JSONSerialization.data(withJSONObject: named.enumerated().map { ["file": $1, "at": String(format: "2025-01-01T00:00:%02d.000Z", $0), "who": "you", "request": ""] })
+        try write(".mason/design-versions/design__own.html/" + own, "theirs")
+        try write(".mason/design-versions/design__own.html/index.json", String(decoding: list, as: UTF8.self))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/own.html").map(\.file), [own], "only Mason's own names count")
+        XCTAssertEqual(DesignVersions.content(workspace, frame: "design/own.html", file: own), "theirs")
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/own.html", file: "x0.html"))
+        XCTAssertNotNil(DesignVersions.save(workspace, frame: "design/own.html", content: "new", who: "mason", request: "New"))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/own.html").count, 2)
+        XCTAssertTrue(there("years/thesis.txt") && there("notes.txt"), "nothing outside the project is deleted")
+
+        // The folder of the versions is a link that leads out.
+        try list.write(to: outside.appendingPathComponent("index.json"))
+        try "a file of the user's".write(to: outside.appendingPathComponent(own), atomically: true, encoding: .utf8)
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/design-versions/design__led.html"), withDestinationURL: outside)
+        XCTAssertNil(DesignVersions.save(workspace, frame: "design/led.html", content: "new", who: "mason", request: "New"))
+        XCTAssertEqual(DesignVersions.list(workspace, frame: "design/led.html").count, 0)
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/led.html", file: own))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path).count, 4)
+        // Neither a single file that is such a link, nor a picture saved.
+        let link = "20250102-000000-000-you.html"
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/design-versions/design__own.html/" + link), withDestinationURL: outside.appendingPathComponent("notes.txt"))
+        XCTAssertNil(DesignVersions.content(workspace, frame: "design/own.html", file: link))
+        try files.createSymbolicLink(at: folder.appendingPathComponent(".mason/out"), withDestinationURL: outside)
+        XCTAssertThrowsError(try DesignInline.saveSVG(.init(kind: .svg, text: "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>", complete: true, number: 1), workspace: workspace))
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: outside.path).count, 4)
+    }
+
     func testVersionsAreSavedOnWritePrunedTo50AndRestoredAsAUserChange() async throws {
         var (store, session) = try session()
         let model = ScriptedModel([call("write_file", ["path": "design/home.html", "content": "<h1>One</h1>"]), call("view_design", ["path": "design/home.html"]), ModelReply(text: "Drew it.")])
@@ -472,7 +509,7 @@ final class DesignLiveTests: XCTestCase {
         // Restore writes it back as the user's change.
         try DesignVersions.restore(&session, workspace: workspace, frame: "design/home.html", file: oldest.file)
         XCTAssertEqual(try workspace.read("design/home.html"), "<h1>named</h1>")
-        XCTAssertEqual(session.turns.last?.changes.first { $0.path == "design/home.html" }?.after, "<h1>named</h1>", "Undo covers it")
+        XCTAssertEqual(ActivityScenes.sessionChanges(session).first { $0.path == "design/home.html" }?.after, "<h1>named</h1>", "the list of changes covers it")
         XCTAssertTrue(session.pendingNote?.contains("Restored design/home.html to an earlier version (Before pricing change)") == true, "the model is told")
         XCTAssertEqual(DesignVersions.list(workspace, frame: "design/home.html").first?.who, "you")
         XCTAssertEqual(DesignVersions.folder(for: "design/pitch/01.html"), ".mason/design-versions/design__pitch__01.html")
@@ -487,6 +524,59 @@ final class DesignLiveTests: XCTestCase {
         let versions = DesignVersions.list(workspace, frame: "design/home.html")
         XCTAssertTrue(versions.contains { DesignVersions.content(workspace, frame: "design/home.html", file: $0.file) == "<p>One</p>" }, "the replaced original is kept")
         XCTAssertEqual(DesignVersions.content(workspace, frame: "design/home.html", file: versions[0].file), "<p>Two</p>")
+    }
+
+    /// What is in a file that isn't UTF-8 text, or is too large to read, can't be kept for Undo. So nothing in the tab writes
+    /// over such a file or moves it.
+    func testAFileThatCantBeReadStaysAsItIs() throws {
+        let page = "design/home.html", variant = "design/home.v2.html", rules = "design/DESIGN.md", tokens = "design/tokens.css", home = home!
+        let frame = DesignFrame(path: page, width: 1440, height: 900, kind: .page), both = ["DESIGN.md", "tokens.css"]
+        func knob(_ variable: String, _ source: DesignKnob.Source) -> DesignKnob { DesignKnob(label: variable, variable: variable, value: "", kind: .other, source: source) }
+        func recorded(_ session: Session) throws -> String {
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            return String(decoding: try encoder.encode(session), as: UTF8.self)
+        }
+        for (why, more) in [("is not UTF-8 text.", Data([0xFC])), ("is larger than 2 MiB.", Data(repeating: 0x20, count: Workspace.maxFileBytes))] {
+            /// A project with a page, a variant of it and a design system, of which Mason can't read `unread`.
+            func made(_ unread: String, proposed: [String]) throws -> (RunProject, Workspace) {
+                let project = try RunProject(git: false), workspace = try Workspace(path: project.root.path)
+                for (path, text) in [(page, "<style>:root { --gap: 8px; }</style><h1>Hi</h1>"), (variant, "<h1>Hi there</h1>"), (rules, "# Shop\n"), (tokens, ":root { --accent: #2563eb; }\n")] {
+                    try project.write(path, Data(text.utf8) + (path == unread ? more : Data()))
+                }
+                for file in proposed { try project.write(DesignProposal.folder + "/" + file, file == "tokens.css" ? ":root { --accent: #112233; }\n" : "# Shop\n\n## Components\n\n### Button\n") }
+                DesignVersions.save(workspace, frame: page, content: "<h1>Old</h1>", who: "mason", request: "Draw it")
+                return (project, workspace)
+            }
+            func refused(_ name: String, _ unread: String, proposed: [String] = [], _ act: (inout Session, Workspace) throws -> Void) throws {
+                let (project, workspace) = try made(unread, proposed: proposed), files = try project.files(), session = try recorded(project.session)
+                defer { project.remove() }
+                XCTAssertThrowsError(try act(&project.session, workspace), name) { XCTAssertEqual(($0 as? MasonError)?.description, unread + " " + why, name) }
+                XCTAssertEqual(RunProject.differences(files, try project.files()), "", name + ", " + unread + " " + why)
+                XCTAssertEqual(try recorded(project.session), session, name + ": nothing is recorded")
+            }
+            try refused("Restore", page) { try DesignVersions.restore(&$0, workspace: $1, frame: page, file: DesignVersions.list($1, frame: page)[0].file) }
+            for unread in [page, variant] { try refused("Keep this one", unread) { _ = try DesignRecord.keepVariant(&$0, workspace: $1, chosen: variant, state: DesignState.load($1, home: home)) } }
+            for unread in [rules, tokens] { try refused("Done in the review", unread, proposed: both) { _ = try DesignProposal.finish(&$0, workspace: $1) } }
+            try refused("Keep on two knobs", tokens) {
+                _ = try DesignRecord.keepKnobs(&$0, workspace: $1, values: [(knob("--gap", .frame), "9px"), (knob("--accent", .tokens), "#112233")], frame: frame, state: DesignState.load($1, home: home))
+            }
+            try refused("Keep on Look", tokens) { _ = try DesignRecord.keepLook(&$0, workspace: $1, file: tokens, values: [DesignLook.Value(name: "--accent", value: "#112233")]) }
+            try refused("Use 72 px", page) { try DesignRecord.useTitle(&$0, workspace: $1, use: DesignMatch.Use(label: "72 px", token: "--big", px: 72, paths: [variant, page])) }
+            try refused("Edit text", page) { _ = try DesignRecord.textEdit(&$0, workspace: $1, frame: page, old: "Hi", new: "Hello", selector: "h1", description: "heading") }
+            try refused("Link to…", page) { try DesignSource.link(&$0, workspace: $1, frame: page, tag: "h1", id: nil, text: "Hi", label: "heading", to: variant) }
+
+            // Only what is changed has to be readable.
+            let (one, inOne) = try made(tokens, proposed: []); defer { one.remove() }
+            XCTAssertEqual(try DesignRecord.keepKnobs(&one.session, workspace: inOne, values: [(knob("--gap", .frame), "9px")], frame: frame, state: DesignState.load(inOne, home: home)), [page])
+            XCTAssertEqual(one.read(page), "<style>:root { --gap: 9px; }</style><h1>Hi</h1>")
+            let (two, inTwo) = try made(rules, proposed: ["tokens.css"]); defer { two.remove() }
+            XCTAssertEqual(try DesignProposal.finish(&two.session, workspace: inTwo), [tokens]); XCTAssertEqual(two.read(tokens)?.contains("#112233"), true)
+            // What Apply myself can't place stays pending.
+            let (three, inThree) = try made(page, proposed: []), files = try three.files(); defer { three.remove() }
+            three.session.designState.adjustments = [DesignAdjustment(frame: page, selector: "h1", label: "h1", tag: "h1", text: "Hi", property: "color", old: "#000", new: "#333")]
+            XCTAssertEqual(try DesignAdjust.applyMyself(&three.session, workspace: inThree).count, 1)
+            XCTAssertEqual(RunProject.differences(files, try three.files()), ""); XCTAssertTrue(three.session.turns.isEmpty)
+        }
     }
 
     // MARK: Start (§6)

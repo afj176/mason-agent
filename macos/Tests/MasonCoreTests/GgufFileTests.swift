@@ -292,10 +292,10 @@ final class GgufFileTests: XCTestCase {
         XCTAssertEqual(file.declared.toolCalls, true); XCTAssertEqual(file.declared.vision, true)
         XCTAssertEqual(file.profile.layerBytes.count, 4); XCTAssertEqual(file.profile.projectorBytes, Double(2 * mb))
         XCTAssertEqual(HubFile.kept(build, in: listed), file, "kept while Mason is open")
-        for _ in 0..<100 where server.seen.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+        for _ in 0..<100 where server.seen.first?.sent == nil { try await Task.sleep(nanoseconds: 50_000_000) }
         let seen = try XCTUnwrap(server.seen.first)
         XCTAssertEqual(server.seen.count, 1); XCTAssertEqual(seen.range, "bytes=0-67108863")
-        XCTAssertLessThan(seen.sent, whole.count / 2, "it stops when the list ends")
+        XCTAssertLessThan(try XCTUnwrap(seen.sent), whole.count / 2, "it stops when the list ends")
 
         // The card has nothing to load, and says where the figures come from.
         let memory = CardMemory.now(loaded: [])
@@ -358,16 +358,18 @@ final class GgufFileTests: XCTestCase {
         let build = HubBuild(file: "Q4_K_M.gguf", bytes: size, sha256: "")
         let file = HubFile(header: header, tensors: tensors, build: build, projector: nil)
         XCTAssertEqual(file.profile(for: build), file.profile)
+        // Metal keeps a second copy of the token table for the output; the processor, an Intel Mac's engine, needs none.
+        let copies = MacMemory.read().processor ? 0.0 : 1.0
         // Twice the size: the tables stay 12 MB, and the other 12 MB become 36.
         let large = file.profile(for: HubBuild(file: "Q8_0.gguf", bytes: size * 2, sha256: ""))
         XCTAssertEqual(megabytes(large.hostBytes), 12)
         XCTAssertEqual(large.layerBytes.map { $0 / Double(mb) }, [3, 6, 9, 12])
-        XCTAssertEqual(megabytes(large.tiedBytes), 15)
-        XCTAssertEqual(megabytes(large.weightBytes), 60)
+        XCTAssertEqual(megabytes(large.tiedBytes), 15 * copies)
+        XCTAssertEqual(megabytes(large.weightBytes), 45 + 15 * copies)
         XCTAssertEqual(large.kvBytesPerToken, file.profile.kvBytesPerToken, "the context costs the same")
         // Half the size: everything halves.
         let small = file.profile(for: HubBuild(file: "Q2_K.gguf", bytes: size / 2, sha256: ""))
-        XCTAssertEqual(megabytes(small.hostBytes), 6); XCTAssertEqual(megabytes(small.weightBytes), 14)
+        XCTAssertEqual(megabytes(small.hostBytes), 6); XCTAssertEqual(megabytes(small.weightBytes), 11.5 + 2.5 * copies)
     }
 
     func testHelpersOfAnotherModelAreNotSampled() {

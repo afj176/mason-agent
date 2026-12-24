@@ -30,10 +30,7 @@ What the model gets back from a tool is capped at about a tenth of the window, b
 
 ## 3. Command rules that understand chained commands
 
-- A command is split into parts at `&&`, `||`, `;`, `|` and line breaks outside quotes. A leading `cd DIR` part is dropped.
-- An allow rule matches a part when the part starts with the rule at a word boundary: `dotnet build` matches `dotnet build -c Release`, not `dotnet buildx`.
-- A command runs without asking only when every part matches an allow rule and no part matches a deny rule. A part with `$(` or a backtick always asks.
-- "Always allow" offers the first remaining part's program and its first argument when that argument is not an option (`dotnet build`, `git status`, `npm test`). It never offers a `cd`.
+How a command is read in each shell, which saved rule answers for it, and what "Always allow" offers is in `review-fixes.md`, section 1, since 2026-12-23. In short: a command is split into parts, an allow rule must match every part and a deny rule any part, `dotnet build` matches `dotnet build -c Release` and not `dotnet buildx`, and a command Mason can't read for certain always asks.
 
 ## 4. The ask
 
@@ -67,7 +64,9 @@ sitting in the thread with no reply and no error. Now the composer says so befor
   - stopped model Mason knows: `No model is running.` · primary button `Load <model name>` · button `Open Models`
   - no model chosen: `Choose a model to start.` · button `Open Models`
 - **Load** starts that model the way Models does (its remembered context and device) and the line turns into the existing
-  "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running.
+  "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running. The message
+  is sent in its own session, whatever is open by then, and goes back to that session's box when loading fails or is
+  cancelled ([review-fixes.md](review-fixes.md), section 18).
 - **The line updates by itself** when a model starts or stops anywhere in the app (Models page, title-bar chip, CLI).
 - **Interactive CLI.** Coding and Chat check the selected model ID before a new request. If an automatically chosen
   local model disappears, the CLI can use a single available local replacement, even when it reuses the same port.

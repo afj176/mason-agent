@@ -1,9 +1,10 @@
-// The Settings page: saved approvals, agents and commands, MCP servers, and schedules, in one place.
+// The Settings page: saved rules, agents and commands, MCP servers, and schedules, in one place.
 #include <cmath>
 #include "window.hpp"
 
 #include "background.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "catalogue.hpp"
 #include "generation.hpp"
 #include "language.hpp"
@@ -35,6 +36,19 @@ AdwActionRow* row(AdwPreferencesGroup* into, const std::string& title, const std
     adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(widget), 3);
     adw_preferences_group_add(into, widget);
     return ADW_ACTION_ROW(widget);
+}
+
+/// A row for a file that can't be read, out of sight while it can.
+GtkWidget* unread_row(GtkWidget* into) {
+    GtkWidget* line = GTK_WIDGET(row(ADW_PREFERENCES_GROUP(into), "", ""));
+    gtk_widget_set_visible(line, false);
+    return line;
+}
+
+void say_unread(GtkWidget* line, const std::string& problem, const fs::path& folder) {
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(line), Glib::Markup::escape_text(problem).c_str());
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(line), Glib::Markup::escape_text(folder.string()).c_str());
+    gtk_widget_set_visible(line, !problem.empty());
 }
 
 Gtk::Button* button(AdwActionRow* on, const std::string& label, std::function<void()> action, bool enabled = true) {
@@ -157,7 +171,7 @@ void SettingsPage::build_general() {
     g_signal_connect(updates_row_, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
         auto* page = static_cast<SettingsPage*>(self);
         const fs::path where = page->controller_.home();
-        if (where.empty()) return;
+        if (where.empty() || page->showing_saved_) return;
         const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
         try {
             updates::set_enabled(on, where);
@@ -170,14 +184,14 @@ void SettingsPage::build_general() {
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), updates_row_);
     // Off by default: when on, a new release downloads by itself and the card opens on Ready to install.
-    GtkWidget* automatic = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(automatic), "Install updates automatically");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(automatic), "Downloads and verifies a new release by itself. Mason asks before it restarts.");
-    adw_switch_row_set_active(ADW_SWITCH_ROW(automatic), !home.empty() && updates::load(home).automatic);
-    g_signal_connect(automatic, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+    automatic_row_ = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(automatic_row_), "Install updates automatically");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(automatic_row_), "Downloads and verifies a new release by itself. Mason asks before it restarts.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(automatic_row_), !home.empty() && updates::load(home).automatic);
+    g_signal_connect(automatic_row_, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
         auto* page = static_cast<SettingsPage*>(self);
         const fs::path where = page->controller_.home();
-        if (where.empty()) return;
+        if (where.empty() || page->showing_saved_) return;
         const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
         try {
             updates::set_automatic(on, where);
@@ -185,8 +199,10 @@ void SettingsPage::build_general() {
             page->controller_.notice.emit(error.what());
         }
         if (on) page->controller_.check_updates();
+        page->controller_.changed.emit();
     }), this);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), automatic);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), automatic_row_);
+    updates_unread_ = unread_row(general);
     gtk_box_append(page_.gobj(), general);
 }
 
@@ -203,6 +219,14 @@ void SettingsPage::fill_web_search() {
     GtkWidget* group = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Web search");
     adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group), Glib::Markup::escape_text(search_settings::kIntro).c_str());
+    web_unread_ = search_settings::problem(home);
+    say_unread(unread_row(group), web_unread_, home);
+    bool chosen = true;  // none is, while nobody knows which one
+    try {
+        search_settings::to_change(home);
+    } catch (const std::exception&) {
+        chosen = false;
+    }
     Gtk::CheckButton* first = nullptr;
     for (const std::string& provider : search_settings::providers()) {
         // One row per provider: a radio, the bold name and its note (§1).
@@ -213,30 +237,32 @@ void SettingsPage::fill_web_search() {
         auto* radio = Gtk::make_managed<Gtk::CheckButton>();
         if (first) radio->set_group(*first);
         else first = radio;
-        radio->set_active(provider == choice.provider);
+        radio->set_active(chosen && provider == choice.provider);
         radio->set_valign(Gtk::Align::CENTER);
         gtk_accessible_update_property(GTK_ACCESSIBLE(radio->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, search_settings::name(provider).c_str(), -1);
         adw_action_row_add_prefix(ADW_ACTION_ROW(line), GTK_WIDGET(radio->gobj()));
         adw_action_row_set_activatable_widget(ADW_ACTION_ROW(line), GTK_WIDGET(radio->gobj()));
         radio->signal_toggled().connect([this, radio, provider, home] {
             if (!radio->get_active()) return;
-            search_settings::Choice now = search_settings::load(home);
-            if (now.provider == provider) return;
-            now.provider = provider;
-            // The choice is saved even when the test that follows fails (§3).
+            bool saved = false;
             try {
+                search_settings::Choice now = search_settings::to_change(home);
+                if (now.provider == provider) return;
+                now.provider = provider;
+                // The choice is saved even when the test that follows fails (§3).
                 search_settings::save(home, now);
+                saved = true;
             } catch (const std::exception& error) {
                 controller_.notice.emit(error.what());
             }
             web_result_text_.clear();
-            Glib::signal_idle().connect_once([this] {
+            Glib::signal_idle().connect_once([this, saved] {
                 fill_web_search();
-                test_web_search();
+                if (saved) test_web_search();
             });
         });
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), line);
-        if (provider != choice.provider) continue;
+        if (!chosen || provider != choice.provider) continue;
         // The chosen row opens: the address or the key, Test, Remove key, the result line and where to get a key.
         GtkWidget* detail = adw_preferences_row_new();
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(detail), FALSE);
@@ -402,31 +428,34 @@ void SettingsPage::build_changes() {
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "When Mason changes files");
     adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group), "The defaults for new sessions, which start at Ask before changes. Each session can change them from the access chip in the request box.");
     const keep::Defaults chosen = controller_.keep_defaults();
-    GtkWidget* review = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(review), keep::kReviewLabel);
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(review), "On: the result card offers Review. Off: changes are kept automatically, and every run can still be undone.");
-    adw_switch_row_set_active(ADW_SWITCH_ROW(review), chosen.mode != keep::Mode::Keep);
-    g_signal_connect(review, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+    review_row_ = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(review_row_), keep::kReviewLabel);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(review_row_), "On: the result card offers Review. Off: changes are kept automatically, and every run can still be undone.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(review_row_), chosen.mode != keep::Mode::Keep);
+    g_signal_connect(review_row_, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
         auto* page = static_cast<SettingsPage*>(self);
+        if (page->showing_saved_) return;
         keep::Defaults now = page->controller_.keep_defaults();
         now.mode = adw_switch_row_get_active(ADW_SWITCH_ROW(row)) ? keep::Mode::Review : keep::Mode::Keep;
         page->controller_.set_keep_defaults(now);
     }), this);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), review);
-    GtkWidget* commit = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(commit), keep::kCommitLabel);
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(commit), "Each finished run that changed files becomes a commit on the current branch.");
-    adw_switch_row_set_active(ADW_SWITCH_ROW(commit), chosen.commit);
-    g_signal_connect(commit, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), review_row_);
+    commit_row_ = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(commit_row_), keep::kCommitLabel);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(commit_row_), "Each finished run that changed files becomes a commit on the current branch.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(commit_row_), chosen.commit);
+    g_signal_connect(commit_row_, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
         auto* page = static_cast<SettingsPage*>(self);
+        if (page->showing_saved_) return;
         keep::Defaults now = page->controller_.keep_defaults();
         now.commit = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
         page->controller_.set_keep_defaults(now);
     }), this);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit_row_);
+    changes_unread_ = unread_row(group);
     // docs/design/harness-like-codex-claude.md §1: No limit by default (0, shown as "No limit"), or 1–500 model steps.
     // Runs nobody watches (background agents, helpers, mason exec) stop at 200 unless a number is set here.
-    GtkWidget* steps = adw_spin_row_new_with_range(0, Agent::kMaxActionLimit, 1);
+    GtkWidget* steps = steps_row_ = adw_spin_row_new_with_range(0, Agent::kMaxActionLimit, 1);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steps), "Step limit");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "No limit by default: a request runs until it is done or you stop it. Set a number from 1 to 500 to pause each request after that many steps; Continue on the pause card goes on. A limit set here applies to background agents, helpers and mason exec too.");
     g_signal_connect(steps, "output", G_CALLBACK(+[](AdwSpinRow* row, gpointer) -> gboolean {
@@ -442,25 +471,58 @@ void SettingsPage::build_changes() {
         return TRUE;
     }), nullptr);
     adw_spin_row_set_value(ADW_SPIN_ROW(steps), Agent::step_limit(Preferences::load().step_limit));
-    g_signal_connect(steps, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
-        Preferences preferences = Preferences::load();
+    g_signal_connect(steps, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
         const int chosen = static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row)));
-        preferences.step_limit = chosen <= 0 ? 0 : std::clamp(chosen, Agent::kMinActionLimit, Agent::kMaxActionLimit);
-        preferences.save();
-    }), nullptr);
+        static_cast<SettingsPage*>(self)->save_limit([chosen](Preferences& preferences) { preferences.step_limit = chosen <= 0 ? 0 : std::clamp(chosen, Agent::kMinActionLimit, Agent::kMaxActionLimit); });
+    }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), steps);
     // No time limit by default; time spent waiting for you never counts (docs/design/agent-loop.md §8).
-    GtkWidget* minutes = adw_spin_row_new_with_range(0, 1440, 5);
+    GtkWidget* minutes = minutes_row_ = adw_spin_row_new_with_range(0, 1440, 5);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(minutes), "Time limit");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(minutes), "Minutes one request may work before Mason pauses it. 0 is no limit. Time spent waiting for you never counts.");
     adw_spin_row_set_value(ADW_SPIN_ROW(minutes), Preferences::load().time_limit_minutes);
-    g_signal_connect(minutes, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
-        Preferences preferences = Preferences::load();
-        preferences.time_limit_minutes = std::max(0, static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
-        preferences.save();
-    }), nullptr);
+    g_signal_connect(minutes, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+        const int chosen = static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row)));
+        static_cast<SettingsPage*>(self)->save_limit([chosen](Preferences& preferences) { preferences.time_limit_minutes = std::max(0, chosen); });
+    }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), minutes);
+    limits_unread_ = unread_row(group);
     gtk_box_append(page_.gobj(), group);
+}
+
+void SettingsPage::save_limit(const std::function<void(Preferences&)>& change) {
+    if (showing_saved_) return;
+    try {
+        Preferences preferences = Preferences::to_change();
+        change(preferences);
+        preferences.save(true);
+    } catch (const std::exception& error) {
+        controller_.notice.emit(error.what());
+        // Back to what is saved, once the row's own handling is over.
+        Glib::signal_idle().connect_once([this] { show_saved(); });
+    }
+}
+
+void SettingsPage::show_saved() {
+    const fs::path home = controller_.home();
+    if (home.empty()) return;
+    const updates::State update = updates::load(home);
+    const keep::Defaults changes = controller_.keep_defaults();
+    const Preferences limits = Preferences::load();
+    showing_saved_ = true;
+    adw_switch_row_set_active(ADW_SWITCH_ROW(updates_row_), update.enabled);
+    adw_switch_row_set_active(ADW_SWITCH_ROW(automatic_row_), update.automatic);
+    adw_switch_row_set_active(ADW_SWITCH_ROW(review_row_), changes.mode != keep::Mode::Keep);
+    adw_switch_row_set_active(ADW_SWITCH_ROW(commit_row_), changes.commit);
+    // Only another value: setting the same one would take away what is being typed there.
+    for (const auto& [line, value] : {std::pair{steps_row_, Agent::step_limit(limits.step_limit)}, std::pair{minutes_row_, limits.time_limit_minutes}}) {
+        if (static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(line))) != value) adw_spin_row_set_value(ADW_SPIN_ROW(line), value);
+    }
+    showing_saved_ = false;
+    say_unread(updates_unread_, updates::problem(home), home);
+    say_unread(changes_unread_, keep::defaults_problem(home), home);
+    say_unread(limits_unread_, Preferences::problem(), data_home());
+    if (search_settings::problem(home) != web_unread_) fill_web_search();
 }
 
 void SettingsPage::build_appearance() {
@@ -537,6 +599,7 @@ void SettingsPage::refresh() {
     Controller& c = controller_;
     const fs::path home = c.home();
     if (home.empty()) return;
+    show_saved();
     const Session* session = c.session();
     const std::string workspace = session ? session->workspace : "";
     // First of all: asking for them can refresh this page.
@@ -549,19 +612,32 @@ void SettingsPage::refresh() {
     } catch (const std::exception& error) {
         problem = error.what();
     }
-    const std::vector<Schedule> all_schedules = schedules::load(home);
-    const ApprovalRules rules(home, workspace);
+    std::vector<Schedule> all_schedules;
+    std::string unreadable_schedules;
+    try {
+        all_schedules = schedules::read_list(home);
+    } catch (const std::exception& error) {
+        unreadable_schedules = error.what();
+    }
+    // A background run's session follows the rules of the project it was started in.
+    const std::string rules_of = session ? session->listed_under() : "";
+    const ApprovalRules rules(home, rules_of);
     const std::vector<Definition> agents = workspace.empty() ? std::vector<Definition>{} : customization::agents(home, workspace);
     const std::vector<Definition> commands = workspace.empty() ? std::vector<Definition>{} : customization::commands(home, workspace);
 
-    const std::optional<ProjectPolicy> policy = workspace.empty() ? std::nullopt : policies::load(home, workspace, true);
+    // A list that can't be read says so in its place (docs/design/review-fixes.md §26).
+    const std::string unread_policy = workspace.empty() ? "" : policies::problem(home, rules_of);
+    const std::string unread_computer = computer::Settings::problem(home), unread_hosts = network_settings::chat_hosts_problem(home), unread_projects = network_settings::projects_problem(home), unread_internet = network_settings::computer_problem(home), unread_remote = remote_servers_problem(home), unread_generation = generation::problem(home),
+                      unread_languages = language_servers::problem(home);
+    std::string unread_trials, unread_draft;
+    const std::optional<ProjectPolicy> policy = workspace.empty() || !unread_policy.empty() ? std::nullopt : policies::load(home, rules_of, true);
     const std::string network_mode = network_settings::mode(home);
-    const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, workspace);
+    const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, rules_of);
     const std::set<std::string> chat_hosts = network_settings::chat_hosts(home);
     std::vector<Skill> skill_list;
     if (!workspace.empty()) {
         try {
-            skill_list = skills::all(Workspace(workspace), home);
+            skill_list = skills::all(Workspace(workspace, rules_of), home);
         } catch (const std::exception&) {
         }
     }
@@ -572,8 +648,16 @@ void SettingsPage::refresh() {
     if (!workspace.empty()) {
         try {
             const Workspace project(workspace);
-            trials = experiments::list(project, home);
-            draft = delivery::current(project, home);
+            try {
+                trials = experiments::list(project, home);
+            } catch (const std::exception& error) {
+                unread_trials = error.what();
+            }
+            try {
+                draft = delivery::current(project, home);
+            } catch (const std::exception& error) {
+                unread_draft = error.what();
+            }
             const Workspace owner(background::project_of(project.root(), home));
             tasks = background::all(&owner, home);
             if (tasks.size() > 12) tasks.resize(12);
@@ -581,8 +665,9 @@ void SettingsPage::refresh() {
         }
     }
     // The page is rebuilt only when what it lists changes, so typing in an entry is not interrupted.
-    std::string print = workspace + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
-    for (const auto& rule : rules.rules()) print += rule.tool + rule.prefix + "|";
+    std::string print = workspace + "|" + rules_of + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
+    for (const auto& rule : rules.rules()) print += (rule.allow ? "+" : "-") + rule.tool + rule.prefix + "|";
+    print += rules.problem() + "|";
     print += policy ? policy->name + (policy->hooks ? "h" : "") + join(policy->disabled_tools, ",") + (policy->workflows ? join(*policy->workflows, ",") : "any") + std::to_string(policy->expires) + "|" : "nopolicy|";
     print += network_mode + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
@@ -596,9 +681,12 @@ void SettingsPage::refresh() {
     print += background_shown_;
     for (const Definition& item : agents) print += item.name + "|";
     for (const Definition& item : commands) print += item.name + "|";
-    for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + "|";
+    for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + mcp::variable_names(server) + "|";
     for (const auto& [name, offered] : c.mcp_offered) print += name + std::to_string(offered.size()) + "|";
     for (const Schedule& schedule : all_schedules) print += schedule.id + (schedule.enabled ? "1" : "0") + schedule.last_outcome + std::to_string(schedule.last_run) + "|";
+    print += unreadable_schedules + unread_policy + unread_computer + unread_hosts + unread_projects + unread_internet + unread_remote + unread_generation + unread_languages + unread_trials + unread_draft + "|";
+    const std::vector<RemoteServer> remote = remote_servers(home);
+    for (const RemoteServer& server : remote) print += "r:" + server.url + (server.key.empty() ? "|" : "k|");
     const computer::Settings computer_use = c.computer_settings();
     print += std::string("cu:") + (computer_use.enabled ? "1" : "0") + (computer_use.show_hidden_after ? "1" : "0");
     for (const auto& entry : computer_use.always_allowed) print += "a:" + entry.id + "|";
@@ -616,13 +704,19 @@ void SettingsPage::refresh() {
     clear(content_);
     Glib::signal_idle().connect_once([this, scrolled] { get_vadjustment()->set_value(scrolled); });
 
-    auto report = [&c](const std::function<void()>& work) {
+    auto report = [this, &c](const std::function<void()>& work) {
         try {
             work();
         } catch (const std::exception& error) {
             c.notice.emit(error.what());
+            // Nothing was changed: a switch goes back to what holds.
+            shown_.clear();
         }
         c.changed.emit();
+    };
+    const auto unread = [&home](AdwPreferencesGroup* into, const std::string& problem) {
+        if (!problem.empty()) row(into, problem, home.string());
+        return !problem.empty();
     };
     const std::string project = workspace.empty() ? "" : fs::path(workspace).filename().string();
 
@@ -630,10 +724,11 @@ void SettingsPage::refresh() {
     {
         AdwPreferencesGroup* computer_group = group(content_, "Computer use", "");
         computer_group_ = GTK_WIDGET(computer_group);
+        unread(computer_group, unread_computer);
         AdwActionRow* on = row(computer_group, computer::kSettingsSwitch, computer::kSettingsDetail);
-        toggle(on, computer_use.enabled, computer::kSettingsSwitch, [&c](bool active) { Glib::signal_idle().connect_once([&c, active] { c.set_computer_enabled(active); }); });
+        toggle(on, computer_use.enabled, computer::kSettingsSwitch, [this, &c](bool active) { Glib::signal_idle().connect_once([this, &c, active] { shown_.clear(); c.set_computer_enabled(active); }); });
         AdwPreferencesGroup* always = group(content_, "Always-allowed apps", "");
-        if (computer_use.always_allowed.empty()) row(always, "No apps yet", "Choose Always allow when Mason asks to use an app.");
+        if (computer_use.always_allowed.empty() && !unread(always, unread_computer)) row(always, "No apps yet", "Choose Always allow when Mason asks to use an app.");
         for (const auto& entry : computer_use.always_allowed) {
             AdwActionRow* line = row(always, entry.name, "");
             adw_action_row_add_prefix(line, GTK_WIDGET(app_mark(computer::icon_of(entry.id), entry.name, 24)->gobj()));
@@ -641,7 +736,7 @@ void SettingsPage::refresh() {
             button(line, "Remove", [&c, id] { Glib::signal_idle().connect_once([&c, id] { c.forget_computer_app(id, false); }); });
         }
         AdwPreferencesGroup* denied = group(content_, "Denied apps", computer::kDeniedDetail);
-        if (computer_use.denied.empty()) row(denied, "No apps", "Add one with /computer deny NAME in mason.");
+        if (computer_use.denied.empty() && !unread(denied, unread_computer)) row(denied, "No apps", "Add one with /computer deny NAME in mason.");
         for (const auto& entry : computer_use.denied) {
             AdwActionRow* line = row(denied, entry.name, "");
             adw_action_row_add_prefix(line, GTK_WIDGET(app_mark(computer::icon_of(entry.id), entry.name, 24)->gobj()));
@@ -650,7 +745,7 @@ void SettingsPage::refresh() {
         }
         AdwPreferencesGroup* hidden = group(content_, "", "");
         AdwActionRow* again = row(hidden, computer::kShowHidden, computer::kShowHiddenDetail);
-        toggle(again, computer_use.show_hidden_after, computer::kShowHidden, [&c](bool active) { Glib::signal_idle().connect_once([&c, active] { c.set_show_hidden_after(active); }); });
+        toggle(again, computer_use.show_hidden_after, computer::kShowHidden, [this, &c](bool active) { Glib::signal_idle().connect_once([this, &c, active] { shown_.clear(); c.set_show_hidden_after(active); }); });
         // On Wayland the desktop's own screen-share and remote-control prompt appears the first time.
         const char* type = std::getenv("XDG_SESSION_TYPE");
         if (type && std::string(type) == "wayland") {
@@ -659,18 +754,28 @@ void SettingsPage::refresh() {
         }
     }
 
-    // ---- saved approvals ----
-    AdwPreferencesGroup* approvals = group(content_, "Saved approvals", workspace.empty() ? "Open a project to see the rules saved for it."
-        : "Things Mason may do in " + project + " without asking. Rules only skip the question; they never widen the sandbox.");
-    if (!workspace.empty() && rules.rules().empty()) row(approvals, "No saved rules", "Choose Always Allow… on an approval to save one for this project.");
+    // ---- saved rules ----
+    AdwPreferencesGroup* saved = group(content_, "Saved rules", workspace.empty() ? "Open a project to see the rules saved for it."
+        : "What Mason may do in " + fs::path(rules_of).filename().string() + " without asking, and what it never does. Rules never widen the sandbox.");
+    if (!workspace.empty()) {
+        adw_preferences_group_add(saved, add_rule_row(new_rule_, [this, home, rules_of](const std::string& typed) {
+            ApprovalRules(home, rules_of).add(new_rule_.edits ? saved_rules::kEdits : "run_command", typed, new_rule_.allow);
+            Glib::signal_idle().connect_once([this] {
+                controller_.notice.emit("Rule saved.");
+                controller_.changed.emit();
+            });
+        }));
+        if (!rules.problem().empty()) row(saved, rules.problem(), ApprovalRules::folder(home).string());
+        else if (rules.rules().empty()) row(saved, "No saved rules", "Add one here, or choose Always Allow… on a question to stop being asked for that command, folder or MCP tool in this project.");
+    }
     for (size_t index = 0; index < rules.rules().size(); index++) {
         const auto& rule = rules.rules()[index];
         // The sandbox's own choices are listed under Sandbox.
         if (starts_with(rule.tool, "sandbox_")) continue;
-        AdwActionRow* line = row(approvals, std::string(rule.allow ? "Allow " : "Deny ") + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
-        button(line, "Revoke", [report, home, workspace, index] {
+        AdwActionRow* line = row(saved, std::string(rule.allow ? "Allow " : "Deny ") + replace_all(rule.tool, "_", " "), rule.covers());
+        button(line, "Revoke", [report, home, rules_of, index] {
             report([&] {
-                ApprovalRules current(home, workspace);
+                ApprovalRules current(home, rules_of);
                 if (index < current.rules().size()) current.remove(index);
             });
         });
@@ -696,7 +801,7 @@ void SettingsPage::refresh() {
     // ---- skills ----
     AdwPreferencesGroup* skill_group = group(content_, "Skills", "Instructions for particular kinds of work, as SKILL.md files in .mason/skills (also .claude/skills and .agents/skills) and in your bundles. Mason reads one when the work fits. A skill switched off is left out for this project.");
     if (workspace.empty()) row(skill_group, "No project open", "Open a project to see its skills.");
-    else if (skill_list.empty()) row(skill_group, "No skills yet", "Choose New Skill… to make one in .mason/skills.");
+    else if (skill_list.empty() && !unread(skill_group, unread_policy)) row(skill_group, "No skills yet", "Choose New Skill… to make one in .mason/skills.");
     for (const Skill& skill : skill_list) {
         AdwActionRow* line = row(skill_group, skill.name, skill.source + "  ·  " + skill.description);
         const std::string path = skill.file.string(), name = skill.name, title = skill.name;
@@ -716,7 +821,7 @@ void SettingsPage::refresh() {
             hidden->set_valign(Gtk::Align::CENTER);
             adw_action_row_add_suffix(line, GTK_WIDGET(hidden->gobj()));
         } else {
-            toggle(line, skill.enabled, "Use the skill " + name, [report, home, workspace, name](bool on) { report([&] { policies::set_skill(name, on, workspace, home); }); });
+            toggle(line, skill.enabled, "Use the skill " + name, [report, home, rules_of, name](bool on) { report([&] { policies::set_skill(name, on, rules_of, home); }); });
         }
     }
     if (!workspace.empty()) {
@@ -727,6 +832,7 @@ void SettingsPage::refresh() {
     // ---- tools ----
     AdwPreferencesGroup* tools_group = group(content_, "Tools", workspace.empty() ? "Every tool Mason can be offered. Open a project to switch tools off for it."
         : "Every tool Mason can be offered in " + project + ". A tool switched off is not offered at all. Kept in the project's policy, outside the project.");
+    unread(tools_group, unread_policy);
     const std::vector<std::string> tools_off = policy ? policy->disabled_tools : std::vector<std::string>{};
     for (const auto& [group_key, group_title] : tool_catalogue::groups()) {
         int total = 0, on = 0;
@@ -766,7 +872,7 @@ void SettingsPage::refresh() {
             } else {
                 const std::string name = tool.name;
                 const bool active = std::find(tools_off.begin(), tools_off.end(), tool.name) == tools_off.end();
-                Gtk::Switch* control = toggle(ADW_ACTION_ROW(tool_row), active, "Offer " + name, [report, home, workspace, name](bool enabled) { report([&] { policies::set_tool(name, enabled, workspace, home); }); });
+                Gtk::Switch* control = toggle(ADW_ACTION_ROW(tool_row), active, "Offer " + name, [report, home, rules_of, name](bool enabled) { report([&] { policies::set_tool(name, enabled, rules_of, home); }); });
                 control->set_sensitive(!workspace.empty());
             }
             adw_expander_row_add_row(ADW_EXPANDER_ROW(expander), tool_row);
@@ -776,21 +882,22 @@ void SettingsPage::refresh() {
 
     // ---- MCP servers ----
     AdwPreferencesGroup* mcp_group = group(content_, "MCP servers", "Servers on this computer whose tools Mason may call. Every call shows its arguments and asks first. Registered for all projects, in Mason's data folder.");
-    if (!problem.empty()) row(mcp_group, "The MCP configuration could not be read", problem);
+    unread(mcp_group, problem);
     for (const McpServer& server : servers) {
         const std::string name = server.name;
-        AdwActionRow* line = row(mcp_group, server.name, server.transport() + "\n" + (server.tools.empty() ? "No tools allowed yet" : "May call: " + join(server.tools, ", ")));
+        AdwActionRow* line = row(mcp_group, server.name, server.transport() + "\n" + (server.tools.empty() ? "No tools allowed yet" : "May call: " + join(server.tools, ", ")) + (server.env.empty() ? "" : "\nEnvironment: " + mcp::variable_names(server)));
+        if (!server.env.empty()) adw_action_row_set_subtitle_lines(line, 4);
         button(line, c.mcp_busy == name ? "Asking…" : "Discover Tools", [&c, name] { c.discover_mcp(name); }, c.mcp_busy.empty());
         button(line, "Remove", [report, home, name] {
             report([&] {
-                std::vector<McpServer> all = mcp::all(home);
+                std::vector<McpServer> all = mcp::to_change(home);
                 all.erase(std::remove_if(all.begin(), all.end(), [&](const McpServer& item) { return item.name == name; }), all.end());
                 mcp::save(all, home);
             });
         });
         toggle(line, server.enabled, "Use " + name, [report, home, name](bool on) {
             report([&] {
-                std::vector<McpServer> all = mcp::all(home);
+                std::vector<McpServer> all = mcp::to_change(home);
                 for (McpServer& item : all) {
                     if (item.name == name) item.enabled = on;
                 }
@@ -804,7 +911,7 @@ void SettingsPage::refresh() {
             const std::string tool_name = tool.name;
             toggle(tool_row, server.allows_tool(tool.name), "Allow " + tool.name, [report, home, name, tool_name](bool on) {
                 report([&] {
-                    std::vector<McpServer> all = mcp::all(home);
+                    std::vector<McpServer> all = mcp::to_change(home);
                     for (McpServer& item : all) {
                         if (item.name != name) continue;
                         item.tools.erase(std::remove(item.tools.begin(), item.tools.end(), tool_name), item.tools.end());
@@ -815,20 +922,13 @@ void SettingsPage::refresh() {
             });
         }
     }
-    entry_row(mcp_group, "Add a server", "NAME  http://127.0.0.1:PORT/mcp   or   NAME  /full/path/to/program  arguments", "Add", [report, home, &c](const std::string& text) {
+    entry_row(mcp_group, "Add a server", "NAME  http://127.0.0.1:PORT/mcp   or   NAME  [--env NAME=VALUE]  PROGRAM  arguments", "Add", [report, home, &c](const std::string& text) {
         std::string added;
         report([&] {
-            const std::vector<std::string> words = split(text, ' ', false);
-            if (words.size() < 2) throw Error("Give a name, then the server's http address on this computer or the full path of a program.");
-            std::vector<McpServer> all = mcp::all(home);
-            McpServer server;
-            server.name = words[0];
-            if (words[1].front() == '/') {
-                server.executable = words[1];
-                server.arguments.assign(words.begin() + 2, words.end());
-            } else {
-                server.endpoint = words[1];
-            }
+            const std::vector<std::string> words = mcp::command_words(text);
+            if (words.size() < 2) throw Error("Give a name, then the server's http address on this computer or a program.");
+            std::vector<McpServer> all = mcp::to_change(home);
+            const McpServer server = mcp::typed(words);
             mcp::validate(server);
             all.push_back(server);
             mcp::save(all, home);
@@ -839,7 +939,9 @@ void SettingsPage::refresh() {
 
     // ---- internet ----
     AdwPreferencesGroup* internet_group = group(content_, "Internet", "Web pages are read over HTTPS from public hosts only. Every new host asks first.");
-    {
+    if (!unread_internet.empty()) {
+        unread(internet_group, unread_internet + " It counts as off.");
+    } else {
         // Three choices, as on Windows: the default (commands and the web tools ask), web only, or off for both.
         GtkWidget* choice = adw_combo_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(choice), "Internet for new sessions and Chat");
@@ -870,12 +972,16 @@ void SettingsPage::refresh() {
         adw_preferences_group_add(internet_group, choice);
     }
     if (!workspace.empty()) {
-        if (project_hosts.empty()) row(internet_group, "No hosts always allowed in " + project, "Choose Always Allow when Mason asks to read a host or a command asks to reach one.");
+        const std::string where = fs::path(rules_of).filename().string();
+        if (!rules.problem().empty()) row(internet_group, rules.problem(), ApprovalRules::folder(home).string());
+        else if (project_hosts.empty()) row(internet_group, "No hosts always allowed in " + where, "Choose Always Allow when Mason asks to read a host or a command asks to reach one.");
         for (const std::string& host : project_hosts) {
-            AdwActionRow* line = row(internet_group, host, "Always allowed in " + project);
-            button(line, "Remove", [report, home, workspace, host] { report([&] { network_settings::forget(home, workspace, host); }); });
+            AdwActionRow* line = row(internet_group, host, "Always allowed in " + where);
+            button(line, "Remove", [report, home, rules_of, host] { report([&] { network_settings::forget(home, rules_of, host); }); });
         }
     }
+    unread(internet_group, unread_projects);
+    unread(internet_group, unread_hosts);
     for (const std::string& host : chat_hosts) {
         AdwActionRow* line = row(internet_group, host, "Always allowed in Chat, on this computer");
         button(line, "Remove", [report, home, host] { report([&] { network_settings::forget_in_chat(home, host); }); });
@@ -883,40 +989,43 @@ void SettingsPage::refresh() {
 
     // ---- sandbox (docs/design/sandbox.md) ----
     if (!workspace.empty()) {
-        const sandbox::ProjectSettings box = sandbox::load(home, workspace);
+        const sandbox::ProjectSettings box = sandbox::load(home, rules_of);
         AdwPreferencesGroup* sandbox_group = group(content_, "Sandbox", "Commands in Auto write " + project + ", your cache folder and a private /tmp. Credential folders and Mason's data are hidden. When something is blocked, Mason asks and keeps your answer here.");
+        if (!box.problem.empty()) row(sandbox_group, box.problem, ApprovalRules::folder(home).string());
         for (const std::string& folder : box.writable) {
             AdwActionRow* line = row(sandbox_group, folder, "Commands may write here in " + project);
-            button(line, "Remove", [report, home, workspace, folder] { report([&] { sandbox::forget_write(home, workspace, folder); }); });
+            button(line, "Remove", [report, home, rules_of, folder] { report([&] { sandbox::forget_write(home, rules_of, folder); }); });
         }
         for (const std::string& path : box.deny_read) {
             AdwActionRow* line = row(sandbox_group, path, "Hidden from commands in " + project);
-            button(line, "Remove", [report, home, workspace, path] { report([&] { sandbox::forget_deny_read(home, workspace, path); }); });
+            button(line, "Remove", [report, home, rules_of, path] { report([&] { sandbox::forget_deny_read(home, rules_of, path); }); });
         }
         for (const std::string& name : box.env_pass) {
             AdwActionRow* line = row(sandbox_group, name, "Passed through to commands although its name looks secret");
-            button(line, "Remove", [report, home, workspace, name] { report([&] { sandbox::forget_env(home, workspace, name); }); });
+            button(line, "Remove", [report, home, rules_of, name] { report([&] { sandbox::forget_env(home, rules_of, name); }); });
         }
         AdwActionRow* reads = row(sandbox_group, "Block reading outside the project", "Hides your whole home folder from commands, except the folders they may write.");
-        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, workspace](bool on) { report([&] { sandbox::set_hide_home(home, workspace, on); }); });
+        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, rules_of](bool on) { report([&] { sandbox::set_hide_home(home, rules_of, on); }); });
         std::string servers_detail = "A server one command starts can be reached by later commands and by your browser at the same localhost port.";
         if (box.local_servers) {
             for (int port : sandbox::forwarded_ports(workspace)) servers_detail += "\nhttp://127.0.0.1:" + std::to_string(port);
         }
         AdwActionRow* servers = row(sandbox_group, "Local servers", servers_detail);
-        toggle(servers, box.local_servers, "Local servers", [report, home, workspace](bool on) { report([&] { sandbox::set_local_servers(home, workspace, on); }); });
-        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, workspace](const std::string& text) { report([&] { sandbox::allow_write(home, workspace, text); }); });
-        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, workspace](const std::string& text) { report([&] { sandbox::deny_read(home, workspace, text); }); });
-        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, workspace](const std::string& text) { report([&] { sandbox::pass_env(home, workspace, text); }); });
+        toggle(servers, box.local_servers, "Local servers", [report, home, rules_of](bool on) { report([&] { sandbox::set_local_servers(home, rules_of, on); }); });
+        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, rules_of](const std::string& text) { report([&] { sandbox::allow_write(home, rules_of, text); }); });
+        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, rules_of](const std::string& text) { report([&] { sandbox::deny_read(home, rules_of, text); }); });
+        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, rules_of](const std::string& text) { report([&] { sandbox::pass_env(home, rules_of, text); }); });
     }
 
     // ---- schedules ----
     AdwPreferencesGroup* schedule_group = group(content_, "Schedules", "Requests Mason runs by itself while this app is open (or when mason --run-due is run). A scheduled run is unattended: nothing is approved for it, so it runs at Plan unless it is marked Auto.");
-    if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
+    if (!unreadable_schedules.empty()) row(schedule_group, unreadable_schedules, home.string());
+    else if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
     for (const Schedule& schedule : all_schedules) {
         const std::string name = schedule.name;
         std::string detail = schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "Plan") + "  ·  " + fs::path(schedule.workspace).filename().string() + "\n" + utf8_prefix(schedule.prompt, 120);
-        if (!schedule.last_outcome.empty()) detail += "\nLast run: " + schedule.last_outcome;
+        if (!schedules::folder_there(schedule)) detail += std::string("\n") + schedules::kFolderGone + ": " + schedule.workspace;
+        else if (!schedule.last_outcome.empty()) detail += "\nLast run: " + schedule.last_outcome;
         AdwActionRow* line = row(schedule_group, schedule.name, detail);
         button(line, "Run Now", [&c, name] { c.schedule_command("run " + name); });
         button(line, "Remove", [&c, name] { c.schedule_command("remove " + name); c.changed.emit(); });
@@ -933,8 +1042,9 @@ void SettingsPage::refresh() {
     // ---- project policy ----
     if (session) {
         AdwPreferencesGroup* policy_group = group(content_, "Project policy", "Limits for this project, kept outside it so nothing in the project can change them.");
-        AdwActionRow* hooks = row(policy_group, "Run the project's hooks", "In Auto, workflows marked afterEdit run after each edit, and ones marked beforeVerify must pass before a request may finish.");
-        toggle(hooks, policy && policy->hooks, "Run the project's hooks", [run](bool on) { run("/policy", on ? "hooks on" : "hooks off"); });
+        if (!unread_policy.empty()) button(row(policy_group, unread_policy, "Nothing runs in this project until then."), "Remove Policy", [run] { run("/policy", "clear"); });
+        AdwActionRow* hooks = row(policy_group, "Run the project's hooks", "At Auto and Full access, workflows marked afterEdit run after each edit, and ones marked beforeVerify must pass before a request may finish. Below those, Mason asks before it runs one marked beforeVerify.");
+        toggle(hooks, policy && policy->hooks, "Run the project's hooks", [this, run](bool on) { shown_.clear(); run("/policy", on ? "hooks on" : "hooks off"); });
         row(policy_group, "Workflows that may run", policy && policy->workflows ? (policy->workflows->empty() ? std::string("None") : join(*policy->workflows, ", ")) : "Any workflow in mason.workflows.json.");
         entry_row(policy_group, "Limit workflows", "test lint    (or: any)", "Set", [run](const std::string& text) { run("/policy", "workflows " + text); });
         if (policy) {
@@ -946,7 +1056,8 @@ void SettingsPage::refresh() {
     // ---- model servers on other computers (docs/design/harness-parity.md §15) ----
     {
         AdwPreferencesGroup* remote_group = group(content_, "Model servers on other computers", "A model server elsewhere on your network, used only once you add it here. Its API key is sent to that host only.");
-        for (const RemoteServer& server : remote_servers(home)) {
+        unread(remote_group, unread_remote);
+        for (const RemoteServer& server : remote) {
             const std::string url = server.url;
             AdwActionRow* line = row(remote_group, url, std::string("Remote") + (server.key.empty() ? "" : " · with an API key"));
             button(line, "Remove", [run, url] { run("/remote", "remove " + url); });
@@ -957,6 +1068,7 @@ void SettingsPage::refresh() {
     // ---- generation settings ----
     AdwPreferencesGroup* generation_group = group(content_, "Generation settings", "Kept for the model in use, and sent whenever it works as the coding agent. A setting you leave alone is the server's. "
                                                                                      "Top K, Min P and repeat penalty are llama.cpp's. Chats have their own options.");
+    unread(generation_group, unread_generation);
     if (!c.endpoint) {
         row(generation_group, "No model in use", "Start or choose a model first.");
     } else {
@@ -1012,9 +1124,10 @@ void SettingsPage::refresh() {
     if (every_language) {
         for (const Language& entry : language_servers::known()) languages.push_back(&entry);
     }
+    unread(language_group, unread_languages);
     for (const Language* language : languages) {
-        const LanguageState found = language_servers::state(*language, home);
-        const auto [said, can_install] = language_servers::described(*language, home);
+        const LanguageState found = language_servers::state(*language, home, workspace);
+        const auto [said, can_install] = language_servers::described(*language, home, workspace);
         // With no project open every language is listed, so only the ones that can be acted on are shown.
         if (every_language && !found.installed && !can_install) continue;
         AdwActionRow* line = row(language_group, language->name, said);
@@ -1026,7 +1139,7 @@ void SettingsPage::refresh() {
 
     // ---- experiments ----
     AdwPreferencesGroup* experiment_group = group(content_, "Experiments", "Copies of this project in their own Git worktrees, each started from the project exactly as it stood. Try something there, then bring back the hunks you want.");
-    if (trials.empty()) row(experiment_group, "No experiments", "Name one below to copy the project, uncommitted and untracked files included, into a worktree beside it.");
+    if (trials.empty() && !unread(experiment_group, unread_trials)) row(experiment_group, "No experiments", "Name one below to copy the project, uncommitted and untracked files included, into a worktree beside it.");
     for (const Experiment& trial : trials) {
         const std::string name = trial.name, path = trial.path;
         AdwActionRow* line = row(experiment_group, trial.name, trial.path + "\nBranch " + trial.branch);
@@ -1049,7 +1162,7 @@ void SettingsPage::refresh() {
             button(line, "Feedback", [run] { run("/deliver", "feedback"); });
             button(line, "Send to Mason", [run] { run("/deliver", "feedback send"); });
         }
-    } else {
+    } else if (!unread(delivery_group, unread_draft)) {
         row(delivery_group, "No draft", "Review against a branch, then draft from the hunks listed.");
     }
     entry_row(delivery_group, "Review against a branch", "main", "Review", [run](const std::string& text) { run("/deliver", "review " + text); });
@@ -1150,11 +1263,8 @@ void SettingsPage::refresh() {
         AdwActionRow* line = row(task_group, task.title(), detail);
         const std::string pill_text = status.state == background::kRunning ? std::string(background::kRunning) : status.state;
         adw_action_row_add_prefix(line, state_pill(pill_text));
-        if (status.approval) {
-            button(line, "Allow", [this, id] { controller_.background_answer(id, true); });
-            button(line, "Deny", [this, id] { controller_.background_answer(id, false); });
-        }
-        if (!status.session.empty()) button(line, "Open the run", [this, id] { controller_.open_background(id); });
+        // Its question is answered in the run, where all of it stands with every answer (docs/design/review-fixes.md §22).
+        if (!status.session.empty()) button(line, status.approval ? "Answer" : "Open the run", [this, id] { controller_.open_background(id); });
         if (status.active()) button(line, "Stop", [this, id] { controller_.background_stop(id); });
         else if (!gone) button(line, "Discard", [this, id, title = task.title(), branch = task.branch, place = task.run_in] { confirm_discard(id, title, branch, place); });
     }

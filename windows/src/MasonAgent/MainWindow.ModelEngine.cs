@@ -71,7 +71,8 @@ public sealed partial class MainWindow
             use.IsEnabled = s.Models.Length > 0;
             Server(s.Name, new Uri(s.Endpoint).Authority + " · " + (one ? s.Models[0] : $"{s.Models.Length} models"), $"Answered in {seconds:0.0} s", true, use);
         }
-        foreach (var p in SavedConnections().Where(p => serversFound?.Any(f => p.Endpoint.TrimEnd('/').StartsWith(f.Server.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) != true))
+        var connections = SavedConnections(out var unread);
+        foreach (var p in connections.Where(p => serversFound?.Any(f => p.Endpoint.TrimEnd('/').StartsWith(f.Server.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) != true))
         {
             bool used = p.Id == current?.Id;
             var use = Act("Use", () => UseModel(p.Id)); use.IsEnabled = !used && p.ForChat; Accessible(use, "Use " + p.DisplayName);
@@ -79,6 +80,7 @@ public sealed partial class MainWindow
             Server(p.DisplayName, (Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var u) ? u.Authority : p.Endpoint) + (p.Model.Length > 0 ? " · " + p.Model : ""), used ? "In use" : "Saved", used, Across(8, edit, use));
         }
         bool none = rows.Children.Count == 0; if (none) rows.Children.Add(Txt(serversLooking ? "Looking for model servers on this PC…" : "No other model servers found on this PC.", 13, Ink.Muted));
+        if (unread != null) rows.Children.Insert(0, Wrapped(unread, 13, Ink.Warn));
         var more = Across(8, Act("Look again", () => { serversFound = null; _ = DetectServers(); }), Act("Add a server…", () => OpenModels(ModelsView.Connections))); if (!none) more.Margin = new Thickness(0, 12, 0, 0);
         page.Children.Add(Section("Connections", "Model servers Mason can use but doesn’t start or stop", none ? [Columns("* auto", 12, rows, more)] : [rows, more]));
 
@@ -93,10 +95,12 @@ public sealed partial class MainWindow
         var head = Down(2, heading); if (note != null) head.Children.Add(Txt(note, 12, Ink.Muted)); head.Margin = new Thickness(0, 0, 0, 14);
         return Panel(Down(0, [head, .. rows]), new Thickness(24, 20, 24, 20));
     }
-    List<AiEndpointProfile> SavedConnections()
+    /// <param name="unread">Why there are none although some may be saved: docs/design/review-fixes.md §26.</param>
+    List<AiEndpointProfile> SavedConnections(out string? unread)
     {
+        unread = null;
         try { return (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).Where(p => p.ManagedCapability == null).ToList(); }
-        catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { return []; }
+        catch (IOException e) { unread = e.Message; return []; }
     }
     static string? NewestLog()
     {
@@ -125,9 +129,14 @@ public sealed partial class MainWindow
     /// <summary>Uses a model of a server found on this PC, saving the connection the first time.</summary>
     void UseServer(LocalAiClient.FoundServer server, string model)
     {
-        var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
-        var connection = saved.FirstOrDefault(p => p.Endpoint.TrimEnd('/') == server.Endpoint.TrimEnd('/') && p.Model == model);
-        if (connection == null) { connection = new AiEndpointProfile { Name = server.Name + " · " + model, Endpoint = server.Endpoint, Model = model }; Store.Write("ai-connections.json", saved.Append(connection).ToList()); refreshAiConnectionList?.Invoke(); }
+        AiEndpointProfile? connection;
+        try
+        {
+            var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            connection = saved.FirstOrDefault(p => p.Endpoint.TrimEnd('/') == server.Endpoint.TrimEnd('/') && p.Model == model);
+            if (connection == null) { connection = new AiEndpointProfile { Name = server.Name + " · " + model, Endpoint = server.Endpoint, Model = model }; Store.Write("ai-connections.json", saved.Append(connection).ToList()); refreshAiConnectionList?.Invoke(); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _ = Notice("AI connection", e.Message); return; }
         UseModel(connection.Id);
     }
 
@@ -155,7 +164,7 @@ public sealed partial class MainWindow
         if (!await AskFirst("Set up the quantized runtime?", "Mason downloads its Python packages into a folder of its own, based on the Python you chose. It needs Python 3.10 to 3.13 and PyTorch 2.8 or newer with CUDA. Model files are not downloaded.", "Set up")) return;
         await EngineWork("Setting up the quantized runtime…", async ct =>
         {
-            var path = await QuantizedRuntime.Prepare(librarySettings.Python, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)));
+            var path = await QuantizedRuntime.Prepare(librarySettings.Python, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct, message => DispatcherQueue.Later(() => SayEngine(message)));
             SaveLibrary(librarySettings with { QuantizedPython = path }, 2); await RefreshRuntimeFacts();
             return "The quantized runtime is ready. Load a GPTQ or AWQ model on the Models page.";
         });
@@ -166,7 +175,7 @@ public sealed partial class MainWindow
     {
         using var ct = new CancellationTokenSource(); engineCancel = ct; engineWork = start; engineTitle = start.TrimEnd('…'); enginePart = null; engineNote = ""; ModelsChanged?.Invoke();
         try { engineNote = await work(ct.Token); return true; }
-        catch (OperationCanceledException) { engineNote = "Cancelled. What you had is unchanged."; return false; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { engineNote = "Cancelled. What you had is unchanged."; return false; }
         catch (Exception e) { engineNote = "That didn’t work: " + e.Message + " What you had is unchanged."; return false; }
         finally { engineWork = null; engineCancel = null; enginePart = null; ModelsChanged?.Invoke(); }
     }
@@ -177,6 +186,7 @@ public sealed partial class MainWindow
     async Task RefreshLlamaNotice(bool force)
     {
         if (loadedPreview != null) return;
+        await FollowRuntime();
         var server = librarySettings.LlamaServer;
         try
         {
@@ -200,12 +210,12 @@ public sealed partial class MainWindow
         if (release?.For(backend) is not { } files) { await Notice("llama.cpp", "No llama.cpp release has a " + LlamaRuntime.BackendLabel(backend) + " build for Windows yet."); return false; }
         if (beyond > 0 && release.Build <= beyond && backend == LlamaRuntime.BackendKey(librarySettings.LlamaServer)) { await Notice("llama.cpp", $"You have b{beyond}, the newest llama.cpp there is. Mason looks for a newer one every day."); return false; }
         if (!await AskFirst("Install llama.cpp " + release.Tag + "?", LlamaRuntime.BackendLabel(backend) + "\n" + string.Join("\n", files.Select(a => a.Name + " · " + HubFormat.Size(a.Size)))
-            + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays on disk, and a loaded model keeps using it until you reload it.", "Download and install")) return false;
+            + "\n\nFrom github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked. Your current build stays " + (LlamaRuntime.IsManaged(librarySettings.LlamaServer) ? "installed until the new one has served a reply" : "on disk") + ", and a loaded model keeps using it until you reload it.", "Download and install")) return false;
         var before = librarySettings.LlamaServer; var label = runtimeFacts.BuildLabel;
         bool worked = await EngineWork($"Downloading llama.cpp {release.Tag}…", async ct =>
         {
             using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.TryEnqueue(() => SayEngine(message)), ct, part => DispatcherQueue.TryEnqueue(() => { if (engineWork != null) enginePart = part; }));
+            var path = await LlamaRuntime.Install(http, release, backend, message => DispatcherQueue.Later(() => SayEngine(message)), ct, part => DispatcherQueue.Later(() => { if (engineWork != null) enginePart = part; }));
             SaveLibrary(librarySettings with { LlamaServer = path }, 0); await RefreshRuntimeFacts();
             return $"Installed llama.cpp {release.Tag}. It is used from the next load.";
         });

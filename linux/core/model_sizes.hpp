@@ -51,6 +51,8 @@ struct BestFit {
     bool partly = false;
     /// Nothing fits on this computer, not even in system memory.
     bool too_big = false;
+    /// No larger size fits.
+    bool largest = true;
     /// "largest that fits the graphics card", "ran here before", "memory is measured when it loads", …
     std::string why;
 };
@@ -58,8 +60,11 @@ struct BestFit {
 /// with none, the largest that sits wholly. When only part can go to the chip it is the coding floor (or all the model
 /// holds when that is less), since a larger one is slower. On the processor it is the largest that fits free system
 /// memory, by the same rule. When the coding floor is too big for the computer it is the largest smaller size that isn't;
-/// `too_big` only when every size is. It has no ceiling of its own.
+/// `too_big` only when every size is. It has no ceiling of its own. A size that is enough for coding and leaves room for
+/// the prompts the model's server keeps comes before a larger one that doesn't (saved_prompts.hpp).
 BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
+/// The same without that room: the most that fits, which is what a list says ("Up to 128K").
+BestFit most_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
 
 // ---- the chips --------------------------------------------------------------------------------------------------
 

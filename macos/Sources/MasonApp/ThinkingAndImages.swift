@@ -18,7 +18,7 @@ struct ThinkingChip: View {
             Button { open = true } label: { label }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .disabled(chat ? model.chatRunning : model.running)
+                .disabled(chat ? model.chatRunningHere : model.running)
                 .help("How much the model thinks before it answers")
                 .accessibilityLabel(level.chip)
                 .popover(isPresented: $open, arrowEdge: .top) { menu }
@@ -61,10 +61,6 @@ struct ImageAskCard: View {
         HStack(alignment: .center, spacing: 16) {
             if ask.loading { PoseImage(pose: .loadingModel, height: 42) }
             VStack(alignment: .leading, spacing: 3) {
-                // Asked by a request in another session: say which.
-                if !model.runningHere, let other = model.runningTitle {
-                    Text("For " + other).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.caution).lineLimit(1)
-                }
                 Text(title).font(.system(size: Size.chat, weight: .semibold)).foregroundStyle(Brand.ink)
                 Text(ask.loading ? "This request carries on when it's ready." : ask.card.text)
                     .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)

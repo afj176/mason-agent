@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "agent.hpp"
+#include "saved_prompts.hpp"
 
 namespace mason::sizes {
 
@@ -100,7 +101,9 @@ MemoryProfile on_processor(MemoryProfile profile) {
     return profile;
 }
 
-BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
+namespace {
+/// The rule for the size Mason picks, in the memory given. `most` is false when a larger size is known to fit elsewhere.
+BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record, bool most) {
     const int cap = profile.context_cap(), floor = std::min(coding_floor(), cap);
     std::vector<int> sizes = ladder_steps(profile);
     if (record) {
@@ -114,11 +117,17 @@ BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, cons
     // is the record as far as it speaks for this place.
     const auto largest = [&](const MemoryProfile& needs, const MemoryReading& where, const ModelRecord* judged, const std::string& name) {
         for (const bool coding : {true, false}) {
+            best.largest = most;
             for (int size : sizes) {
-                if ((coding && !enough_for_coding(size, record)) || !sits_wholly(needs, where, size, judged)) continue;
+                if (!sits_wholly(needs, where, size, judged)) continue;
+                if (coding && !enough_for_coding(size, record)) {
+                    best.largest = false;
+                    continue;
+                }
                 best.context = size;
                 best.whole = true;
-                best.why = started_here(needs, size, judged) ? "ran here before" : !assess(needs, where, size).estimated ? "memory is measured when it loads" : "largest that fits " + name;
+                best.why = started_here(needs, size, judged) ? "ran here before" : !assess(needs, where, size).estimated ? "memory is measured when it loads"
+                           : best.largest ? "largest that fits " + name : "fits " + name + " with room to spare";
                 return true;
             }
         }
@@ -194,6 +203,19 @@ BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, cons
     best.too_big = true;
     best.why = "more than the system memory free now";
     return best;
+}
+}  // namespace
+
+BestFit most_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) { return fit_in(profile, memory, record, true); }
+
+BestFit best_fit(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
+    const BestFit most = most_fit(profile, memory, record);
+    // The prompts a model's server keeps are optional and the model comes first (docs/design/review-fixes.md §21): they
+    // make no size too big, but one that is enough for coding and leaves them room comes before a larger one that doesn't.
+    const std::optional<MemoryReading> less = most.whole ? saved_prompts::leaving_room(memory) : std::nullopt;
+    if (!less) return most;
+    const BestFit roomy = fit_in(profile, *less, record, false);
+    return roomy.whole && roomy.processor == most.processor && roomy.context < most.context && enough_for_coding(roomy.context, record) ? roomy : most;
 }
 
 // ---- the chips --------------------------------------------------------------------------------------------------
@@ -340,7 +362,7 @@ FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, 
         return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
     }
     if (assess(profile, memory, kSmallestContext).lower_bound) return {{{"✕", Tone::Over}}, "weights alone exceed free memory"};
-    const BestFit best = best_fit(profile, memory, nullptr);
+    const BestFit best = most_fit(profile, memory, nullptr);
     const std::vector<int> steps = chips(ladder_steps(profile), best.context);
     if (best.too_big) {
         // All it needs where it would go, with the tables in system memory.

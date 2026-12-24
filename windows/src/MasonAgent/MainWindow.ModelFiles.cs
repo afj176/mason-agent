@@ -65,7 +65,7 @@ public sealed partial class MainWindow
 
         bool ours = Path.TrimEndingDirectorySeparator(downloadSettings.Folder).Equals(Path.Combine(Store.Root, "Models"), StringComparison.OrdinalIgnoreCase);
         var change = Link("Change", async () => { if (await ChangeDownloadFolder()) await ScanModels(); }, 13); change.HorizontalAlignment = HorizontalAlignment.Left; Accessible(change, "Change where new downloads go");
-        var target = Wrapped((ours ? "Mason’s folder" : downloadSettings.Folder) + FreeSpace(downloadSettings.Folder), 12); ToolTipService.SetToolTip(target, downloadSettings.Folder);
+        var target = Wrapped((ours ? "Mason’s folder" : downloadSettings.Folder) + FreeSpace(), 12); ToolTipService.SetToolTip(target, downloadSettings.Folder);
         var downloads = Down(3, Txt("New downloads go to", 13, strong: true), target, change);
 
         var common = CommonFiles();
@@ -98,7 +98,7 @@ public sealed partial class MainWindow
         var heading = Txt(title, 15, strong: true); heading.FontFamily = DisplayFont; heading.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         main.Children.Add(Columns("* auto", 12, Down(2, heading, Txt(open == null ? "Every model Mason found. Files stay where they are." : open.Key!.Length == 0 ? open.Path : "Files stay where they are.", 12, Ink.Muted)), actions));
 
-        if (downloadsProblem != null && open?.Key is null or "") main.Children.Add(Padded(Wrapped(downloadsProblem, 12), 0, 10));
+        if ((downloadsProblem ?? modelDownloads?.Lost) is { } trouble && open?.Key is null or "") main.Children.Add(Padded(Wrapped(trouble, 12), 0, 10));
         foreach (var job in open == null || open.Key!.Length == 0 ? Queue().Where(j => !j.Terminal && Matched(j.Repository + " " + j.Variant)) : []) main.Children.Add(DownloadRow(job));
 
         const string widths = "36* 17* 17* 14* 16*";
@@ -113,17 +113,13 @@ public sealed partial class MainWindow
         return ToolsUnder ? Down(20, side, main, below) : Top(Columns("276 *", 28, side, main));
     }
     bool Matched(string text) => filesFilter.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(w => text.Contains(w, StringComparison.OrdinalIgnoreCase));
-    static string FreeSpace(string folder)
-    {
-        try { var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!); return " · " + ModelsPage.Size(drive.AvailableFreeSpace) + " free on " + drive.Name.TrimEnd('\\'); }
-        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException) { return ""; }
-    }
+    string FreeSpace() => SpaceHere() is { } space ? " · " + ModelsPage.Size(space.Free) + " free on " + space.Drive : "";
     void ShowFolder(string path, bool select = false)
     {
         try
         {
             if (!select) Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo("explorer.exe", select ? "/select,\"" + path + "\"" : "\"" + path + "\"") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(CodePrograms.Explorer, select ? "/select,\"" + path + "\"" : "\"" + path + "\"") { UseShellExecute = true });
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException) { status.Text = "Couldn't open File Explorer: " + e.Message; }
     }
@@ -141,7 +137,7 @@ public sealed partial class MainWindow
         var title = Txt(name, 13, strong: true); var quant = Txt(QuickSetup.Quant(job.Variant), 12, Ink.Muted, mono: true); var bar = Meter(job.Percent / 100, failed ? Ink.Warn : Ink.Accent, 4);
         var far = Txt(ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond), 12, failed ? Ink.Warn : Ink.Muted);
         var words = ToolsUnder ? Down(6, Columns("auto *", 8, title, quant), bar, far) : Down(7, Columns("auto * auto", 8, title, quant, far), bar);
-        if (failed) words.Children.Add(Txt(job.Detail, 12, Ink.Muted));
+        if (ModelPanels.Says(job) is { Length: > 0 } says) words.Children.Add(Wrapped(says, 12));
         var row = Panel(Columns("auto * auto", 14, Pose(PoseDownloading, 40, "downloading"), words, actions), new Thickness(14, 10, 14, 10), 12); row.Margin = new Thickness(0, 12, 0, 0); row.Tag = job.Id; return row;
     }
 
@@ -201,19 +197,10 @@ public sealed partial class MainWindow
         }
         var where = Wrapped(string.Join("\n", FilesToDelete(m)), 12); where.IsTextSelectionEnabled = true;
         body.Children.Add(Down(2, Txt("Where it is", 13, strong: true), where));
-        dialogOpen = true;
-        try { await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = ModelsPage.Name(m), Content = new ScrollViewer { Content = body, MaxHeight = 560, Padding = new Thickness(0, 0, 14, 0) }, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close }.ShowAsync(); }
-        finally { dialogOpen = false; }
+        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = ModelsPage.Name(m), Content = new ScrollViewer { Content = body, MaxHeight = 560, Padding = new Thickness(0, 0, 14, 0) }, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close });
     }
 
-    async Task<bool> AskFirst(string title, string message, string action)
-    {
-        if (dialogOpen) return false; dialogOpen = true;
-        try
-        {
-            return await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
-                PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() == ContentDialogResult.Primary;
-        }
-        finally { dialogOpen = false; }
-    }
+    async Task<bool> AskFirst(string title, string message, string action) =>
+        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = title, Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }) == ContentDialogResult.Primary;
 }

@@ -126,6 +126,7 @@ internal static class AccessToolsUpdateChecks
         check(CodeToolRows.Find(groups, "browser")!.Tools!.Contains("open_preview") && CodeToolRows.Find(groups, "Computer use") is { } computerRow && computerRow.Tools!.SequenceEqual(CodeComputer.Tools), "Browser preview and Computer use rows");
         check(CodeToolRows.Find(groups, "release-notes") is { Kind: CodeToolRowKind.Skill, Detail: "Project skill", On: true } &&
               CodeToolRows.Find(groups, "docs") is { Kind: CodeToolRowKind.Connector, Detail: "HTTP on this computer · 2 tools", On: true }, "Skill and connector rows with their details");
+        check(CodeToolRows.ConnectorDetail(new McpRegistration("wiki", "https://Docs.example.com/mcp", ["search"])) == "HTTPS on docs.example.com · 1 tool", "A connector on another computer says which one");
         int before = CodeToolRows.CountOn(groups);
         session.Permission = CodePermission.ReadOnly; session.Network = CodeNetworkMode.Off;
         var locked = CodeToolRows.Groups(profile, session);

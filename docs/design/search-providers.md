@@ -86,8 +86,9 @@ The choice is the same file the apps read, so a change in one shows in the other
 ## 6. Shared contract (all platforms)
 
 - **Choice:** `web-search.json` in Mason's data folder (the same folder as the update-check file), UTF-8:
-  `{"provider":"duckduckgo"|"searxng"|"brave"|"tavily","searxng":"http://localhost:8888"}`. Missing or unreadable file
-  or unknown provider = DuckDuckGo. `searxng` is kept when another provider is chosen. Written atomically.
+  `{"provider":"duckduckgo"|"searxng"|"brave"|"tavily","searxng":"http://localhost:8888"}`. Missing file or
+  unknown provider = DuckDuckGo. While the file can't be read no provider is asked, and Mason names the file
+  (`review-fixes.md`, section 26). `searxng` is kept when another provider is chosen. Written atomically.
 - **Keys:** never in `web-search.json`. Windows: `web-search-<provider>.key`, protected with Windows data protection
   (CurrentUser), as MCP sign-ins and model server keys. macOS and Linux: `web-search-keys.json`
   (`{"brave":"…","tavily":"…"}`) created with mode 0600, as MCP sign-ins. (Not the Keychain: the CLI, the app and tests

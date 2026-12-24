@@ -242,8 +242,7 @@ std::string indent_at(const std::string& text, size_t start, size_t offset) {
 }  // namespace
 
 std::string apply(const std::string& text, const Found& found, const std::string& new_text, bool all) {
-    // A file with CRLF line ends keeps them, however the match was made.
-    const bool crlf = text.find("\r\n") != std::string::npos;
+    const std::string usual = file_lines(text).usual();
     std::string out;
     size_t at = 0;
     for (size_t i = 0; i < found.matches.size(); i++) {
@@ -251,14 +250,20 @@ std::string apply(const std::string& text, const Found& found, const std::string
         std::string replacement = new_text;
         // Matched ignoring indentation: new_text moves to this match's indentation (each match its own).
         if (found.indent_loose) replacement = reindent(replace_all(replacement, "\r\n", "\n"), found.old_indent, indent_at(text, match.start, found.indent_line));
-        if (crlf) replacement = replace_all(replace_all(replacement, "\r\n", "\n"), "\n", "\r\n");
-        size_t end = match.end;
+        size_t start = match.start, end = match.end;
+        // A passage that begins with a bare "\n" begins at the "\r" before it.
+        if (start > at && text[start] == '\n' && text[start - 1] == '\r') start--;
+        // Line endings stay as they are (docs/design/review-fixes.md §24), however the match was made.
+        const FileLines replaced = file_lines(text.substr(start, end - start));
+        const bool breaks = !replaced.ends.empty() && !replaced.ends.front().empty();
+        replacement = replace_all(replacement, "\r\n", "\n");
+        if ((breaks ? replaced.usual() : usual) == "\r\n") replacement = replace_all(replacement, "\n", "\r\n");
         // Whole lines matched loosely and deleted take their line break too, so no blank line is left.
         if (found.loose && replacement.empty() && end > match.start && text[end - 1] != '\n' && (match.start == 0 || text[match.start - 1] == '\n')) {
             if (text.compare(end, 2, "\r\n") == 0) end += 2;
             else if (end < text.size() && text[end] == '\n') end += 1;
         }
-        out.append(text, at, match.start - at);
+        out.append(text, at, start - at);
         out += replacement;
         at = end;
         if (!all) break;
@@ -318,11 +323,68 @@ std::string changed_region(const std::optional<std::string>& before, const std::
     return out;
 }
 
+namespace {
+
+/// How many lines a line that `cut` added stands for; 0 for any other line.
+size_t missing(const std::string& row) {
+    static const std::string mark = "… ", words = " more changed line";
+    const size_t at = row.find(words);
+    if (!starts_with(row, mark) || at == std::string::npos) return 0;
+    const std::string number = row.substr(mark.size(), at - mark.size());
+    return number.empty() || number.size() > 9 || number.find_first_not_of("0123456789") != std::string::npos ? 0 : std::stoul(number);
+}
+
+std::vector<std::string> changed_rows(const std::optional<std::string>& before, const std::string& after, size_t most) {
+    std::vector<std::string> rows;
+    for (const DiffLine& row : diff_lines(before, after)) {
+        if (row.kind != ' ') rows.push_back(std::string(1, row.kind) + " " + row.text);
+    }
+    return cut(std::move(rows), most);
+}
+
+}  // namespace
+
+std::vector<std::string> cut(std::vector<std::string> rows, size_t most) {
+    if (rows.size() <= most) return rows;
+    size_t lines = 0, files = 0;
+    for (size_t i = most; i < rows.size(); i++) {
+        if (starts_with(rows[i], "+ ") || starts_with(rows[i], "- ")) lines++;
+        else if (const size_t more = missing(rows[i]); more > 0) lines += more;
+        else files++;
+    }
+    const auto counted = [](size_t count, const std::string& what) { return std::to_string(count) + " more " + what + (count == 1 ? "" : "s"); };
+    rows.resize(most);
+    rows.push_back("… " + (lines == 0 ? "" : counted(lines, "changed line")) + (lines == 0 || files == 0 ? "" : " and ") + (files == 0 ? "" : counted(files, "file")));
+    return rows;
+}
+
+std::string question(const std::optional<std::string>& before, const std::string& after) { return join(changed_rows(before, after, 60), "\n"); }
+
+std::string question(const std::vector<Asked>& files) {
+    std::vector<std::string> rows;
+    size_t room = 120;
+    for (const Asked& file : files) {
+        rows.push_back(file.title);
+        const std::vector<std::string> own = changed_rows(file.before, file.after.value_or(""), std::min<size_t>(40, room));
+        rows.insert(rows.end(), own.begin(), own.end());
+        room -= std::min(room, own.size());
+    }
+    return join(rows, "\n");
+}
+
 std::string current_region(const std::string& text, const std::string& old_text) {
     const std::vector<std::string> lines = plain_lines(text);
     if (lines.size() <= 80) return numbered(text, 1, static_cast<int>(lines.size()));
     const std::string near = old_text.empty() ? "" : closest(text, old_text, 40);
     return near.empty() ? numbered(text, 1, 40) : near;
+}
+
+std::string changed_while_waiting(const std::string& path, const std::optional<std::string>& shown, const std::optional<std::string>& current) {
+    const std::string said = path + " changed while the edit was waiting for approval, so nothing was written.";
+    if (!current) return said;
+    const size_t lines = plain_lines(*current).size();
+    return said + (lines <= 200 ? " Its current text:\n" + numbered(*current, 1, static_cast<int>(lines)) : " The current text where it changed:\n" + changed_region(shown, *current)) +
+           "\nMake your change against this text.";
 }
 
 std::string result(const std::string& verb, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool loose, const std::string& extra) {

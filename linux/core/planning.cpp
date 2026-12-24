@@ -5,6 +5,7 @@
 #include <set>
 
 #include "agent.hpp"
+#include "project_command.hpp"
 
 namespace mason {
 
@@ -390,7 +391,7 @@ std::string command(const std::string& rest, const Workspace& workspace, Session
         const size_t index = numbered(which);
         const Milestone item = plan[index];
         const bool automatic = session.permission == Permission::Auto;
-        const bool allowed = auto_or_full(session.permission) || ApprovalRules(home, session.workspace).allows("run_workflow", "workflow " + item.workflow);
+        const bool allowed = project_command::may_check(item.workflow, workspace, session, home);
         plan[index].receipt = check(workspace, item, plan, allowed, automatic, observation, cancel);
         return item.title + ": " + inspect(workspace, plan)[index].state + ".";
     }

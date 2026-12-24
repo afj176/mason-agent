@@ -108,15 +108,15 @@ internal static class CliCommandChecks
                   CodeReviewComment.Command("clear", scope, comments) == "Dropped 1 comment." && comments.Count == 0, "/comment remove and clear drop them");
 
             // ── /milestone ───────────────────────────────────────────────────────────────────────────────────────
-            var planned = await CodeMilestones.Command("add Totals add up | app.py | decision Integers only", scope, session, false, CancellationToken.None);
+            var planned = await CodeMilestones.Command("add Totals add up | app.py | decision Integers only", scope, session, store.SettingsRoot, CancellationToken.None);
             check(planned == "Added milestone 1: Totals add up" && session.Milestones.Single().Decision == "Integers only", "/milestone add saves the title, files and decision");
-            await CodeMilestones.Command("add Docs | app.py | after 1", scope, session, false, CancellationToken.None);
-            var plan = await CodeMilestones.Command("", scope, session, false, CancellationToken.None);
+            await CodeMilestones.Command("add Docs | app.py | after 1", scope, session, store.SettingsRoot, CancellationToken.None);
+            var plan = await CodeMilestones.Command("", scope, session, store.SettingsRoot, CancellationToken.None);
             check(plan.Contains("1. [Ready] Totals add up") && plan.Contains("2. [Blocked] Docs  ·  app.py  ·  after 1"), "/milestone lists the state, files and order");
-            var checkedOne = await CodeMilestones.Command("check 1 The totals match by hand.", scope, session, false, CancellationToken.None);
+            var checkedOne = await CodeMilestones.Command("check 1 The totals match by hand.", scope, session, store.SettingsRoot, CancellationToken.None);
             check(checkedOne == "Totals add up: Reviewed." && session.Milestones[0].Receipt?.Manual == true, "/milestone check N records what you saw");
-            check(Throws<ArgumentException>(() => CodeMilestones.Command("remove 1", scope, session, false, CancellationToken.None).GetAwaiter().GetResult()) &&
-                  await CodeMilestones.Command("remove 2", scope, session, false, CancellationToken.None) == "Removed Docs." && session.Milestones.Length == 1,
+            check(Throws<ArgumentException>(() => CodeMilestones.Command("remove 1", scope, session, store.SettingsRoot, CancellationToken.None).GetAwaiter().GetResult()) &&
+                  await CodeMilestones.Command("remove 2", scope, session, store.SettingsRoot, CancellationToken.None) == "Removed Docs." && session.Milestones.Length == 1,
                 "/milestone remove drops one, but not one another depends on");
         }
 

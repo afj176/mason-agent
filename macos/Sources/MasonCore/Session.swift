@@ -31,8 +31,11 @@ public enum Permission: String, Codable, CaseIterable {
 public struct ToolCall: Codable, Equatable {
     public var id: String
     public var name: String
-    /// JSON object text, exactly as the model produced it.
+    /// JSON object text, as the model produced it; for a call the reply stopped inside of, the part that is complete.
     public var arguments: String
+    /// Set when the call can't be run, to what the model is told instead (ModelReply.readCalls). Not saved.
+    var notRun: String?
+    enum CodingKeys: String, CodingKey { case id, name, arguments }
     public init(id: String, name: String, arguments: String) { self.id = id; self.name = name; self.arguments = arguments }
 }
 
@@ -63,8 +66,11 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var helper: HelperTrace? = nil
     /// For check_page: the labels of the controls its steps clicked, in order, so the step can say what was tried.
     public var clicked: [String]? = nil
-    /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session".
+    /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session", or the
+    /// saved rule that did: "Denied by project rule · git push".
     public var allowedBy: String? = nil
+    /// The saved rule that refused the call; nil when the user said no.
+    public var refusedBy: String? { state == .denied ? allowedBy : nil }
     /// For computer, app_act and request_app_access: one line per action as the thread shows it.
     public var computer: [ComputerStep]? = nil
     /// The app those actions were in, for "Used Paint · 4 steps".
@@ -136,7 +142,7 @@ public struct RunEnding: Codable, Equatable {
     }
 
     /// Every code, in the order of the table.
-    public static let codes = ["done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "blocked", "stopped", "model_unavailable", "failed"]
+    public static let codes = ["done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "empty_reply", "blocked", "stopped", "model_unavailable", "failed"]
 
     /// The one table of endings: glyph, tone, headline and cause for a code, or nil for an unknown one (an older
     /// session), which then shows as its state did before.
@@ -149,6 +155,7 @@ public struct RunEnding: Codable, Equatable {
         case "step_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the step limit", cause: "Mason limit")
         case "time_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the time limit", cause: "Mason limit")
         case "model_dropped": return Style(glyph: "⏸", tone: .warning, headline: "Paused: the model server dropped", cause: "model server")
+        case "empty_reply": return Style(glyph: "⏸", tone: .warning, headline: "Paused: the model sent no answer", cause: "model")
         case "blocked": return Style(glyph: "⊘", tone: .warning, headline: "Blocked by checks", cause: "project")
         case "stopped": return Style(glyph: "■", tone: .neutral, headline: "Stopped by you", cause: "you")
         case "model_unavailable": return Style(glyph: "✗", tone: .danger, headline: "Model unavailable", cause: "model server")
@@ -167,12 +174,13 @@ public struct RunEnding: Codable, Equatable {
         case "model_stuck": return RepeatStop.origin + " Try rephrasing, or " + larger
         case "step_limit", "time_limit": return terminal ? "/continue goes on from here with a fresh budget, or send another message." : "Continue goes on from here with a fresh budget, or send another message."
         case "model_dropped": return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back."
+        case "empty_reply": return terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model."
         case "model_unavailable": return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model."
         default: return nil
         }
     }
     /// The endings that get a card at the end of their request in the app.
-    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable", "blocked"]
+    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "empty_reply", "model_unavailable", "blocked"]
     /// "1 file kept", "3 files kept".
     public static func keptText(_ count: Int) -> String { "\(count) file\(count == 1 ? "" : "s") kept" }
 }
@@ -219,6 +227,20 @@ public struct FileChange: Codable, Equatable {
     public var afterMissing: Bool? = nil
     /// True when a command, not an edit tool, made the change.
     public var byCommand: Bool? = nil
+    /// For a file that was not there before: true when Mason knows that the request made it, so Undo may delete it; false
+    /// when it may have been somewhere else. nil in the sessions of earlier versions (docs/design/review-fixes.md §2).
+    public var made: Bool? = nil
+    /// True when you saved the file while the request worked: `before` is your version, and undoing goes back to that, not
+    /// past it (§2 and §13).
+    public var startsOver: Bool? = nil
+    /// True for a file that could be run when it went away, or when the request made it: bringing it back makes it so again.
+    public var executable: Bool? = nil
+    /// Set when the last step was your own, in the Design tab: what Mason does to the file after it is a change of its own
+    /// (§2). True when there was no other step, so that it belongs with a change of yours before it.
+    public var yours: Bool? = nil
+    /// True once a commit that was made during the request holds the file: what is uncommitted in it after that is only the
+    /// run's (§3).
+    var committed: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;
@@ -264,7 +286,12 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var answer: String = ""
     public var changes: [FileChange] = []
     public var undone = false
+    /// Counts up with every undo in the session, so that Redo can begin with the last one (docs/design/review-fixes.md §2);
+    /// nil when it is not undone, or was undone by an earlier version.
+    public var undoNumber: Int?
     public var firstActivity = 0
+    /// Where this request's messages begin in the conversation (TurnPlaces); nil in sessions saved before it was kept.
+    public var firstMessage: Int?
     /// What Mason caught and set right during this request.
     public var caught: [Caught]?
     /// When the request started and ended, for the "Worked 1m 12s" line; nil in sessions saved before they were kept.
@@ -287,6 +314,17 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// The comments on design frames this request answers: their pins stay on the frames while it runs and clear when
     /// it ends (design-tools.md §4.7).
     public var answering: [ReviewComment]?
+    /// Set when parts of the project were left out because its folder isn't trusted: the thread says Trust.leftOut.
+    public var leftOut: Bool?
+    /// What the thread says when the project's saved rules or its workflows couldn't be read as this request began.
+    public var rulesUnread: String?
+    /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
+    public var unread: [UnreadFile]?
+    /// What you changed in the Design tab after this request. The list of changed files has it, but it is not the request's:
+    /// undoing or rewinding that leaves these files as they are (docs/design/review-fixes.md §2).
+    public var design: [FileChange]?
+    /// What was uncommitted when it began; only kept while "Also commit after each run" is on (docs/design/review-fixes.md §3).
+    var commitStart: CommitStart?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }
@@ -301,14 +339,19 @@ public struct Compacted: Codable, Equatable, Identifiable {
     public var after: Int?
     /// True when clearing old tool results made enough room, so no summary was written (run-fixes.md §3).
     public var cleared: Bool?
+    /// What a chat says about how a message was sent, in place of the sizes (ChatContext).
+    public var said: String?
     public init(at: Int, before: Int?, after: Int?, cleared: Bool = false) { self.at = at; self.before = before; self.after = after; self.cleared = cleared ? true : nil }
+    init(said: String) { at = 0; self.said = said }
 
     public static let label = "Context compacted"
     /// "Context compacted · 26k → 14k", or "Context compacted" when the sizes are not known; "Cleared old tool results
     /// to make room" when no summary was needed.
     public var line: String {
+        if let said { return said }
         if cleared == true { return Compaction.clearedLine }
-        guard let before, let after, before > 0, after > 0 else { return Compacted.label }
+        // What the last steps added is not in the count before, so a summary can come out larger than it.
+        guard let before, let after, after > 0, before > after else { return Compacted.label }
         return Compacted.label + " · " + LiveStrip.compact(before) + " → " + LiveStrip.compact(after)
     }
     /// The prompt after a compaction, estimated from how much of the conversation's text is left.
@@ -335,6 +378,8 @@ public struct Session: Codable, Identifiable {
     public var activities: [Activity] = []
     public var turns: [Turn] = []
     public var promptTokens: Int?
+    /// How many messages that count covers; what came after them is estimated (PromptSize).
+    public var countedMessages: Int?
     /// Told to the model with the next request: what the user undid or redid outside the conversation.
     public var pendingNote: String?
     /// The custom agent whose instructions frame each request, if one is selected.
@@ -342,6 +387,9 @@ public struct Session: Codable, Identifiable {
     /// Messages a compaction replaced with a summary, oldest first.
     public var archived: [ChatMessage]?
     public var compactions: Int?
+    /// What the latest compaction put in their place. It stands in the first message after them, and is kept here for a
+    /// rewind that takes that message away.
+    public var earlier: TurnPlaces.Earlier?
     /// Follow-ups waiting their turn, oldest first. "/queue" resumes them after a stop.
     public var pendingInput: [FollowUp]?
     /// Comments on lines of the project, sent with the next request.
@@ -356,6 +404,8 @@ public struct Session: Codable, Identifiable {
     /// The files the model has seen in this session, by project path, with a hash of the text it saw. It carries across
     /// requests and is dropped for a file that changed outside the model's own tools (agent-loop.md §9).
     public var seenFiles: [String: String]?
+    /// The files you saved while a card about them was open, until Mason changes them again (docs/design/review-fixes.md §13).
+    public var savedMeanwhile: [String]?
     /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
     public var pendingImages: [String]?
     /// The next request is design work: set by Start a design and `/design new`, so the design skill and view_design
@@ -455,6 +505,15 @@ public final class SessionStore: @unchecked Sendable {
     }
     /// Every session's summary, in the order of `sessions`.
     public var summaries: [SessionSummary] { lock.lock(); defer { lock.unlock() }; return order }
+    /// The names of the files that can't be read as a session. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    public var unreadable: [String] { lock.lock(); defer { lock.unlock() }; return damaged.sorted() }
+    /// What a list of sessions says about them: "1 session could not be read: NAME.json". Nil when there are none.
+    public var unreadableWords: String? {
+        let names = unreadable
+        return names.isEmpty ? nil : (names.count == 1 ? "1 session" : "\(names.count) sessions") + " could not be read: " + names.joined(separator: ", ")
+    }
+    private var damaged: Set<String> = []
     private var order: [SessionSummary] = []
     private var loaded: [UUID: Session] = [:]
     private var allLoaded = false
@@ -462,6 +521,8 @@ public final class SessionStore: @unchecked Sendable {
     /// Each session's latest save; a queued write that is no longer the latest is skipped (newest wins).
     private var generations: [UUID: Int] = [:]
     private var indexPending = false
+    /// The sessions a request runs in, with what the user changes in them meanwhile (RunEdits.swift).
+    let running = RunningSessions()
     /// One writer, in order: saves during a run are encoded and written here, off the run's own path.
     private let writer = DispatchQueue(label: "mason.sessions.writer", qos: .utility)
     // Compact JSON: a session is written after every tool call, and spaces only cost time (harness-speed.md §9).
@@ -480,12 +541,15 @@ public final class SessionStore: @unchecked Sendable {
             let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
             if lazily, let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), var entry = indexed[id],
                let saved = entry.saved, let modified, abs(saved - modified) < 0.001 {
-                if Self.interrupts(entry.state) { entry.state = "Interrupted" }
+                if Self.interrupts(entry.state), !elsewhere(id) { entry.state = "Interrupted" }
                 order.append(entry)
                 continue
             }
-            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { continue }
-            let adjusted = Self.adjusted(session)
+            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else {
+                damaged.insert(file.lastPathComponent)
+                continue
+            }
+            let adjusted = asShown(session)
             loaded[adjusted.id] = adjusted
             var entry = SessionSummary(session, saved: modified)
             entry.state = adjusted.state
@@ -513,6 +577,9 @@ public final class SessionStore: @unchecked Sendable {
         return session
     }
 
+    /// The session as this program shows it: a run going on in another program is not an interrupted one.
+    private func asShown(_ session: Session) -> Session { Self.interrupts(session.state) && elsewhere(session.id) ? session : Self.adjusted(session) }
+
     /// Reads every session not read yet (a lazily opened store, asked for all of them).
     private func loadAll() {
         lock.lock()
@@ -528,12 +595,23 @@ public final class SessionStore: @unchecked Sendable {
         lock.lock()
         if let known = loaded[id] { lock.unlock(); return known }
         lock.unlock()
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
-        let adjusted = Self.adjusted(session)
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else {
+            leaveOut(id)
+            return nil
+        }
+        let adjusted = asShown(session)
         lock.lock(); defer { lock.unlock() }
         if let known = loaded[id] { return known }
         loaded[id] = adjusted
         return adjusted
+    }
+
+    /// A session that can't be read is listed no more, and its file is named when it is there.
+    private func leaveOut(_ id: UUID) {
+        let there = FileManager.default.fileExists(atPath: folder.appendingPathComponent(id.uuidString + ".json").path)
+        lock.lock(); defer { lock.unlock() }
+        if there { damaged.insert(id.uuidString + ".json") }
+        if loaded[id] == nil { order.removeAll { $0.id == id } }
     }
 
     public func sessions(in workspace: String) -> [Session] { sessions.filter { $0.workspace == workspace } }
@@ -568,6 +646,7 @@ public final class SessionStore: @unchecked Sendable {
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         if let index = order.firstIndex(where: { $0.id == id }) { order[index].saved = modified }
+        damaged.remove(id.uuidString + ".json")
         lock.unlock()
         scheduleIndex()
     }
@@ -596,6 +675,7 @@ public final class SessionStore: @unchecked Sendable {
 
     /// Saves now: the file is written before this returns, after any queued save of the same session.
     public func save(_ session: Session) throws {
+        guard take(session.id) else { throw MasonError(SessionLock.elsewhereWords) }
         var copy = session
         copy.updated = Date()
         let data = try encoder.encode(copy)
@@ -609,7 +689,11 @@ public final class SessionStore: @unchecked Sendable {
     /// Saves soon: the session is current in memory at once and written by the store's writer, in order; when several
     /// saves of a session wait, only the newest is written. `flush()` waits for the writes.
     public func saveSoon(_ session: Session) {
-        var copy = session
+        guard take(session.id) else {
+            writer.async { [weak self] in self?.writeFailures[session.id] = MasonError(SessionLock.elsewhereWords) }
+            return
+        }
+        var copy = running.ran(session)
         copy.updated = Date()
         let generation = remember(copy)
         let encoder = encoder
@@ -629,13 +713,19 @@ public final class SessionStore: @unchecked Sendable {
     /// Reads one session again from its file, as another process (a background run) may have saved it since.
     /// Unlike opening the store, a session that is running is left as it is.
     @discardableResult
-    public func reload(_ id: UUID) -> Session? {
+    public func reload(_ id: UUID) -> Session? { readAgain(id) { $0 } }
+
+    private func readAgain(_ id: UUID, _ change: (Session) -> Session) -> Session? {
         flush()
         let file = folder.appendingPathComponent(id.uuidString + ".json")
-        guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        guard let data = try? Data(contentsOf: file), let session = (try? decoder.decode(Session.self, from: data)).map(change) else {
+            leaveOut(id)
+            return nil
+        }
         let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
         lock.lock()
         loaded[id] = session
+        damaged.remove(id.uuidString + ".json")
         let entry = SessionSummary(session, saved: modified)
         if let index = order.firstIndex(where: { $0.id == id }) { order[index] = entry } else { order.insert(entry, at: 0) }
         lock.unlock()
@@ -643,7 +733,58 @@ public final class SessionStore: @unchecked Sendable {
         return session
     }
 
+    // MARK: one program at a time (docs/design/review-fixes.md §14)
+
+    private func lockFile(_ id: UUID) -> URL { folder.appendingPathComponent(id.uuidString + ".lock") }
+
+    /// Makes a session this program's to change: false while another program has it open. It stays so until `leave`, and
+    /// at the latest until the program ends. Saving a session takes it too.
+    public func take(_ id: UUID) -> Bool { SessionLock.take(lockFile(id)) }
+    /// Whether this program has the session.
+    public func has(_ id: UUID) -> Bool { SessionLock.has(lockFile(id)) }
+    /// Whether another program has it.
+    public func elsewhere(_ id: UUID) -> Bool { SessionLock.elsewhere(lockFile(id)) }
+
+    /// Leaves every session but these to other programs, once what was saved is on disk. Returns the ones it left.
+    @discardableResult
+    public func leave(except keep: Set<UUID> = []) -> [UUID] {
+        let leaving = SessionLock.held(in: folder).compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }.filter { !keep.contains($0) }
+        guard !leaving.isEmpty else { return [] }
+        flush()
+        // A session that could not be written is newer here than its file, so nobody else may open it.
+        let unwritten = writer.sync { Set(writeFailures.keys) }
+        let left = leaving.filter { !unwritten.contains($0) }
+        for id in left { SessionLock.release(lockFile(id)) }
+        return left
+    }
+
+    /// Takes a session and reads it from disk again, as the program that had it before may have changed it. Throws while
+    /// another program has it open; nil when it can't be read.
+    public func open(_ id: UUID) throws -> Session? {
+        let had = has(id)
+        guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
+        // No other program has it, so a run it says is going on ended with its program.
+        let found = readAgain(id, Self.adjusted)
+        if found == nil, !had { SessionLock.release(lockFile(id)) }
+        return found
+    }
+
+    /// The newest session of a folder that no other program has open, opened: with `used` the last one with requests,
+    /// otherwise one that waits for its first. `skipped` gets the titles of the newer ones that are open elsewhere.
+    public func openNewest(in workspace: String, used: Bool, skipped: inout [String]) -> Session? {
+        // A background run's session can be gone on with, but is never the start of something new.
+        for item in summaries(in: workspace) where (item.turns > 0) == used && (used || item.background == nil) {
+            guard take(item.id) else { skipped.append(item.title); continue }
+            // The program that had it may have used it since the list was read.
+            if let found = readAgain(item.id, Self.adjusted), found.turns.isEmpty != used { return found }
+            SessionLock.release(lockFile(item.id))
+        }
+        return nil
+    }
+
     public func delete(_ id: UUID) throws {
+        guard !running.has(id) else { throw MasonError(RunEdits.stopFirst) }
+        guard take(id) else { throw MasonError(SessionLock.elsewhereWords) }
         lock.lock()
         loaded[id] = nil
         order.removeAll { $0.id == id }
@@ -651,6 +792,7 @@ public final class SessionStore: @unchecked Sendable {
         lock.unlock()
         flush()
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
+        SessionLock.release(lockFile(id))
         scheduleIndex()
     }
 }

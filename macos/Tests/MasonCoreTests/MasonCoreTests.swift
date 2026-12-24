@@ -401,7 +401,7 @@ final class MasonCoreTests: XCTestCase {
     // MARK: run endings
 
     func testEveryEndingCodeHasAStyleAndAnUnknownOneHasNone() {
-        XCTAssertEqual(RunEnding.codes.count, 11)
+        XCTAssertEqual(RunEnding.codes.count, 12)
         for code in RunEnding.codes { XCTAssertNotNil(RunEnding.style(code), code) }
         XCTAssertNil(RunEnding.style("something_else"))
         XCTAssertNil(RunEnding.style(""))
@@ -512,7 +512,8 @@ final class MasonCoreTests: XCTestCase {
 
     func testStoppingAnUnreachableModelAndOtherErrorsEachHaveTheirEnding() async throws {
         let cases: [(Error, String, String)] = [
-            (CancellationError(), "Stopped", "stopped"),
+            // Nobody pressed Stop: the request to the model was given up by itself.
+            (CancellationError(), "Failed", "model_unavailable"),
             (MasonError.unavailable("The model server did not answer: Could not connect to the server."), "Failed", "model_unavailable"),
             (MasonError("Something else went wrong."), "Failed", "failed"),
         ]
@@ -526,15 +527,15 @@ final class MasonCoreTests: XCTestCase {
 
     func testCommandAsksOnceThenASavedRuleAllowsIt() async throws {
         var (store, session) = try session(.workspaceEdits)
-        var asked = 0
+        var asked = 0, offer: String?
         let script = [call("run_shell", ["command": "echo hello"]), ModelReply(text: "Ran it.")]
-        await Agent(store: store, model: ScriptedModel(script), approve: { _ in asked += 1; return true }, emit: { _ in }).run(&session, request: "Say hello")
+        await Agent(store: store, model: ScriptedModel(script), approve: { asked += 1; offer = $0.offer; return true }, emit: { _ in }).run(&session, request: "Say hello")
         XCTAssertEqual(asked, 1)
+        XCTAssertEqual(offer, "echo hello")
         XCTAssertEqual(session.activities.last?.state, .completed)
         XCTAssertTrue(session.activities.last!.result.contains("hello"))
 
         var rules = ApprovalRules(home: home, workspace: session.workspace)
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "echo hello world"), "echo hello")
         try rules.add(tool: "run_shell", prefix: "echo hello")
         await Agent(store: store, model: ScriptedModel(script), approve: { _ in asked += 1; return true }, emit: { _ in }).run(&session, request: "Again")
         XCTAssertEqual(asked, 1, "the saved rule answers the second prompt")
@@ -972,6 +973,7 @@ final class MasonCoreTests: XCTestCase {
         let setup = try await Shell.run("git init -q && git config user.name t && git config user.email t@t.invalid && git add . && git commit -qm start", in: workspace, sandboxed: false)
         try XCTSkipIf(setup.exitCode != 0, setup.output)
         _ = try Policies.command("hooks on", workspace: workspace, home: home)
+        Trust.trust(folder.path, home: home)
         for (command, expected) in [("exit 1", "failed"), ("touch side.txt", "stale or incomplete"), ("true", "passed")] {
             try #"{"version":1,"workflows":{"gate":{"executable":"sh","arguments":["-c","\#(command)"],"beforeVerify":true}}}"#
                 .write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
@@ -1008,6 +1010,7 @@ final class MasonCoreTests: XCTestCase {
 
     func testAPolicySwitchesToolsOffAndHooksGateTheWork() async throws {
         let workspace = try Workspace(path: folder.path)
+        Trust.trust(folder.path, home: home)
         try #"{"version": 1, "workflows": {"lint": {"executable": "sh", "arguments": ["-c", "! grep -q TODO calc.py"], "events": ["afterEdit"]}, "gate": {"executable": "sh", "arguments": ["-c", "grep -q 'a + b' calc.py"], "beforeVerify": true}, "deploy": {"executable": "sh", "arguments": ["-c", "touch deployed"]}}}"#
             .write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertEqual(try ProjectWorkflows.load(workspace).workflows["gate"]?.events, ["beforeVerify"])
@@ -1218,6 +1221,7 @@ final class MasonCoreTests: XCTestCase {
         let workspace = try Workspace(path: folder.path)
         // afterPlan runs once, before the model is asked, and its failure is told to the model.
         _ = try Policies.command("hooks on", workspace: workspace, home: home)
+        Trust.trust(folder.path, home: home)
         var (store, session) = try session(.auto)
         let model = ScriptedModel([ModelReply(text: "Nothing to do.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
@@ -1455,7 +1459,8 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(echoed.contains("echo: hi"))
         let note = try await Mcp.request(server, .read(uri: "note://hello"))
         XCTAssertTrue(note.contains("hello from the test server"))
-        do { _ = try await Mcp.request(server, .call(tool: "fail", arguments: [:])); XCTFail("a tool failure must be an error") } catch { XCTAssertTrue("\(error)".contains("it broke")) }
+        let failed = try await Mcp.call(server, tool: "fail", arguments: [:])
+        XCTAssertTrue(failed.failed && failed.text.contains("it broke"), "a tool's own error is its result")
         server.tools = ["fail"]
         let visible = try await Mcp.request(server, .tools(all: false))
         XCTAssertFalse(visible.contains("\"echo\""), "the agent only sees allowed tools")
@@ -1806,7 +1811,7 @@ final class ScheduleTests: XCTestCase {
 
         // It starts as a background run through the same path as /bg; the worker runs here with a scripted model.
         var launched: [BackgroundTask] = []
-        let id = await Schedules.run(due[0], home: home, program: "/bin/sh", launch: { launched.append($0) })
+        let id = await Schedules.run(due[0], home: home, program: "/bin/sh", launch: { launched.append($0) }).task
         XCTAssertEqual(launched.map(\.id), [try XCTUnwrap(id)])
         XCTAssertEqual(launched[0].schedule, "report")
         XCTAssertEqual(launched[0].mode, .readOnly, "the schedule's permission")
@@ -1830,8 +1835,8 @@ final class ScheduleTests: XCTestCase {
         var gone = after
         gone.workspace = base.appendingPathComponent("missing").path
         let none = await Schedules.run(gone, home: home, program: "/bin/sh", launch: { _ in XCTFail("nothing starts") })
-        XCTAssertNil(none)
-        XCTAssertFalse(Schedules.load(home: home)[0].lastOutcome.hasPrefix("Started"))
+        XCTAssertNil(none.task)
+        XCTAssertEqual(Schedules.load(home: home)[0].lastOutcome, "Project folder not found")
     }
 }
 
@@ -1894,7 +1899,7 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(chat.compactions, 1)
         XCTAssertTrue(full.seen[1].contains { $0.content.contains("four questions were answered") })
         XCTAssertTrue(full.seen[1].last!.content.contains("Question 5"))
-        XCTAssertFalse(chat.archived?.isEmpty ?? true, "the replaced messages are kept")
+        XCTAssertEqual(chat.messages.filter { $0.role == "user" }.map(\.content), (1...5).map { "Question \($0)" }, "the messages stay in the conversation")
     }
 }
 

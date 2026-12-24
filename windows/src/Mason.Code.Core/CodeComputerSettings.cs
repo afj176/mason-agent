@@ -29,27 +29,26 @@ public sealed class CodeComputerSettings
         try
         {
             var path = PathIn(settingsRoot);
-            if (!File.Exists(path)) return new();
-            var read = JsonSerializer.Deserialize<CodeComputerSettings>(File.ReadAllText(path), Json) ?? new();
-            read.AlwaysAllowed = (read.AlwaysAllowed ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
-            read.Denied = (read.Denied ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
-            return read;
+            return File.Exists(path) ? Whole(JsonSerializer.Deserialize<CodeComputerSettings>(File.ReadAllText(path), Json)) : new();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(); }
     }
-
-    public void Save(string settingsRoot)
+    const string What = "The settings for computer use";
+    /// <summary>Why everything looks switched off although something is saved, or null.</summary>
+    public static string? Problem(string settingsRoot) => CodeSavedFile.Problem<CodeComputerSettings>(PathIn(settingsRoot), What, Json);
+    static CodeComputerSettings Whole(CodeComputerSettings? read)
     {
-        Directory.CreateDirectory(settingsRoot);
-        var path = PathIn(settingsRoot);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(this, Json));
-        File.Move(temp, path, true);
+        read ??= new();
+        read.AlwaysAllowed = (read.AlwaysAllowed ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
+        read.Denied = (read.Denied ?? []).Where(a => a is { Id.Length: > 0 }).ToList();
+        return read;
     }
+
+    public void Save(string settingsRoot) => ModelRecords.WriteAtomic(PathIn(settingsRoot), JsonSerializer.Serialize(this, Json));
 
     static CodeComputerSettings Change(string settingsRoot, Action<CodeComputerSettings> change)
     {
-        var settings = Load(settingsRoot);
+        var settings = Whole(CodeSavedFile.ToChange<CodeComputerSettings>(PathIn(settingsRoot), What, Json));
         change(settings);
         settings.Save(settingsRoot);
         return settings;
@@ -90,6 +89,8 @@ public sealed class CodeComputerSettings
     static bool Matches(CodeComputerApp app, string idOrName) =>
         app.Id.Equals(idOrName.Trim(), StringComparison.OrdinalIgnoreCase) || app.Name.Equals(idOrName.Trim(), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>/computer: what is saved, or that it could not be read.</summary>
+    public static string Status(string settingsRoot) => Problem(settingsRoot) ?? Load(settingsRoot).Describe();
     /// <summary>/computer: "Computer use: on|off", then the two lists (§11.4).</summary>
     public string Describe() =>
         "Computer use: " + (Enabled ? "on" : "off") + "\n" +
@@ -148,11 +149,7 @@ public static class CodeComputerLock
     public static bool TryTake(string settingsRoot, Guid session, bool force = false)
     {
         if (!force && Holder(settingsRoot, session) != null) return false;
-        Directory.CreateDirectory(settingsRoot);
-        var path = PathIn(settingsRoot);
-        var temp = path + "." + Environment.ProcessId + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new Owner(Environment.ProcessId, session)));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(PathIn(settingsRoot), JsonSerializer.Serialize(new Owner(Environment.ProcessId, session)));
         return true;
     }
 
@@ -167,7 +164,8 @@ public static class CodeComputerLock
 
     static Owner? Read(string settingsRoot)
     {
-        try { var path = PathIn(settingsRoot); return File.Exists(path) ? JsonSerializer.Deserialize<Owner>(File.ReadAllText(path)) : null; }
+        // A session that waits for the computer looks here again and again, and must not be in the way of the one that gives it back.
+        try { return CodeSavedFile.Text(PathIn(settingsRoot)) is { } text ? JsonSerializer.Deserialize<Owner>(text) : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
@@ -191,6 +189,10 @@ public static class CodeComputerText
     public const string Itself = "Mason can't use its own window.";
     public static string Changed(int x, int y) => $"The screen changed under ({x}, {y}). Take a new screenshot.";
     public static string Outside(int x, int y) => $"({x}, {y}) is outside the screenshot.";
+    /// <summary>"Outlook is in front now, not Paint. Take a new screenshot."</summary>
+    public static string InFrontInstead(string app, string? now) => (now == null ? app + " is no longer in front." : now + " is in front now, not " + app + ".") + " Take a new screenshot.";
+    /// <summary>" Mason stopped after 32 of 300 characters.", or nothing when it had not begun.</summary>
+    public static string StoppedAfter(int done, int all, string what) => done == 0 ? "" : $" Mason stopped after {done} of {all} {what}.";
     public const string Stopped = "Stopped: the user pressed Esc.";
     public const string Busy = "Another session is using the computer.";
     public const string NotRun = "not run (an earlier action failed)";

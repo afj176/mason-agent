@@ -62,7 +62,7 @@ public enum Generation {
     /// engine names the file, which is only looked at when the engine is on this Mac.
     public static func defaults(for endpoint: ModelEndpoint?, path: String?) async -> Defaults {
         guard let endpoint, let base = try? ModelEndpoint.validated(endpoint.url) else { return Defaults() }
-        let answer = await ModelAbilities.fetch(base.appendingPathComponent("props"), key: endpoint.key)
+        let answer = await ModelWeb.answer(endpoint, "props")
         let props = answer.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let here = ["127.0.0.1", "localhost", "::1", "[::1]"].contains(base.host?.lowercased() ?? "")
         var file = path
@@ -76,10 +76,10 @@ public enum Generation {
     /// A connection is a server and a model on it.
     static func name(_ endpoint: ModelEndpoint) -> String { endpoint.url + " " + endpoint.model }
 
-    static func all(home: URL) -> [String: [String: Double]] {
-        guard let data = try? Data(contentsOf: file(home)), let saved = try? JSONDecoder().decode([String: [String: Double]].self, from: data) else { return [:] }
-        return saved
-    }
+    static func saved(_ home: URL) -> SavedFile<[String: [String: Double]]> { SavedFile(file(home), "The generation settings") }
+    static func all(home: URL) -> [String: [String: Double]] { (try? saved(home).read()) ?? [:] }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     /// The settings kept for a connection, by request field.
     public static func values(for endpoint: ModelEndpoint, home: URL = DataHome.url) -> [String: Double] {
@@ -97,12 +97,11 @@ public enum Generation {
     }
 
     static func save(_ values: [String: Double], for endpoint: ModelEndpoint, home: URL) throws {
-        var saved = all(home: home)
-        saved[name(endpoint)] = values.isEmpty ? nil : values
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        var all = try saved(home).toChange() ?? [:]
+        all[name(endpoint)] = values.isEmpty ? nil : values
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(saved).write(to: file(home), options: .atomic)
+        try saved(home).write(encoder.encode(all))
     }
 
     public static func shown(_ value: Double, _ field: Field) -> String {
@@ -125,6 +124,7 @@ public enum Generation {
         guard let endpoint else { throw MasonError("No model is in use. Generation settings are kept for a model, so start or choose one first.") }
         var values = values(for: endpoint, home: home)
         if words.isEmpty {
+            if let problem = problem(home: home) { return problem }
             var lines = ["Generation settings for \(endpoint.model) at \(endpoint.url):"]
             for field in fields {
                 lines.append("\(field.key)  ·  " + (values[field.key].map { shown($0, field) } ?? defaults.shown(field)))

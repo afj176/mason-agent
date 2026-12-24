@@ -51,18 +51,27 @@ public static class CodeGit
             if (status.Contains('R') || status.Contains('C')) { if (++i >= records.Length) throw new InvalidDataException("Incomplete Git rename."); previous = records[i]; }
             files.Add(new(record[3..].Replace('\\', '/'), status, previous));
         }
-        return new(true, branch, files.ToArray(), worktrees, files.Count == 0 ? "Working tree clean" : $"{files.Count} working-tree changes · includes edits outside this session");
+        return new(true, branch, files.ToArray(), worktrees, Words(files.Count));
     }
-    public static async Task<CodeGitStatus> FullStatus(string workspace,CancellationToken ct)
+    public static async Task<CodeGitStatus> FullStatus(string workspace,CancellationToken ct,long limit=240000)
     {
         var scope=new CodeWorkspace(workspace);
         var metadata=Path.Combine(scope.Root,".git");
         CodeWorkspace.CheckLinks(metadata);
         if(!File.Exists(metadata)&&!Directory.Exists(metadata))throw new InvalidOperationException("Select the root of a Git checkout.");
-        var git=CodeCommand.ResolveExecutable("git",scope.Root);
-        var output=await CodeOwnedHelper.Run(git,["--no-optional-locks","-c","core.fsmonitor=false","-c","core.hooksPath=NUL",
-            "status","--porcelain=v1","-z","--branch","--untracked-files=all","--ignore-submodules=all"],"",scope.Root,ct);
-        return Parse(output,"");
+        return await Task.Run(()=>
+        {
+            var programs=CodeOwnGit.Programs(scope.Root,ct);
+            var said=CodeOwnGit.Run(scope.Root,programs,["status","--porcelain=v1","-z","--branch","--untracked-files=all","--ignore-submodules=all"],limit:limit,ct:ct);
+            if(said.Code!=0)throw new InvalidDataException("git failed: "+said.Error.Trim());
+            var status=Parse(said.Text,"");
+            // A Git LFS file that only looks changed is left out (docs/design/review-fixes.md §4).
+            var same=CodeOwnGit.SameAsPointer(scope.Root,programs,status.Files.Where(f=>f.Status[1]=='M').Select(f=>f.Path),ct);
+            if(same.Count==0)return status;
+            var files=status.Files.Select(f=>f.Status[1]=='M'&&same.Contains(f.Path)?f with{Status=f.Status[0]+" "}:f).Where(f=>f.Status!="  ").ToArray();
+            return status with{Files=files,Detail=Words(files.Length)};
+        },ct);
     }
+    static string Words(int files)=>files==0?"Working tree clean":$"{files} working-tree changes · includes edits outside this session";
 }
 

@@ -9,6 +9,8 @@ namespace mason::file_mentions {
 
 /// The most files one session keeps as references.
 inline constexpr size_t kReferenceLimit = 6;
+/// What the referenced files' text in a request stands under.
+inline constexpr const char* kReferencedHeader = "Files the user referenced, as they are now:";
 inline constexpr const char* kFilterHint = "Filter files (Ctrl+P)";
 inline constexpr const char* kButtonTip = "Browse the project's files (Ctrl+Shift+E)";
 

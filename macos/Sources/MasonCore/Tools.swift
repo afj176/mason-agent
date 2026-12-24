@@ -12,24 +12,44 @@ public struct ProjectWorkflows {
     }
     public let workflows: [String: Workflow]
 
+    /// What a run says when their file can't be read and it goes on without them (docs/design/review-fixes.md §7).
+    static func unread(_ workspace: Workspace) -> String? {
+        do { _ = try load(workspace); return nil } catch { return "This project's workflows were left out. \(error)" }
+    }
+
+    /// Why a text isn't JSON, with the line where it stops being that. A Mac's Foundation names the line; the one the tests
+    /// have on Linux names the character.
+    private static func broken(_ text: Data, _ error: Error) -> MasonError {
+        let told = (error as NSError).userInfo["NSDebugDescription"] as? String ?? ""
+        func number(after word: String) -> Int? {
+            told.range(of: " \(word) [0-9]+", options: .regularExpression).flatMap { Int(told[$0].dropFirst(word.count + 2)) }
+        }
+        let read = number(after: "character").map { text.prefix($0) } ?? (text.isEmpty || told.contains("end of file") ? text : nil)
+        let line = number(after: "line") ?? read.map { 1 + $0.filter { $0 == UInt8(ascii: "\n") }.count }
+        return MasonError((line.map { "Line \($0) of " } ?? "") + "mason.workflows.json is not valid JSON.")
+    }
+
     public static func load(_ workspace: Workspace) throws -> ProjectWorkflows {
         guard workspace.exists("mason.workflows.json") else { return ProjectWorkflows(workflows: [:]) }
-        guard let object = try? JSONSerialization.jsonObject(with: Data(try workspace.read("mason.workflows.json").utf8)) as? [String: Any],
-              object["version"] as? Int == 1, let listed = object["workflows"] as? [String: Any], listed.count <= 24 else {
+        let text = Data(try workspace.read("mason.workflows.json").utf8), written: Any
+        do { written = try JSONSerialization.jsonObject(with: text, options: .fragmentsAllowed) } catch { throw broken(text, error) }
+        guard let object = written as? [String: Any], object["version"] as? Int == 1, let listed = object["workflows"] as? [String: Any], listed.count <= 24 else {
             throw MasonError("mason.workflows.json must be version 1 with at most 24 workflows.")
         }
         var found: [String: Workflow] = [:]
         for (name, value) in listed {
-            guard name.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,49}$"#, options: .regularExpression) != nil, let item = value as? [String: Any],
+            let which = "The workflow \(name.count > 60 ? name.prefix(60) + "…" : name) in mason.workflows.json "
+            // A field that is null is one that was left out. One that isn't what it should be is said, or a check the project
+            // asks for would be skipped without a word.
+            guard name.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,49}$"#, options: .regularExpression) != nil, let item = (value as? [String: Any])?.filter({ !($0.value is NSNull) }),
                   let executable = item["executable"] as? String, !executable.trimmingCharacters(in: .whitespaces).isEmpty,
-                  let arguments = item["arguments"] as? [String] ?? (item["arguments"] == nil ? [] : nil), arguments.count <= 40, !arguments.contains(where: { $0.count > 4000 }) else {
-                throw MasonError("The workflow \(name) in mason.workflows.json is not valid.")
+                  let arguments = (item["arguments"] ?? [String]()) as? [String], arguments.count <= 40, !arguments.contains(where: { $0.count > 4000 }),
+                  let directory = (item["directory"] ?? ".") as? String, var events = (item["events"] ?? [String]()) as? [String], let before = (item["beforeVerify"] ?? false) as? Bool else {
+                throw MasonError(which + "is not valid.")
             }
-            let directory = item["directory"] as? String ?? "."
-            if directory != "." { _ = try workspace.resolve(directory) }
-            var events = item["events"] as? [String] ?? []
-            if item["beforeVerify"] as? Bool == true, !events.contains("beforeVerify") { events.append("beforeVerify") }
-            guard events.allSatisfy({ ["afterPlan", "afterEdit", "beforeVerify"].contains($0) }) else { throw MasonError("The workflow \(name) names an event other than afterPlan, afterEdit or beforeVerify.") }
+            if directory != "." { do { _ = try workspace.resolve(directory) } catch { throw MasonError(which + "runs in a folder that is not in this project.") } }
+            if before, !events.contains("beforeVerify") { events.append("beforeVerify") }
+            guard events.allSatisfy({ ["afterPlan", "afterEdit", "beforeVerify"].contains($0) }) else { throw MasonError(which + "names an event other than afterPlan, afterEdit or beforeVerify.") }
             found[name] = Workflow(executable: executable, arguments: arguments, directory: directory, events: events)
         }
         return ProjectWorkflows(workflows: found)
@@ -42,6 +62,10 @@ public struct ProjectWorkflows {
     public static func commandLine(_ workflow: Workflow) -> String {
         let command = ([workflow.executable] + workflow.arguments).map(quoted).joined(separator: " ")
         return workflow.directory == "." ? command : "cd \(quoted(workflow.directory)) && \(command)"
+    }
+    /// The same command as the saved rules read it: the shell only hands on the words, each in quotes.
+    static func asked(_ workflow: Workflow, in project: String) -> RuleCommand {
+        .program([workflow.executable] + workflow.arguments, folder: workflow.directory == "." ? project : project + "/" + workflow.directory, project: project)
     }
 }
 
@@ -89,7 +113,7 @@ public enum Skills {
 
     /// Every skill, hidden ones included, in precedence order.
     public static func all(_ workspace: Workspace, home: URL = DataHome.url) -> [SkillEntry] {
-        let disabled = Set((Policies.load(home: home, workspace: workspace.root.path)?.disabledSkills ?? []).map { $0.lowercased() })
+        let disabled = Set((Policies.load(home: home, workspace: workspace.project)?.disabledSkills ?? []).map { $0.lowercased() })
         var found: [SkillEntry] = []
         var winners: [String: String] = [:]
         func add(name: String, text: String, origin: String, source: String, file: URL) {
@@ -140,7 +164,8 @@ public enum Skills {
     public static func read(_ name: String, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         let everything = all(workspace, home: home)
         guard let skill = everything.first(where: { !$0.shadowed && $0.name.lowercased() == name.lowercased() }) else {
-            throw MasonError("No skill named \(name). Skills: " + everything.filter { !$0.shadowed && $0.enabled }.map(\.name).joined(separator: ", "))
+            let names = everything.filter { !$0.shadowed && $0.enabled }.map(\.name)
+            throw MasonError("No skill named \(name). Skills: " + (names.isEmpty ? "none" : names.joined(separator: ", ")))
         }
         guard skill.enabled else { throw MasonError("The skill \(skill.name) is switched off for this project.") }
         return "Skill \(skill.name) (\(skill.source)):\n" + skill.body
@@ -180,7 +205,8 @@ public enum Skills {
         let everything = all(workspace, home: home)
         guard !everything.isEmpty else { return "No skills yet. /skills new NAME makes one in .mason/skills." }
         let width = min(28, max(12, everything.map(\.name.count).max() ?? 12))
-        return everything.map { skill in
+        let problem = Policies.problem(home: home, workspace: workspace.project).map { $0 + "\n" } ?? ""
+        return problem + everything.map { skill in
             skill.name.padding(toLength: width, withPad: " ", startingAt: 0) + "  " + skill.state.padding(toLength: 6, withPad: " ", startingAt: 0) + "  "
                 + skill.origin.padding(toLength: 14, withPad: " ", startingAt: 0) + "  " + (skill.hiddenBy ?? skill.description)
         }.joined(separator: "\n")
@@ -294,8 +320,8 @@ final class Jobs: @unchecked Sendable {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
-    /// `interactive` gives the program a standard input that `send` writes lines to.
-    func start(_ command: String, workspace: Workspace, sandboxed: Bool, interactive: Bool = false) throws -> String {
+    /// `interactive` gives the program a standard input that `send` writes lines to. `home` and `journal` are as in `Shell.run`.
+    func start(_ command: String, workspace: Workspace, sandboxed: Bool, interactive: Bool = false, home: URL? = nil, journal: URL? = nil) throws -> String {
         let id = String(UUID().uuidString.prefix(8)).lowercased()
         let job = Job(command: command, interactive: interactive)
         var reading: FileHandle?
@@ -306,11 +332,7 @@ final class Jobs: @unchecked Sendable {
             let descriptor = pipe.fileHandleForWriting.fileDescriptor
             // A line sent to a program that stopped reading must fail as an error, not block or end Mason.
             _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-            #if os(Linux)
-            signal(SIGPIPE, SIG_IGN)
-            #else
-            _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
-            #endif
+            BrokenPipe.handle()
         }
         let standardInput = reading
         let problem: String? = locked {
@@ -323,7 +345,7 @@ final class Jobs: @unchecked Sendable {
         if let problem { try? reading?.close(); try? job.input?.close(); throw MasonError(problem) }
         job.task = Task { [self] in
             do {
-                let result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: Jobs.timeout, input: standardInput) { job.output.append($0) }
+                let result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: Jobs.timeout, input: standardInput, home: home, journal: journal) { job.output.append($0) }
                 locked { job.result = result; try? job.input?.close(); job.input = nil }
                 return result
             } catch {
@@ -467,7 +489,7 @@ extension Agent {
     /// Carries out one of the extra tools. Returns nil when the tool is not one of them.
     func performExtra(_ call: ToolCall, arguments: [String: Any], in workspace: Workspace, session: inout Session) async throws -> (Activity.State, String)? {
         func text(_ key: String) -> String? { arguments[key] as? String }
-        func number(_ key: String) -> Int? { (arguments[key] as? Int) ?? (arguments[key] as? Double).map(Int.init) ?? (arguments[key] as? String).flatMap(Int.init) }
+        func number(_ key: String) -> Int? { Agent.integer(arguments[key]) }
         let readOnly = session.askOnly || session.permission == .readOnly
         let sandboxed = session.permission == .auto
         switch call.name {
@@ -514,7 +536,7 @@ extension Agent {
         case "suggest_note":
             guard !noteSuggested else { throw MasonError("Only one note can be suggested per request.") }
             let suggested = (text("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.root.path, home: home) { throw MasonError(problem) }
+            if let problem = ProjectNotes.suggestionProblem(suggested, workspace: workspace.project, home: settingsHome) { throw MasonError(problem) }
             noteSuggested = true
             session.suggestedNote = NoteSuggestion(text: suggested, turn: session.turns.last?.id)
             return (.completed, "Shown to the user, who decides whether to keep it. Continue with the request.")
@@ -527,7 +549,8 @@ extension Agent {
             guard let path = text("path"), let line = number("line"), let column = number("column"), let mode = text("mode") else { throw MasonError("inspect_symbol needs a path, a line, a column and a mode.") }
             let kind = LanguageServers.kind(of: path)
             if !SymbolService.python.contains(kind), !SymbolService.script.contains(kind) {
-                guard let server = LanguageServers.server(for: kind) else {
+                guard let server = LanguageServers.server(for: kind, home: settingsHome, in: workspace) else {
+                    sayServersUnread(&session)
                     throw MasonError("No language server for .\(kind) files was found on this computer. Use find_symbol with a name for text matches.")
                 }
                 // A language server reads the project and may run its build, so it is started the way a command is.
@@ -562,13 +585,14 @@ extension Agent {
             var report = BrowserCheck.report(result, page: path)
             // A capture step's pictures are saved under design/assets/ and its HTML points at them (design-tools.md §9.2).
             if !result.captures.isEmpty {
-                let before = Snapshot.capture(workspace, previous: snapshot)
+                let before = await projectBefore(workspace)
+                let writes = !readOnly && EditRules.judge(savedRules(session).rules, tool: EditRules.tool, project: session.workspace, files: ["design/assets"]).answer != .deny
                 for capture in result.captures {
-                    let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: !readOnly)
+                    let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: writes)
                     report += "\n" + DesignRender.capturedLine(capture.selector, elements: capture.elements, pictures: saved.saved) + "\n"
                         + (saved.html.count > 16_000 ? String(saved.html.prefix(16_000)) + "\n[… the rest of the HTML was left out]" : saved.html)
                 }
-                if !readOnly { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session) }
+                if writes { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session) }
             }
             if let picture {
                 if let data = try? Data(contentsOf: picture), !data.isEmpty {
@@ -626,10 +650,7 @@ extension Agent {
 
         case "git_status":
             guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else { return (.completed, "This project is not a Git repository.") }
-            // Nothing in the repository's own settings is allowed to start a program for this.
-            let command = "git -c core.fsmonitor= -c core.hooksPath=/dev/null --no-optional-locks status --porcelain=v1 --branch"
-            let result = try await Shell.run(command, in: workspace, sandboxed: Shell.sandboxAvailable, timeout: 20)
-            return (result.exitCode == 0 ? .completed : .failed, result.output.isEmpty ? "Nothing to report." : result.output)
+            return (.completed, try await OwnGit(workspace.root).listing())
 
         case "delegate_readonly":
             guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), (1...2000).contains(question.count),
@@ -653,6 +674,7 @@ extension Agent {
         case "apply_edits":
             if readOnly { throw MasonError(AccessLevel.planWrite) }
             guard let path = text("path"), let edits = arguments["edits"] as? [[String: Any]], (1...32).contains(edits.count) else { throw MasonError("apply_edits needs a path and 1 to 32 edits.") }
+            if let said = refused(files: [Agent.scopePath(path, workspace: workspace)], session) { return (.denied, said) }
             guard workspace.exists(path) else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
             let before = try workspace.read(path)
             let key = Agent.scopePath(path, workspace: workspace)
@@ -678,20 +700,22 @@ extension Agent {
                 loose = loose || located.loose
             }
             if session.permission == .reviewEdits {
-                let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path), session: &session)) {
+                let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }
+                try stillAsShown([(path, before)], workspace: workspace, session: &session)
             }
             try workspace.write(path, after)
             seen[key] = after
-            record(path: path, before: before, after: after, session: &session)
+            record(path: key, before: before, after: after, session: &session)
             let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
             return (.completed, Agent.changeResult("Edited", path: path, before: before, after: after, loose: loose, changes: edits.count) + said)
 
         case "start_job", "run_workflow", "run_command", "start_terminal":
             if readOnly { throw MasonError(AccessLevel.planCommand) }
-            let command: String, title: String, subject: String
+            let command: String, title: String, subject: String, asked: RuleCommand
+            let root = workspace.root.path
             var place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: nil)
             let background = call.name == "start_job" || call.name == "start_terminal"
             // run_command's outside_sandbox and reason come together or not at all (StepOut).
@@ -701,6 +725,9 @@ extension Agent {
             if call.name == "run_workflow" {
                 guard let name = text("name"), let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(text("name") ?? "") in mason.workflows.json.") }
                 command = ProjectWorkflows.commandLine(workflow); title = "Run the workflow \(name): \(command)"; subject = "workflow " + name
+                asked = ProjectWorkflows.asked(workflow, in: root)
+                // A rule for it goes by its name; one that refuses its command holds as well.
+                if let said = refused(ApprovalRequest(tool: call.name, title: title, detail: "", subject: subject), session) { return (.denied, said) }
             } else if call.name == "run_command" {
                 guard let program = text("program"), !program.isEmpty, !program.contains("\0") else { throw MasonError("run_command needs a program.") }
                 guard let given = (arguments["arguments"] ?? [String]()) as? [String], given.count <= 64, !given.contains(where: { $0.contains("\0") }) else { throw MasonError("run_command takes up to 64 text arguments.") }
@@ -710,35 +737,40 @@ extension Agent {
                 command = (directory.isEmpty || directory == "." ? "" : "cd -- " + Shell.quote(directory) + " && ") + "exec " + exact
                 // The title is the program and its arguments as the model gave them; no shell runs them.
                 title = exact; subject = exact
+                asked = .program([program] + given, folder: directory == "." || directory.isEmpty ? root : root + "/" + directory, project: root)
                 place = ApprovalRequest.place(shell: ApprovalRequest.noShell, directory: directory)
             } else {
                 guard let given = text("command"), !given.isEmpty else { throw MasonError("\(call.name) needs a command.") }
                 command = given; title = given; subject = given
+                asked = RuleCommand(given, shell: .of(Shell.path), folder: root, project: root)
                 place = (call.name == "start_terminal" ? "Terminal" : "Background job") + " · " + place
             }
+            let same = SameQuestion.command(subject, in: call.name == "run_command" ? text("directory") : nil, workspace: workspace)
+            if let said = refused(asked, session) { return (.denied, said) }
+            let named = call.name == "run_workflow" ? nil : asked
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
                 let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place, exact: same, command: named), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
                 let detail = "Runs with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place, exact: same, command: named), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
             if background {
-                let id = try jobs.start(command, workspace: workspace, sandboxed: confined, interactive: call.name == "start_terminal")
+                let id = try jobs.start(command, workspace: workspace, sandboxed: confined, interactive: call.name == "start_terminal", home: settingsHome, journal: home)
                 return (.completed, call.name == "start_terminal" ? "Started terminal \(id). Send lines with terminal_input and read it with terminal_status; it stops when this request ends."
                                                                   : "Started job \(id). Read it with poll_job; it stops when this request ends.")
             }
             emit(.status(call.name == "run_command" ? "Running the command" : "Running the workflow"))
-            let before = Snapshot.capture(workspace, previous: snapshot)
+            let before = await projectBefore(workspace)
             var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
             var sandboxNote: String?, ranOutside = false
-            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: home) }
+            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: settingsHome, journal: home) }
             catch {
                 // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                 guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -781,13 +813,17 @@ extension Agent {
         case "terminal_input":
             guard let id = text("id") else { throw MasonError("terminal_input needs the terminal's id.") }
             let eof = (arguments["eof"] as? Bool) ?? ((arguments["eof"] as? String) == "true")
-            return (.completed, try jobs.send(id, text: text("text") ?? "", eof: eof))
+            let line = text("text") ?? ""
+            // A typed line is a command like any other. What reads it is not known: the terminal's program may have started
+            // another.
+            if !line.isEmpty, let said = refused(RuleCommand(line, shell: .unknown, folder: workspace.root.path, project: workspace.root.path), session) { return (.denied, said) }
+            return (.completed, try jobs.send(id, text: line, eof: eof))
 
         case "read_documentation":
-            return (.completed, Bundles.read(text("query") ?? "", home: home, workspace: workspace))
+            return (.completed, Bundles.read(text("query") ?? "", home: settingsHome, workspace: workspace))
 
         case "read_skill":
-            return (.completed, try Skills.read(text("name") ?? "", workspace: workspace, home: home))
+            return (.completed, try Skills.read(text("name") ?? "", workspace: workspace, home: settingsHome))
 
         default:
             return nil

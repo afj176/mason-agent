@@ -26,6 +26,27 @@ public sealed partial class MainWindow
         public Visibility SectionVisibility => Section.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         public override string ToString() => Title;
     }
+    /// <summary>Opens Chat with its saved chats when they could not be read before; null once it has them.</summary>
+    Action? openChatLibrary;
+    /// <summary>The Chat page. While the saved chats can't be read it says so. It opens with them as soon as they can be read,
+    /// without a restart (docs/design/review-fixes.md §26).</summary>
+    FrameworkElement BuildChatPage()
+    {
+        var place = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
+        void Open()
+        {
+            var page = BuildChatWorkspace();
+            if (nativeChatLibrary != null) openChatLibrary = null;
+            else
+            {
+                var again = Button("Try again", (_, _) => openChatLibrary?.Invoke()); again.HorizontalAlignment = HorizontalAlignment.Center;
+                page = Stack(page, again); page.VerticalAlignment = VerticalAlignment.Center;
+            }
+            place.Content = page;
+        }
+        openChatLibrary = () => { Open(); RefreshSidebar(); };
+        Open(); return place;
+    }
     FrameworkElement BuildChatWorkspace()
     {
         try { nativeChatLibrary = new ChatLibrary(Store.Root); }
@@ -55,6 +76,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(message, "Chat message"); ComposerBox(message);
         var attachmentRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var attachmentHint = Text("", 12); attachmentHint.Opacity = .7;
+        var cancelEdit = new HyperlinkButton { Content = "Cancel edit", FontSize = 11, Padding = new Thickness(4, 0, 4, 0), MinHeight = 0, Visibility = Visibility.Collapsed };
         var state = Text("Messages and conversation history stay on this computer.", 12); state.IsTextSelectionEnabled = true;
         var transcript = new StackPanel { Spacing = 18, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(24, 20, 24, 18) };
         var transcriptScroll = new ScrollViewer { Content = transcript, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
@@ -71,25 +93,32 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Preview view");
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
-        Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
+        bool wrote = false; object? handed = null; // whether the box had the keyboard when the answer began, and what has it since
+        string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
         // The reply block Preview draws now; a block says "Showing in Preview" only while the panel is open on it.
         string? previewDrawn = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
         var (chatModelLine, showChatGate) = ModelGateLine();
+        var held = new HeldChatMessage<ChatTurn>(); Border holdLine = null!; // a message sent while a model loads (review-fixes.md §18)
         Grid libraryPanel = null!, previewPanel = null!;
         // Preview's width: 0 follows the window (27%, 300–420 px); dragging its left edge keeps the width chosen.
         double previewWidth = preferences.ChatPreviewWidth;
         PanelDivider previewSeam = null!;
         chatPreviewShowing = () => previewPanel?.Visibility == Visibility.Visible ? previewDrawn : null;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
+        // Saved chats that can't be read are named here for as long as they are in the file.
+        var unreadChats = Muted("", 11); ToolTipService.SetToolTip(unreadChats, "Left as it is in " + System.IO.Path.Combine(Store.Root, "chat-library.json"));
+        void ShowUnread() { unreadChats.Text = library.UnreadNotice; unreadChats.Visibility = unreadChats.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible; }
+        ShowUnread();
         void Save()
         {
-            try { library.Save(); RefreshSidebar(); }
+            try { library.Save(); ShowUnread(); }
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
+            RefreshSidebar(); // the list marks the chat that is open, saved or not
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
-        saveTimer.Tick += (_, _) => { saveTimer.Stop(); Save(); };
+        saveTimer.Tick += (_, _) => WindowWork.Run(() => { saveTimer.Stop(); Save(); });
         var system = new TextBox { Header = "System instructions", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MaxLength = 4000, MinHeight = 100 };
         ChatServerInfo? serverInfo = null; int serverGeneration = 0; bool serverUnreachable = false;
         var contextStatus = Text("Choose a model to inspect its loaded context and controls.", 12); contextStatus.IsTextSelectionEnabled = true;
@@ -97,7 +126,7 @@ public sealed partial class MainWindow
         var contextUsage = Text("Context usage · choose a model", 12); contextUsage.IsTextSelectionEnabled = true; contextUsage.Opacity = .8;
         var contextMeter = BrandControl(new ProgressBar { Minimum = 0, Maximum = 100, Height = 4, HorizontalAlignment = HorizontalAlignment.Stretch });
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(contextMeter, "Prompt context usage percent");
-        var compactionNote = Text("Automatic compaction at 80% · originals stay in the library", 11); compactionNote.Opacity = .7;
+        var compactionNote = Text($"Automatic compaction at {ChatCompactor.TriggerPercent}% · originals stay in the library", 11); compactionNote.Opacity = .7;
         var reviewSummary = Button("View summary", (_, _) =>
         {
             if (ChatCompactionHistory.Active(conversation) is {} summary) ShowArtifact(new("Conversation summary", "markdown", summary.Markdown));
@@ -106,13 +135,23 @@ public sealed partial class MainWindow
         var autoCompact = new ToggleSwitch { Header = "Automatic conversation compaction", OnContent = "Summarize older messages when context fills", OffContent = "Use full history without summaries" };
         var usageTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
         CancellationTokenSource? usageCancellation = null; int usageGeneration = 0;
+        // docs/design/review-fixes.md §9: a line over the message box says what the model does not get of the conversation. It is
+        // about the last answer, so it goes while a message is answered, and the lines about the model come before it.
+        var shortened = Muted("", 12); shortened.TextWrapping = TextWrapping.Wrap; shortened.Visibility = Visibility.Collapsed; AutomationProperties.SetLiveSetting(shortened, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        void ShowShortened()
+        {
+            var words = busy || held.In(conversation.Id) || chatModelLine.Visibility == Visibility.Visible ? "" : ChatCompactionHistory.Note(conversation);
+            if (shortened.Text != words) shortened.Text = words;
+            shortened.Visibility = words.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
         void SummaryIndicator()
         {
+            ShowShortened();
             var summary = ChatCompactionHistory.Active(conversation);
             reviewSummary.Visibility = summary == null ? Visibility.Collapsed : Visibility.Visible;
-            compactionNote.Text = summary?.Description ?? (conversation.AutomaticCompaction ? "Automatic compaction at 80% · originals stay in the library" : "Automatic compaction off · full history is used");
+            compactionNote.Text = summary?.Description ?? (conversation.AutomaticCompaction ? $"Automatic compaction at {ChatCompactor.TriggerPercent}% · originals stay in the library" : "Automatic compaction off · full history is used");
             if (summary == null && conversation.Compactions.Count > 0 && conversation.AutomaticCompaction)
-                compactionNote.Text += " · saved summaries require validation; original history is used";
+                compactionNote.Text += " · an earlier summary no longer matches these messages, so they are all used";
             if (conversation.CompactionStatus.Length > 0) compactionNote.Text += "\n" + conversation.CompactionStatus;
         }
         void QueueContextUsage()
@@ -120,20 +159,20 @@ public sealed partial class MainWindow
             usageTimer.Stop(); usageCancellation?.Cancel(); usageGeneration++; SummaryIndicator();
             if (busy) return;
             if (serverUnreachable) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · the selected model is not reachable; start it or choose another connection"; return; }
-            if (serverInfo?.ExactContext != true) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · this connection does not report exact prompt tokens; automatic compaction is unavailable" + (serverInfo?.RestrictedTextAdapter == true ? ". Restart the managed model to enable it." : ""); return; }
+            if (serverInfo?.ExactContext != true) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · this connection does not report exact prompt tokens" + (serverInfo?.RestrictedTextAdapter == true ? ". Restart the managed model to enable it." : ""); return; }
             contextUsage.Text = "Counting context…"; usageTimer.Start();
         }
-        usageTimer.Tick += async (_, _) =>
+        usageTimer.Tick += async (_, _) => await WindowWork.Run(async () =>
         {
             usageTimer.Stop(); if (busy || CurrentModel() is not {} profile || serverInfo is not {} info) return;
             var selected = conversation; int generation = usageGeneration;
             using var cancellation = new CancellationTokenSource(); usageCancellation = cancellation;
             try
             {
-                var input = ChatRequests.UserContent(message.Text, selected.DraftAttachments);
-                int? before = editing.HasValue ? selected.Turns.FindIndex(t => t.Id == editing) : null;
+                var input = ChatRequests.UserContent(Typed(message), selected.BoxAttachments);
+                int? before = selected.Edit is { } edit ? selected.Turns.FindIndex(t => t.Id == edit.Turn) : null;
                 var request = ChatRequests.BuildRaw(selected, input, before);
-                if (!ChatCompactor.FitsWire(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
+                if (!ChatCompactor.Countable(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
                 using var client = new LocalAiClient();
                 var measured = await client.MeasureChat(profile, KeyOf(profile), request, selected.Generation, info, cancellation.Token, allowEmptyDraft: true);
                 if (generation != usageGeneration || selected != conversation || measured == null) return;
@@ -146,7 +185,7 @@ public sealed partial class MainWindow
             catch (OperationCanceledException) { }
             catch (Exception error) { if (generation == usageGeneration) { contextMeter.Value = 0; contextUsage.Text = "Context count unavailable · " + error.Message; } }
             finally { if (usageCancellation == cancellation) usageCancellation = null; }
-        };
+        });
         var tokens = new NumberBox { Header = "Maximum output tokens · blank = Automatic", PlaceholderText = "Automatic · use available output", Minimum = 1, Maximum = int.MaxValue, SmallChange = 256 };
         var automaticOutput = Button("Use Automatic output", (_, _) => { tokens.Value = double.NaN; });
         var answerSpace = new NumberBox { Header = "Answer headroom · % of output", Minimum = 1, Maximum = 100, SmallChange = 1 };
@@ -182,8 +221,9 @@ public sealed partial class MainWindow
             Sampling("Presence penalty",-2,2,.1,g=>g.PresencePenalty,(g,v)=>g.PresencePenalty=v),
             Sampling("Frequency penalty",-2,2,.1,g=>g.FrequencyPenalty,(g,v)=>g.FrequencyPenalty=v),
             Sampling("Seed · -1 for random",-1,int.MaxValue,1,g=>g.Seed,(g,v)=>g.Seed=v.HasValue?(int)v:null));
-        var timeoutChoice = new NumberBox { Header = "Request timeout · minutes", Minimum = 1, Maximum = 120, SmallChange = 1 };
+        var timeoutChoice = new NumberBox { Header = "Stop waiting after silence · minutes", Minimum = 1, Maximum = 120, SmallChange = 1 };
         var stops = new TextBox { Header = "Stop sequences · one per line, up to eight", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 70, MaxLength = 2056 };
+        var stopsReason = ReasonLine();
         var jsonOutput = new ToggleSwitch { Header = "Output format", OffContent = "Text / Markdown", OnContent = "JSON object" };
         var parseReasoning = new ToggleSwitch { Header = "Separate reasoning from the answer", OffContent = "Raw model output", OnContent = "Reasoning in its own section" };
         void LoadSettings()
@@ -196,10 +236,10 @@ public sealed partial class MainWindow
         }
         var resetSettings = Button("Reset generation and use Automatic output", (_, _) => { conversation.Generation = new(); conversation.MaxTokens = null; LoadSettings(); SaveSoon(); });
         var options = new Flyout { Content = new ScrollViewer { Content = Stack(Text("Conversation settings", 21), contextStatus, system, tokens, automaticOutput, autoCompact,
-            Text("Compaction protects source-quoted facts and separately checks the digest for omissions and contradictions before use. A failed or uncertain check discards it; unchanged history is used if it fits, otherwise Send is blocked with recovery guidance. Review the validation record beside the context meter. Originals stay saved.", 12),
+            Text($"When a conversation fills {ChatCompactor.TriggerPercent}% of the model's context, the older messages are summarized for the model, with your own words beside the summary. If that isn't enough, the oldest are left out. A line over the message box says so, and every message stays in the conversation.", 12),
             Text("Automatic uses the shared window left after the exact prompt, or the independent output window for encoder–decoder models, with no fixed app output ceiling. Servers without exact token discovery manage their own Automatic output. Reasoning caps leave answer headroom; unused thinking space is available for the answer.", 12),
             new Expander { Header="Sampling & penalties", Content=sampling, HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
-            new Expander { Header="Output & advanced", Content=Stack(answerSpace,jsonOutput,stops,parseReasoning,timeoutChoice), HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
+            new Expander { Header="Output & advanced", Content=Stack(answerSpace,jsonOutput,Stack2(stops,stopsReason),parseReasoning,timeoutChoice), HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
             resetSettings, Text("Settings are saved with this conversation. PDF and images are preview only for this text connection.", 12)), Width = 410, MaxHeight = 620 } };
         var settingsButton = ChatIcon("Conversation settings", "\uE713", (_, _) => { }); settingsButton.Flyout = Fluent.Acrylic(options);
         settingsButton.Content = MotifIcon(Fluent.Motif.Settings, 16);
@@ -239,7 +279,8 @@ public sealed partial class MainWindow
             finally { loading = was; }
             bool supported = ChatTools.Supported(serverInfo);
             webTools.IsEnabled = skillTools.IsEnabled = mcpTools.IsEnabled = supported && !busy;
-            toolsNote.Text = !supported ? ChatTools.Unsupported : ChatTools.InternetOn(Store.Root) ? "Saved with this conversation." : "Saved with this conversation. The internet is off on this computer, so Web stays off.";
+            toolsNote.Text = !supported ? ChatTools.Unsupported : ChatTools.InternetOn(Store.Root) ? "Saved with this conversation."
+                : "Saved with this conversation. " + (CodeNetworkSettings.ComputerProblem(Store.Root) is { } unread ? unread + " It counts as off, so Web stays off." : "The internet is off on this computer, so Web stays off.");
             var on = new[] { conversation.Tools.Web ? "Web search and pages" : null, conversation.Tools.Skills ? "Skills" : null, conversation.Tools.Mcp ? "Connectors · MCP" : null }.OfType<string>().ToArray();
             toolsLabel.Text = "Tools " + on.Length;
             toolsSubtitle.Text = "This chat · " + on.Length + " on";
@@ -249,12 +290,16 @@ public sealed partial class MainWindow
         webTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Web = webTools.IsOn; SaveSoon(); ToolSwitches(); } };
         skillTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Skills = skillTools.IsOn; SaveSoon(); ToolSwitches(); } };
         mcpTools.Toggled += (_, _) => { if (!loading) { conversation.Tools.Mcp = mcpTools.IsOn; SaveSoon(); ToolSwitches(); } };
-        system.TextChanged += (_, _) => { if (!loading) { conversation.SystemPrompt = system.Text; QueueContextUsage(); SaveSoon(); } };
+        system.TextChanged += (_, _) => { if (!loading) { conversation.SystemPrompt = Typed(system); QueueContextUsage(); SaveSoon(); } };
         autoCompact.Toggled += (_, _) => { if (!loading) { conversation.AutomaticCompaction = autoCompact.IsOn; RenderTranscript(); QueueContextUsage(); SaveSoon(); } };
         tokens.ValueChanged += (_, _) => { if (!loading && (double.IsNaN(tokens.Value) || double.IsFinite(tokens.Value) && tokens.Value is >= 1 and <= int.MaxValue && tokens.Value == Math.Truncate(tokens.Value))) { conversation.MaxTokens = double.IsNaN(tokens.Value) ? null : (int)tokens.Value; BudgetPreview(); SaveSoon(); } };
         answerSpace.ValueChanged += (_, _) => { if (!loading && double.IsFinite(answerSpace.Value) && answerSpace.Value is >= 1 and <= 100 && answerSpace.Value == Math.Truncate(answerSpace.Value)) { conversation.Generation.AnswerReservePercent = (int)answerSpace.Value; BudgetPreview(); SaveSoon(); } };
         timeoutChoice.ValueChanged += (_, _) => { if (!loading && double.IsFinite(timeoutChoice.Value)) { conversation.Generation.TimeoutMinutes=(int)timeoutChoice.Value; SaveSoon(); } };
-        stops.TextChanged += (_, _) => { if (!loading) { conversation.Generation.Stop=stops.Text.Split('\n').Select(s=>s.TrimEnd('\r')).Where(s=>s.Length>0).ToArray(); SaveSoon(); } };
+        stops.TextChanged += (_, _) =>
+        {
+            var (typed, problem) = ChatStops.FromBox(stops.Text); ShowReason(stopsReason, problem);
+            if (!loading) { conversation.Generation.Stop = typed; SaveSoon(); }
+        };
         jsonOutput.Toggled += (_, _) => { if (!loading) { conversation.Generation.JsonOutput=jsonOutput.IsOn; SaveSoon(); } };
         parseReasoning.Toggled += (_, _) => { if (!loading) { conversation.Generation.ParseReasoning=parseReasoning.IsOn; SaveSoon(); } };
         void ServerControls()
@@ -299,8 +344,8 @@ public sealed partial class MainWindow
         {
             if (busy) return;
             var before = conversation.Updated;
-            try { library.Refresh(); }
-            catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException) { state.Text = "History could not be refreshed: " + error.Message; return; }
+            try { library.Refresh(); ShowUnread(); }
+            catch (Exception error) when (Mason.Code.CodeSavedFile.Failed(error)) { state.Text = "History could not be refreshed: " + error.Message; return; }
             if (!saved.Conversations.Contains(conversation)) conversation = saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New();
             if (conversation.Updated != before) { title.Text = conversation.Title; RenderTranscript(); }
         }
@@ -342,14 +387,15 @@ public sealed partial class MainWindow
         void RenderDraft()
         {
             attachmentRow.Children.Clear();
-            foreach (var file in conversation.DraftAttachments.ToArray())
+            foreach (var file in conversation.BoxAttachments.ToArray())
             {
-                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.DraftAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy;
+                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.BoxAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy && !message.IsReadOnly;
                 attachmentRow.Children.Add(ChatSurface(Row(Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))), remove), new Thickness(3)));
             }
-            attachmentRow.Visibility = conversation.DraftAttachments.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            int sendable = conversation.DraftAttachments.Count(a => a.Sendable), previewOnly = conversation.DraftAttachments.Count - sendable;
-            attachmentHint.Text = editing.HasValue ? "Editing your last message · sending replaces its answer" : sendable + previewOnly == 0 ? "" : $"{sendable} text attachment(s) included with your next message" + (previewOnly > 0 ? $" · {previewOnly} preview only" : "");
+            attachmentRow.Visibility = conversation.BoxAttachments.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            int sendable = conversation.BoxAttachments.Count(a => a.Sendable), previewOnly = conversation.BoxAttachments.Count - sendable;
+            cancelEdit.Visibility = conversation.Edit != null && !busy ? Visibility.Visible : Visibility.Collapsed;
+            attachmentHint.Text = conversation.Edit != null ? "Editing your last message · sending replaces its answer" + (conversation.Draft.Trim().Length > 0 || conversation.DraftAttachments.Count > 0 ? " · what you were writing comes back after it" : "") : sendable + previewOnly == 0 ? "" : $"{sendable} text attachment(s) included with your next message" + (previewOnly > 0 ? $" · {previewOnly} preview only" : "");
             QueueContextUsage();
         }
         // thread-first.md §1: a chat reads like a session thread. Your message is a right-aligned bubble; the reply is
@@ -374,18 +420,24 @@ public sealed partial class MainWindow
         }
         FrameworkElement RenderTurn(ChatTurn turn, Panel? host)
         {
+            var block = Drawn(() => DrawTurn(turn), turn.Text);
+            host?.Children.Add(block);
+            return block;
+        }
+        FrameworkElement DrawTurn(ChatTurn turn)
+        {
             bool mine = turn.Role == "user";
             var content = new StackPanel { Spacing = 10 };
             if (mine) content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
             else content.Children.Add(ReplyBody(turn));
             foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
-            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in Preview", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
+            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text.ReplaceLineEndings("\n"))), ChatIcon("Open message in Preview", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
             if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) { var retry = Button("Retry", async (_, _) => await Retry()); actions.Children.Add(retry); lastActions.Add(retry); }
             if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user"))
             {
                 var edit = Button("Edit", (_, _) =>
                 {
-                    if (busy) return; editing = turn.Id; conversation.DraftAttachments = turn.Attachments.ToList(); message.Text = turn.Text; RenderDraft(); message.Focus(FocusState.Programmatic);
+                    if (busy) return; if (conversation.Edit?.Turn != turn.Id) conversation.Edit = new(turn); ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length;
                 });
                 actions.Children.Add(edit); lastActions.Add(edit);
             }
@@ -409,7 +461,6 @@ public sealed partial class MainWindow
             if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
             else block.Children.Add(content);
             block.Children.Add(actions);
-            host?.Children.Add(block);
             return block;
         }
         void RenderTranscript()
@@ -420,7 +471,7 @@ public sealed partial class MainWindow
             transcript.Children.Clear(); welcomeHost = null; turnActions.Clear(); lastActions.Clear();
             if (conversation.Turns.Count == 0)
             {
-                var welcome = ChatWelcome(prompt => { message.Text = prompt; message.Focus(FocusState.Programmatic); message.SelectionStart = prompt.Length; });
+                var welcome = ChatWelcome(message);
                 FitWelcome(welcome, transcriptScroll.ActualHeight - 40); welcomeHost = welcome;
                 transcript.Children.Add(welcome); welcomeArt.Visibility = Visibility.Collapsed; return;
             }
@@ -455,8 +506,16 @@ public sealed partial class MainWindow
         {
             var profile = CurrentModel();
             var (gate, gateModel) = ModelGateFor(profile);
-            showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate);
+            showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate) && !message.IsReadOnly;
+            ShowShortened();
         }
+        void ShowHeld()
+        {
+            holdLine.Visibility = held.In(conversation.Id) ? Visibility.Visible : Visibility.Collapsed;
+            message.IsReadOnly = held.InBox(conversation.Id); attach.IsEnabled = !busy && !message.IsReadOnly;
+            RenderDraft(); ProfileState();
+        }
+        void GiveBack() { held.Stop(); ShowHeld(); }
         refreshNativeChatProfiles = () =>
         {
             if (busy) return;
@@ -465,10 +524,11 @@ public sealed partial class MainWindow
         };
         void Select(ChatConversation selected)
         {
-            Sync(); conversation = selected; saved.Selected = selected.Id; editing = null; loading = true;
+            Sync(); conversation = selected; saved.Selected = selected.Id; loading = true;
             state.Text = "Ready · draft context is counted by the selected local server; generation starts when you choose Send.";
-            title.Text = conversation.Title; message.Text = conversation.Draft; system.Text = conversation.SystemPrompt; LoadSettings(); loading = false;
-            refreshNativeChatProfiles(); RenderTranscript(); RenderDraft(); RefreshArtifacts(); History(); Save();
+            title.Text = conversation.Title; message.Text = conversation.Box; system.Text = conversation.SystemPrompt; LoadSettings(); loading = false;
+            refreshNativeChatProfiles(); RenderTranscript(); ShowHeld(); RefreshArtifacts(); History(); Save();
+            SendHeld();
         }
         void New()
         {
@@ -483,7 +543,8 @@ public sealed partial class MainWindow
         libraryToggle.Visibility = Visibility.Collapsed;
         history.SelectionChanged += (_, _) => { if (!refreshingHistory && !busy && history.SelectedItem is ChatHistoryItem item) Select(item.Conversation); };
         historySearch.TextChanged += (_, _) => History();
-        message.TextChanged += (_, _) => { if (!loading) { conversation.Draft = message.Text; BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
+        // While a message is on its way the box is closed, and the chat keeps what was in it until the answer starts.
+        message.TextChanged += (_, _) => { if (!loading && !busy) { conversation.Box = Typed(message); BudgetPreview(); QueueContextUsage(); SaveSoon(); } };
         newChat = Button("New chat", (_, _) => New(), true); newChat.HorizontalAlignment = HorizontalAlignment.Stretch;
         newChat.Content = Row(new FontIcon { Glyph = "\uE710", FontSize = 12 }, new TextBlock { Text = "New chat" });
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(newChat, "New chat");
@@ -505,7 +566,7 @@ public sealed partial class MainWindow
         {
             if (previewWidth > 0) previewWidth = PreviewWidth(layout.ActualWidth);
             preferences = preferences with { ChatPreviewWidth = previewWidth };
-            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+            try { Store.Write("appearance.json", preferences); } catch (Exception e) when (Mason.Code.CodeSavedFile.Failed(e)) { }
         }
         void Arrange()
         {
@@ -603,34 +664,49 @@ public sealed partial class MainWindow
         attach = ChatIcon("Attach file", "\uE723", async (_, _) => await AttachFile());
         async Task AttachFile()
         {
-            if (busy) return;
+            if (busy || message.IsReadOnly) return;
+            var chat = conversation; // the file goes to the chat it was picked in, also when another one is open by then
             try
             {
-                if (conversation.DraftAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
+                if (chat.BoxAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
                 var picker = new FileOpenPicker(AppWindow.Id); foreach (var ext in new[] { ".md", ".txt", ".csv", ".tsv", ".json", ".html", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".cs", ".py", ".js", ".ts", ".sql", ".xml", ".log" }) picker.FileTypeFilter.Add(ext);
                 var file = await picker.PickSingleFileAsync(); if (file == null) return;
-                var attachment = await Task.Run(() => library.Import(file.Path)); conversation.DraftAttachments.Add(attachment);
-                RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); Save();
+                var attachment = await Task.Run(() => library.Import(file.Path)); chat.BoxAttachments.Add(attachment);
+                if (chat == conversation) { RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); }
+                Save();
             }
             catch (Exception error) { state.Text = "Attachment: " + error.Message; }
         }
         send = ChatIcon("Send message", "\uE724", async (_, _) => await Send()); send.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; BrandAccent(send);
         stop = ChatIcon("Stop generating", "\uE71A", (_, _) => aiOperation?.Cancel()); stop.Visibility = Visibility.Collapsed;
+        // The box is off while an answer comes. Then it gets the keyboard back, unless you have put it somewhere else by then.
+        object? Keyboard() => message.XamlRoot == null ? null : FocusManager.GetFocusedElement(message.XamlRoot);
         void Enabled(bool enabled)
         {
+            if (!enabled) wrote = message.FocusState != FocusState.Unfocused || send.FocusState != FocusState.Unfocused;
             busy = !enabled; history.IsEnabled = historySearch.IsEnabled = newChat.IsEnabled = message.IsEnabled = attach.IsEnabled = settingsButton.IsEnabled = enabled;
             send.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
             foreach (var action in turnActions) action.IsEnabled = enabled;
-            ServerControls();
+            ServerControls(); ShowShortened();
+            if (!enabled) handed = Keyboard();
+            else if (wrote && Keyboard() is var now && (now == null || now == handed)) message.Focus(FocusState.Programmatic);
         }
-        async Task Send(string? retryInput = null, int? replaceAt = null)
+        // The box shows the message being edited, or the one being written.
+        void ShowBox() { if (message.IsReadOnly) GiveBack(); if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
+        cancelEdit.Click += (_, _) => CancelEdit();
+        answeredChat = () => busy ? conversation.Title : null;
+        void CancelEdit() { if (busy || conversation.Edit == null) return; conversation.Edit = null; ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length; }
+        // Sends what is in the box, or an earlier message again (Retry). What is being typed then stays in the box.
+        async Task Send(ChatTurn? again = null)
         {
             if (busy || aiOperation != null) { state.Text = "Finish or cancel the active AI request first."; return; }
+            if (!ModelReady) { if (again != null || message.Text.Trim().Length > 0) { held.Hold(conversation.Id, again); ShowHeld(); } return; }
             if (CurrentModel() is not AiEndpointProfile profile) { ProfileState(); return; }
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showChatGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            var input = retryInput ?? message.Text.Trim(); if (string.IsNullOrWhiteSpace(input)) return;
-            var attached = conversation.DraftAttachments.ToList(); int before = replaceAt ?? (editing.HasValue ? conversation.Turns.FindIndex(t => t.Id == editing) : conversation.Turns.Count);
-            AiMessage[] request; string content, key;
+            var input = (again?.Text ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
+            var attached = (again?.Attachments ?? conversation.BoxAttachments).ToList();
+            var replaced = again?.Id ?? conversation.Edit?.Turn; int before = conversation.Turns.FindIndex(t => t.Id == replaced); if (before < 0) before = conversation.Turns.Count;
+            string content, key;
             try
             {
                 if (!double.IsNaN(tokens.Value) && (!double.IsFinite(tokens.Value) || tokens.Value != Math.Truncate(tokens.Value) || tokens.Value is < 1 or > int.MaxValue)) throw new ArgumentException("Use Automatic (blank) or a positive whole output-token limit in Conversation settings.");
@@ -638,14 +714,14 @@ public sealed partial class MainWindow
                 if(numeric.Any(n=>n.Box.SmallChange==1&&double.IsFinite(n.Box.Value)&&n.Box.Value!=Math.Truncate(n.Box.Value))||!double.IsFinite(timeoutChoice.Value)||timeoutChoice.Value!=Math.Truncate(timeoutChoice.Value))throw new ArgumentException("Top K, seed and timeout must be whole numbers.");
                 conversation.Generation.Validate();
                 conversation.MaxTokens = double.IsNaN(tokens.Value) ? null : (int)tokens.Value;
-                content = ChatRequests.UserContent(input, attached); request = ChatRequests.BuildRaw(conversation, content, before);
+                content = ChatRequests.UserContent(input, attached);
                 key = KeyOf(profile); conversation.ProfileId = profile.Id;
             }
             catch (Exception error) { state.Text = error.Message; return; }
             usageTimer.Stop(); usageCancellation?.Cancel(); usageGeneration++;
             using var answering = modelServing.Hold(profile.Id); // the model stays loaded until this answer ends
             using var cancellation = new CancellationTokenSource(); aiOperation = cancellation; Enabled(false); serverGeneration++;
-            using var client = new LocalAiClient(); ChatServerInfo verifiedServer; ChatBudgetPlan plan;
+            using var client = new LocalAiClient(); ChatServerInfo verifiedServer; ChatPreparedRequest prepared; var usage = contextUsage.Text;
             var generationOptions=JsonSerializer.Deserialize<ChatGenerationOptions>(JsonSerializer.Serialize(conversation.Generation))!;
             // live-runs.md: your message shows at once, with a "Getting ready · 1s" row while the model is checked and the
             // conversation measured. The thread above is not rebuilt; the rows below it update in place.
@@ -657,13 +733,13 @@ public sealed partial class MainWindow
             if (welcomeHost != null) { transcript.Children.Clear(); welcomeHost = null; }
             liveView.Update(live.Snapshot());
             AppendMessages(transcript, sent, liveView.Panel); followTail = true;
-            message.Text = ""; editing = null;
+            if (again == null) message.Text = "";
             var clock = System.Diagnostics.Stopwatch.StartNew();
             long shownVersion = -1, lastClock = 0, lastPhrase = 0;
             // About 30 frames a second: rows update in place when the turn moved, clocks four times a second, the one
             // activity line at most every 500 ms. Stream callbacks only append to the live turn, from any thread.
             var frame = DispatcherQueue.CreateTimer(); frame.Interval = TimeSpan.FromMilliseconds(33); frame.IsRepeating = true;
-            frame.Tick += (_, _) =>
+            frame.Tick += (_, _) => WindowWork.Run(() =>
             {
                 long now = Environment.TickCount64;
                 if (live.Version != shownVersion || now - lastClock >= 250)
@@ -672,45 +748,52 @@ public sealed partial class MainWindow
                     liveView.Update(live.Snapshot());
                 }
                 if (now - lastPhrase >= 500) { lastPhrase = now; var phrase = live.Phrase() + " · " + CodeLiveTurn.Elapsed(clock.Elapsed.TotalSeconds); if (state.Text != phrase) state.Text = phrase; }
-            };
+            });
             frame.Start();
             void Unsent(string reason)
             {
                 frame.Stop(); transcript.Children.Remove(sent); transcript.Children.Remove(liveView.Panel);
-                if (message.Text.Length == 0) message.Text = input;
-                state.Text = reason; aiOperation = null; Enabled(true); QueueContextUsage();
+                state.Text = reason; aiOperation = null; Enabled(true); ShowBox(); message.SelectionStart = message.Text.Length; QueueContextUsage();
             }
-            try
+            // The conversation keeps a summary made for this message, and the box shows how it was sent and what it takes.
+            void Take(ChatPreparedRequest next)
             {
-                verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
-                // The choice belongs to the conversation; a model without thinking controls answers the way it always does.
-                generationOptions.Reasoning=verifiedServer.Reasoning?CodeThinking.ForChat(generationOptions.Reasoning):"default";
-                var prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,
-                    note => OnUi(() => contextUsage.Text=note),cancellation.Token);
-                cancellation.Token.ThrowIfCancellationRequested();
-                plan=prepared.Plan; request=prepared.Messages;
-                conversation.CompactionStatus=prepared.Notice;
-                if(prepared.Summary is {} summary)
+                conversation.CompactionStatus=next.Notice;
+                if(next.Summary is {} summary)
                 {
                     conversation.Compactions.Add(summary);
                     try { library.Save(); }
                     catch { conversation.Compactions.Remove(summary); throw; }
                 }
                 SummaryIndicator();
-                budgetStatus.Text=plan.Summary;
-                if(plan.Prompt is int prompt && plan.Context is int context) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
+                budgetStatus.Text=next.Plan.Summary;
+                if(next.Plan is {Prompt: int prompt, Context: int context}) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
+                else contextUsage.Text=usage;
             }
-            catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); if(error is ChatCompactionQualityException){conversation.CompactionStatus=error.Message;Save();} return;}
+            try
+            {
+                verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
+                // The choice belongs to the conversation; a model without thinking controls answers the way it always does.
+                generationOptions.Reasoning=verifiedServer.Reasoning?CodeThinking.ForChat(generationOptions.Reasoning):"default";
+                prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,Store.Root,
+                    note => OnUi(() => contextUsage.Text=note),cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                Take(prepared);
+            }
+            catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); return;}
             if (replacing) conversation.Turns.RemoveRange(before, conversation.Turns.Count - before);
             var user = pendingUser;
-            var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = plan.Summary };
+            var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = prepared.Plan.Summary };
             conversation.Turns.Add(user); conversation.Turns.Add(answer); conversation.Updated = DateTimeOffset.UtcNow;
-            if (conversation.Title == "New conversation") conversation.Title = input.Length > 54 ? input[..54] + "…" : input;
-            title.Text = conversation.Title; conversation.Draft = ""; conversation.DraftAttachments.Clear();
+            if (conversation.Title == "New conversation") conversation.Title = ChatConversation.TitleFrom(input);
+            title.Text = conversation.Title;
+            // The answer starts: what was sent leaves the box, and what was being written meanwhile is back in it.
+            if (again == null) { if (conversation.Edit != null) conversation.Edit = null; else { conversation.Draft = ""; conversation.DraftAttachments.Clear(); } }
+            else if (conversation.Edit is { } edit && !conversation.Turns.Any(t => t.Id == edit.Turn)) edit.Turn = user.Id; // Retry sent its message again
             chatStreaming = answer; chatLiveView = liveView;
             // Editing or retrying an earlier message replaces the turns after it: the one rebuild happens before any token.
-            if (replacing) { RenderTranscript(); followTail = true; }
-            RenderDraft(); History(); Save();
+            if (replacing) { RenderTranscript(); sent = (FrameworkElement)transcript.Children[transcript.Children.IndexOf(liveView.Panel) - 1]; followTail = true; }
+            ShowBox(); History(); Save();
             // Text from every round is kept: a preamble before a tool call stays in the answer, and each tool row sits where it ran.
             var text = new StringBuilder(); var reasoning = new StringBuilder(); var starts = new Queue<int>(); var steps = new List<ChatToolStep>();
             double? firstText = null; // seconds from Send to the first streamed answer text, measured here rather than by the server
@@ -722,12 +805,19 @@ public sealed partial class MainWindow
                     OnUi(() => shown.TrySetResult(ChatApproval(liveView.Panel, ask, token)));
                     return shown.Task.Unwrap();
                 });
-                var result = await ChatTools.Run(client, profile, key, request, plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
+                // A prompt the server finds too long is prepared once more.
+                async Task<ChatPreparedRequest> Shorter(CodePromptRefusal? refusal, IReadOnlyList<AiMessage> added)
+                {
+                    var next = await prepared.Shorter!(refusal, added, cancellation.Token); var taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    OnUi(() => { try { Take(next); prepared = next; answer.BudgetSummary = next.Plan.Summary; taken.SetResult(); } catch (Exception error) { taken.SetException(error); } });
+                    await taken.Task; return next;
+                }
+                var result = await ChatTools.Run(client, profile, key, prepared.Messages, prepared.Plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
                     step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Add(step); } live.ToolFinished(step.Failed, step.Label); },
                     chunk => { lock (text) { if (chunk.Length > 0) firstText ??= clock.Elapsed.TotalSeconds; text.Append(chunk); } live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
                     () => { }, cancellation.Token,
-                    name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); });
-                var feedback = ChatCompletionFeedback.From(result, plan);
+                    name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }, Shorter);
+                var feedback = ChatCompletionFeedback.From(result, prepared.Plan);
                 answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.ChatFigures(firstText);
                 // The figures sit under the reply only; the composer line speaks up only when something needs attention.
                 state.Text = feedback.Detail.Length > 0 ? answer.State + " · See the message for details and recovery." : "";
@@ -752,19 +842,27 @@ public sealed partial class MainWindow
                 int sentAt = transcript.Children.IndexOf(sent);
                 if (sentAt >= 0) transcript.Children[sentAt] = RenderTurn(user, null);
                 RenderDraft(); RefreshArtifacts(); History(); Save(); QueueContextUsage();
-                if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
+                if (followTail) DispatcherQueue.Later(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
             }
         }
         liveDemoChat = async text => { Navigate("Chat"); await Task.Delay(1500); message.Text = text; await Send(); LiveTrace.Log("state", state.Text); };
         async Task Retry()
         {
             if (busy) return; int index = conversation.Turns.FindLastIndex(t => t.Role == "user"); if (index < 0) return;
-            var turn = conversation.Turns[index]; conversation.DraftAttachments = turn.Attachments.ToList(); await Send(turn.Text, index);
+            await Send(conversation.Turns[index]);
         }
-        message.KeyDown += async (_, e) =>
+        void SendHeld() => _ = WindowWork.Run(async () =>
         {
-            if (e.Key == VirtualKey.Enter && !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) { e.Handled = true; await Send(); }
-        };
+            if (busy || closing?.Begun == true) return;
+            var step = held.Next(conversation.Id, !ModelReady, modelLoaded && ModelGateFor(CurrentModel()).Gate == CodeModelGate.Ready, aiOperation != null);
+            if (step == HeldChatMessage<ChatTurn>.Step.Wait) return; // the end of the load or of the other work brings it here again
+            var again = held.Again; GiveBack();
+            if (step == HeldChatMessage<ChatTurn>.Step.Send) await Send(again);
+        });
+        ModelReadyChanged += () => DispatcherQueue.Later(SendHeld);
+        AiIdle += () => DispatcherQueue.Later(SendHeld);
+        OnEnter(message, (_, shift) => shift ? null : Send());
+        message.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape && !busy && conversation.Edit != null) { e.Handled = true; CancelEdit(); } };
         // Growing content (streaming, final Markdown) moves the end away without the reader scrolling.
         // Only an upward scroll stops following; reaching the end resumes it.
         double lastOffset = 0;
@@ -792,7 +890,7 @@ public sealed partial class MainWindow
         var settingsItem = PlusItem("Conversation settings…", "\uE713", () => settingsButton.Flyout.ShowAt(plus));
         plusMenu.Items.Add(new MenuFlyoutSeparator());
         var referenceItem = PlusItem("Preview", "\uE8A5", () => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
-        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show Preview" : "Hide Preview"; };
+        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; if (message.IsReadOnly) attachItem.IsEnabled = false; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show Preview" : "Hide Preview"; };
         plus.Flyout = plusMenu;
         // Context as "16k / 32k"; the full reading, the budget and the compaction note are in its tooltip.
         var contextShort = new TextBlock { Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
@@ -851,19 +949,21 @@ public sealed partial class MainWindow
             }));
         }
         attachmentHint.Style = Token("MasonCaptionTertiary"); attachmentHint.FontSize = 11;
-        attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => attachmentHint.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
+        var hintRow = Row(attachmentHint, cancelEdit);
+        attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => hintRow.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
-        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
+        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(hintRow); compose.Children.Add(chatModelLine);
+        holdLine = HoldLine(GiveBack); compose.Children.Add(holdLine); compose.Children.Add(shortened); compose.Children.Add(composer);
         // The model in use is shared: when it changes, this page follows.
         Guid? asked = null;
-        ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state);
+        ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state); compose.Children.Add(unreadChats);
         Grid.SetRow(compose, 1); centerBody.Children.Add(compose);
         var more = new Button { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 }, Style = Token("MasonIconSquare") }; var menu = Fluent.Acrylic(new MenuFlyout()); more.Flyout = menu;
         void Menu(string text, RoutedEventHandler action) { var item = new MenuFlyoutItem { Text = text }; item.Click += action; menu.Items.Add(item); }
         Menu("Rename conversation", async (_, _) =>
         {
-            if (busy || dialogOpen) return; var input = new TextBox { Text = conversation.Title, MaxLength = 100 }; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, "Conversation title"); dialogOpen = true;
-            try { if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Rename conversation", Content = input, PrimaryButtonText = "Save", CloseButtonText = "Cancel" }.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text)) { conversation.Title = input.Text.Trim(); title.Text = conversation.Title; History(); Save(); } } finally { dialogOpen = false; }
+            if (busy || dialogOpen) return; var input = new TextBox { Text = conversation.Title, MaxLength = 100 }; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, "Conversation title");
+            await Form("Rename conversation", input, "Save", () => { conversation.Title = NameIn(input); title.Text = conversation.Title; History(); Save(); });
         });
         Menu("Export conversation as Markdown", async (_, _) =>
         {
@@ -871,7 +971,7 @@ public sealed partial class MainWindow
             {
                 var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = "conversation" }; picker.FileTypeChoices.Add("Markdown", new List<string> { ".md" }); WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
                 var file = await picker.PickSaveFileAsync(); if (file == null) return;
-                await Windows.Storage.FileIO.WriteTextAsync(file, "# " + conversation.Title + "\n\n" + string.Join("\n\n", conversation.Turns.Select(t => "## " + (t.Role == "user" ? "You" : t.Model) + " · " + t.State + "\n\n" + t.Text + (t.Attachments.Count > 0 ? "\n\nAttachments: " + string.Join(", ", t.Attachments.Select(a => a.Name)) : "")))); state.Text = "Conversation exported.";
+                await Windows.Storage.FileIO.WriteTextAsync(file, "# " + conversation.Title + "\n\n" + string.Join("\n\n", conversation.Turns.Select(t => "## " + (t.Role == "user" ? "You" : t.Model) + " · " + t.State + "\n\n" + t.Text.ReplaceLineEndings("\n") + (t.Attachments.Count > 0 ? "\n\nAttachments: " + string.Join(", ", t.Attachments.Select(a => a.Name)) : "")))); state.Text = "Conversation exported.";
             }
             catch (Exception error) { state.Text = "Export failed: " + error.Message; }
         });
@@ -879,16 +979,11 @@ public sealed partial class MainWindow
         async Task Delete(ChatConversation target)
         {
             if (dialogOpen) return;
-            if (busy && target == conversation) { status.Text = "Stop the current answer before deleting this chat."; return; }
-            dialogOpen = true;
-            try
-            {
-                if (await new ContentDialog { XamlRoot = Content.XamlRoot, RequestedTheme = Content is FrameworkElement shell ? shell.ActualTheme : ElementTheme.Default, Title = "Delete this chat?", Content = "“" + target.Title + "” and its messages will be removed from this computer.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() != ContentDialogResult.Primary) return;
-                if (!saved.Conversations.Remove(target)) return;
-                if (target == conversation) Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
-                else Save();
-            }
-            finally { dialogOpen = false; }
+            if (busy && target == conversation) { status.Text = "Stop the answer before deleting this chat."; return; }
+            if (await ShowDialog(new ContentDialog { XamlRoot = Content.XamlRoot, RequestedTheme = Content is FrameworkElement shell ? shell.ActualTheme : ElementTheme.Default, Title = "Delete this chat?", Content = "“" + target.Title + "” and its messages will be removed from this computer.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }) != ContentDialogResult.Primary) return;
+            if (!saved.Conversations.Remove(target)) return;
+            if (target == conversation) Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
+            else Save();
         }
         deleteChatConversation = Delete;
         Menu("Delete chat…", async (_, _) => await Delete(conversation));

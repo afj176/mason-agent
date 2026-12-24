@@ -11,7 +11,7 @@ Each platform is its own native project and builds on its own:
 
 ## Windows
 
-You need Windows 10 or 11 x64 and the [.NET 10 SDK](https://dotnet.microsoft.com/download). Release builds also need Visual Studio 2022 or its Build Tools with the C++ x64 tools, and the installer needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.6 or later.
+You need Windows 10 or 11 x64 and the [.NET 10 SDK](https://dotnet.microsoft.com/download). Release builds also need Python with pip and Node.js with npm, which fetch the language tools, and the installer needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.6 or later.
 
 ```powershell
 cd windows
@@ -37,7 +37,7 @@ Scripts/build-app.sh        # app, .zip and .pkg in macos/dist
 On Ubuntu 24.04:
 
 ```sh
-sudo apt install build-essential meson ninja-build pkg-config libcurl4-openssl-dev nlohmann-json3-dev libgtkmm-4.0-dev libadwaita-1-dev libatspi2.0-dev libwebp-dev bubblewrap dpkg-dev
+sudo apt install build-essential meson ninja-build pkg-config libcurl4-openssl-dev nlohmann-json3-dev libgtkmm-4.0-dev libadwaita-1-dev libatspi2.0-dev libwebkitgtk-6.0-dev libwebp-dev bubblewrap dpkg-dev
 cd linux
 meson setup builddir && meson compile -C builddir && meson test -C builddir
 ```
@@ -47,3 +47,5 @@ meson setup builddir && meson compile -C builddir && meson test -C builddir
 ## Releases
 
 Every pull request merged into `main` is released. Its label sets the version: `release: patch` (the default), `release: minor`, `release: major`, or `release: skip` for changes that ship nothing.
+
+Releases run one at a time; the others wait in line. Windows, macOS and Linux are built side by side, and the release stays a draft until all of its files are in it. GitHub sometimes has no Mac free and drops the job after 15 minutes; `try-again.yml` then starts the run again by itself, up to five times. A release that failed for another reason goes on when you re-run its failed jobs. GitHub gives a pull request from a fork no right to write the new version, so its changes go out with the next release.

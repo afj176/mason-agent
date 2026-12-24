@@ -52,7 +52,7 @@ public sealed partial class CodeLocalModel
     public string ModelIdentity => profile.Name == "Local AI connection" ? profile.Model : profile.DisplayName;
     internal void SwitchTo(AiEndpointProfile next, string nextKey)
     {
-        lock (serverGate) { profile = next; key = nextKey; server = null; declaresVision = null; }
+        lock (serverGate) { profile = next; key = nextKey; server = null; declaresVision = null; learned = null; }
     }
     // The server's identity and controls (/v1/models, /props), read once per run (live-runs.md) and again after a minute
     // or after a failed request. Each step's model call no longer asks twice.

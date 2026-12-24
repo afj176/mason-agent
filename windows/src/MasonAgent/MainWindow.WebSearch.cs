@@ -22,8 +22,15 @@ public sealed partial class MainWindow
     {
         Navigate("Settings");
         refreshWebSearch?.Invoke();
-        DispatcherQueue.TryEnqueue(() => webSearchSection?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion }));
+        ScrollSettingsTo(webSearchSection);
     }
+
+    /// <summary>The first time Settings is shown it has no layout yet, and nowhere to scroll to.</summary>
+    void ScrollSettingsTo(FrameworkElement? section) => DispatcherQueue.Later(() =>
+    {
+        section?.UpdateLayout();
+        section?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion });
+    });
 
     FrameworkElement WebSearchSettings()
     {
@@ -53,10 +60,10 @@ public sealed partial class MainWindow
             var mine = test = new CancellationTokenSource();
             var provider = chosen;
             testing = true; words = null; Render();
-            var choice = CodeWebSearchSettings.Load(data);
             (bool Ok, string Words) outcome;
-            try { outcome = await Task.Run(() => CodeWebSearchSettings.Test(choice, mine.Token)); }
+            try { outcome = await Task.Run(() => CodeWebSearchSettings.Test(CodeWebSearchSettings.Load(data), mine.Token)); }
             catch (OperationCanceledException) { return; }
+            catch (CodeSearchException e) { outcome = (false, e.Message); }
             if (!ReferenceEquals(mine, test) || provider != chosen) return;
             testing = false; ok = outcome.Ok;
             words = outcome.Ok ? outcome.Words + (CodeWebSearchSettings.NeedsKey(provider) ? " Key saved on this computer only." : "") : outcome.Words;
@@ -68,9 +75,14 @@ public sealed partial class MainWindow
             if (provider == chosen) return;
             chosen = provider;
             try { CodeWebSearchSettings.SetProvider(data, provider); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _ = Notice("The setting could not be saved", e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _ = Notice("The setting could not be saved", e.Message);
+                chosen = CodeWebSearchSettings.Saved(data).Provider; DispatcherQueue.Later(Render);
+                return;
+            }
             // After the click has finished: Render rebuilds the rows this radio button is in.
-            DispatcherQueue.TryEnqueue(() => _ = RunTest());
+            DispatcherQueue.Later(() => _ = RunTest());
         }
 
         Grid Balanced(FrameworkElement field, params FrameworkElement[] buttons)
@@ -178,6 +190,11 @@ public sealed partial class MainWindow
         void Render()
         {
             rows.Children.Clear();
+            if (CodeWebSearchSettings.Problem(data) is { } problem)
+            {
+                var unread = UnreadSettings(problem); unread.Margin = new Thickness(14, 12, 14, 12); rows.Children.Add(unread);
+                return;
+            }
             foreach (var provider in CodeWebSearchSettings.All)
             {
                 var name = new TextBlock { Text = CodeWebSearchSettings.Name(provider), Style = Token("MasonBodyStrong") };

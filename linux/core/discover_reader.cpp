@@ -1,7 +1,7 @@
 #include "discover_reader.hpp"
+#include "rx.hpp"
 
 #include <cmath>
-#include <regex>
 #include <thread>
 
 namespace mason::discover {
@@ -33,8 +33,8 @@ double number_of(const json& item, const char* key) { return item.is_object() &&
 /// The object under a key, or an empty one.
 json object_of(const json& item, const char* key) { return item.is_object() && item.contains(key) && item[key].is_object() ? item[key] : json::object(); }
 bool repository_name(const std::string& id) {
-    static const std::regex shaped(R"(^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$)");
-    return id.size() < 200 && std::regex_match(id, shaped) && id.find("..") == std::string::npos;
+    static const rx::regex shaped(R"(^[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*$)");
+    return id.size() < 200 && rx::regex_match(id, shaped) && id.find("..") == std::string::npos;
 }
 
 /// Runs `work` for each of `count` on up to `most` threads, and throws the first thing that went wrong.
@@ -122,13 +122,13 @@ MemoryProfile profile_from(const json& saved) {
 
 /// A maker's id as the name of a file: nothing that could leave the folder.
 bool file_safe(const std::string& maker) {
-    static const std::regex shaped(R"(^[\w-][\w.-]{0,95}$)");
-    return std::regex_match(maker, shaped);
+    static const rx::regex shaped(R"(^[\w-][\w.-]{0,95}$)");
+    return rx::regex_match(maker, shaped);
 }
 /// Hugging Face's own hosts, over HTTPS and with nothing before the name.
 bool own_host(const std::string& url) {
-    static const std::regex shaped(R"(^https://([A-Za-z0-9-]+\.)*(huggingface\.co|hf\.co)$)", std::regex::icase);
-    return std::regex_match(url.substr(0, url.find('/', 8)), shaped);
+    static const rx::regex shaped(R"(^https://([A-Za-z0-9-]+\.)*(huggingface\.co|hf\.co)$)", rx::regex::icase);
+    return rx::regex_match(url.substr(0, url.find('/', 8)), shaped);
 }
 
 }  // namespace
@@ -172,7 +172,7 @@ std::optional<json> Reader::ask(const std::string& path, Budget& budget, const C
         // That something isn't there, or isn't open, is an answer.
         if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
         if (reply.status != 200) return std::nullopt;
-        json read = json::parse(reply.body, nullptr, false);
+        json read = outside_json(reply.body);
         if (read.is_discarded()) budget.missed = true;
         return read.is_discarded() ? std::nullopt : std::optional(std::move(read));
     } catch (const Cancelled&) {
@@ -747,14 +747,14 @@ std::map<std::string, Maker> Reader::makers() {
 }
 
 void Reader::read_maker(const std::string& id, Budget& budget, const CancelToken& cancel) {
-    static const std::regex firm(R"(,? (Inc|Ltd|LLC|GmbH)\.?$)");
+    static const rx::regex firm(R"(,? (Inc|Ltd|LLC|GmbH)\.?$)");
     if (!file_safe(id) || maker_of(id)) return;
     std::optional<json> about = ask("organizations/" + id + "/overview", budget, cancel);
     if (!about) about = ask("users/" + id + "/overview", budget, cancel);
     if (!about) return;
     const std::string name = text_of(*about, "fullname");
     std::lock_guard<std::mutex> guard(lock_);
-    makers_[to_lower(id)] = {name.empty() || utf8_length(name) >= 60 ? id : std::regex_replace(name, firm, ""), text_of(*about, "avatarUrl")};
+    makers_[to_lower(id)] = {name.empty() || utf8_length(name) >= 60 ? id : rx::regex_replace(name, firm, ""), text_of(*about, "avatarUrl")};
 }
 
 std::string Reader::kept_picture(const std::string& maker) const {

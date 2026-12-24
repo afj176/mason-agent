@@ -14,7 +14,7 @@ extension Agent {
         }
         guard let workspace = try? Workspace(path: session.workspace) else { fail("The project folder \(session.workspace) is no longer available."); return }
         if session.askOnly || session.permission == .readOnly { fail(AccessLevel.needsChanges("Variants")); return }
-        let state = DesignState.load(workspace, home: home)
+        let state = DesignState.load(workspace, home: settingsHome)
         guard let picked = state.find(frame) else { fail("\(frame) is not a frame in design/."); return }
         let original = picked.variantOf.flatMap { state.frame($0) } ?? picked
         let way = direction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22,6 +22,7 @@ extension Agent {
         let files = DesignVariants.files(for: original.path, count: max(2, min(4, count)), existing: existing)
         var turn = Turn(request: DesignWords.variantsHeader(original.name) + (way.isEmpty ? "" : " · " + way), firstActivity: session.activities.count)
         turn.started = Date()
+        turn.firstMessage = session.messages.count
         session.turns.append(turn)
         session.state = "Running"; session.detail = ""; session.ending = nil
         let base = session
@@ -41,10 +42,13 @@ extension Agent {
                     // Each helper has a host agent of its own, so their reads and writes are not mixed.
                     let host = Agent(store: parent.store, model: parent.model, approve: parent.approve, emit: parent.emit)
                     host.choose = parent.choose
+                    // They are made for one request: what the user declined for one variant is declined for the others.
+                    host.runAnswers = parent.runAnswers
                     host.stepLimit = parent.stepLimit; host.timeLimit = parent.timeLimit
                     host.computer = parent.computer
                     host.webTransport = parent.webTransport; host.webResolve = parent.webResolve
                     host.hooksNeedSandbox = parent.hooksNeedSandbox
+                    host.userHome = parent.userHome; host.trustHome = parent.trustHome
                     host.visionPinned = parent.visionPinned
                     var copy = base
                     do {

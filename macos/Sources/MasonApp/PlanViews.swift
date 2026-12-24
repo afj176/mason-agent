@@ -6,7 +6,7 @@ import MasonCore
 extension AppModel {
     /// Pins a note to a line of a diff. It is sent with the next request.
     func addComment(path: String, row: DiffLine, note: String) -> Bool {
-        guard var current = session, let workspace = try? Workspace(path: current.workspace) else { return false }
+        guard var current = editable(), let workspace = try? Workspace(path: current.workspace) else { return false }
         do {
             guard (current.comments ?? []).count < Review.limit else { throw MasonError("At most \(Review.limit) comments can wait at once.") }
             let made = try Review.comment(workspace, path: path, line: row.number, note: note, removed: row.kind == .removed ? row.text : nil)
@@ -21,15 +21,14 @@ extension AppModel {
 
     /// Has the model read what this session changed. What it finds is pinned as comments, to go with the next request.
     func reviewChanges() {
-        guard !reviewing, !running, let current = session, let workspace = try? Workspace(path: current.workspace) else { return }
+        guard !reviewing, !running, let current = editable(), let workspace = try? Workspace(path: current.workspace) else { return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else { notice = "No model is running. Open Models to start one."; return }
         reviewing = true
         Task {
             do {
                 let found = try await Review.findings(current, workspace: workspace, model: client)
-                if var latest = sessions.first(where: { $0.id == current.id }) {
+                if !found.comments.isEmpty, claim(current.id), var latest = sessions.first(where: { $0.id == current.id }) {
                     latest.comments = Array(((latest.comments ?? []) + found.comments).prefix(Review.limit))
-                    if latest.comments?.isEmpty == true { latest.comments = nil }
                     save(latest)
                 }
                 notice = found.comments.isEmpty ? Review.summary(found) : "The review pinned \(found.comments.count) comment\(found.comments.count == 1 ? "" : "s") above the request box. A model wrote them: check each before sending."
@@ -42,7 +41,7 @@ extension AppModel {
     }
 
     func removeComment(_ id: UUID) {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         current.comments?.removeAll { $0.id == id }
         if current.comments?.isEmpty == true { current.comments = nil }
         save(current)
@@ -59,7 +58,7 @@ extension AppModel {
     }
 
     func putMilestone(_ item: Milestone) -> Bool {
-        guard var current = session, let workspace = try? Workspace(path: current.workspace) else { return false }
+        guard var current = editable(), let workspace = try? Workspace(path: current.workspace) else { return false }
         do {
             current.milestones = try Milestones.put(workspace, current: current.milestones ?? [], item: item)
             save(current)
@@ -71,7 +70,7 @@ extension AppModel {
     }
 
     func removeMilestone(_ id: UUID) {
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         let plan = Milestones.remove(id, from: current.milestones ?? [])
         current.milestones = plan.isEmpty ? nil : plan
         save(current)
@@ -79,15 +78,16 @@ extension AppModel {
 
     /// Runs the milestone's workflow, or records what the user saw.
     func checkMilestone(_ id: UUID, observation: String) {
-        guard milestoneBusy == nil, let current = session, let plan = current.milestones, let item = plan.first(where: { $0.id == id }),
-              let workspace = try? Workspace(path: current.workspace) else { return }
-        let allowed = current.permission.allowsAuto || ApprovalRules(workspace: current.workspace).allows(tool: "run_workflow", subject: "workflow " + item.workflow)
+        guard milestoneBusy == nil, let current = editable(), let plan = current.milestones, let item = plan.first(where: { $0.id == id }),
+              let workspace = try? Workspace(current) else { return }
+        let allowed: Bool
+        do { allowed = try ProjectCommand.mayCheck(item.workflow, in: workspace, session: current) } catch { notice = describe(error); return }
         milestoneBusy = id
         Task {
             do {
-                let receipt = try await Milestones.check(workspace, item: item, plan: plan, runWorkflow: (allowed, current.permission == .auto), observation: observation)
+                let receipt = try await Milestones.check(workspace, item: item, plan: plan, runWorkflow: (allowed, current.permission == .auto), observation: observation, home: dataHome)
                 // The session may have moved on while the workflow ran; only the receipt is added.
-                if var latest = sessions.first(where: { $0.id == current.id }), let index = latest.milestones?.firstIndex(where: { $0.id == id }) {
+                if claim(current.id), var latest = sessions.first(where: { $0.id == current.id }), let index = latest.milestones?.firstIndex(where: { $0.id == id }) {
                     latest.milestones?[index].receipt = receipt
                     save(latest)
                 }

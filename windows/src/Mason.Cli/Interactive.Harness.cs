@@ -21,6 +21,7 @@ internal sealed partial class Interactive
         ("/network [default|ask|off]", CodeNetworkSettings.Help),
         ("/mcp", "List your MCP servers and the tools Mason may call"),
         ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
+        ("/mcp add NAME --env X=VALUE PROGRAM", "Give the program an environment variable; ${X} is read when it starts"),
         ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
         ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
         ("/mcp import", "Register the servers in this project's .mcp.json"),
@@ -90,8 +91,9 @@ internal sealed partial class Interactive
         if (editor == null || !Term.Interactive) return false;
         try
         {
-            // Through cmd, so an editor given with its own options ("code --wait") works. /s keeps the quoting as written.
-            var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /s /c \"" + editor + " \"" + path + "\"\"") { UseShellExecute = false };
+            // Through cmd, so an editor given with its own options ("code --wait") works. /s keeps the quoting as written. It starts
+            // in your home folder, because cmd looks for a bare name where it is started first, and that would be the project.
+            var start = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /s /c \"" + editor + " \"" + path + "\"\"") { UseShellExecute = false, WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
             Term.Line(Term.Paint(Term.Dim, "  Opening it in " + editor + "…"));
             using var process = System.Diagnostics.Process.Start(start);
             process?.WaitForExit();
@@ -184,7 +186,7 @@ internal sealed partial class Interactive
                 var argument = request.Argument;
                 if (argument.Length == 0)
                 {
-                    if (Ask("Name") is not { } name || Ask("Program and arguments, or address") is not { } how) { Term.Line(Term.Paint(Term.Dim, @"  Use /tools add connector NAME http://127.0.0.1:PORT/mcp, or /tools add connector NAME C:\full\path\to\program.exe [arguments].")); return; }
+                    if (Ask("Name") is not { } name || Ask("Program and arguments, or address") is not { } how) { Term.Line(Term.Paint(Term.Dim, "  Use /tools add connector NAME http://127.0.0.1:PORT/mcp, or /tools add connector NAME [--env NAME=VALUE] PROGRAM [ARGS].")); return; }
                     argument = name + " " + how;
                 }
                 await Mcp("add " + argument);
@@ -261,7 +263,7 @@ internal sealed partial class Interactive
     /// <summary>MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.</summary>
     async Task Mcp(string rest)
     {
-        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var words = CodeMcpPrograms.Words(rest);
         var servers = CodeMcpRegistry.ReadAll(host);
         int Index(string? name)
         {
@@ -287,26 +289,26 @@ internal sealed partial class Interactive
         switch (words.FirstOrDefault()?.ToLowerInvariant())
         {
             case "import":
-                Term.Line("  " + CodeMcpNative.ImportProject(scope.Root, host));
+                Lines(CodeMcpNative.ImportProject(scope.Root, host));
                 return;
             case null or "list":
                 // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
                 if (CodeMcpNative.Importable(scope.Root, host) is { Count: > 0 } importable)
                     Term.Line(Term.Paint(Term.Dim, "  This project's .mcp.json lists " + string.Join(", ", importable) + ". /mcp import registers them."));
-                if (servers.Count == 0) { Term.Line(Term.Paint(Term.Dim, @"  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME C:\full\path\to\program.exe [arguments].")); return; }
+                if (servers.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME [--env NAME=VALUE] PROGRAM [ARGS].")); return; }
                 Term.Line();
                 foreach (var server in servers)
                 {
                     Term.Line("  " + Term.Paint(server.Enabled ? Term.Accent : Term.Dim, server.Name.PadRight(16)) + " " + Term.Clip(server.Transport, Math.Max(20, Term.Width - 44)) + Term.Paint(Term.Dim, server.Enabled ? "" : "  off"));
                     Term.Line(Term.Paint(Term.Dim, "    " + (server.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", server.Tools))));
+                    if (server.Env is { Count: > 0 } variables) Term.Line(Term.Paint(Term.Dim, "    environment: " + string.Join(", ", variables.Keys)));
                 }
                 Term.Line(Term.Paint(Term.Dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."));
                 return;
             case "add":
             {
-                if (words.Length < 3) throw new ArgumentException(@"Use /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME C:\full\path\to\program.exe [arguments].");
-                if (servers.Any(s => s.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An MCP server named " + words[1] + " is already registered.");
-                var server = Path.IsPathFullyQualified(words[2]) ? new McpRegistration(words[1], "", [], words[2], words[3..]) : new McpRegistration(words[1], words[2], []);
+                var server = CodeMcpRegistry.Typed(words[1..]);
+                if (servers.Any(s => s.Name.Equals(server.Name, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An MCP server named " + server.Name + " is already registered.");
                 CodeMcpRegistry.Validate(server);
                 servers.Add(server); CodeMcpRegistry.Save(host, servers);
                 Term.Line("  Registered " + Term.Paint(Term.Bold, server.Name) + Term.Paint(Term.Dim, "  ·  " + (server.Executable ?? server.Endpoint) + "  ·  no tools allowed yet"));

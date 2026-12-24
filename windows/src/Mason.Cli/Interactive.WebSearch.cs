@@ -28,9 +28,11 @@ internal sealed partial class Interactive
                 { Term.Line(Term.Paint(Term.Yellow, "  Use /search use duckduckgo, searxng URL, brave or tavily.")); return; }
                 try
                 {
+                    // Before a key or an address is asked for that could not be used.
+                    var saved = CodeWebSearchSettings.ToChange(host);
                     if (provider == CodeWebSearchProvider.SearXNG)
                     {
-                        var address = words.Length > 2 ? words[2] : CodeWebSearchSettings.Saved(host).SearXNG;
+                        var address = words.Length > 2 ? words[2] : saved.SearXNG;
                         if (address.Length == 0) { Term.Line(Term.Paint(Term.Yellow, "  " + CodeWebSearchSettings.AddressHelp)); return; }
                         CodeWebSearchSettings.SetSearXNG(host, address);
                     }
@@ -38,8 +40,8 @@ internal sealed partial class Interactive
                     {
                         if (CodeWebSearchSettings.NeedsKey(provider))
                         {
-                            bool saved = CodeWebSearchSettings.HasKey(host, provider);
-                            var key = ReadHidden("  " + CodeWebSearchSettings.Name(provider) + " API key" + (saved ? " (Enter keeps the saved one)" : "") + ": ");
+                            bool kept = CodeWebSearchSettings.HasKey(host, provider);
+                            var key = ReadHidden("  " + CodeWebSearchSettings.Name(provider) + " API key" + (kept ? " (Enter keeps the saved one)" : "") + ": ");
                             if (key == null) { Term.Line(Term.Paint(Term.Dim, "  Nothing changed.")); return; }
                             if (key.Trim().Length > 0) CodeWebSearchSettings.SaveKey(host, provider, key);
                         }
@@ -69,13 +71,15 @@ internal sealed partial class Interactive
 
     async Task WebSearchTest(string query)
     {
-        var choice = CodeWebSearchSettings.Load(host);
+        CodeWebSearchChoice choice;
+        try { choice = CodeWebSearchSettings.Load(host); }
+        catch (CodeSearchException e) { Term.Line("  " + Term.Paint(Term.Yellow, "! " + e.Message)); return; }
         using var stop = new CancellationTokenSource();
         var work = Task.Run(() => CodeWebSearchSettings.Test(choice, stop.Token, query: query));
         while (!work.IsCompleted)
         {
             Term.Status("  " + Term.Spinner + " Searching " + CodeWebSearchSettings.Name(choice.Provider) + " for “" + Term.Clip(query, 40) + "”");
-            if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+            if (EscapePressed()) stop.Cancel();
             await Task.WhenAny(work, Task.Delay(100));
         }
         Term.Status("");

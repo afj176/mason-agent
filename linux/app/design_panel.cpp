@@ -4,12 +4,13 @@
 #include "window.hpp"
 
 #include "browser.hpp"
+#include "loopback_gate.hpp"
 #include "design.hpp"
+#include "numbers.hpp"
 #include "visuals.hpp"
+#include "rx.hpp"
 
 #include <cmath>
-#include <regex>
-#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -20,8 +21,6 @@
 namespace mason::app {
 
 #ifdef MASON_HAVE_WEBKIT
-GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr);
-
 /// A frame's web view at its true size, shown scaled. WebKit's own zoom keeps text above a smallest size (about 9px
 /// on screen), so a 16px button read 27px at a third of the size; laid out at the frame's width and scaled by GTK,
 /// the page renders and reads exactly as the frame is at any zoom, media queries included. Input is scaled too.
@@ -708,11 +707,17 @@ void MainWindow::refresh_design() {
                     Glib::signal_idle().connect_once([this, frame_path, tokens_path] {
                         design::DesignState* now = controller_.design_state();
                         if (!now) return;
-                        for (const std::string& file : {frame_path, tokens_path}) {
-                            if (file.empty()) continue;
-                            for (const auto& [variable, value] : now->knob_values(file)) controller_.keep_design_knob(file, variable, value);
-                            now->reset_knobs(file);
+                        // The knobs that are shown: a page that Mason wrote again since may have lost others.
+                        std::map<std::string, std::map<std::string, std::string>> values;
+                        for (const design::Knob& knob : now->knobs(frame_path)) {
+                            const std::string& file = knob.source == "tokens" ? tokens_path : frame_path;
+                            const auto moved = now->knob_values(file);
+                            if (moved.count(knob.variable)) values[file][knob.variable] = moved.at(knob.variable);
                         }
+                        // The knobs stay as they are when nothing could be written.
+                        if (!values.empty() && !controller_.design_change([&](Session& session) { design::keep_knobs(Workspace(session.workspace), session, values); })) return;
+                        now->reset_knobs(frame_path);
+                        if (!tokens_path.empty()) now->reset_knobs(tokens_path);
                         design_shown_.clear();
                         refresh_design();
                     });
@@ -752,15 +757,7 @@ void MainWindow::refresh_design() {
                         well->property_rgba().signal_changed().connect([well, apply] { apply(well->get_rgba().to_string()); });
                         item->append(*well);
                     } else if (knob.kind == "length" || knob.kind == "number") {
-                        std::smatch parts;
-                        static const std::regex number("^(-?[0-9]*\\.?[0-9]+)([a-z%]*)$");
-                        const std::string trimmed = trim(value);
-                        double at = 0;
-                        std::string unit;
-                        if (std::regex_match(trimmed, parts, number)) {
-                            at = std::stod(parts[1].str());
-                            unit = parts[2].str();
-                        }
+                        const auto [at, unit] = design::knob_number(value).value_or(std::pair(0.0, std::string()));
                         const double low = knob.max > knob.min ? knob.min : 0, high = knob.max > knob.min ? knob.max : std::max(1.0, at * 3);
                         auto* slider = Gtk::make_managed<Gtk::Scale>(Gtk::Orientation::HORIZONTAL);
                         slider->set_range(low, high);
@@ -768,11 +765,7 @@ void MainWindow::refresh_design() {
                         slider->set_digits(unit.empty() ? 2 : 0);
                         slider->set_draw_value(true);
                         slider->set_value(at);
-                        slider->signal_value_changed().connect([slider, apply, unit] {
-                            std::ostringstream text;
-                            text << slider->get_value();
-                            apply(text.str() + unit);
-                        });
+                        slider->signal_value_changed().connect([slider, apply, unit = unit] { apply(design::knob_text(slider->get_value(), unit)); });
                         item->append(*slider);
                     } else {
                         auto* entry = Gtk::make_managed<Gtk::Entry>();
@@ -1143,7 +1136,7 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     const std::string cut = design::partial_frame(partial);
     if (!tile.pages) {
         if (!cut.empty() && cut != tile.loaded) {
-            webkit_web_view_load_html(web, cut.c_str(), nullptr);
+            show_html(tile.view, cut);
             tile.loaded = cut;
         }
         return;
@@ -1155,7 +1148,7 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     if (shown) webkit_web_view_evaluate_javascript(web, kSaveScroll, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!partial.empty()) {
         // A long write streams: the part written so far, with the frame's own address for its links.
-        if (!cut.empty() && cut != tile.loaded) webkit_web_view_load_html(web, cut.c_str(), address.c_str());
+        if (!cut.empty() && cut != tile.loaded) show_html(tile.view, cut, address);
         tile.loaded = cut.empty() ? tile.loaded : cut;
         return;
     }
@@ -1163,20 +1156,25 @@ void MainWindow::load_design_tile(DesignTile& tile, const std::string& partial) 
     if (design_history_ && !design_version_.empty() && tile.path == design_focus_ && !design_version_before_) {
         try {
             const std::string text = design::version_text(Workspace(session->workspace).root(), tile.path, design_version_);
-            webkit_web_view_load_html(web, text.c_str(), address.c_str());
+            show_html(tile.view, text, address);
             tile.loaded = "version";
             return;
         } catch (const std::exception&) {
         }
     }
-    if (tile.loaded == "file" && shown) webkit_web_view_reload(web);
-    else webkit_web_view_load_uri(web, address.c_str());
+    if (tile.loaded == "file" && shown) reload_page(tile.view);
+    else show_address(tile.view, address);
     tile.loaded = "file";
 #else
     // No built-in web view: the frame is drawn by the browser into a picture.
     const std::string path = tile.path;
     const std::string workspace = session->workspace;
-    const fs::path picture = fs::path(Workspace(workspace).root()) / ".mason" / "out" / ("tab-" + fs::path(path).stem().string() + ".png");
+    fs::path picture;
+    try {
+        picture = Workspace(workspace).resolve(".mason/out/tab-" + fs::path(path).stem().string() + ".png");
+    } catch (const std::exception&) {
+        return;  // .mason/out is a link that leads out of the project
+    }
     GtkWidget* target = tile.view;
     const int width = tile.page_width, height = tile.page_height;
     std::thread([this, path, workspace, picture, target, width, height, full = tile.full_page, alive = std::weak_ptr<bool>(design_alive_)] {
@@ -1220,7 +1218,7 @@ std::string MainWindow::design_mode_script() const {
 }
 
 void MainWindow::design_message(const std::string& message) {
-    const json parsed = json::parse(message, nullptr, false);
+    const json parsed = outside_json(message);
     if (!parsed.is_object() || design_focus_.empty()) return;
     const std::string kind = parsed.value("kind", "");
     if (kind == "text") {
@@ -1310,8 +1308,8 @@ void MainWindow::design_files_changed(const std::vector<std::string>& paths) {
     // frame, once per request, even in a project with no design/ yet and even when the panel was closed earlier.
     if (controller_.running) {
         for (const std::string& path : paths) {
-            static const std::regex variant("\\.v[0-9]+\\.(html?|svg)$", std::regex::icase);
-            if (drawing.count(path) && !std::regex_search(path, variant)) {
+            static const rx::regex variant("\\.v[0-9]+\\.(html?|svg)$", rx::regex::icase);
+            if (drawing.count(path) && !rx::regex_search(path, variant)) {
                 design_drawing_started(path);
                 break;
             }
@@ -1507,7 +1505,7 @@ void MainWindow::design_export(const std::string& format) {
         }
         Glib::signal_idle().connect_once([this, said, saved, folder, alive] {
             if (alive.expired()) return;
-            AdwToast* toast = adw_toast_new(said.empty() ? ("Saved " + saved + " to Downloads").c_str() : said.c_str());
+            AdwToast* toast = adw_toast_new(escape(said.empty() ? "Saved " + saved + " to Downloads" : said).c_str());
             adw_toast_set_timeout(toast, 6);
             if (said.empty()) {
                 adw_toast_set_button_label(toast, "Show in folder");
@@ -1528,7 +1526,7 @@ void MainWindow::design_export(const std::string& format) {
 Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
     design::DesignState* state = controller_.design_state();
     const Session* session = controller_.session();
-    if (!state || !session || turn.changes.empty() || turn.undone) return nullptr;
+    if (!state || !session) return nullptr;
     const auto snapshot = state->now();
     const std::optional<design::FramesCard> frames = design::frames_card(turn, *snapshot);
     const std::optional<design::SystemCard> system = design::system_card(turn, *snapshot, Workspace(session->workspace).root());
@@ -1637,18 +1635,16 @@ Gtk::Widget* MainWindow::design_cards(const Turn& turn) {
             const double radius = std::min(system->radius, 18.0);
             const bool light = accent.get_red() * 0.299 + accent.get_green() * 0.587 + accent.get_blue() * 0.114 > 160.0 / 255;
             const std::string colour = accent.to_string();
-            std::ostringstream rule;
-            rule << "radius:" << radius << ";accent:" << colour;
-            const std::string key = std::to_string(std::hash<std::string>{}(rule.str()) % 1000000007);
+            const std::string rounded = decimal_text(radius, 2), key = std::to_string(std::hash<std::string>{}("radius:" + rounded + ";accent:" + colour) % 1000000007);
             static std::set<std::string> styled;
             if (styled.insert(key).second) {
-                std::ostringstream css;
-                css << ".design-sample-" << key << " { border-radius: " << radius << "px; padding: 6px 14px; font-size: 12px; }\n"
-                    << ".design-sample-" << key << ".filled { background: " << colour << "; color: " << (light ? "black" : "white") << "; }\n"
-                    << ".design-sample-" << key << ".outlined { border: 1px solid " << colour << "; color: " << colour << "; }\n"
-                    << ".design-sample-" << key << ".inset { border: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.04); padding: 6px 12px; }\n";
+                const std::string sample = ".design-sample-" + key;
+                const std::string css = sample + " { border-radius: " + rounded + "px; padding: 6px 14px; font-size: 12px; }\n" +
+                                        sample + ".filled { background: " + colour + "; color: " + (light ? "black" : "white") + "; }\n" +
+                                        sample + ".outlined { border: 1px solid " + colour + "; color: " + colour + "; }\n" +
+                                        sample + ".inset { border: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.04); padding: 6px 12px; }\n";
                 auto provider = Gtk::CssProvider::create();
-                provider->load_from_data(css.str());
+                provider->load_from_data(css);
                 Gtk::StyleProvider::add_provider_for_display(Gdk::Display::get_default(), provider, GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
             }
             auto* samples = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);

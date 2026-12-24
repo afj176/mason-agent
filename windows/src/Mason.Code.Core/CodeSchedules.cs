@@ -41,43 +41,86 @@ public sealed record CodeSchedule(Guid Id, string Name, string Workspace, string
     };
 }
 
-/// <summary>Schedules live in the profile's schedules.json. The desktop checks them while it runs; a run missed
-/// while Mason was closed starts once at the next check, never repeatedly.</summary>
+/// <summary>Schedules live in the profile's schedules.json. The desktop checks them while it runs, and mason --run-due when it
+/// is run; a run missed while nothing was checking starts once at the next check, never repeatedly. The rules are in
+/// docs/design/review-fixes.md §17.</summary>
 public static class CodeSchedules
 {
     const int MaxSchedules = 32;
+    /// <summary>What a schedule shows while its project folder is gone, such as one on a drive that isn't connected.</summary>
+    public const string FolderGone = "Project folder not found";
+    /// <summary>What stands where the list would be when its file is there but can't be read as one.</summary>
+    public const string Unreadable = "The list of schedules could not be read: schedules.json.";
     static string Location(string root) => Path.Combine(root, "schedules.json");
 
-    public static List<CodeSchedule> Load(string root)
+    /// <summary>The list. An <see cref="IOException"/> with <see cref="Unreadable"/> when its file is there but can't be read as
+    /// one: then nothing may be written over it.</summary>
+    public static List<CodeSchedule> Read(string root)
     {
-        var path = Location(root);
-        if (!File.Exists(path)) return [];
-        try { return JsonSerializer.Deserialize<List<CodeSchedule>>(File.ReadAllText(path)) ?? []; }
-        catch (JsonException) { return []; }
+        var all = CodeSavedFile.Read<List<CodeSchedule>>(Location(root), "The list of schedules") ?? [];
+        return all.All(s => s is { Name: not null, Workspace: not null, Prompt: not null }) ? all : throw new IOException(Unreadable);
     }
+    /// <summary>The list, and none when it can't be read.</summary>
+    public static List<CodeSchedule> Load(string root) { try { return Read(root); } catch (IOException) { return []; } }
+    /// <summary>The list to change. One that can't be read stays as it is: what it holds would be lost.</summary>
+    static List<CodeSchedule> ToChange(string root) { try { return Read(root); } catch (IOException) { throw new IOException(Unreadable + " Nothing was changed."); } }
 
-    public static void Save(string root, IReadOnlyList<CodeSchedule> schedules)
+    public static void Save(string root, IReadOnlyList<CodeSchedule> schedules) =>
+        ModelRecords.WriteAtomic(Location(root), JsonSerializer.Serialize(schedules, new JsonSerializerOptions { WriteIndented = true }));
+    /// <summary>Changes the list as it is on disk now, while no other Mason does. It is written when <paramref name="change"/>
+    /// returns true.</summary>
+    static void Change(string root, Func<List<CodeSchedule>, bool> change) =>
+        ModelRecords.WithFileLock(root, "schedules.json", () => { var all = ToChange(root); if (change(all)) Save(root, all); });
+    static void Change(string root, Guid id, Func<CodeSchedule, CodeSchedule> change) =>
+        Change(root, all => { int i = all.FindIndex(s => s.Id == id); if (i >= 0) all[i] = change(all[i]); return i >= 0; });
+
+    /// <summary>Adds a schedule. Only this one is looked at: another one whose folder is gone is no reason to refuse it.</summary>
+    public static void Add(string root, CodeSchedule schedule)
     {
-        if (schedules.Count > MaxSchedules) throw new InvalidOperationException("Keep up to " + MaxSchedules + " schedules.");
-        foreach (var s in schedules)
-            if (string.IsNullOrWhiteSpace(s.Name) || s.Name.Length > 80 || string.IsNullOrWhiteSpace(s.Prompt) || s.Prompt.Length > 16_000 || !Directory.Exists(s.Workspace))
-                throw new ArgumentException("Each schedule needs a name, a request of up to 16,000 characters and an existing project folder.");
-        Directory.CreateDirectory(root);
-        var path = Location(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(schedules, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, path, true);
+        if (string.IsNullOrWhiteSpace(schedule.Name) || schedule.Name.Length > 80 || string.IsNullOrWhiteSpace(schedule.Prompt) || schedule.Prompt.Length > 16_000 || !Directory.Exists(schedule.Workspace))
+            throw new ArgumentException("A schedule needs a name, a request of up to 16,000 characters and an existing project folder.");
+        Change(root, all =>
+        {
+            if (all.Count >= MaxSchedules) throw new InvalidOperationException("Keep up to " + MaxSchedules + " schedules.");
+            all.Add(schedule); return true;
+        });
     }
+    /// <summary>Switching on counts from now, so a long-paused schedule does not fire at once for a time long past.</summary>
+    public static void Switch(string root, Guid id, bool on, DateTimeOffset now) => Change(root, id, s => on ? s with { Enabled = true, LastRun = now } : s with { Enabled = false });
+    public static void Remove(string root, Guid id) => Change(root, all => all.RemoveAll(s => s.Id == id) > 0);
+
+    /// <summary>The schedules a project's settings show, and whether each one's folder is there: the project's own, and those
+    /// whose folder is gone, which have no settings page of their own.</summary>
+    public static List<(CodeSchedule Schedule, bool Here)> Shown(string root, string workspace) =>
+        Read(root).Select(s => (Schedule: s, Here: Directory.Exists(s.Workspace))).Where(s => !s.Here || s.Schedule.Workspace.Equals(workspace, StringComparison.OrdinalIgnoreCase)).ToList();
 
     /// <summary>Enabled schedules whose next run after their last run (or creation) is due.</summary>
     public static IEnumerable<CodeSchedule> Due(IEnumerable<CodeSchedule> schedules, DateTimeOffset now, DateTimeOffset firstSeen) =>
         schedules.Where(s => s.Enabled && s.Next(s.LastRun ?? firstSeen) <= now);
 
-    /// <summary>Starts one scheduled request as a background task and records when it ran and how that went.
-    /// <paramref name="bind"/> resolves the saved connection; an exception from it skips the run with its message.</summary>
-    public static (string Outcome, Guid? Task) Start(string root, CodeSchedule schedule, string program, Func<CodeSchedule, TaskModelConnection> bind, DateTimeOffset? at = null)
+    /// <summary>Starts one scheduled request as a background task and records how that went. Its time is saved before anything
+    /// starts, so no run happens twice, whatever comes next and whoever else is checking.
+    /// <paramref name="bind"/> resolves the saved connection; an exception from it skips the run with its message.
+    /// <paramref name="dueSince"/> is given for a run that is due (<see cref="Due"/>'s firstSeen): it starts only while it still
+    /// is, and the outcome is empty when another Mason has taken it or it was switched off or removed. Without it, the user
+    /// asked for this run.</summary>
+    public static (string Outcome, Guid? Task) Start(string root, CodeSchedule schedule, string program, Func<CodeSchedule, TaskModelConnection> bind, DateTimeOffset? at = null, DateTimeOffset? dueSince = null)
     {
-        string outcome; Guid? task = null;
+        var now = at ?? DateTimeOffset.Now; bool taken = dueSince == null;
         try
+        {
+            Change(root, all =>
+            {
+                int i = all.FindIndex(s => s.Id == schedule.Id);
+                if (i < 0 || dueSince is { } since && !Due([all[i]], now, since).Any()) return false;
+                all[i] = all[i] with { LastRun = now, LastOutcome = "starting" }; return taken = true;
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ("skipped: its time could not be saved. " + e.Message, null); }
+        if (!taken) return ("", null);
+        string outcome; Guid? task = null;
+        if (!Directory.Exists(schedule.Workspace)) outcome = FolderGone;
+        else try
         {
             var main = bind(schedule);
             var permission = schedule.Auto ? CodePermission.Auto : CodePermission.ReadOnly;
@@ -89,18 +132,15 @@ public static class CodeSchedules
             outcome = "started";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { outcome = "skipped: " + e.Message; }
-        try
-        {
-            var all = Load(root); var i = all.FindIndex(s => s.Id == schedule.Id);
-            if (i >= 0) { all[i] = all[i] with { LastRun = at ?? DateTimeOffset.Now, LastTask = task ?? all[i].LastTask, LastOutcome = outcome }; Save(root, all); }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { /* The run already started; a failed bookkeeping write only risks one repeat. */ }
+        try { Change(root, schedule.Id, s => s with { LastTask = task ?? s.LastTask, LastOutcome = outcome }); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* Its time is saved, so it doesn't start again. */ }
         return (outcome, task);
     }
 
-    /// <summary>Starts every schedule that is due now ("mason --run-due"). A missed run starts once, not repeatedly.</summary>
+    /// <summary>Starts every schedule that is due now ("mason --run-due"), each on its own. A missed run starts once, not
+    /// repeatedly.</summary>
     public static IReadOnlyList<(string Name, string Outcome)> RunDue(string root, string program, Func<CodeSchedule, TaskModelConnection> bind, DateTimeOffset now) =>
-        Due(Load(root), now, now).ToArray().Select(s => (s.Name, Start(root, s, program, bind, now).Outcome)).ToArray();
+        Due(Read(root), now, now).ToArray().Select(s => (s.Name, Start(root, s, program, bind, now, now).Outcome)).Where(s => s.Outcome.Length > 0).ToArray();
 
     public const string Usage =
         "/schedule                                       list schedules\n" +
@@ -111,26 +151,26 @@ public static class CodeSchedules
 
     /// <summary>The CLI's /schedule: list, add, on, off and remove, with the same wording on every platform.
     /// <paramref name="connection"/> is the saved connection the session uses; a new schedule runs with it.</summary>
-    public static string Command(string arguments, string root, string workspace, (Guid Id, string Model)? connection, DateTimeOffset now)
+    public static string Command(string arguments, string root, string workspace, (Guid Id, string Model)? connection, DateTimeOffset now, string? noConnection = null)
     {
-        var all = Load(root);
         int separator = arguments.IndexOf(" -- ", StringComparison.Ordinal);
         string head = separator < 0 ? arguments : arguments[..separator], prompt = separator < 0 ? "" : arguments[(separator + 4)..].Trim();
         var words = head.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var verb = words.Length == 0 ? "list" : words[0].ToLowerInvariant();
+        var all = verb == "list" ? Read(root) : ToChange(root);
         int Index(int word)
         {
             var wanted = word < words.Length ? words[word] : "";
             var i = all.FindIndex(s => s.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase));
             return i >= 0 ? i : throw new ArgumentException("No schedule named " + wanted + ". /schedule lists them.");
         }
-        var verb = words.Length == 0 ? "list" : words[0].ToLowerInvariant();
         if (verb == "list")
         {
             if (all.Count == 0) return "No schedules. Add one with:\n" + Usage;
             return string.Join("\n", all.Select(s =>
             {
                 var next = s.Enabled ? "next " + s.Next(s.LastRun is { } last && last > now ? last : now).ToLocalTime().ToString("g") : "off";
-                var ran = s.LastOutcome.Length > 0 && s.LastRun is { } at ? "last " + at.ToLocalTime().ToString("g") + " · " + s.LastOutcome : "not run yet";
+                var ran = !Directory.Exists(s.Workspace) ? FolderGone : s.LastOutcome.Length > 0 && s.LastRun is { } at ? "last " + at.ToLocalTime().ToString("g") + " · " + s.LastOutcome : "not run yet";
                 return s.Name + "  ·  " + s.Describe() + "  ·  " + (s.Auto ? "Auto" : "Plan") + "  ·  " + next + "\n    " +
                     Path.GetFileName(s.Workspace.TrimEnd('\\', '/')) + ": " + (s.Prompt.Length > 80 ? s.Prompt[..80] : s.Prompt).ReplaceLineEndings(" ") + "\n    " + ran;
             }));
@@ -139,7 +179,7 @@ public static class CodeSchedules
         {
             if (separator < 0 || words.Length < 4 || prompt.Length == 0) throw new ArgumentException("Use:\n" + Usage);
             if (!Enum.TryParse<ScheduleCadence>(words[2], true, out var cadence) || !Enum.IsDefined(cadence)) throw new ArgumentException("Use:\n" + Usage);
-            if (connection is not { } used) throw new ArgumentException("A schedule uses the model this session uses. Choose one with /model first.");
+            if (connection is not { } used) throw new ArgumentException(noConnection ?? "A schedule uses the model this session uses. Choose one with /model first.");
             int at = 3; var day = DayOfWeek.Monday;
             if (cadence == ScheduleCadence.Weekly)
             {
@@ -157,23 +197,21 @@ public static class CodeSchedules
             if (all.Any(s => s.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("A schedule named " + words[1] + " already exists.");
             // Counting from now, as the app does, so a new schedule never fires at once for a time already past.
             var schedule = new CodeSchedule(Guid.NewGuid(), words[1], workspace, prompt, used.Id, auto, cadence, new TimeOnly(hour, minute), day) { LastRun = now };
-            Save(root, [.. all, schedule]);
+            Add(root, schedule);
             return "Scheduled " + schedule.Name + ": " + schedule.Describe().ToLowerInvariant() + ", " + (auto ? "in Auto (edits files; commands need a saved rule)" : "at Plan (reads and answers, changes nothing)") + ", with " + used.Model +
                 ". It runs while the Mason app is open, or when mason --run-due is run.";
         }
         if (verb is "on" or "off")
         {
             int i = Index(1);
-            // Switching on counts from now, so a long-paused schedule does not fire at once for a time long past.
-            all[i] = verb == "on" ? all[i] with { Enabled = true, LastRun = now } : all[i] with { Enabled = false };
-            Save(root, all);
+            Switch(root, all[i].Id, verb == "on", now);
             return all[i].Name + " is " + verb + ".";
         }
         if (verb == "remove")
         {
-            int i = Index(1); var removed = all[i].Name;
-            all.RemoveAt(i); Save(root, all);
-            return "Removed " + removed + ".";
+            int i = Index(1);
+            Remove(root, all[i].Id);
+            return "Removed " + all[i].Name + ".";
         }
         throw new ArgumentException("Use:\n" + Usage);
     }

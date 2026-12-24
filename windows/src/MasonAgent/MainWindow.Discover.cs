@@ -50,14 +50,19 @@ public sealed partial class MainWindow
         {
             if (again || day == null || DateTimeOffset.UtcNow - day.At > DiscoverReader.Fresh) { ModelsChanged?.Invoke(); discoverDay = await Reader().Day(discoverClosing.Token); discoverProblem = ""; }
         }
-        catch (OperationCanceledException) { return; }
-        catch (Exception e) when (e is IOException or HttpRequestException or System.Text.Json.JsonException) { discoverProblem = e is HubBusyException ? e.Message : "Hugging Face didn’t answer."; }
+        catch (OperationCanceledException) when (discoverClosing.IsCancellationRequested) { return; }
+        // Whatever it was, the page says that there is no list and offers to try again.
+        catch (Exception e)
+        {
+            discoverProblem = e is HubBusyException ? e.Message : "Hugging Face didn’t answer.";
+            if (e is not (IOException or HttpRequestException or InvalidDataException or System.Text.Json.JsonException or OperationCanceledException)) App.Crashed(e);
+        }
         finally { discoverReading = false; ModelsChanged?.Invoke(); }
         if (discoverDay is { } list) await LearnShapes(list.Models.OrderByDescending(m => m.Trending), DiscoverReader.DayModels, discoverClosing.Token);
     }
     async Task LearnShapes(IEnumerable<DiscoverModel> models, int most, CancellationToken ct)
     {
-        try { await Reader().Learn(models, most, () => DispatcherQueue.TryEnqueue(() => { discoverShapes++; ModelsChanged?.Invoke(); }), ct); }
+        try { await Reader().Learn(models, most, () => DispatcherQueue.Later(() => { discoverShapes++; ModelsChanged?.Invoke(); }), ct); }
         catch (OperationCanceledException) { }
     }
 
@@ -144,7 +149,7 @@ public sealed partial class MainWindow
         if (spot.Step == DiscoverStep.Made) ReadMade(spot);
         ShowModels();
         if (scroll <= 0) modelsScroll?.ChangeView(null, 0, null, true);
-        else DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { modelsScroll?.UpdateLayout(); modelsScroll?.ChangeView(null, scroll, null, true); });
+        else DispatcherQueue.Later(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { modelsScroll?.UpdateLayout(); modelsScroll?.ChangeView(null, scroll, null, true); });
     }
     void OpenModelPage(string id) { if (ModelOf(id) is { } known) { discoverOpened.TryAdd(known.Id, known); _ = LearnShapes([known], 1, discoverClosing.Token); } else ReadModel(id); }
     async void ReadModel(string id)
@@ -234,7 +239,7 @@ public sealed partial class MainWindow
         get
         {
             if (discoverKept != null) return discoverKept;
-            try { discoverKept = Store.Read<DiscoverKept>(DiscoverKeptFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            try { discoverKept = CodeSavedFile.ReadOrPutAside<DiscoverKept>(Path.Combine(Store.Root, DiscoverKeptFile)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
             return discoverKept = discoverKept is { PutAway: not null } ? discoverKept : new([]);
         }
         set { discoverKept = value; try { Store.Write(DiscoverKeptFile, value); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }

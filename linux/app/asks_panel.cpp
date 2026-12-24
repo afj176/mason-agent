@@ -77,7 +77,8 @@ bool MainWindow::asks_key(guint key, Gdk::ModifierType state, bool typing) {
 
 void MainWindow::refresh_asks() {
     const Session* session = controller_.session();
-    const OpenAsk* ask = shown_ask(session, controller_.running);
+    // An answer that waits for a model is an answer: the panel is back when the message is.
+    const OpenAsk* ask = shown_ask(session, controller_.running || controller_.held.holds(controller_.box()));
     const std::string key = ask ? ask_key(*session) : "";
     if (!ask || key == asks_closed_) {
         asks_panel_.set_visible(false);
@@ -196,8 +197,7 @@ void MainWindow::asks_pick(int index) {
     const Session* session = controller_.session();
     if (!session || !session->ask || controller_.running) return;
     const std::optional<asks::Picked> picked = asks::pick(*session->ask, index + 1);
-    if (!picked) return;
-    asks_panel_.set_visible(false);
+    if (!picked || !controller_.trusts(session->workspace, [this, index] { asks_pick(index); })) return;
     // An access answer sets the session's level the same way the access chip does, then continues the request.
     if (picked->level) {
         controller_.set_level(*picked->level);
@@ -209,11 +209,10 @@ void MainWindow::asks_pick(int index) {
 void MainWindow::asks_enter() {
     const std::string typed = asks_entry_.get_text();
     if (!trim(typed).empty()) {
-        // Typed text is sent as is; the level stays as it is.
-        if (controller_.running) return;
-        asks_panel_.set_visible(false);
-        asks_entry_.set_text("");
-        controller_.send(typed);
+        const Session* session = controller_.session();
+        if (!session || !controller_.trusts(session->workspace, [this] { asks_enter(); })) return;
+        // Typed text is sent as is; the level stays as it is. When it can't be sent it stays in the field.
+        if (controller_.send(typed)) asks_entry_.set_text("");
         return;
     }
     asks_pick(asks_highlight_);

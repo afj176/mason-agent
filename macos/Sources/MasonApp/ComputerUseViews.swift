@@ -12,7 +12,7 @@ struct AppAccessCard: View {
     @EnvironmentObject var model: AppModel
     let pending: PendingChoice
 
-    var lines: [String] { pending.request.detail.components(separatedBy: "\n").filter { !$0.isEmpty } }
+    var lines: [String] { Visible.lines(pending.request.detail).filter { !$0.isEmpty } }
     /// "Let Mason use Paint?" names the app; the letter square falls back to it.
     var appName: String {
         let title = pending.request.title
@@ -24,7 +24,7 @@ struct AppAccessCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
                 AppIcon(id: pending.request.subject, name: appName, size: 28)
-                Text(pending.request.title).font(.system(size: Size.ui + 1, weight: .semibold))
+                Text(Visible.line(pending.request.title)).font(.system(size: Size.ui + 1, weight: .semibold))
             }
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                 if ComputerWords.warnings.contains(line) {
@@ -87,10 +87,13 @@ struct ComputerUsePane: View {
     @State private var settings = ComputerUseSettings()
     @State private var accessibility = false
     @State private var screenRecording = false
+    /// Why the settings can't be read, and why a change couldn't be saved.
+    @State private var unread: String?
     @State private var problem: String?
 
     var body: some View {
         Form {
+            if let unread { UnreadFile(unread) }
             Section {
                 Toggle(isOn: Binding(get: { settings.enabled }, set: { on in change { $0.enabled = on } })) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -108,13 +111,13 @@ struct ComputerUsePane: View {
                 }
             }
             Section(ComputerWords.alwaysAllowedTitle) {
-                if settings.alwaysAllowed.isEmpty {
+                if settings.alwaysAllowed.isEmpty, unread == nil {
                     Text("None yet. Choose Always allow when Mason asks to use an app.").font(.callout).foregroundStyle(Brand.muted)
                 }
                 ForEach(settings.alwaysAllowed, id: \.id) { app in appRow(app) }
             }
             Section {
-                if settings.denied.isEmpty {
+                if settings.denied.isEmpty, unread == nil {
                     Text("None.").font(.callout).foregroundStyle(Brand.muted)
                 }
                 ForEach(settings.denied, id: \.id) { app in appRow(app) }
@@ -172,13 +175,14 @@ struct ComputerUsePane: View {
 
     func load() {
         settings = ComputerUseSettings.load()
+        unread = ComputerUseSettings.problem()
         accessibility = AXIsProcessTrusted()
         screenRecording = CGPreflightScreenCaptureAccess()
     }
 
     func change(_ edit: (inout ComputerUseSettings) -> Void) {
         do { settings = try ComputerUseSettings.update(edit); problem = nil }
-        catch { problem = "The setting could not be saved: \(error.localizedDescription)" }
+        catch { problem = (error as? MasonError)?.description ?? "The setting could not be saved: \(error.localizedDescription)" }
     }
 }
 

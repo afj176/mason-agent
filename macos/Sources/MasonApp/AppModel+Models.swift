@@ -15,14 +15,6 @@ struct ModelFailure: Equatable {
     static func == (a: ModelFailure, b: ModelFailure) -> Bool { a.model == b.model && a.name == b.name && a.reason == b.reason }
 }
 
-/// A message sent while the model loads, sent when it is ready.
-struct HeldMessage: Equatable {
-    let text: String
-    /// True for the Chat page, false for a session.
-    let chat: Bool
-    let conversation: UUID?
-}
-
 /// After a llama.cpp install with a model running on the old build.
 struct ReloadAsk: Equatable {
     let model: LocalModel
@@ -35,10 +27,10 @@ struct ReloadAsk: Equatable {
 
 /// The running request needs to look at something the model in use can't see (docs/design/models-page.md).
 struct ImageAsk {
+    let id: UUID
     let card: ImageCard
-    let answer: CheckedContinuation<ChatModel?, Never>
     /// True while the model to switch to loads.
-    var loading = false
+    let loading: Bool
 }
 
 extension AppModel {
@@ -79,16 +71,15 @@ extension AppModel {
     func askAboutImages(_ need: ImageNeed) async -> ChatModel? {
         let files = localModels, home = dataHome, inUse = server?.modelPath, memory = CardMemory.now(loaded: loaded.servers.map(\.use))
         let best = await Task.detached { ImageCandidate.best(ImageCandidate.find(files, inUse: inUse, memory: memory, home: home)) }.value
-        guard running, !Task.isCancelled else { return nil }
+        guard running, !Task.isCancelled, let questions else { return nil }
         let card = ImageCard(model: modelName, need: need, suggestion: best)
-        NSApp.requestUserAttention(.informationalRequest)
-        notify("Mason needs your answer", card.title)
-        return await withCheckedContinuation { imageAsk = ImageAsk(card: card, answer: $0) }
+        if case .model(let chosen) = await questions.ask(.images(card)) { return chosen }
+        return nil
     }
 
     /// The card's answer. Switching loads the suggested model in place of the one in use, and the request goes on with it.
     func answerImages(switching: Bool) {
-        guard let ask = imageAsk, !ask.loading else { return }
+        guard let ask = imageAsk, !ask.loading, answers(ask.id) else { return }
         guard switching else { endImageAsk(nil); return }
         guard let wanted = ask.card.suggestion, let item = localModels.first(where: { $0.path == wanted.path }) else {
             // Nothing to suggest: the page shows what is here and on Hugging Face. The card waits, and the request goes
@@ -100,12 +91,12 @@ extension AppModel {
         if loaded.file(item.path)?.isRunning == true { pick(item); return }
         guard modelBusy == nil else { notice = "Wait for the model work in progress to finish, then switch."; return }
         let before = server.map { (model: $0.model, setup: $0.setup) }
-        imageAsk?.loading = true
+        imageModelLoading = true
         start(item, waiting: true)
         Task {
             await modelTask?.value
             // It did not start, and the model the request was using made room for it: that one comes back.
-            if server == nil, let before, imageAsk != nil {
+            if server == nil, let before, imageQuestion != nil {
                 start(before.model, setup: before.setup, waiting: true)
                 await modelTask?.value
             }
@@ -115,7 +106,7 @@ extension AppModel {
 
     /// A model that reads images came into use while the card waits: the request goes on with it.
     func goOnWithImages() {
-        guard let ask = imageAsk, !ask.loading, let current = endpoint, let client = try? OpenAIClient(current) else { return }
+        guard imageQuestion != nil, !imageModelLoading, let current = endpoint, let client = try? OpenAIClient(current) else { return }
         let file = server?.model, home = dataHome
         Task {
             let reads: Bool
@@ -126,9 +117,10 @@ extension AppModel {
     }
 
     func endImageAsk(_ chosen: ChatModel?) {
-        guard let ask = imageAsk else { return }
-        imageAsk = nil
-        ask.answer.resume(returning: chosen)
+        imageModelLoading = false
+        guard let question = imageQuestion else { return }
+        questions?.resolve(question.id, chosen.map { .model($0) } ?? .no)
+        questionsChanged()
     }
 
     // MARK: thinking
@@ -136,7 +128,7 @@ extension AppModel {
     /// The Thinking button: kept with the session, or with the chat. It never reloads the model.
     func setThinking(_ level: ThinkingLevel, chat: Bool) {
         if chat { setChatThinking(level); return }
-        guard var current = session else { return }
+        guard var current = editable() else { return }
         current.reasoning = level.saved
         save(current)
     }
@@ -205,7 +197,7 @@ extension AppModel {
             if !up || loaded.servers.contains(where: { !$0.isRunning }) { await refreshModels() }
         } else if composerGate.blocksSend {
             let found = await LocalServers.detect()
-            if !found.isEmpty { await refreshModels() }
+            if takeover.candidate(in: found, last: nil) != nil { await refreshModels() }
         }
     }
 
@@ -214,37 +206,7 @@ extension AppModel {
 
     func loadFailed(_ model: LocalModel, _ error: Error) {
         modelFailure = ModelFailure(model: model, name: model.displayName, reason: describe(error), tooOld: error as? RuntimeTooOld)
-        cancelHeldMessage()
-    }
-
-    // MARK: held messages
-
-    func hold(_ text: String, chat: Bool) {
-        guard !text.isEmpty else { return }
-        heldMessage = HeldMessage(text: text, chat: chat, conversation: chat ? chatSelection : selection)
-        if chat { chatDraft = "" } else { draft = "" }
-    }
-
-    /// Sends the held message now that the model is ready.
-    func sendHeld() {
-        guard let held = heldMessage else { return }
-        heldMessage = nil
-        if held.chat {
-            if let id = held.conversation { chatSelection = id }
-            chatDraft = held.text
-            sendChat()
-        } else {
-            if let id = held.conversation { selection = id }
-            draft = held.text
-            send()
-        }
-    }
-
-    /// The composer's Cancel: the held message goes back into the box, unsent.
-    func cancelHeldMessage() {
-        guard let held = heldMessage else { return }
-        heldMessage = nil
-        if held.chat { if chatDraft.isEmpty { chatDraft = held.text } } else if draft.isEmpty { draft = held.text }
+        giveBackHeld()
     }
 
     // MARK: picking a model
@@ -383,7 +345,7 @@ extension AppModel {
                         self.updateCard = .downloading(version: release.version, done: done, total: total)
                     }
                 }
-                self?.preparedUpdate = prepared
+                self?.waitingUpdate.ready(prepared)
                 self?.updateCard = .ready(version: release.version)
             } catch is CancellationError {
                 self?.updateCard = .available(release)
@@ -424,7 +386,7 @@ extension AppModel {
     /// Restart now: stops the models this app started, puts the update in place and reopens Mason on this session.
     /// While a run is working it waits for the run to end.
     func restartForUpdate() {
-        guard preparedUpdate != nil else { return }
+        guard waitingUpdate.update != nil else { return }
         if runWorking {
             guard !restartPending else { return }
             restartPending = true
@@ -436,7 +398,7 @@ extension AppModel {
             }
             return
         }
-        guard let prepared = preparedUpdate else { return }
+        guard let prepared = waitingUpdate.take(quitting: false) else { return }
         AppUpdate.rememberSession(selection, home: dataHome)
         loaded.stopAll()
         do {
@@ -450,12 +412,12 @@ extension AppModel {
 
     /// When I quit: the update goes in place as Mason quits, without reopening it.
     func installUpdateWhenQuitting() {
-        guard preparedUpdate != nil else { return }
-        installOnQuit = true
+        waitingUpdate.chooseQuitting()
+        restartPending = false
         guard quitObserver == nil else { return }
         quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.installOnQuit, let prepared = self.preparedUpdate else { return }
+                guard let self, let prepared = self.waitingUpdate.take(quitting: true) else { return }
                 try? AppUpdate.installNow(prepared, waitFor: ProcessInfo.processInfo.processIdentifier, relaunch: false, home: self.dataHome)
             }
         }
@@ -463,14 +425,14 @@ extension AppModel {
 
     /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
     func setUpdateChecks(_ on: Bool) {
-        UpdateCheck.setEnabled(on, home: dataHome)
+        do { try UpdateCheck.setEnabled(on, home: dataHome) } catch { notice = describe(error); return }
         refreshUpdateNotice()
         if on { startUpdateCheck() }
     }
 
     /// Settings, General: Install updates automatically.
     func setAutoInstallUpdates(_ on: Bool) {
-        UpdateCheck.setAutoInstall(on, home: dataHome)
+        do { try UpdateCheck.setAutoInstall(on, home: dataHome) } catch { notice = describe(error) }
         refreshUpdateNotice()
     }
 }

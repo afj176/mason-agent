@@ -4,6 +4,7 @@
 // Nothing here is final: the user's own commit is. The app and the CLI both read from here.
 #pragma once
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,8 @@ struct Defaults {
     bool commit = false;
 };
 Defaults defaults(const fs::path& home);
+/// Says that they can't be read; empty when they can. The ones above are used until then, and can't be changed.
+std::string defaults_problem(const fs::path& home);
 void save_defaults(const fs::path& home, const Defaults& chosen);
 
 /// The session's choice, or the default when it has none.
@@ -36,22 +39,26 @@ bool commits(const Session& session, const fs::path& home);
 /// is; Ask (the older word) also sets the review-edits permission, the Ask before changes level.
 void set_mode(Session& session, Mode mode);
 
-/// One file the session changed, across its requests that were not undone: as it was before the session first
-/// touched it, and Mason's latest version.
+/// One file the session changed, across its requests that were not undone: as the user last left it before Mason changed
+/// it (docs/design/review-fixes.md §2), and Mason's latest version.
 struct File {
     std::string path;
     std::optional<std::string> before, after;  ///< Nothing when the file did not exist (before) or was deleted (after).
     bool created = false, deleted = false, opaque = false, by_command = false;
+    bool before_read = true, after_read = true;  ///< False when Mason's own copy of that side is gone.
     int added = 0, removed = 0;
     std::string state;    ///< "", "kept" or "undone"
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
     std::string turn;     ///< The latest request that changed it.
+    std::string began;    ///< The request the change begins with; empty when it begins with a step of the user's.
+    bool saved = false;   ///< It begins at a version the user saved while that request ran.
     bool outside = false; ///< Not one of the session's changes: a file Git shows as not committed.
 };
 /// The session's changed files in the order they were first changed. `home` reads large and binary files' contents.
 std::vector<File> files(const Session& session, const fs::path& home);
-/// The files one request changed (for its result card), with their decisions.
-std::vector<File> files_of(const Session& session, const fs::path& home, const std::string& turn_id);
+/// The files one request changed (for its result card), with their decisions. Without `design` they are as the request
+/// itself left them, whatever the user did in the Design tab after it.
+std::vector<File> files_of(const Session& session, const fs::path& home, const std::string& turn_id, bool design = true);
 /// "1 kept · 1 undone · 4 to go. Nothing is final until you commit."
 std::string tally(const std::vector<File>& files);
 /// True when the session left changes to review: Review when done, and a file not yet kept or undone.
@@ -66,16 +73,20 @@ struct Hunk {
 };
 std::vector<Hunk> hunks(const std::optional<std::string>& before, const std::string& after);
 
-/// What an operation did, in plain words: the files it changed, the ones it left alone because they changed since.
+/// What an operation did, in plain words: the files it changed, the ones it left alone because they changed since, and
+/// the ones it could not put back, each with the reason.
 struct Outcome {
     std::vector<std::string> done, conflicts;
     std::string message;
-    bool ok() const { return conflicts.empty(); }
+    std::vector<std::pair<std::string, std::string>> kept = {};
+    std::vector<std::string> saved = {};  ///< Of `done`, those that went back to a version the user saved during the run.
+    bool ok() const { return conflicts.empty() && kept.empty(); }
 };
 /// Marks a file's change decided; nothing on disk changes.
 Outcome keep_file(Session& session, const fs::path& home, const std::string& path);
 Outcome keep_all(Session& session, const fs::path& home);
-/// Puts the file back as it was before this session (deletes a file Mason created).
+/// Puts the file back as the user last had it (deletes a file Mason created). A file Mason can't put back stays as
+/// it is and is named with the reason (docs/design/review-fixes.md §2 and §3).
 Outcome undo_file(Session& session, const fs::path& home, const std::string& path);
 /// Every file not yet kept, put back.
 Outcome undo_all(Session& session, const fs::path& home);
@@ -85,7 +96,10 @@ Outcome undo_part(Session& session, const fs::path& home, const std::string& pat
 Outcome undo_run(Session& session, const fs::path& home, const std::string& turn_id);
 /// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch,
 /// docs/design/agent-loop.md §10): Mason's version of each file the run changed, its commands' changes included, and
-/// never an edit the user made meanwhile. The user's git settings, signing included, apply.
+/// never an edit the user made meanwhile. It goes on top of the current commit and holds only what that one does not
+/// have yet; when nothing is left it says nothing (docs/design/review-fixes.md §3). A file with other uncommitted changes
+/// (Turn::others) stays out and is named. In a project that is a folder inside a repository, only files of that folder are
+/// committed, and named from there. The user's git settings, signing included, apply, with programs only they chose (§4).
 Outcome commit(const Session& session, const fs::path& home, const Turn& turn);
 /// The commit message: a short summary from the run's answer (or, when it says too little, from the files), then the files.
 std::string commit_message(const std::string& answer, const std::vector<File>& files);
@@ -136,7 +150,8 @@ struct RewindPlan {
     size_t turn = 0;
     std::string request;            ///< The request's text, which goes back in the box.
     std::string quote;              ///< `“Make the atmosphere slider bigger…” and everything after it.`
-    std::vector<RewindFile> files;  ///< The files this and later requests changed that are not undone.
+    /// The files this and later requests changed, without what is undone and what the user changed in the Design tab since.
+    std::vector<RewindFile> files;
     int replies = 0;                ///< The requests removed from the conversation (this one and every later one).
     /// "Undo 2 files and remove 2 replies", "Keep the conversation, put the files back", "Keep the files as they are now".
     std::string detail(Rewind what) const;
@@ -146,7 +161,7 @@ std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& ho
 /// Rewinds to before request `turn`. Files: each later request's files go back as Undo run puts them back, newest first,
 /// and a file changed outside Mason since is left as it is and named. Conversation: that request and every later one
 /// leave the session (messages, steps and turns), so the model no longer sees them. The caller puts the request's text
-/// back in the box.
+/// back in the box. Throws, with nothing changed, when the place to cut the conversation at isn't known.
 Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what);
 /// The CLI's list: one line per request, newest last: "Lets build a 5 page website…" and "6 files".
 std::vector<std::pair<std::string, std::string>> rewind_choices(const Session& session, const fs::path& home);

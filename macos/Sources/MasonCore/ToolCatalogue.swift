@@ -68,7 +68,7 @@ public enum ToolCatalogue {
 
     /// The tools switched off for a project.
     public static func disabled(_ workspace: Workspace, home: URL = DataHome.url) -> Set<String> {
-        Set((Policies.load(home: home, workspace: workspace.root.path)?.disabledTools ?? []).map(Agent.offeredName))
+        Set((Policies.load(home: home, workspace: workspace.project)?.disabledTools ?? []).map(Agent.offeredName))
     }
 
     /// Switches a tool on or off for this project through its policy's disabledTools.

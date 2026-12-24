@@ -2,14 +2,19 @@
 
 #include <curl/curl.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <regex>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "model.hpp"
+#include "programs.hpp"
+#include "rx.hpp"
+#include "saved_file.hpp"
 
 extern char** environ;
 
@@ -55,7 +60,7 @@ int stop_when_cancelled(void* token, curl_off_t, curl_off_t, curl_off_t, curl_of
     return is_cancelled(*static_cast<const CancelToken*>(token)) ? 1 : 0;
 }
 
-bool hex64(const std::string& text) { return std::regex_match(text, std::regex("[a-f0-9]{64}")); }
+bool hex64(const std::string& text) { return rx::regex_match(text, rx::regex("[a-f0-9]{64}")); }
 
 /// The first line of release notes that says something, without Markdown marks.
 std::string first_line(const std::string& body) {
@@ -113,14 +118,7 @@ std::pair<int, std::string> run(const std::vector<std::string>& arguments, const
 }
 
 /// A program on the PATH (or in the usual folders), or empty.
-std::string program_named(const std::string& name) {
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin:/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    return "";
-}
+std::string program_named(const std::string& name) { return programs::find(name, "", {"/usr/local/bin", "/usr/bin", "/bin"}); }
 
 std::string last_line(const std::string& output) {
     std::vector<std::string> lines = split(output, '\n', false);
@@ -153,35 +151,46 @@ bool newer(const std::string& latest, const std::string& installed) {
     return a && b && *a > *b;
 }
 
-State load(const fs::path& home) {
+namespace {
+constexpr const char* kSettings = "The settings for updates";
+State state_from(const json& saved) {
     State state;
-    std::error_code failure;
-    if (home.empty() || !fs::exists(cache_path(home), failure)) return state;
-    try {
-        const json value = json::parse(read_file(cache_path(home)), nullptr, false);
-        if (!value.is_object()) return state;
-        if (value.contains("enabled") && value["enabled"].is_boolean()) state.enabled = value["enabled"].get<bool>();
-        if (value.contains("automatic") && value["automatic"].is_boolean()) state.automatic = value["automatic"].get<bool>();
-        if (value.contains("checkedAt") && value["checkedAt"].is_string()) state.checked_at = from_iso(value["checkedAt"].get<std::string>());
-        state.latest = value.value("latest", "");
-        state.url = value.value("url", "");
-        state.notes = value.value("notes", "");
-        state.dismissed = value.value("dismissed", "");
-        if (value.contains("assets") && value["assets"].is_array()) {
-            for (const json& item : value["assets"]) {
-                if (!item.is_object()) continue;
-                Asset asset{item.value("name", ""), item.value("url", ""), item.value("sha256", ""), item.value("size", int64_t{0})};
-                // The cache is checked again: only this project's pinned files survive it.
-                if (parse(state.latest) && pinned(asset.url, "v" + state.latest, asset.name)) state.assets.push_back(asset);
-                else if (parse(state.latest) && pinned(asset.url, state.latest, asset.name)) state.assets.push_back(asset);
-            }
+    const json value = saved_file::object(saved);
+    state.enabled = value.value("enabled", true);
+    state.automatic = value.value("automatic", false);
+    state.checked_at = value.contains("checkedAt") ? from_iso(value["checkedAt"].get<std::string>()) : 0;
+    state.latest = value.value("latest", "");
+    state.url = value.value("url", "");
+    state.notes = value.value("notes", "");
+    state.dismissed = value.value("dismissed", "");
+    if (value.contains("assets") && value["assets"].is_array()) {
+        for (const json& item : value["assets"]) {
+            if (!item.is_object()) continue;
+            Asset asset{item.value("name", ""), item.value("url", ""), item.value("sha256", ""), item.value("size", int64_t{0})};
+            // The cache is checked again: only this project's pinned files survive it.
+            if (parse(state.latest) && pinned(asset.url, "v" + state.latest, asset.name)) state.assets.push_back(asset);
+            else if (parse(state.latest) && pinned(asset.url, state.latest, asset.name)) state.assets.push_back(asset);
         }
-        if (!state.url.empty() && !starts_with(state.url, kPages)) state.url.clear();
-    } catch (const std::exception&) {
-        // A damaged cache is the same as none.
     }
+    if (!state.url.empty() && !starts_with(state.url, kPages)) state.url.clear();
     return state;
 }
+State to_change(const fs::path& home) { return saved_file::to_change(cache_path(home), kSettings, state_from); }
+}  // namespace
+
+State load(const fs::path& home) {
+    if (home.empty()) return {};
+    try {
+        return saved_file::read(cache_path(home), kSettings, state_from);
+    } catch (const std::exception&) {
+        // Checking may have been switched off, so nothing is asked until it can be read again.
+        State unknown;
+        unknown.enabled = false;
+        return unknown;
+    }
+}
+
+std::string problem(const fs::path& home) { return home.empty() ? "" : saved_file::problem(cache_path(home), kSettings, state_from); }
 
 void save(const State& state, const fs::path& home) {
     json value = {{"enabled", state.enabled}, {"automatic", state.automatic}};
@@ -194,24 +203,23 @@ void save(const State& state, const fs::path& home) {
         value["assets"] = json::array();
         for (const Asset& asset : state.assets) value["assets"].push_back(asset_json(asset));
     }
-    fs::create_directories(home);
-    write_file_atomic(cache_path(home), value.dump(2));
+    saved_file::write(cache_path(home), value.dump(2), kSettings, state_from);
 }
 
 void set_enabled(bool on, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.enabled = on;
     save(state, home);
 }
 
 void set_automatic(bool on, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.automatic = on;
     save(state, home);
 }
 
 void dismiss(const std::string& version, const fs::path& home) {
-    State state = load(home);
+    State state = to_change(home);
     state.dismissed = version;
     save(state, home);
 }
@@ -225,16 +233,16 @@ bool pinned(const std::string& url, const std::string& tag, const std::string& n
 
 std::string sum_for(const std::string& sums, const std::string& name) {
     for (const std::string& line : split(sums, '\n', false)) {
-        static const std::regex entry(R"(^\s*([A-Fa-f0-9]{64})\s+\*?(\S+)\s*$)");
-        std::smatch match;
+        static const rx::regex entry(R"(^\s*([A-Fa-f0-9]{64})\s+\*?(\S+)\s*$)");
+        rx::smatch match;
         const std::string text = line;
-        if (std::regex_match(text, match, entry) && match[2].str() == name) return to_lower(match[1].str());
+        if (rx::regex_match(text, match, entry) && match[2].str() == name) return to_lower(match[1].str());
     }
     return "";
 }
 
 std::optional<Release> parse_release(const std::string& body) {
-    const json value = json::parse(body, nullptr, false);
+    const json value = outside_json(body);
     if (!value.is_object() || !value.contains("tag_name") || !value["tag_name"].is_string()) return std::nullopt;
     const std::string tag = trim(value["tag_name"].get<std::string>());
     if (!parse(tag)) return std::nullopt;
@@ -350,7 +358,15 @@ std::string notice(const State& state, bool respect_dismissed) {
 fs::path self() {
     std::error_code failure;
     const fs::path program = fs::read_symlink("/proc/self/exe", failure);
-    return failure ? fs::path() : program;
+    return failure ? fs::path() : program_path(program);
+}
+
+fs::path program_path(const fs::path& said) {
+    static const std::string replaced = " (deleted)";
+    const std::string path = said.string();
+    std::error_code failure;
+    if (!ends_with(path, replaced) || fs::exists(said, failure)) return said;
+    return path.substr(0, path.size() - replaced.size());
 }
 
 fs::path prefix_of(const fs::path& program) { return program.parent_path().parent_path(); }
@@ -482,7 +498,9 @@ std::string install(const fs::path& file, Kind kind, const fs::path& program) {
     if (const auto [status, output] = run({tar, "-xzf", file.string(), "-C", temp.string()}); status != 0) throw Error("The update could not be unpacked: " + last_line(output));
     fs::path script;
     std::error_code failure;
-    for (fs::recursive_directory_iterator it(temp, failure), end; !failure && it != end && it.depth() <= 1; it.increment(failure)) {
+    // At the top or in the one folder the archive has; the folders beside it are listed in any order.
+    for (fs::recursive_directory_iterator it(temp, failure), end; !failure && it != end; it.increment(failure)) {
+        if (it.depth() >= 1) it.disable_recursion_pending();
         if (it->path().filename() == "install.sh" && it->is_regular_file()) { script = it->path(); break; }
     }
     if (script.empty()) throw Error("The update has no install.sh.");
@@ -499,8 +517,9 @@ fs::path relaunch_target(Kind kind, const fs::path& program) {
 }
 
 namespace {
-/// Starts `arguments` in a new session, after `delay` seconds, and does not wait for it.
-void detach(const std::vector<std::string>& arguments, unsigned delay) {
+/// Starts `arguments` in a new session and does not wait for it. With `ends`, a pipe, it starts when nobody holds the
+/// pipe's second end any more, or after `longest` seconds.
+void detach(const std::vector<std::string>& arguments, const int* ends = nullptr, int longest = 0) {
     std::vector<char*> argv;
     for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
@@ -508,12 +527,20 @@ void detach(const std::vector<std::string>& arguments, unsigned delay) {
     if (child == 0) {
         setsid();
         if (fork() == 0) {
+            if (ends) {
+                close(ends[1]);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(longest);
+                pollfd other{ends[0], POLLIN, 0};
+                while (true) {
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                    if (left <= 0 || poll(&other, 1, static_cast<int>(left)) >= 0 || errno != EINTR) break;
+                }
+            }
             for (int fd = 3; fd < 1024; fd++) close(fd);
             const int null = ::open("/dev/null", O_RDWR);
             dup2(null, 0);
             dup2(null, 1);
             dup2(null, 2);
-            if (delay) sleep(delay);
             execvp(argv[0], argv.data());
             _exit(127);
         }
@@ -523,11 +550,18 @@ void detach(const std::vector<std::string>& arguments, unsigned delay) {
 }
 }  // namespace
 
-void relaunch_later(const fs::path& program) { detach({program.string()}, 1); }
+void relaunch_after_exit(const fs::path& program, int longest) {
+    if (access(program.c_str(), X_OK) != 0) throw Error("The new version is installed, but not where this one was. Close Mason and open it from your applications.");
+    // The second end stays open in this process alone, and closes when it has ended.
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) throw Error("The new version is installed, but Mason can't start it by itself. Close Mason and open it from your applications.");
+    detach({program.string()}, ends, longest);
+    close(ends[0]);
+}
 
 void open(const std::string& target) {
     const std::string opener = program_named("xdg-open");
-    if (!opener.empty()) detach({opener, target}, 0);
+    if (!opener.empty()) detach({opener, target});
 }
 
 std::string command(const std::string& rest, const fs::path& home, const std::function<std::string()>& get) {
@@ -541,6 +575,7 @@ std::string command(const std::string& rest, const fs::path& home, const std::fu
         return "Update checks are off. Mason will not ask GitHub for new releases.";
     }
     if (!word.empty()) return "/update          Check for a newer Mason release now\n/update install  Download, verify and install it\n/update on       Check once a day (the default)\n/update off      Never check";
+    if (const std::string unread = updates::problem(home); !unread.empty()) throw Error(unread);
     if (!load(home).enabled) return "Update checks are off. /update on switches them back on.";
     std::string problem;
     const State state = check(home, true, std::time(nullptr), get, &problem);

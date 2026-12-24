@@ -31,11 +31,17 @@ public sealed partial class MainWindow
     async Task ShowAddTools(string? workspace, AddToolsSection start = AddToolsSection.Skills)
     {
         if (dialogOpen) return;
-        dialogOpen = true;
         using var closing = new CancellationTokenSource();
         try
         {
-            var scope = workspace == null ? null : new CodeWorkspace(workspace);
+            // The project's folder can be deleted, moved or on a drive that isn't connected. Only its own skills need it.
+            CodeWorkspace? scope = null; var missing = new InfoBar { IsClosable = false, IsOpen = false, Severity = InfoBarSeverity.Warning };
+            try { if (workspace != null) scope = new CodeWorkspace(workspace); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                missing.Message = (e is DirectoryNotFoundException ? "The project’s folder is not there: " + workspace + "." : e.Message) + " Skills for this project need it; the rest can be added.";
+                missing.IsOpen = true;
+            }
             var status = new InfoBar { IsClosable = true, IsOpen = false };
             void Say(string message, InfoBarSeverity severity = InfoBarSeverity.Success) { status.Message = message; status.Severity = severity; status.IsOpen = true; }
             void Fail(Exception e) => Say(e.Message, InfoBarSeverity.Error);
@@ -59,15 +65,17 @@ public sealed partial class MainWindow
                 AddToolsSection.Extensions => Stack(Muted("An extension bundles skills, connectors and commands. Installing one adds them all, each still switchable on its own.", 14), ExtensionsSection(Say, Fail, closing.Token)),
                 _ => Stack(Muted("Mason hands each edited file to its language's server and gives the errors it reports back to the model. Install uses that language's own tool.", 14), LanguagesSection(scope, Say, Fail, closing.Token)),
             };
+            // A look at another section leaves what was typed in this one (docs/design/review-fixes.md §25).
+            var panes = new Dictionary<AddToolsSection, FrameworkElement>();
             list.SelectionChanged += (_, _) =>
             {
                 if (list.SelectedIndex < 0) return;
-                status.IsOpen = false;
-                try { host.Content = Section(AddToolsSections[list.SelectedIndex].Section); }
+                status.IsOpen = false; var section = AddToolsSections[list.SelectedIndex].Section;
+                try { host.Content = panes.TryGetValue(section, out var pane) ? pane : panes[section] = Section(section); }
                 catch (Exception e) { Fail(e); }
             };
             list.SelectedIndex = Array.FindIndex(AddToolsSections, s => s.Section == start);
-            var body = new ScrollViewer { Content = Stack(status, host), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 12, 0) };
+            var body = new ScrollViewer { Content = Stack(missing, status, host), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 12, 0) };
             var layout = new Grid { ColumnSpacing = 20, Height = 480 };
             layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -75,9 +83,9 @@ public sealed partial class MainWindow
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Add tools", Content = layout, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close };
             dialog.Resources["ContentDialogMaxWidth"] = 900.0;
             layout.Width = 780;
-            await dialog.ShowAsync();
+            await ShowDialog(dialog);
         }
-        finally { closing.Cancel(); dialogOpen = false; }
+        finally { closing.Cancel(); }
     }
 
     /// <summary>Skills: what a skill is, New skill… (the new-skill form inline) and Show skills folder.</summary>
@@ -110,7 +118,7 @@ public sealed partial class MainWindow
             {
                 var path = scope == null ? Path.Combine(Store.Root, "skills") : Path.Combine(scope.Root, ".mason", "skills");
                 Directory.CreateDirectory(path);
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CodePrograms.Explorer, "\"" + path + "\"") { UseShellExecute = true });
             }
             catch (Exception e) { fail(e); }
         });
@@ -124,12 +132,16 @@ public sealed partial class MainWindow
         intro.TextWrapping = TextWrapping.Wrap;
         var name = new TextBox { Header = "Name", PlaceholderText = "docs", MaxLength = 64 };
         var kind = new Segmented("How it runs", new (string Label, string? Glyph)[] { ("Local program", "\uE756"), ("HTTP or HTTPS", "\uE774") }, 0);
-        var program = new TextBox { Header = "Program and arguments", PlaceholderText = "\"C:\\Tools\\docs-mcp.exe\" --stdio", MinWidth = 320 };
+        var program = new TextBox { Header = "Program and arguments", PlaceholderText = "npx -y docs-mcp, or \"C:\\Tools\\docs-mcp.exe\" --stdio", MinWidth = 320 };
+        // docs/design/review-fixes.md §20: what the program finds in its environment, next to where an address has its headers.
+        var variables = new TextBox { Header = "Environment (one per line, NAME=value)", PlaceholderText = "API_KEY=${API_KEY}", AcceptsReturn = true, MinHeight = 48 };
+        var variablesNote = Muted("Values are kept in Mason's data folder on this computer. ${NAME} is read from your environment when the server starts.", 12);
+        variablesNote.TextWrapping = TextWrapping.Wrap;
         var browse = Button("Browse…", async (_, _) =>
         {
             try
             {
-                var picker = new FileOpenPicker(AppWindow.Id); picker.FileTypeFilter.Add(".exe");
+                var picker = new FileOpenPicker(AppWindow.Id); foreach (var ending in new[] { ".exe", ".cmd", ".bat" }) picker.FileTypeFilter.Add(ending);
                 var file = await picker.PickSingleFileAsync();
                 if (file != null) program.Text = "\"" + file.Path + "\"" + (SplitCommandLine(program.Text) is { Length: > 1 } words ? " " + string.Join(' ', words.Skip(1).Select(Quote)) : "");
             }
@@ -144,15 +156,15 @@ public sealed partial class MainWindow
         toolNote.TextWrapping = TextWrapping.Wrap;
         var chosen = new HashSet<string>(StringComparer.Ordinal);
         var programRow = Row(program, browse);
-        void Arrange() { programRow.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
+        void Arrange() { programRow.Visibility = variables.Visibility = variablesNote.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
         kind.Changed += _ => Arrange(); Arrange();
         McpRegistration Draft()
         {
             if (kind.Selected == 0)
             {
                 var words = SplitCommandLine(program.Text);
-                if (words.Length == 0) throw new ArgumentException("Give the program's full path, then its arguments.");
-                return new(name.Text.Trim(), "", chosen.ToArray(), words[0], words[1..]);
+                if (words.Length == 0) throw new ArgumentException("Give the program, then its arguments.");
+                return new(name.Text.Trim(), "", chosen.ToArray(), CodeMcpPrograms.Require(words[0]), words[1..], Env: CodeMcpEnvironment.Parse(variables.Text));
             }
             return new(name.Text.Trim(), address.Text.Trim(), chosen.ToArray(), Headers: CodeMcpRegistry.ParseHeaders(headers.Text));
         }
@@ -192,29 +204,17 @@ public sealed partial class MainWindow
                 if (all.Any(s => s.Name.Equals(server.Name, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("A connector named " + server.Name + " is already added.");
                 all.Add(server); CodeMcpRegistry.Save(Store.Root, all);
                 say("Added " + server.Name + (server.Tools.Length == 0 ? ". It has no tools Mason may call yet." : " with " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") + "."), InfoBarSeverity.Success);
-                name.Text = program.Text = address.Text = headers.Text = ""; tools.Children.Clear(); chosen.Clear();
+                name.Text = program.Text = variables.Text = address.Text = headers.Text = ""; tools.Children.Clear(); chosen.Clear();
                 toolNote.Text = "Find its tools lists what the server offers. Choose the ones Mason may call.";
             }
             catch (Exception e) { fail(e); }
         }, true);
-        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, address, headers, find, toolNote, tools, add);
+        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, variables, variablesNote, address, headers, find, toolNote, tools, add);
     }
 
     static string Quote(string word) => word.Contains(' ') || word.Length == 0 ? "\"" + word + "\"" : word;
 
-    /// <summary>Splits "C:\Program Files\x.exe" --flag "two words" into words, keeping quoted spaces.</summary>
-    internal static string[] SplitCommandLine(string text)
-    {
-        var words = new List<string>(); var current = new System.Text.StringBuilder(); bool quoted = false, any = false;
-        foreach (var c in text.Trim())
-        {
-            if (c == '"') { quoted = !quoted; any = true; continue; }
-            if (char.IsWhiteSpace(c) && !quoted) { if (current.Length > 0 || any) words.Add(current.ToString()); current.Clear(); any = false; continue; }
-            current.Append(c);
-        }
-        if (current.Length > 0 || any) words.Add(current.ToString());
-        return words.ToArray();
-    }
+    static string[] SplitCommandLine(string text) => CodeMcpPrograms.Words(text);
 
     /// <summary>Installed extensions with Choose extension…, Enable or disable and Uninstall. Shared by Settings and Add tools.</summary>
     FrameworkElement ExtensionsSection(Action<string, InfoBarSeverity> say, Action<Exception> fail, CancellationToken cancellation)
@@ -222,17 +222,19 @@ public sealed partial class MainWindow
         var bundles = new ListView { MaxHeight = 220, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(bundles, "Installed extensions");
         var bundleInfo = new TextBlock { Style = Token("MasonMono"), MaxLines = 14, TextTrimming = TextTrimming.CharacterEllipsis };
-        InstalledBundle[] packages = [];
+        InstalledBundle[] packages = []; (string Name, string Line)[] damaged = [];
         Button toggle = null!, uninstall = null!;
         void Refresh()
         {
-            try { packages = CodeBundles.List(Store.Root); } catch (Exception e) { fail(e); packages = []; }
-            bundles.ItemsSource = packages.Length == 0 ? new[] { "No extensions installed yet." } : packages.Select(b => b.Package.Name + " " + b.Package.Version + " · " + (b.Enabled ? "Enabled" : "Disabled")).ToArray();
-            bundles.IsEnabled = packages.Length > 0;
-            toggle.IsEnabled = uninstall.IsEnabled = packages.Length > 0;
+            try { packages = CodeBundles.List(Store.Root); damaged = CodeBundles.Damaged(Store.Root); } catch (Exception e) { fail(e); packages = []; damaged = []; }
+            int count = packages.Length + damaged.Length;
+            bundles.ItemsSource = count == 0 ? new[] { "No extensions installed yet." } : packages.Select(b => b.Package.Name + " " + b.Package.Version + " · " + (b.Enabled ? "Enabled" : "Disabled")).Concat(damaged.Select(b => b.Line)).ToArray();
+            bundles.IsEnabled = count > 0;
+            toggle.IsEnabled = uninstall.IsEnabled = count > 0;
             bundleInfo.Text = "";
         }
-        bundles.SelectionChanged += (_, _) => { if (bundles.SelectedIndex >= 0 && bundles.SelectedIndex < packages.Length) bundleInfo.Text = JsonSerializer.Serialize(packages[bundles.SelectedIndex].Package, new JsonSerializerOptions { WriteIndented = true }); };
+        // One that can't be read can only be uninstalled, or installed again.
+        bundles.SelectionChanged += (_, _) => { toggle.IsEnabled = bundles.SelectedIndex < packages.Length; if (bundles.SelectedIndex >= 0) bundleInfo.Text = bundles.SelectedIndex >= packages.Length ? "" : JsonSerializer.Serialize(packages[bundles.SelectedIndex].Package, new JsonSerializerOptions { WriteIndented = true }); };
         Button choose = null!;
         choose = IconButton("\uE8B5", "Choose extension…", async (_, _) =>
         {
@@ -257,11 +259,11 @@ public sealed partial class MainWindow
         toggle = Button("Enable or disable", (_, _) => { try { if (bundles.SelectedIndex < 0 || bundles.SelectedIndex >= packages.Length) return; var b = packages[bundles.SelectedIndex]; CodeBundles.Save(Store.Root, b.Package, !b.Enabled); Refresh(); } catch (Exception e) { fail(e); } });
         uninstall = Button("Uninstall", (_, _) =>
         {
-            if (bundles.SelectedIndex < 0 || bundles.SelectedIndex >= packages.Length) return;
-            var b = packages[bundles.SelectedIndex];
+            int at = bundles.SelectedIndex; if (at < 0 || at >= packages.Length + damaged.Length) return;
+            var name = at < packages.Length ? packages[at].Package.Name : damaged[at - packages.Length].Name;
             var confirm = Fluent.Acrylic(new Flyout());
-            confirm.Content = Stack(new TextBlock { Text = "Uninstall " + b.Package.Name + "?", Style = Token("MasonBodyStrong") },
-                Row(Button("Uninstall", (_, _) => { try { CodeBundles.Remove(Store.Root, b.Package.Name); Refresh(); say("Uninstalled " + b.Package.Name + ".", InfoBarSeverity.Success); } catch (Exception e) { fail(e); } confirm.Hide(); }, true), Button("Cancel", (_, _) => confirm.Hide())));
+            confirm.Content = Stack(new TextBlock { Text = "Uninstall " + name + "?", Style = Token("MasonBodyStrong") },
+                Row(Button("Uninstall", (_, _) => { try { CodeBundles.Remove(Store.Root, name); Refresh(); say("Uninstalled " + name + ".", InfoBarSeverity.Success); } catch (Exception e) { fail(e); } confirm.Hide(); }, true), Button("Cancel", (_, _) => confirm.Hide())));
             confirm.ShowAt(uninstall);
         });
         Refresh();
@@ -274,20 +276,19 @@ public sealed partial class MainWindow
     /// (Chat) only the full list shows.</summary>
     StackPanel LanguagesSection(CodeWorkspace? scope, Action<string, InfoBarSeverity> say, Action<Exception> fail, CancellationToken cancellation)
     {
-        var mine = new StackPanel { Spacing = 4 };
-        var others = new StackPanel { Spacing = 4 };
+        StackPanel mine = new() { Spacing = 4 }, others = new() { Spacing = 4 }, unread = new();
         var filter = new TextBox { PlaceholderText = "Find a language", Width = 220, HorizontalAlignment = HorizontalAlignment.Left };
         AutomationProperties.SetName(filter, "Find a language");
         FrameworkElement Card(CodeLanguage language)
         {
-            var state = CodeLanguageServers.State(language, Store.Root);
-            var (described, canInstall) = CodeLanguageServers.Described(language, Store.Root);
+            var state = CodeLanguageServers.State(language, Store.Root, scope?.Root);
+            var (described, canInstall) = CodeLanguageServers.Described(language, Store.Root, scope?.Root);
             if (state.Installed != null) return SettingsCard("", language.Name, "Installed · " + state.Installed);
             if (!canInstall) return SettingsCard("", language.Name, described);
             var install = Button("Install", async (sender, _) =>
             {
                 var pressed = (Button)sender; pressed.IsEnabled = false;
-                try { say("Installing the " + language.Name + " server. This can take a few minutes.", InfoBarSeverity.Informational); say(await Task.Run(() => CodeLanguageServers.Install(language, Store.Root, cancellation)), InfoBarSeverity.Success); }
+                try { say("Installing the " + language.Name + " server. This can take a few minutes.", InfoBarSeverity.Informational); say(await Task.Run(() => CodeLanguageServers.Install(language, Store.Root, cancellation, scope?.Root)), InfoBarSeverity.Success); }
                 catch (Exception e) when (e is InvalidOperationException or IOException or OperationCanceledException) { fail(e); }
                 Render();
             });
@@ -299,6 +300,7 @@ public sealed partial class MainWindow
         void Render()
         {
             mine.Children.Clear();
+            unread.Children.Clear(); if (CodeLanguageServers.Problem(Store.Root) is { } problem) unread.Children.Add(UnreadSettings(problem));
             try
             {
                 if (scope != null)
@@ -326,6 +328,7 @@ public sealed partial class MainWindow
         filter.TextChanged += (_, _) => RenderOthers();
         Render();
         var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(unread);
         if (scope != null) { panel.Children.Add(new TextBlock { Text = "In this project", Style = Token("MasonBodyStrong") }); panel.Children.Add(mine); }
         panel.Children.Add(new TextBlock { Text = "All languages", Style = Token("MasonBodyStrong"), Margin = new Thickness(0, scope == null ? 0 : 12, 0, 0) });
         panel.Children.Add(filter); panel.Children.Add(others);

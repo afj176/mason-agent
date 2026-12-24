@@ -55,15 +55,23 @@ public enum NetworkSettings {
     public static let modes = ["ask", "web", "off"]
     public static let modeLabels = ["Default: commands and web ask", "Web only: commands offline, web asks", "Off: no internet"]
 
-    /// The computer's setting: "ask" (unset), "web" or "off".
+    private struct Computer: Codable { var mode: String? }
+    private static func computer(_ home: URL) -> SavedFile<Computer> { SavedFile(home.appendingPathComponent("network.json"), "The internet setting of this computer") }
+
+    /// The computer's setting: "ask" (unset), "web" or "off". While its file can't be read it counts as off, because "off"
+    /// may be what it says (docs/design/review-fixes.md §26).
     public static func mode(home: URL = DataHome.url) -> String {
-        guard let data = try? Data(contentsOf: home.appendingPathComponent("network.json")), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "ask" }
-        switch object["mode"] as? String {
-        case "web": return "web"
-        case "offline", "off": return "off"
-        default: return "ask"
-        }
+        do {
+            switch try computer(home).read()?.mode {
+            case "web": return "web"
+            case "offline", "off": return "off"
+            default: return "ask"
+            }
+        } catch { return "off" }
     }
+
+    /// Why the internet counts as off although nobody may have chosen that; nil when the computer's setting can be read.
+    public static func computerProblem(home: URL = DataHome.url) -> String? { computer(home).problem }
 
     /// A session's setting: its own choice when it has made one, otherwise its project's, otherwise the computer's.
     public static func mode(_ session: Session, home: URL = DataHome.url) -> String {
@@ -77,32 +85,34 @@ public enum NetworkSettings {
 
     /// Saves the computer's setting; "ask" removes it, so the computer is back to the default.
     public static func setComputer(_ mode: String, home: URL = DataHome.url) throws {
-        let file = home.appendingPathComponent("network.json")
+        let saved = computer(home)
         if mode == "web" || mode == "off" {
-            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            try JSONSerialization.data(withJSONObject: ["mode": mode == "web" ? "web" : "offline"]).write(to: file, options: .atomic)
+            try saved.write(JSONEncoder().encode(Computer(mode: mode == "web" ? "web" : "offline")))
         } else {
-            try? FileManager.default.removeItem(at: file)
+            _ = try saved.toChange()
+            try? FileManager.default.removeItem(at: saved.url)
         }
     }
 
     static func projectFile(_ home: URL) -> URL { home.appendingPathComponent("project-network.json") }
+    static func projects(_ home: URL) -> SavedFile<[String: String]> { SavedFile(projectFile(home), "The internet settings of your projects") }
     static func projectKey(_ workspace: String) -> String { URL(fileURLWithPath: workspace).standardizedFileURL.resolvingSymlinksInPath().path }
 
     /// A project's own setting, chosen with "Allow internet for this project"; nil follows the computer's.
     public static func project(home: URL = DataHome.url, workspace: String) -> String? {
-        guard let data = try? Data(contentsOf: projectFile(home)), let all = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        let all = (try? projects(home).read()) ?? [:]
         return all[projectKey(workspace)].flatMap { modes.contains($0) ? $0 : nil }
     }
+    /// Why the projects' own settings can't be read; nil when they can be. Sessions follow the computer's until then.
+    public static func projectsProblem(home: URL = DataHome.url) -> String? { projects(home).problem }
 
     /// Saves a project's setting ("ask", "web" or "off"), which its sessions follow unless they chose their own; nil
     /// removes it.
     public static func setProject(_ mode: String?, home: URL = DataHome.url, workspace: String) throws {
         if let mode, !modes.contains(mode) { throw MasonError("Unknown internet setting \(mode).") }
-        var all = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: projectFile(home)))) ?? [:]
+        var all = try projects(home).toChange() ?? [:]
         all[projectKey(workspace)] = mode
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(all).write(to: projectFile(home), options: .atomic)
+        try projects(home).write(JSONEncoder().encode(all))
     }
 
     /// Whether sandboxed commands in Auto ask for a host (only with "ask"); otherwise they have no network.
@@ -125,41 +135,40 @@ public enum NetworkSettings {
 
     /// The hosts the user chose to always allow for this project. A rule names one host exactly.
     public static func alwaysAllowed(home: URL, workspace: String) -> Set<String> {
-        Set(ApprovalRules(home: home, workspace: workspace).rules.filter { $0.tool == "network" }.map { $0.prefix.lowercased() })
+        Set(ApprovalRules(home: home, workspace: workspace).rules.filter { $0.tool == "network" && $0.deny != true }.map { $0.prefix.lowercased() })
     }
 
     /// Removes a host from a project's always-allowed list.
     public static func forget(_ host: String, home: URL = DataHome.url, workspace: String) throws {
         var rules = ApprovalRules(home: home, workspace: workspace)
-        while let index = rules.rules.firstIndex(where: { $0.tool == "network" && $0.prefix.lowercased() == host.lowercased() }) { try rules.remove(at: index) }
+        try rules.mayChange()
+        while let index = rules.rules.firstIndex(where: { $0.tool == "network" && $0.deny != true && $0.prefix.lowercased() == host.lowercased() }) { try rules.remove(at: index) }
     }
 
     // MARK: the hosts Chat may read without asking, for the whole computer
 
-    static func chatFile(_ home: URL) -> URL { home.appendingPathComponent("chat-hosts.json") }
+    static func chatSaved(_ home: URL) -> SavedFile<[String]> { SavedFile(home.appendingPathComponent("chat-hosts.json"), "The sites always allowed in Chat") }
 
     /// The hosts the user chose to always allow in Chat. They are kept apart from every project's list.
-    public static func chatHosts(home: URL = DataHome.url) -> [String] {
-        guard let data = try? Data(contentsOf: chatFile(home)), let hosts = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return hosts
-    }
+    public static func chatHosts(home: URL = DataHome.url) -> [String] { (try? chatSaved(home).read()) ?? [] }
+    /// Why they can't be read, for where they are listed; nil when they can be.
+    public static func chatHostsProblem(home: URL = DataHome.url) -> String? { chatSaved(home).problem }
 
-    public static func addChatHost(_ host: String, home: URL = DataHome.url) throws {
-        var hosts = chatHosts(home: home).filter { $0 != host.lowercased() }
-        hosts.append(host.lowercased())
-        try saveChatHosts(hosts.sorted(), home: home)
-    }
+    public static func addChatHost(_ host: String, home: URL = DataHome.url) throws { try changeChatHosts(home) { $0 + [host.lowercased()] } }
+    public static func removeChatHost(_ host: String, home: URL = DataHome.url) throws { try changeChatHosts(home) { hosts in hosts.filter { $0 != host.lowercased() } } }
 
-    public static func removeChatHost(_ host: String, home: URL = DataHome.url) throws {
-        try saveChatHosts(chatHosts(home: home).filter { $0 != host.lowercased() }, home: home)
-    }
-
-    static func saveChatHosts(_ hosts: [String], home: URL) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(Array(hosts.prefix(512))).write(to: chatFile(home), options: .atomic)
+    private static func changeChatHosts(_ home: URL, _ change: ([String]) -> [String]) throws {
+        let hosts = change(try chatSaved(home).toChange() ?? [])
+        try chatSaved(home).write(JSONEncoder().encode(Array(Set(hosts).sorted().prefix(512))))
     }
 
     public static let note = "Web pages are read over HTTPS from public hosts only. Every new host asks first."
+
+    /// What Chat's tools say while the internet is off on this computer; nil while it isn't.
+    public static func chatNote(home: URL = DataHome.url) -> String? {
+        if let unread = computerProblem(home: home) { return "Saved with this conversation. " + unread + " It counts as off, so Web stays off." }
+        return webAllowed(home: home) ? nil : "Saved with this conversation. The internet is off on this computer, so Web stays off."
+    }
 
     /// /network in a session: ask, web or off choose for this session, default takes the computer's setting, and
     /// "computer ask|web|off|default" changes the computer's setting.
@@ -181,9 +190,11 @@ public enum NetworkSettings {
         let current = mode(session, home: home)
         var said = "This session: " + describe(current)
         if current != "off" { said += " An answer lasts for that request; Always keeps a host for this project." }
-        said += "\nThe computer's setting is " + mode(home: home) + "."
-        let allowed = alwaysAllowed(home: home, workspace: session.workspace).sorted()
+        if let unread = computerProblem(home: home) { said += "\n" + unread + " It counts as off." } else { said += "\nThe computer's setting is " + mode(home: home) + "." }
+        let allowed = alwaysAllowed(home: home, workspace: session.listedProject).sorted()
         if !allowed.isEmpty { said += "\nAlways allowed in this project: " + allowed.joined(separator: ", ") }
+        if let problem = ApprovalRules(home: home, workspace: session.listedProject).problem { said += "\n" + problem }
+        if let unread = projectsProblem(home: home) { said += "\n" + unread }
         return said
     }
 
@@ -196,9 +207,10 @@ public enum NetworkSettings {
         } else if !word.isEmpty {
             return "/network computer ask       New sessions: commands and web tools ask (the default). Chat: web tools ask\n/network computer web       New sessions: commands offline, web tools ask. Chat: web tools ask\n/network computer off       New sessions and Chat have no internet\n/network computer default   Back to ask"
         }
+        let reach = "\nOnly public hosts are reachable, each host and port asked once: not this computer, not your local network (see /sandbox local)."
+        if let unread = computerProblem(home: home) { return unread + " It counts as off, so new sessions and Chat have no web tools." + reach }
         let computer = mode(home: home)
-        return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
-            "\nOnly public hosts are reachable, each host and port asked once: not this computer, not your local network (see /sandbox local)."
+        return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") + reach
     }
 }
 
@@ -207,19 +219,33 @@ public final class NetworkRelay: @unchecked Sendable {
     /// The relay listens on 127.0.0.1 at this port.
     public let port: Int
     private let listener: Int32
-    private let approve: (String) -> Bool
+    private let ask: (String) async -> Bool?
     private let resolve: (String) -> [Address]
     private let publicOnly: Bool
     private let lock = NSLock()
     private let asking = NSLock()
     private var decided: [String: Bool] = [:]
+    /// The open question, and the hosts that connections wait for an answer about.
+    private var question: Task<Void, Never>?
+    private var wanted: [String: Int] = [:]
+    /// The commands that have used this relay so far, and the last of them that has ended.
+    private var begun = 0, ended = 0
     private var log: [String] = []
+    /// Seconds its earlier questions waited for an answer, and when the open one was asked.
+    private var waitedBefore: TimeInterval = 0
+    private var askedAt: Date?
     private var stopped = false
 
     /// `approve` is asked once for each host. `resolve` and `publicOnly` exist for tests; a real relay looks names up
     /// with the system and connects only to public addresses.
-    public init(approve: @escaping (String) -> Bool, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
-        self.approve = approve
+    public convenience init(approve: @escaping (String) -> Bool, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
+        try self.init(ask: { approve($0) }, resolve: resolve, publicOnly: publicOnly)
+    }
+
+    /// `ask` asks the user about a host. It is cancelled once the command that wants the host has ended, and gives nil when
+    /// that came before the answer: a question nobody answered is asked again.
+    init(ask: @escaping (String) async -> Bool?, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
+        self.ask = ask
         self.resolve = resolve ?? NetworkRelay.lookup
         self.publicOnly = publicOnly
         let descriptor = NetworkRelay.stream(AF_INET)
@@ -249,8 +275,24 @@ public final class NetworkRelay: @unchecked Sendable {
         return all
     }
 
+    /// A command that may use the relay is about to start. Give the number to `commandEnded` when it has ended.
+    func commandBegan() -> Int { lock.lock(); defer { lock.unlock() }; begun += 1; return begun }
+
+    /// The command has ended, or the user stopped it. Nobody waits any more for a site it wanted, so a question about one
+    /// goes away, and the command's result says why it did not get there (docs/design/review-fixes.md §16).
+    func commandEnded(_ command: Int) {
+        lock.lock()
+        guard command > ended else { lock.unlock(); return }
+        ended = command
+        let open = question, unanswered = wanted.keys.sorted()
+        lock.unlock()
+        for host in unanswered { record("not answered in time: \(host)") }
+        open?.cancel()
+    }
+
     public func stop() {
-        lock.lock(); let already = stopped; stopped = true; lock.unlock()
+        lock.lock(); let already = stopped, open = question; stopped = true; lock.unlock()
+        open?.cancel()
         if already { return }
         shutdown(listener, Int32(SHUT_RDWR))
         close(listener)
@@ -268,22 +310,46 @@ public final class NetworkRelay: @unchecked Sendable {
                 if done { return }
                 continue
             }
-            let thread = Thread { [self] in handle(client) }
+            // It belongs to the command that runs now, or to the last one, which left it behind.
+            lock.lock(); let command = begun; lock.unlock()
+            let thread = Thread { [self] in handle(client, of: command) }
             thread.start()
         }
     }
 
-    /// One question at a time, and one answer for each host and port while this relay lives.
-    private func allowed(_ host: String) -> Bool {
+    private final class Answer: @unchecked Sendable { var allowed: Bool? }
+
+    /// One question at a time, and one answer for each host and port while this relay lives. nil when the command that
+    /// wants the host has ended before the user answered.
+    private func allowed(_ host: String, for command: Int) -> Bool? {
+        lock.lock(); wanted[host, default: 0] += 1; lock.unlock()
+        defer { lock.lock(); wanted[host] = wanted[host].flatMap { $0 > 1 ? $0 - 1 : nil }; lock.unlock() }
         asking.lock(); defer { asking.unlock() }
-        lock.lock(); let earlier = decided[host]; lock.unlock()
-        if let earlier { return earlier }
-        let answer = approve(host)
-        lock.lock(); decided[host] = answer; lock.unlock()
-        return answer
+        lock.lock()
+        if let earlier = decided[host] { lock.unlock(); return earlier }
+        // A relay that serves no command, but Mason's own reading of pages, has none that could have ended.
+        if stopped || (command > 0 && command <= ended) { lock.unlock(); return nil }
+        // This thread waits here while the user is asked on the agent's side.
+        let answer = Answer(), answered = DispatchSemaphore(value: 0)
+        question = Task { [ask] in answer.allowed = await ask(host); answered.signal() }
+        askedAt = Date()
+        lock.unlock()
+        answered.wait()
+        lock.lock(); defer { lock.unlock() }
+        question = nil
+        if let said = answer.allowed { decided[host] = said }
+        waitedBefore += askedAt.map { Date().timeIntervalSince($0) } ?? 0; askedAt = nil
+        return answer.allowed
     }
 
-    private func handle(_ client: Int32) {
+    /// The hosts the user said no to are asked about again (docs/design/review-fixes.md §8).
+    func forgetRefusals() { lock.lock(); decided = decided.filter(\.value); lock.unlock() }
+
+    /// Seconds its questions have waited for an answer so far, the open one too. A command's own time limit leaves them
+    /// out (docs/design/review-fixes.md §7).
+    var waited: TimeInterval { lock.lock(); defer { lock.unlock() }; return waitedBefore + (askedAt.map { Date().timeIntervalSince($0) } ?? 0) }
+
+    private func handle(_ client: Int32, of command: Int) {
         defer { close(client) }
         NetworkRelay.quiet(client)
         var timeout = timeval(tv_sec: 15, tv_usec: 0)
@@ -313,7 +379,8 @@ public final class NetworkRelay: @unchecked Sendable {
             return refuse("403 Forbidden", (error as? MasonError)?.description ?? "Refused.")
         }
         let subject = NetworkPolicy.subject(name, port: wanted.port)
-        guard allowed(subject) else {
+        guard let answer = allowed(subject, for: command) else { return } // nobody waits for it any more
+        guard answer else {
             record("denied by you: \(subject)")
             return refuse("403 Forbidden", "The user did not allow \(subject).")
         }

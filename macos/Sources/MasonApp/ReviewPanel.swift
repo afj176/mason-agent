@@ -246,7 +246,7 @@ struct FileReview: View {
     @ViewBuilder
     var diff: some View {
         if file.state == .undone {
-            Text(file.created ? "Removed. Mason created this file in this session." : "Put back as it was before this session.")
+            Text(file.created ? "Removed. Mason created this file in this session." : "Put back as you last had it.")
                 .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if file.opaque {
             Text("A binary or very large file: there is no text to show. Undo file or Keep file still work.")

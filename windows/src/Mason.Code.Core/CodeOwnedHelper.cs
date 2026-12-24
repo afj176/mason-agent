@@ -5,6 +5,11 @@ namespace Mason.Code;
 
 internal static class CodeOwnedHelper
 {
+    /// <summary>Reads a program that stays running, until it ends. A read waits on its thread for as long as the program is
+    /// quiet. On a thread of the pool a few such programs would leave none for the rest of Mason, and on a busy computer
+    /// a new one takes the pool many seconds.</summary>
+    internal static Task OnItsOwnThread(Action read)=>Task.Factory.StartNew(()=>{try{read();}catch(Exception e)when(e is IOException or ObjectDisposedException or InvalidOperationException){}},
+        CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default);
     internal static async Task<string> Run(string exe,IEnumerable<string> args,string input,string directory,CancellationToken ct,int seconds=25,int outputLimit=240000,string? privateIndex=null,bool rawOutput=false)
     {
         var settings=new ProcessStartInfo(exe){WorkingDirectory=directory,UseShellExecute=false,CreateNoWindow=true,

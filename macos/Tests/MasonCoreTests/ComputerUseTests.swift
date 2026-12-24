@@ -15,6 +15,11 @@ final class FakeComputer: ComputerDesktop {
     var escape: (() -> Void)?
     /// Presses Esc when this input is performed.
     var escapeOn: String?
+    /// What happens on the computer meanwhile: after an input, when Mason looks for a password box, and when it looks at
+    /// the screen.
+    var afterInput: ((String) -> Void)?, onFocus: (() -> Void)?, onCapture: (() -> Void)?
+    /// A window of this app covers the whole screen.
+    var cover: ComputerApp?
     var watching = false
 
     static let paint = ComputerApp(id: "com.example.paint", name: "Paint", pid: 11)
@@ -30,6 +35,7 @@ final class FakeComputer: ComputerDesktop {
     func displays() -> [ComputerDisplay] { [FakeComputer.display, ComputerDisplay(id: 2, number: 2, x: 1440, y: 0, width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080)] }
 
     func capture(_ fit: ScreenFit, apps: Set<String>, region: (x: Int, y: Int, width: Int, height: Int)?) async throws -> ComputerShot {
+        onCapture?()
         if let region {
             let size = ScreenFit.fit(region.width, region.height, up: true)
             return ComputerShot(width: size.width, height: size.height, png: Data("zoom".utf8), pixels: [])
@@ -47,6 +53,7 @@ final class FakeComputer: ComputerDesktop {
     func app(named name: String) -> ComputerApp? { all.first { $0.name.lowercased() == name.lowercased() || $0.id == name.lowercased() } }
     func runningApps() -> [ComputerApp] { all.filter { !$0.mason } }
     func app(atX x: Double, y: Double) -> (app: ComputerApp, menu: Bool)? {
+        if let cover { return (cover, false) }
         if y < 24 { return (front, true) }
         if x < 480 { return (FakeComputer.paint, false) }
         if x < 960 { return (FakeComputer.browser, false) }
@@ -54,7 +61,7 @@ final class FakeComputer: ComputerDesktop {
         return (FakeComputer.mason, false)
     }
     func frontApp() -> ComputerApp? { front }
-    func focusIsPassword() -> Bool { password }
+    func focusIsPassword() -> Bool { onFocus?(); return password }
     func perform(_ input: ComputerInput) async throws {
         let said: String
         switch input {
@@ -65,11 +72,13 @@ final class FakeComputer: ComputerDesktop {
         case let .drag(a, b, c, d): said = "drag \(Int(a)),\(Int(b)) to \(Int(c)),\(Int(d))"
         case let .scroll(x, y, dx, dy): said = "scroll \(Int(x)),\(Int(y)) \(dx),\(dy)"
         case let .key(chord, count): said = "key \(chord.shown)×\(count)"
-        case let .hold(chord, seconds): said = "hold \(chord.shown) \(seconds)"
+        case let .press(chord): said = "press \(chord.shown)"
+        case let .release(chord): said = "release \(chord.shown)"
         case let .type(text): said = "type \(text)"
         }
         done.append(said)
         if let escapeOn, said.hasPrefix(escapeOn) { escape?() }
+        afterInput?(said)
     }
     func cursor() -> (x: Double, y: Double) { (100, 50) }
     func readClipboard() -> String? { clipboard }
@@ -82,7 +91,8 @@ final class FakeComputer: ComputerDesktop {
          ComputerControl(id: "c2", role: "textfield", name: "Password", value: "hunter2", canSet: true, password: true, x: 100, y: 80, width: 120, height: 20),
          ComputerControl(id: "c3", role: "textfield", name: "Title", value: "Untitled", canSet: true, x: 100, y: 120, width: 120, height: 20)]
     }
-    func act(_ id: String, operation: String, value: String) throws { done.append("\(operation) \(id) \(value)") }
+    var onAct: (() -> Void)?
+    func act(_ id: String, operation: String, value: String) throws { done.append("\(operation) \(id) \(value)"); onAct?() }
     func watchEscape(_ pressed: @escaping () -> Void) -> () -> Void { escape = pressed; watching = true; return { [weak self] in self?.watching = false } }
 }
 

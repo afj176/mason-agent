@@ -24,6 +24,7 @@ public enum AppUpdate {
     public static func progressText(_ done: Int64, _ total: Int64) -> String { "\(megabytes(done)) of \(megabytes(total)) MB" }
     public static let readyTitle = "Ready to install"
     public static let readyBody = "Verified. Mason restarts and reopens this session."
+    public static func quittingBody(_ version: String) -> String { "Verified. Mason \(version) installs when you quit." }
     public static let failedTitle = "Couldn't update"
     public static let update = "Update", whatsNew = "What's new", later = "Later", cancel = "Cancel"
     public static let restartNow = "Restart now", restartAfterRun = "Restart when this run ends", whenIQuit = "When I quit"
@@ -121,8 +122,35 @@ public enum AppUpdate {
         public let app: URL?
     }
 
-    /// Downloads the release file this Mac needs, checks it, and for the zip unpacks it and checks the app inside says
-    /// the right version. Nothing is installed yet.
+    /// The verified update that waits to be put in place, by Restart now or as Mason quits when the user chose that.
+    public struct Waiting: Equatable {
+        public private(set) var update: Prepared?
+        public private(set) var whenQuitting = false
+        public init() {}
+
+        public mutating func ready(_ prepared: Prepared) { update = prepared; whenQuitting = false }
+        public mutating func chooseQuitting() { whenQuitting = update != nil }
+
+        /// The update to put in place now. Nothing waits after that: a second copy of the swap would take away the app
+        /// the first one just put there.
+        public mutating func take(quitting: Bool) -> Prepared? {
+            guard !quitting || whenQuitting else { return nil }
+            defer { update = nil; whenQuitting = false }
+            return update
+        }
+    }
+
+    /// Whether a file downloaded earlier is still the one the release publishes: it is checked like a new download.
+    static func verified(_ file: URL, _ asset: UpdateCheck.Asset, sums: [String: String]?) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        var hash = Sha256()
+        while let piece = try? handle.read(upToCount: 1 << 20), !piece.isEmpty { hash.update(piece) }
+        return (try? verify(asset, sha256: hash.hex(), sums: sums)) != nil
+    }
+
+    /// Downloads the release file this Mac needs, or takes the one it already has, checks it, and for the zip unpacks it
+    /// and checks the app inside says the right version. Nothing is installed yet.
     public static func prepare(_ release: UpdateCheck.Release, home: URL, app: URL?, fetch: Download = network,
                                progress: @escaping (Int64, Int64) -> Void) async throws -> Prepared {
         var method = method(app: app)
@@ -135,21 +163,22 @@ public enum AppUpdate {
         let files = FileManager.default
         try files.createDirectory(at: target, withIntermediateDirectories: true)
 
-        var listed: [String: String]?
-        if let sumsAsset, let url = URL(string: sumsAsset.url) {
-            guard sumsAsset.size <= 64 * 1024 else { throw MasonError("The release's list of files is larger than expected, so nothing was installed.") }
-            let file = target.appendingPathComponent(sumsName)
-            _ = try await fetch(url, file, sumsAsset.size) { _, _ in }
-            listed = sums(String(decoding: try Data(contentsOf: file), as: UTF8.self))
-        }
-        guard let url = URL(string: asset.url) else { throw MasonError("The download address of \(asset.name) is not valid.") }
         let partial = target.appendingPathComponent(asset.name + ".partial"), final = target.appendingPathComponent(asset.name)
-        try? files.removeItem(at: partial)
-        let digest: String
-        do { digest = try await fetch(url, partial, asset.size, progress) } catch { try? files.removeItem(at: partial); throw error }
-        do { try verify(asset, sha256: digest, sums: listed) } catch { try? files.removeItem(at: partial); throw error }
-        try? files.removeItem(at: final)
-        try files.moveItem(at: partial, to: final)
+        let sumsFile = target.appendingPathComponent(sumsName)
+        func listed() -> [String: String]? { sumsAsset == nil ? nil : sums((try? String(contentsOf: sumsFile, encoding: .utf8)) ?? "") }
+        if !verified(final, asset, sums: listed()) {
+            if let sumsAsset, let url = URL(string: sumsAsset.url) {
+                guard sumsAsset.size <= 64 * 1024 else { throw MasonError("The release's list of files is larger than expected, so nothing was installed.") }
+                _ = try await fetch(url, sumsFile, sumsAsset.size) { _, _ in }
+            }
+            guard let url = URL(string: asset.url) else { throw MasonError("The download address of \(asset.name) is not valid.") }
+            try? files.removeItem(at: partial)
+            let digest: String
+            do { digest = try await fetch(url, partial, asset.size, progress) } catch { try? files.removeItem(at: partial); throw error }
+            do { try verify(asset, sha256: digest, sums: listed()) } catch { try? files.removeItem(at: partial); throw error }
+            try? files.removeItem(at: final)
+            try files.moveItem(at: partial, to: final)
+        }
 
         guard method == .replaceApp, let app else { return Prepared(version: release.version, method: .openPackage, file: final, app: nil) }
         let unpacked = target.appendingPathComponent("unpacked")
@@ -169,7 +198,7 @@ public enum AppUpdate {
     /// The shell that swaps the app: it waits for the given process to end (a minute at most), moves the running app
     /// into the updates folder, moves the new one into its place (putting the old one back if that fails), and reopens
     /// it with `open -n` when asked. Arguments: process id (or empty), new app, app, relaunch (1 or 0), keep folder.
-    public static let swapScript = "pid=\"$1\"; new=\"$2\"; app=\"$3\"; relaunch=\"$4\"; keep=\"$5\"; trap '' HUP; if [ -n \"$pid\" ]; then n=0; while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; fi; mkdir -p \"$keep\" || exit 1; name=$(basename \"$app\"); status=1; if mv \"$app\" \"$keep/$name\"; then if mv \"$new\" \"$app\"; then status=0; else mv \"$keep/$name\" \"$app\"; fi; fi; if [ \"$relaunch\" = 1 ]; then open -n \"$app\"; fi; exit $status"
+    public static let swapScript = "PATH=/usr/bin:/bin; pid=\"$1\"; new=\"$2\"; app=\"$3\"; relaunch=\"$4\"; keep=\"$5\"; trap '' HUP; if [ -n \"$pid\" ]; then n=0; while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; fi; mkdir -p \"$keep\" || exit 1; name=$(basename \"$app\"); status=1; if mv \"$app\" \"$keep/$name\"; then if mv \"$new\" \"$app\"; then status=0; else mv \"$keep/$name\" \"$app\"; fi; fi; if [ \"$relaunch\" = 1 ]; then open -n \"$app\"; fi; exit $status"
 
     /// Puts a prepared update in place. With `waitFor` (the app's own process id) the swap waits in the background for
     /// the app to quit and reopens it when `relaunch` is set; without it (the command line) the swap happens now.

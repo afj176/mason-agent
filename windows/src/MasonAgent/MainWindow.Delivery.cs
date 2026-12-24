@@ -35,7 +35,7 @@ public sealed partial class MainWindow
             var dlg=new ContentDialog{Title="Push and publish draft PR?",XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,
                 Content=CodeScroll(CodeNote(d.Repository+" · "+d.Branch+" → "+d.Base+"\n"+d.Commit+"\n\n"+d.Title+"\n\n"+d.Body)),
                 PrimaryButtonText="Push and publish",CloseButtonText="Cancel"};
-            if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(await ShowDialog(dlg)!=ContentDialogResult.Primary)return;
             var url=await CodeDelivery.Publish(scope,d,entry.Cancellation.Token);session.Delivery=d with{Url=url};codeStore!.Save(session);status.Text=url;
         }));
         var feedback=Button("Attach CI and review feedback",async (_,_)=>await Guard(async ()=>{

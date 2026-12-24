@@ -131,7 +131,7 @@ public struct ModelRecordFile: Codable, Equatable {
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = c.value(.version, 1); models = c.value(.models, [:])
+        version = c.value(.version, 1); models = try c.decodeIfPresent([String: ModelRecord].self, forKey: .models) ?? [:]
     }
 }
 
@@ -139,12 +139,9 @@ public enum ModelRecords {
     public static let filename = "model-records.json"
     static let lock = NSLock()
 
-    static func file(_ home: URL) -> URL { home.appendingPathComponent(filename) }
+    static func saved(_ home: URL) -> SavedFile<ModelRecordFile> { SavedFile(home.appendingPathComponent(filename)) }
 
-    public static func load(home: URL = DataHome.url) -> ModelRecordFile {
-        guard let data = try? Data(contentsOf: file(home)), let decoded = try? JSONDecoder().decode(ModelRecordFile.self, from: data) else { return ModelRecordFile() }
-        return decoded
-    }
+    public static func load(home: URL = DataHome.url) -> ModelRecordFile { (try? saved(home).read()) ?? ModelRecordFile() }
 
     public static func record(_ key: String, home: URL = DataHome.url) -> ModelRecord? { load(home: home).models[key.lowercased()] }
 
@@ -152,7 +149,7 @@ public enum ModelRecords {
     /// the meantime is kept, and written whole to a temporary file that then replaces it.
     public static func update(_ key: String, name: String, home: URL = DataHome.url, _ change: (inout ModelRecord) -> Void) {
         lock.lock(); defer { lock.unlock() }
-        var all = load(home: home)
+        guard var all = try? saved(home).toChange() ?? ModelRecordFile() else { return }
         let id = key.lowercased()
         var record = all.models[id] ?? ModelRecord(name: name)
         if !name.isEmpty { record.name = name }
@@ -161,8 +158,7 @@ public enum ModelRecords {
         all.models[id] = record
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(all) else { return }
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try? data.write(to: file(home), options: .atomic)
+        try? saved(home).write(data)
     }
 
     // MARK: keys
@@ -326,19 +322,15 @@ public enum ModelRecords {
 /// Which model file a server Mason started is running, by its address and alias, so a run on it is recorded under
 /// the file and not under a name that changes with every start.
 public enum ModelKeys {
-    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-keys.json") }
-
-    static func load(_ home: URL) -> [String: String] {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
-    }
+    static func saved(_ home: URL) -> SavedFile<[String: String]> { SavedFile(home.appendingPathComponent("model-keys.json")) }
+    static func load(_ home: URL) -> [String: String] { (try? saved(home).read()) ?? [:] }
 
     public static func register(_ endpoint: ModelEndpoint, file path: String, home: URL = DataHome.url) {
-        var all = load(home)
+        guard var all = try? saved(home).toChange() ?? [:] else { return }
         all[ModelRecords.key(endpoint: endpoint)] = ModelRecords.key(file: path)
         // Only the latest starts matter; the list stays short.
         if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.sorted { $0.key < $1.key }.suffix(100).map { ($0.key, $0.value) }) }
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(all) { try? data.write(to: file(home), options: .atomic) }
+        if let data = try? JSONEncoder().encode(all) { try? saved(home).write(data) }
     }
 
     public static func file(for endpoint: ModelEndpoint, home: URL = DataHome.url) -> String? { load(home)[ModelRecords.key(endpoint: endpoint)] }
@@ -358,19 +350,18 @@ public struct DownloadRecord: Codable, Equatable {
 }
 
 public enum DownloadRecords {
-    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-downloads.json") }
-
-    public static func load(home: URL = DataHome.url) -> [DownloadRecord] {
+    static func saved(_ home: URL) -> SavedFile<[DownloadRecord]> {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        return (try? Data(contentsOf: file(home))).flatMap { try? decoder.decode([DownloadRecord].self, from: $0) } ?? []
+        return SavedFile(home.appendingPathComponent("model-downloads.json"), decoder: decoder)
     }
+    public static func load(home: URL = DataHome.url) -> [DownloadRecord] { (try? saved(home).read()) ?? [] }
 
     public static func add(_ record: DownloadRecord, home: URL = DataHome.url) {
-        var all = load(home: home).filter { $0.path != record.path }
+        guard var all = try? saved(home).toChange() ?? [] else { return }
+        all.removeAll { $0.path == record.path }
         all.append(record)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? encoder.encode(all) { try? data.write(to: file(home), options: .atomic) }
+        if let data = try? encoder.encode(all) { try? saved(home).write(data) }
     }
 
     /// The card of a downloaded file, by its path, or of another file in the same download folder.
@@ -554,9 +545,7 @@ public enum ContextAdvice {
     /// nil when no size does both. There is no ceiling: a model that holds a million tokens is offered them when
     /// they fit.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
-        let best = ContextSizes.bestFit(sizes, floor: ContextSizes.codingFloor(sizes, record: record),
-                                        fits: { fits($0, profile: profile, memory: memory, record: record) },
-                                        enough: { ContextSizes.enoughForCoding($0, record: record) })
+        let best = ContextSizes.bestFit(sizes, profile: profile, memory: memory, record: record)
         return best.fits && best.enough ? best.tokens : nil
     }
 
@@ -564,7 +553,10 @@ public enum ContextAdvice {
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
         if best.fits {
-            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(memory.processor ? "Largest that fits in memory" : "Best fit"): \(size) · " + note(best.tokens, profile: profile, memory: memory, record: record))
+            let onProcessor = best.largest ? "Largest that fits in memory" : ModelCard.suggested
+            let what = memory.processor ? onProcessor : "Best fit"
+            let why = note(best.tokens, profile: profile, memory: memory, record: record)
+            return ContextRecommendation(gpu: true, context: best.tokens, text: "\(what): \(size) · \(why)")
         }
         return ContextRecommendation(gpu: false, context: best.tokens, text: "No size fits this Mac's memory now. \(size) is the least for coding sessions.")
     }

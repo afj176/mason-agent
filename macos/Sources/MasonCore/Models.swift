@@ -392,7 +392,7 @@ public enum MemoryFit {
     /// What models may use on this Mac with nothing else open.
     public static var ceilingBytes: Int64 { MacMemory.read().ceiling }
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
-    public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
+    public static func neededBytes(weights: Int64) -> Int64 { Int64(bounded: Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
     /// The context a Transformers folder starts with: the coding floor, or the most it holds when that is less. Its
     /// memory under Python is not estimated well enough to offer more by itself.
@@ -538,7 +538,7 @@ public final class ModelServer {
     /// beside the run file so its memory can be measured. Arguments: the run file, the log, then the server's command.
     /// The server appends to the log, and every 30 seconds a log past 10 MB is cut back to its newest megabyte, starting
     /// at a whole line, as on Windows and Linux (MASON_LOG_CAP, MASON_LOG_TAIL and MASON_LOG_EVERY change that for tests).
-    public static let watcher = "run=\"$1\"; log=\"$2\"; shift 2; cap=${MASON_LOG_CAP:-10485760}; keep=${MASON_LOG_TAIL:-1048576}; every=${MASON_LOG_EVERY:-60}; \"$@\" >> \"$log\" 2>&1 & child=$!; echo $child > \"$run.pid\"; n=0; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; n=$((n+1)); if [ $((n % every)) -eq 0 ] && [ $(( $(wc -c < \"$log\") )) -gt $cap ]; then tail -c $keep \"$log\" | tail -n +2 > \"$log.cut\"; { echo \"[Mason kept the newest 1 MB of this log; older lines were removed.]\"; cat \"$log.cut\"; } > \"$log\"; rm -f \"$log.cut\"; fi; done; kill -9 $child 2>/dev/null; rm -f \"$run\" \"$run.pid\"; wait $child 2>/dev/null"
+    public static let watcher = "run=\"$1\"; log=\"$2\"; shift 2; cap=${MASON_LOG_CAP:-10485760}; keep=${MASON_LOG_TAIL:-1048576}; every=${MASON_LOG_EVERY:-60}; \"$@\" >> \"$log\" 2>&1 & child=$!; PATH=/usr/bin:/bin; echo $child > \"$run.pid\"; n=0; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; n=$((n+1)); if [ $((n % every)) -eq 0 ] && [ $(( $(wc -c < \"$log\") )) -gt $cap ]; then tail -c $keep \"$log\" | tail -n +2 > \"$log.cut\"; { echo \"[Mason kept the newest 1 MB of this log; older lines were removed.]\"; cat \"$log.cut\"; } > \"$log\"; rm -f \"$log.cut\"; fi; done; kill -9 $child 2>/dev/null; rm -f \"$run\" \"$run.pid\"; wait $child 2>/dev/null"
 
     /// Removes all but the newest `keep` server logs in `folder` (alias.log, with the alias's .json manifest). A server
     /// still running (its alias.run file exists) is left alone.
@@ -581,7 +581,27 @@ public final class ModelServer {
         #endif
     }
     /// Removing the run file tells the watcher to stop the server; see `start`.
-    public func stop() { try? FileManager.default.removeItem(at: runFile) }
+    public func stop() {
+        ModelServer.leavingLock.lock()
+        if process.isRunning, !ModelServer.leaving.contains(where: { $0.process === process }) { ModelServer.leaving.append((process, use.bytes)) }
+        ModelServer.leavingLock.unlock()
+        ModelServer.stop(endpoint, runFile)
+    }
+    /// The servers told to stop that haven't ended yet, and what each of them holds.
+    private static let leavingLock = NSLock()
+    private static var leaving: [(process: Process, bytes: Int64)] = []
+    /// What they hold together. It is free in a moment, so a model that takes their place can count on it.
+    static var leavingBytes: Int64 {
+        leavingLock.lock(); defer { leavingLock.unlock() }
+        leaving.removeAll { !$0.process.isRunning }
+        return leaving.reduce(0) { $0 + $1.bytes }
+    }
+    static func stop(_ endpoint: ModelEndpoint, _ runFile: URL) {
+        StoppedServers.shared.add(endpoint)
+        try? FileManager.default.removeItem(at: runFile)
+    }
+    /// True for a server this program told to stop, which may answer for a moment longer.
+    public static func isStopping(_ endpoint: ModelEndpoint) -> Bool { StoppedServers.shared.contains(endpoint) }
     deinit { stop() }
 
     /// The first of Mason's ports that can really be bound: a port held by anything, an OpenAI server or not, is skipped.
@@ -626,6 +646,8 @@ public final class ModelServer {
             do {
                 let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, reader: readerNote == nil ? reader : nil, stage: stage, progress: progress)
                 server.cache = cache; server.cpuOnly = cpuOnly; server.readerNote = readerNote
+                // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
+                if !model.transformers { Task.detached(priority: .background) { LlamaBuilds.pruneOlder(than: runtime) } }
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
                 ModelKeys.register(server.endpoint, file: model.path)
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
@@ -667,6 +689,8 @@ public final class ModelServer {
             stage(.ready)
             return server
         }
+        // The engine is asked about it beside the other questions, so it takes no time of its own.
+        async let limited = SavedPrompts.limited(runtime)
         // A build that does not know the model's architecture is not started at all.
         try RuntimeGate.require(model, runtime: runtime)
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
@@ -687,9 +711,14 @@ public final class ModelServer {
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         let processor = cpuOnly || MacMemory.read().processor
         // A started model with a companion file reads pictures or sound (run-fixes.md §4).
-        let arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
-            + engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
+        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
+        arguments += engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
+        if await limited {
+            let need = needed(model, runtime: runtime, tokens: tokens, processor: processor, cache: cache, reader: reader != nil)
+            arguments += SavedPrompts.arguments(beside: need)
+        }
         process.arguments = arguments
+        OwnPrograms.ready(process, from: await LoginPath.shared.readyEnvironment())
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("llama-server could not start: \(error.localizedDescription)") }
@@ -731,6 +760,17 @@ public final class ModelServer {
         return server
     }
 
+    /// All a start takes of this Mac's memory, as the Models page counts it. Of a file Mason can't estimate it is the rough
+    /// estimate from its size; nil when the file says nothing.
+    static func needed(_ model: LocalModel, runtime: String, tokens: Int, processor: Bool, cache: CachePlan, reader: Bool) -> Int64? {
+        var profile = ModelMemory.read(model, runtime: runtime)
+        if !reader { profile = profile.withoutProjector }
+        let seen = processor ? profile.onProcessor : cache.configured(profile)
+        if let low = ModelMemory.assess(seen, memory: nil, context: tokens).lowGiB { return Int64(bounded: low * ModelMemory.gib) }
+        guard profile.weightBytes > 0 else { return nil }
+        return PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)
+    }
+
     /// llama-server's arguments for a model.
     static func engineArguments(_ path: String, port: Int, alias: String, tokens: Int, processor: Bool, cache: CachePlan = CachePlan(), projector: URL? = nil) -> [String] {
         ["-m", path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--parallel", "1", "--jinja"]
@@ -769,6 +809,7 @@ public final class ModelServer {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", watcher, "mason-model", runFile.path, log.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: tokens, manifest: manifest)
+        OwnPrograms.ready(process, from: await LoginPath.shared.readyEnvironment())
         // The watcher appends the server's output to the log itself.
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("Python could not start: \(error.localizedDescription)") }
@@ -776,10 +817,10 @@ public final class ModelServer {
         let endpoint = ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias)
         let deadline = Date().addingTimeInterval(900)
         while Date() < deadline {
-            if Task.isCancelled { try? FileManager.default.removeItem(at: runFile); throw CancellationError() }
+            if Task.isCancelled { stop(endpoint, runFile); throw CancellationError() }
             let status = TransformersRuntime.status(manifest)
             guard process.isRunning, !status.failed else {
-                try? FileManager.default.removeItem(at: runFile)
+                stop(endpoint, runFile)
                 throw MasonError(status.text.isEmpty ? "Python stopped while loading \(model.name). " + lastLines(of: log) : status.text)
             }
             if let listed = await OpenAIClient.models(at: endpoint.url, timeout: 1), listed.contains(alias) {
@@ -789,7 +830,7 @@ public final class ModelServer {
                                                   stopped: { process.isRunning ? nil : "Python stopped while loading \(model.name). " + lastLines(of: log) },
                                                   stage: stage, tick: { progress(TransformersRuntime.status(manifest).text) })
                 } catch {
-                    try? FileManager.default.removeItem(at: runFile)
+                    stop(endpoint, runFile)
                     throw error
                 }
                 return ModelServer(model: model, endpoint: endpoint, context: status.context ?? tokens, log: log, runFile: runFile, process: process)
@@ -797,7 +838,7 @@ public final class ModelServer {
             progress(status.text)
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
-        try? FileManager.default.removeItem(at: runFile)
+        stop(endpoint, runFile)
         throw MasonError("\(model.name) did not finish loading in fifteen minutes. Log: \(log.path)")
     }
 
@@ -818,12 +859,12 @@ public enum LocalServers {
                     let url = "http://127.0.0.1:\(server.port)/"
                     // A closed port is skipped before any HTTP request.
                     guard PortCheck.listening(server.port) else { return [] }
-                    return (await OpenAIClient.models(at: url, timeout: 0.8) ?? []).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
+                    return (await OpenAIClient.models(at: url, timeout: 1) ?? []).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
                 }
             }
             var all: [(Int, String, ModelEndpoint)] = []
             for await found in group { all += found }
-            return all.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+            return all.filter { !ModelServer.isStopping($0.2) }.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
         }
     }
 }
@@ -862,11 +903,10 @@ public struct Preferences: Codable {
     public var timeLimitMinutes: Int?
 
     static var file: URL { DataHome.url.appendingPathComponent("preferences.json") }
-    public static func load() -> Preferences {
-        (try? JSONDecoder().decode(Preferences.self, from: Data(contentsOf: file))) ?? Preferences()
-    }
-    public func save() {
-        try? FileManager.default.createDirectory(at: DataHome.url, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(self).write(to: Preferences.file, options: .atomic)
-    }
+    static var saved: SavedFile<Preferences> { SavedFile(file, "The saved settings") }
+    public static func load() -> Preferences { (try? saved.read()) ?? Preferences() }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static var problem: String? { saved.problem }
+    /// What the user chose is refused when it can't be saved. What Mason notes for itself may go unsaved.
+    public func save() throws { try Preferences.saved.write(JSONEncoder().encode(self)) }
 }

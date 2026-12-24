@@ -143,6 +143,9 @@ struct ModelsEngines: View {
             }
         } content: {
             VStack(spacing: 0) {
+                if let unread = page.unreadConnections {
+                    UnreadFile(unread).font(.system(size: Size.ui)).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
+                }
                 if shown.isEmpty {
                     Text(page.connectionsBusy || !page.connectionsRead ? "Asking the servers on this computer" : "No other model servers found on this Mac.")
                         .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, alignment: .leading)

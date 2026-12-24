@@ -12,8 +12,10 @@ public struct HelperStep: Codable, Equatable {
     /// Lines an edit added and removed, when it was an edit.
     public var added: Int?
     public var removed: Int?
-    public init(tool: String, subject: String, state: Activity.State, added: Int? = nil, removed: Int? = nil) {
-        self.tool = tool; self.subject = subject; self.state = state; self.added = added; self.removed = removed
+    /// "Denied by project rule · git push" when a saved rule refused it.
+    public var refusedBy: String?
+    public init(tool: String, subject: String, state: Activity.State, added: Int? = nil, removed: Int? = nil, refusedBy: String? = nil) {
+        self.tool = tool; self.subject = subject; self.state = state; self.added = added; self.removed = removed; self.refusedBy = refusedBy
     }
 }
 
@@ -84,7 +86,7 @@ public enum HelperWords {
         if let added = step.added, let removed = step.removed { text += " +\(added) −\(removed)" }
         switch step.state {
         case .failed: text += " · failed"
-        case .denied: text += " · declined"
+        case .denied: text += " · " + (step.refusedBy ?? "declined")
         case .skipped: text += " · skipped"
         default: break
         }
@@ -123,6 +125,7 @@ public enum HelperWords {
         case "blocked": return "blocked by checks"
         case "model_unavailable": return "model unavailable"
         case "model_dropped": return "model server dropped"
+        case "empty_reply": return "empty replies"
         default: return "failed"
         }
     }
@@ -155,11 +158,11 @@ extension Agent {
 
     /// The helper's request: the task, the check, the files it may change with their content (bounded), and the
     /// project's AGENTS.md when there is one. Kept under the 16,000 characters a request may have.
-    static func helperBrief(task: String, files: [String], check: String?, workspace: Workspace) -> String {
+    static func helperBrief(task: String, files: [String], check: String?, workspace: Workspace, imports: Imports) -> String {
         var text = "Task: " + task + "\n"
         if let check, !check.isEmpty { text += "Check: " + check + "\n" }
         text += "You may change only: " + files.joined(separator: ", ") + "\n"
-        if let agents = ProjectInstructions.base(workspace) {
+        if let agents = ProjectInstructions.base(workspace, imports: imports) {
             text += "\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
         }
         text += "\nCurrent content of those files:\n"
@@ -196,7 +199,8 @@ extension Agent {
         let check = (arguments["check"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let check, check.count > 500 { throw MasonError("check is at most 500 characters: how to verify the task.") }
 
-        let brief = Agent.helperBrief(task: task, files: files, check: check, workspace: workspace)
+        let brief = Agent.helperBrief(task: task, files: files, check: check, workspace: workspace,
+                                      imports: Imports(project: workspace.root.path, trusted: trusts(session), home: userHome.path))
         let progress = HelperProgress(HelperTrace(task: task, files: files, check: check?.isEmpty == true ? nil : check, model: model.name,
                                                   contextTokens: (Agent.helperSystemPrompt().count + brief.count) / 4))
         var shown = activity
@@ -208,7 +212,7 @@ extension Agent {
             case .activityStarted:
                 tell(progress.trace)
             case .activityFinished(let call):
-                var step = HelperStep(tool: call.tool, subject: call.subject, state: call.state)
+                var step = HelperStep(tool: call.tool, subject: call.subject, state: call.state, refusedBy: call.refusedBy)
                 if ActivityScenes.kind(of: call.tool) == .edit, call.state == .completed, let counts = Agent.lineCounts(in: call.result) { step.added = counts.added; step.removed = counts.removed }
                 tell(progress.change { $0.steps.append(step) })
             case .caught(let entry):
@@ -217,6 +221,8 @@ extension Agent {
             }
         })
         child.helperScope = files
+        // What the user declined in this run is declined for the helper too, and the other way round.
+        child.runAnswers = runAnswers
         // The main run's step limit, or none: a helper has no cap unless the user set one.
         child.stepLimit = stepLimit
         // No time limit of its own, as with Claude Code's subagents: the main run's limit if the user set one, otherwise none.
@@ -224,7 +230,11 @@ extension Agent {
         child.computer = computer
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
+        child.userHome = userHome; child.trustHome = trustHome
+        child.snapshot = snapshot
         var helper = Session(workspace: session.workspace)
+        // The project's saved rules hold for its helpers, also in a background run's copy.
+        helper.project = session.project
         helper.title = "Helper: " + HelperWords.firstLine(task, limit: 50)
         helper.permission = session.permission
         // "Allow all commands this session" covers the helper's commands too, for as long as it runs.
@@ -234,23 +244,21 @@ extension Agent {
         helper.reasoning = session.reasoning
         helper.automaticCompaction = session.automaticCompaction
         await child.run(&helper, request: brief)
-        try Task.checkCancellation()
 
-        // What the helper changed is part of this request: it shows, is checked and can be undone with it.
+        // What the helper changed is part of this request: it shows, is checked and can be undone with it, also when the
+        // user stopped the run while the helper worked (docs/design/review-fixes.md §25).
         let turn = session.turns.count - 1
         var changed: [[String: Any]] = []
         for change in helper.turns.last?.changes ?? [] {
-            if let index = session.turns[turn].changes.firstIndex(where: { $0.path == change.path }) {
-                session.turns[turn].changes[index].after = change.after
-                session.turns[turn].changes[index].afterBlob = change.afterBlob
-                session.turns[turn].changes[index].afterMissing = change.afterMissing
-            } else { session.turns[turn].changes.append(change) }
+            session.turns[turn].add(change)
             // The helper wrote this file: what this request's model saw of it is no longer its text (as after a command).
             seen[Agent.scopePath(change.path, workspace: workspace)] = nil
             let counts = ActivityScenes.lineCounts(change)
             changed.append(["path": change.path, "added": counts.added, "removed": counts.removed])
         }
-        snapshot = Snapshot.capture(workspace, previous: snapshot).entries
+        for path in helper.savedMeanwhile ?? [] { session.saved(path) }
+        snapshot = Snapshot.capture(workspace, previous: child.snapshot).entries
+        session.turns[turn].note(unread: snapshot)
 
         let done = helper.state == "Completed"
         let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page", "browse_page"].contains($0.tool) && $0.state != .skipped }
@@ -262,6 +270,7 @@ extension Agent {
         let trace = progress.change {
             $0.running = false; $0.done = done; $0.summary = summary; $0.stoppedBecause = reason; $0.checks = checks
         }
+        if Task.isCancelled { return (.failed, stoppedWords, trace) }
         var report: [String: Any] = [
             "done": done, "summary": summary, "files_changed": changed,
             "checks": checks.map { ["what": $0.what, "passed": $0.passed] as [String: Any] },
@@ -320,7 +329,7 @@ enum ReadonlyHelper {
         for item in listed.prefix(8) {
             let answer = (item["answer"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let path = item["path"] as? String ?? ""
-            let line = (item["line"] as? Int) ?? (item["line"] as? Double).map(Int.init) ?? (item["line"] as? String).flatMap(Int.init) ?? 0
+            let line = (item["line"] as? Int) ?? (item["line"] as? Double).flatMap { Int(given: $0) } ?? (item["line"] as? String).flatMap(Int.init) ?? 0
             let quote = (item["quote"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             guard !answer.isEmpty, !quote.isEmpty, let file = files.first(where: { $0.path == path || $0.path == ActivityScenes.normalize(path) }) else { dropped += 1; continue }
             let lines = file.text.split(separator: "\n", omittingEmptySubsequences: false)

@@ -45,6 +45,11 @@ the result, never in the model's words.
 Picking an answer sends it as the user's next message, exactly as if typed, and the run continues. The panel goes away
 as soon as a message is sent. Without options nothing new is shown: the reply asks in words as today.
 
+**While you write.** The panel never takes the keyboard from a message that is being written. On Windows the answers stand
+in the box's place, so the box stays while it holds text or the keyboard, and a line over it says `NAME has a question.` with
+`Show it`. The answers come up, with the keyboard, when you open the session, choose `Show it`, or when the run ends there
+with the box empty.
+
 ## 2. Access asked the same way (Q1)
 
 **Tool.** `request_access` with one field, `reason` (nonblank, at most 300 characters): what the request needs to
@@ -88,8 +93,8 @@ Only when the run changed files.
 | While it works | No card; steps fold into `Worked …` |
 | At the end | The changes card, or nothing |
 
-While a session waits on an ask, the sidebar row shows a `Needs you` pill (10 px semibold, accent tint) instead of the
-review dot.
+While a session waits on an ask, or its run waits for your OK, the sidebar row shows a `Needs you` pill (10 px semibold,
+accent tint) instead of the review dot.
 
 ## 5. CLI
 

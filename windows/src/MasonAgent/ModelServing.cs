@@ -183,10 +183,12 @@ public sealed class ModelServing : IDisposable
         var runtime = RuntimePath(model, settings);
         if (!HasRuntime(model, settings))
             throw new ArgumentException(ModelAdapters.UsesPython(model) ? "Choose an existing Python executable in Setup." : "Choose an existing llama-server.exe in Setup.");
+        bool python = ModelAdapters.UsesPython(model); GpuReading? chip = null; GpuSample? place = null;
+        // The engine is asked about it beside the other questions, so it takes no time of its own.
+        var limited = python ? Task.FromResult(false) : SavedPrompts.Limited(runtime, ct);
         // Every load path comes through here, so the architecture check here covers them all.
         await CheckArchitecture(model, runtime, ct);
         // The device is settled before anything is stopped: the one the caller placed it on, or the best there is.
-        bool python = ModelAdapters.UsesPython(model); GpuReading? chip = null;
         if (gpu && !python)
         {
             progress?.Invoke("Checking which graphics chips the engine can use…");
@@ -199,13 +201,21 @@ public sealed class ModelServing : IDisposable
             var known = reading.Devices.Where(d => wanted.Contains(d.Device)).ToArray();
             if (wanted.Length == 0 || known.Length != wanted.Length) { known = [EngineDevices.Order(reading.Devices).First()]; options = options with { Device = known[0].Device }; }
             chip = known.Length == 1 ? known[0] : null;
+            // The device as it will be without the model this one replaces.
+            if ((chip ?? EngineDevices.Together(known)) is { } on) place = ModelsCard.Room(reading with { Devices = [on], Adapters = [on] }, running.Where(s => s.Id == replacing?.Id).Select(Held).ToArray(), []);
         }
         // Only now is the model it replaces stopped, so one that can't start never costs the one in use.
         if (replacing != null && running.Any(s => s.Id == replacing.Id))
         {
             if (Busy(replacing.Profile.Id)) progress?.Invoke(replacing.Model.Name + " is finishing its request first.");
             await Idle(replacing.Profile.Id, ct);
-            if (running.Any(s => s.Id == replacing.Id)) { Stop(replacing); replacing.Owner.Dispose(); }
+            if (running.Any(s => s.Id == replacing.Id))
+            {
+                int? ending = replacing.Owner is OwnedModelProcess { IsRunning: true } process ? process.ProcessId : null;
+                Stop(replacing); replacing.Owner.Dispose();
+                // Its memory is back once it has ended.
+                if (ending is { } old) await OwnedModelProcess.Ended(old, TimeSpan.FromSeconds(5), ct);
+            }
         }
         var id = Guid.NewGuid(); var alias = "mason-chat-" + id.ToString("N")[..12];
         int port = Enumerable.Range(18310,20).FirstOrDefault(Available);
@@ -230,10 +240,17 @@ public sealed class ModelServing : IDisposable
         // server answers.
         var beforeReading = gpu ? GpuMiB(chip, python, ct) : Task.FromResult<(double? Used, double? Free, string Device)>((null,null,"CPU"));
         var cudaLibraries = !gpu || python ? null : embed ? CheckEmbedded(runtime, settings.Python, options.Device, progress) : EngineDevices.Libraries(runtime);
+        var before = await beforeReading;
+        if (await limited)
+        {
+            // Where the driver measures the card, what it says now counts.
+            if (place != null) place = place with { At = DateTimeOffset.Now, Adapters = [place.Adapters[0] is { Shared: false } card && before.Used != null ? card with { FreeMiB = before.Free } : place.Adapters[0]] };
+            var exact = ModelNeeds.For(Store.Root, model.Path, runtime, options.Device);
+            argv = [.. argv, .. SavedPrompts.Arguments(ModelsCard.SystemShare(metadata with { Exact = exact }, new(options.ContextTokens, gpu, options.Cache), place))];
+        }
         File.WriteAllText(Path.Combine(folder,"launch.json"),System.Text.Json.JsonSerializer.Serialize(new { Runtime=runtime, Host=embed?"embedded":"process", ProcessReason=processReason, Arguments=argv, CudaLibraries=cudaLibraries, Python=settings.Python, SettingsRead=SettingsReadDiagnostics(), AppVersion=typeof(ModelServing).Assembly.GetName().Version?.ToString() },new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         ct.ThrowIfCancellationRequested();
         phase(ModelStartupPhase.Loading);
-        var before = await beforeReading;
         double? usedBefore = before.Used;
         string recordKey = Mason.Code.ModelRecords.Key(model.Path, "", ""); int recordContext = options.ContextTokens;
         IModelHost owner = embed ? EmbeddedLlamaServer.Start(runtime, argv, log, cudaLibraries) : OwnedModelProcess.Start(runtime, argv, log,cudaLibraries);
@@ -261,6 +278,8 @@ public sealed class ModelServing : IDisposable
             profile = profile with { Checks = [listing, inference] };
             var served = new ServedModel(id, model, profile, owner, log,options) { OnGpu = gpu };
             running.Add(served);phase(ModelStartupPhase.Ready);
+            // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
+            if (!python) _ = Task.Run(() => LlamaBuilds.PruneOlder(runtime));
             // The after reading and what llama.cpp declares (image input, tool calls, reasoning, trained context) are
             // asked at the same time.
             var afterReading = usedBefore != null ? GpuMiB(chip, python, CancellationToken.None) : null;
@@ -281,9 +300,15 @@ public sealed class ModelServing : IDisposable
         catch (ModelLoadException e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
         catch (Exception e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
     }
+    /// <summary>What a loaded model holds where it runs: measured while it loaded, else the estimate for its setup.</summary>
+    static HeldMemory Held(ServedModel s)
+    {
+        var was = s.Options ?? new();
+        return new(s.MemoryGiB ?? ModelMemory.Assess(ModelsCard.Tuned(ModelMemory.Read(s.Model), new(was.ContextTokens, s.OnGpu, was.Cache)), null, was.ContextTokens).LowGiB ?? 0, was.Device, !s.OnGpu);
+    }
     static async Task Declare(string endpoint, string alias, string recordKey)
     {
-        try { using var http = new HttpClient(); if (await Mason.Code.ModelDeclaration.Fetch(http, endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
+        try { using var http = LocalAiClient.ToServer(); if (await Mason.Code.ModelDeclaration.Fetch(http, endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
         catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException) { }
     }
     /// <summary>The last 16 KiB of a log, read while the server may still be writing it.</summary>

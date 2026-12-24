@@ -488,14 +488,14 @@ final class DesignTests: XCTestCase {
         let path = try DesignInline.saveFrame(&session, workspace: workspace, block: blocks[1])
         XCTAssertEqual(path, "design/pricing-page-2.html")
         XCTAssertEqual(try workspace.read(path), blocks[1].text)
-        XCTAssertEqual(session.turns[0].changes.map(\.path), [path], "Open in Design is a change of the session")
-        XCTAssertNil(session.turns[0].changes[0].before)
+        let listed = ActivityScenes.sessionChanges(session)
+        XCTAssertEqual(listed.map(\.path), [path], "Open in Design is a change of the session"); XCTAssertEqual(listed.first?.created, true)
 
         XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1.svg")
-        XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1-2.svg", "never over an earlier picture, named as exports are")
-        // Exports take free names the same way.
+        XCTAssertEqual(try DesignInline.saveSVG(blocks[0], workspace: workspace), ".mason/out/reply-1-2.svg", "never over an earlier picture")
+        // Exports take free names too.
         let out = folder.appendingPathComponent(".mason/out")
-        XCTAssertEqual(DesignExport.free("reply-1.svg", in: out).lastPathComponent, "reply-1-3.svg")
+        XCTAssertEqual(DesignExport.free("reply-1.svg", in: out).lastPathComponent, "reply-1 2.svg")
         XCTAssertEqual(DesignExport.free("pricing.png", in: out).lastPathComponent, "pricing.png")
         XCTAssertFalse(try String(contentsOf: folder.appendingPathComponent(".mason/out/reply-1.svg"), encoding: .utf8).contains("script"))
     }
@@ -566,29 +566,32 @@ final class DesignTests: XCTestCase {
         let outcome = try DesignRecord.textEdit(&session, workspace: workspace, frame: "design/home.html", old: "Build faster", new: "Ship sooner", selector: "h1", description: "heading")
         XCTAssertEqual(outcome, .written(#"You changed text in home.html: "Build faster" → "Ship sooner""#))
         XCTAssertEqual(session.turns.count, 1, "joined to the latest request")
-        XCTAssertNil(session.turns[0].changes[0].before, "the change still starts where the request started")
-        XCTAssertTrue(session.turns[0].changes[0].after.contains("Ship sooner"))
+        func listed(_ path: String) -> FileChange? { ActivityScenes.sessionChanges(session).first { $0.path == path } }
+        XCTAssertEqual(listed("design/home.html")?.created, true, "the change still starts where the request started")
+        XCTAssertEqual(listed("design/home.html")?.after.contains("Ship sooner"), true)
+        XCTAssertEqual(session.turns[0].changes.map(\.after), [drawn], "what the request itself made stays known")
 
         var state = DesignState.load(workspace, home: home)
         let frame = state.frame("design/home.html")!
         let accent = state.knobs(frame, workspace: workspace).first { $0.variable == "--color-accent" }!
         let changed = try DesignRecord.keepKnobs(&session, workspace: workspace, values: [(accent, "#0b7285")], frame: frame, state: state)
         XCTAssertEqual(changed, ["design/tokens.css"])
-        XCTAssertTrue(session.turns[0].changes.contains { $0.path == "design/tokens.css" && $0.before?.contains("#e8590c") == true })
+        XCTAssertEqual(listed("design/tokens.css")?.before?.contains("#e8590c"), true)
 
         state = DesignState.load(workspace, home: home)
         let moves = try DesignRecord.keepVariant(&session, workspace: workspace, chosen: "design/home.v2.html", state: state)
         XCTAssertEqual(moves.last?.to, "design/home.html")
-        let paths = Set(session.turns[0].changes.map(\.path))
+        let paths = Set(ActivityScenes.sessionChanges(session).map(\.path))
         // design/old/home.html was there already, so the original moved beside it.
         XCTAssertTrue(paths.isSuperset(of: ["design/home.html", "design/home.v2.html", "design/old/home-2.html"]), "\(paths)")
-        XCTAssertEqual(session.turns[0].changes.first { $0.path == "design/home.v2.html" }?.afterMissing, true)
-        XCTAssertEqual(Set(ActivityScenes.sessionChanges(session).map(\.path)), paths, "Changes lists them")
+        XCTAssertEqual(listed("design/home.v2.html")?.afterMissing, true)
 
-        // Undo run puts every file back as it was before the request.
+        // Undo run leaves what you did, and Undo all puts every file back as it was before the request.
         try store.save(session)
         let undone = try Agent.undoRun(&session, turn: session.turns[0].id, store: store)
-        XCTAssertEqual(undone?.skipped, [])
+        XCTAssertEqual(undone?.skipped, ["design/home.html"]); XCTAssertEqual(undone?.restored, [])
+        XCTAssertTrue(workspace.exists("design/home.html") && workspace.exists("design/old/home-2.html") && !workspace.exists("design/home.v2.html"))
+        XCTAssertEqual(try Keeping.undoAll(&session, store: store).conflicts, [])
         XCTAssertFalse(workspace.exists("design/home.html"), "home.html was new in that request")
         XCTAssertTrue(workspace.exists("design/home.v2.html"))
         XCTAssertFalse(workspace.exists("design/old/home-2.html"))

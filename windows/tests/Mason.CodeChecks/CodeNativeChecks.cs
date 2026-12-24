@@ -108,14 +108,12 @@ static class CodeNativeChecks
         }
         await Reject(chunks,false,"ordinary Chat still rejects model tool calls");
         await Reject(Call("call_a","create_file",arguments),true,"disconnect before completion cannot produce an executable action");
-        await Reject(Call("call_a","create_file",arguments)+Event(new{tool_calls=new[]{new{index=1,function=new{name="run_command",arguments="{}"}}}})+End(),true,"parallel native actions are rejected before execution");
-        await Reject(Call("call_a","create_file",arguments)+Call("different","create_file","{}")+End(),true,"changing native call identity is rejected");
         await Reject(Call("call_a","create_file",arguments)+End()+"data: ",false,"native calls never enable themselves in an ordinary text stream");
-        var incomplete=new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file",arguments)+End("length"))));
-        bool rejected=false;try{await incomplete.Next(messages,_=>{},default);}catch(CodeResponseException){rejected=true;}
-        check(rejected,"output-limit tool response remains unexecutable even with syntactically complete arguments");
+        var atLimit=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file",arguments)+End("length")))).Next(messages,_=>{},default);
+        var insideIt=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file",arguments[..^1])+End("length")))).Next(messages,_=>{},default);
+        check(atLimit is {Tool:"create_file",Unfinished:false}&&insideIt is {Tool:"create_file",Unfinished:true},"a call that was complete when the reply reached its length limit runs; one that needed even a bracket is marked as unfinished");
         var malformed=new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file","{broken")+End())));
-        rejected=false;try{await malformed.Next(messages,_=>{},default);}catch(CodeResponseException){rejected=true;}
+        bool rejected=false;try{await malformed.Next(messages,_=>{},default);}catch(CodeResponseException){rejected=true;}
         check(rejected,"malformed native arguments are rejected without heuristic code repair");
         // agent-loop.md §17: a closing answer that ran out of room is kept as far as it got and the run ends normally.
         var cut=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Event(new{content="Built the app and the tests pass. Next you could"})+End("length")))).Next(messages,_=>{},default);

@@ -18,21 +18,27 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "agent.hpp"
+#include "open_question.hpp"
+#include "edits.hpp"
 #include "changes_card.hpp"
 #include "keep.hpp"
 #include "downloads.hpp"
 #include "hub_header.hpp"
 #include "transfer.hpp"
+#include "sanitized.hpp"
 #include "review.hpp"
 #include "planning.hpp"
 #include "schedules.hpp"
 #include "script.hpp"
+#include "session_lock.hpp"
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
+#include "background_command.hpp"
 #include "gpu_lock.hpp"
 #include "helpers.hpp"
 #include "bundles.hpp"
+#include "mcp_environment.hpp"
 #include "models.hpp"
 #include "model_card.hpp"
 #include "model_panels.hpp"
@@ -44,12 +50,16 @@
 #include "documents.hpp"
 #include "updates.hpp"
 #include "chat.hpp"
+#include "message_box.hpp"
 #include "abilities.hpp"
 #include "step_out.hpp"
 #include "sandbox.hpp"
 #include "scenes.hpp"
 #include "discover.hpp"
 #include "terminal.hpp"
+#include "typing.hpp"
+#include "trust.hpp"
+#include "trust_question.hpp"
 #include "live.hpp"
 #include "models_view.hpp"
 #include "file_mentions.hpp"
@@ -128,7 +138,7 @@ void search_command(const std::string& rest, const fs::path& home) {
         return;
     }
     const std::string provider = to_lower(words[1]);
-    search_settings::Choice choice = search_settings::load(home);
+    search_settings::Choice choice = search_settings::to_change(home);
     if (provider == search_settings::kSearxng) {
         const std::string typed = words.size() >= 3 ? words[2] : choice.searxng;
         const std::optional<std::string> address = search_settings::searxng_address(typed);
@@ -222,6 +232,19 @@ public:
     }
 
 private:
+    /// Saved rules, workflows and language servers that can't be read are said when a run needs them: a line of its own in a
+    /// terminal; a script reads it once, on stderr, apart from the answers.
+    static bool say_rules_unread(const live::Item& item) {
+        if (item.state != kNoteState || (item.text.find(ApprovalRules::kUnheld) == std::string::npos && !starts_with(item.text, workflows::kLeftOut) && !starts_with(item.text, language_servers::kNamedServers))) return false;
+        static std::set<std::string> said;
+        if (term::interactive) {
+            for (const std::string& row : term::fold("── " + item.text + " ──", std::max(20, term::width() - 4))) term::line(paint(term::dim, "  " + row));
+        } else if (said.insert(item.text).second) {
+            std::cerr << item.text << std::endl;
+        }
+        return true;
+    }
+
     /// Prints, in order, what has ended since the last look.
     void settle() {
         for (const live::Item& item : turn_.items) {
@@ -251,9 +274,12 @@ private:
                 case live::ItemKind::Check: {
                     if (item.running()) break;
                     printed_.insert(item.id);
-                    // A compaction is one muted line, as on Windows (small-model-harness.md §6).
+                    if (say_rules_unread(item)) break;
+                    // A compaction is one muted line, as on Windows (small-model-harness.md §6). A longer note goes on under it.
                     if (item.state == kNoteState) {
-                        term::line(paint(term::dim, "  ── " + item.text + " ──"));
+                        if (item.text == trust::kLeftOut && !term::interactive) { say_left_out(); break; }
+                        const std::vector<std::string> rows = term::fold(item.text, std::max(20, term::width() - 9));
+                        for (size_t at = 0; at < rows.size(); at++) term::line(paint(term::dim, (at == 0 ? "  ── " : "   ") + rows[at] + (at + 1 == rows.size() ? " ──" : "")));
                         break;
                     }
                     const std::string mark = item.state == "completed" ? paint(term::green, "✓") : paint(term::red, "✗");
@@ -460,7 +486,7 @@ void theme_command(const std::string& asked) {
     term::line();
     for (const theme::Family& item : theme::families()) {
         const bool current = &item == term::family;
-        const std::string swatch = term::styled ? "\x1b[38;2;" + term::rgb_code(item.dark.accent) + "m■" + term::reset + " \x1b[38;2;" + term::rgb_code(item.light.accent) + "m■" + term::reset : "";
+        const std::string swatch = term::styled ? term::style("38;2;" + term::rgb_code(item.dark.accent)) + "■" + term::reset + " " + term::style("38;2;" + term::rgb_code(item.light.accent)) + "■" + term::reset : "";
         term::line("  " + (current ? paint(std::string(term::accent) + term::bold, "›") : std::string(" ")) + " " + swatch + " " + term::pad(item.slug(), 12) + (current ? paint(term::dim, "current") : ""));
     }
     term::line(paint(term::dim, "  Mode: " + theme::saved_mode(data_home())));
@@ -470,12 +496,11 @@ void theme_command(const std::string& asked) {
 /// What the engine reports while a request runs, handed from its thread to the terminal loop.
 struct RunFeed {
     std::mutex lock;
-    std::condition_variable answered;
     /// The engine's events in the order they happened, for the terminal loop to print.
     std::vector<AgentEvent> events;
     RunProgress progress;
-    const ApprovalRequest* asking = nullptr;
-    std::optional<bool> answer;
+    /// What the engine asks the user now.
+    OpenQuestion<bool> question;
     bool done = false;
     /// A helper's live line while it works, and the lines to print for what it finished.
     std::string helper_live;
@@ -515,15 +540,6 @@ struct RunFeed {
         if (event.kind == AgentEvent::Kind::Helper) helper(event.activity);
         events.push_back(event);
     }
-    /// Called on the engine thread; blocks until the terminal loop has asked the user.
-    bool ask(const ApprovalRequest& request) {
-        std::unique_lock<std::mutex> guard(lock);
-        asking = &request;
-        answer.reset();
-        answered.wait(guard, [&] { return answer.has_value(); });
-        asking = nullptr;
-        return *answer;
-    }
     /// The live strip: "Mason caught 2 · 1 of 3 checks pass · 41.2 tok/s · 8.1K / 32K".
     std::string strip() {
         std::lock_guard<std::mutex> guard(lock);
@@ -560,7 +576,8 @@ public:
         store_.save(session_);
     }
 
-    void loop(bool resumed) {
+    /// `note` is what to say about the session it starts with: newer ones that are open elsewhere.
+    void loop(bool resumed, const std::string& note) {
         if (!endpoint) find_running_model();
         std::vector<std::string> lines = {
             paint(std::string(term::bold) + term::accent, "Mason Agent") + paint(term::dim, "  ·  " + workspace_.root()),
@@ -579,6 +596,7 @@ public:
                 term::line("  " + picture[row] + (at >= 0 && at < static_cast<int>(lines.size()) ? "   " + lines[at] : ""));
             }
         }
+        if (!note.empty()) term::line("  " + paint(term::dim, note));
         // A newer release, from the last check; the cache is refreshed in the background, at most once a day. The
         // download of a release that is installed by now is cleared first.
         {
@@ -600,10 +618,17 @@ public:
         announce_background();
         while (true) {
             announce_background();
+            // The session this terminal went on from is free for another mason, and so is one that Mason Agent goes on
+            // with too while nothing is done here.
+            const bool shared = handed_off_ == session_.id;
+            store_.leave(shared ? std::set<std::string>{} : std::set<std::string>{session_.id});
+            if (!shared) store_.take(session_.id);
             const std::optional<std::string> input = read_request();
             if (!input) { term::line(); return; }
             if (input->empty()) continue;
             try {
+                ours_ = take_back();
+                if (!ours_ && !session_lock::leaves_alone(*input)) throw Error(session_lock::kElsewhere);
                 if (*input == "\x1b\x1b" || *input == "^[^[") { rewind_command(""); continue; }
                 if ((*input)[0] == '/') { if (!command(*input)) return; }
                 else send(answer_ask(*input));
@@ -615,6 +640,20 @@ public:
         }
     }
 
+    /// After /design open the session goes on in Mason Agent too. Before anything is done with it here, what was done
+    /// there is read and said. False while Mason Agent works in it.
+    bool take_back() {
+        if (handed_off_ != session_.id) return true;
+        // The app leaves it within a second of the last thing done there.
+        for (int tries = 0; tries < 15 && !store_.take(session_.id); tries++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!store_.take(session_.id)) return false;
+        if (const std::optional<Session> latest = store_.open(session_.id)) {
+            for (size_t i = session_.turns.size(); i < latest->turns.size(); i++) term::line(paint(term::dim, "  In Mason Agent: ") + term::clip(replace_all(latest->turns[i].request, "\n", " "), std::max(20, term::width() - 20)));
+            session_ = *latest;
+        }
+        return true;
+    }
+
     void shutdown() {
         term::raw(false);
         // The daily checks may still be talking to GitHub: stop them and wait, before exit tears libcurl down.
@@ -623,7 +662,7 @@ public:
         if (discover_) discover_->stop();
         loaded_.clear();
         // Every save is on disk before the program ends; one that could not be written is said.
-        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) std::cerr << "Mason could not save: " << failed << "\n";
+        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) term::problem("Mason could not save: " + failed);
     }
 
     /// `mason discover [TEXT]`: the full-screen browser, or printed lists for text, a pipe or a small window.
@@ -668,6 +707,8 @@ private:
     /// The daily update checks started with the prompt. Stopped and joined on the way out, also when an error
     /// leaves the loop, so none is still inside libcurl when the process exits.
     StoppableThreads checks_;
+    /// The folder, with the project it is a copy of when the session is a background run's.
+    Workspace project() const { return Workspace(workspace_.root(), session_.project); }
     SessionStore& store_;
     Workspace workspace_;
     Session session_;
@@ -685,34 +726,10 @@ private:
     /// The request /rewind put back, for the next prompt to start with.
     std::string prefill_;
 
-    /// The prompt with `start` already typed: Backspace, Ctrl+U and Esc edit it, Enter sends, Ctrl+C or Ctrl+D leaves it.
+    /// The prompt with `start` already typed. After /design new's "Design ", the placeholder shows dim behind it until more is typed.
     std::optional<std::string> edit_line(const std::string& start) {
-        std::string text = replace_all(start, "\n", " ");
-        term::raw(true);
-        // After /design new's "Design ", the placeholder shows dim after the cursor until more is typed.
-        auto draw = [&] {
-            if (!design::start_placeholder_shows(text)) { term::overwrite(prompt() + text); return; }
-            const std::string hint = design::kStartPlaceholder;
-            term::overwrite(prompt() + text + paint(term::dim, hint) + "\x1b[" + std::to_string(utf8_length(hint)) + "D");
-        };
-        draw();
-        while (true) {
-            if (g_ending) { term::raw(false); return std::nullopt; }
-            const int pressed = term::read_key();
-            if (pressed == term::kNoKey || pressed == term::kUp || pressed == term::kDown || pressed == term::kLeft || pressed == term::kRight) continue;
-            if (pressed == term::kEnter) break;
-            if (pressed == 3 || pressed == 4) { text.clear(); break; }
-            if (pressed == term::kEscape || pressed == 21) text.clear();
-            else if (pressed == 127 || pressed == 8) {
-                // Back one whole character, not one byte of it.
-                while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) text.pop_back();
-                if (!text.empty()) text.pop_back();
-            } else if (pressed >= 32 && pressed < 256) text += static_cast<char>(pressed);
-            draw();
-        }
-        term::raw(false);
-        term::line();
-        return trim(text);
+        return typing::edit(prompt(), start, [] { return g_ending != 0; },
+                            [](const std::string& text) { return design::start_placeholder_shows(text) ? std::string(design::kStartPlaceholder) : std::string(); });
     }
 
     /// /rewind (docs/design/steps-and-rewind.md §4): pick one of your messages with the arrow keys, then Enter rewinds the
@@ -818,15 +835,19 @@ private:
         }
     }
 
+    /// The answer to a question that is answered with a line.
+    std::string answer_line() {
+        typing::comes_into_view();
+        return typing::answered(trim(read_line().value_or("")));
+    }
+
     /// One request. A trailing backslash continues on the next line.
     std::optional<std::string> read_request() {
-        if (!prefill_.empty()) {
-            const std::string start = prefill_;
-            prefill_.clear();
-            if (term::interactive) {
-                term::line();
-                return edit_line(start);
-            }
+        // What /rewind put back, or what was typed while Mason worked, is at the prompt to go on with.
+        std::string start = std::exchange(prefill_, "");
+        if (start.empty()) {
+            start = typing::message.message();
+            typing::message.clear();
         }
         std::string text;
         while (true) {
@@ -835,12 +856,20 @@ private:
             if (text.empty()) {
                 if (const std::string footer = running_footer(); !footer.empty()) term::line(footer);
             }
+            if (!start.empty() && term::interactive) {
+                const std::optional<std::string> edited = edit_line(std::exchange(start, ""));
+                if (!edited || !ends_with(*edited, "\\")) return edited;
+                text = edited->substr(0, edited->size() - 1) + "\n";
+                continue;
+            }
             // A key typed to leave the model list starts the next request.
             const std::string typed = text.empty() ? pending_input_ : "";
             pending_input_.clear();
             term::write((text.empty() ? prompt() : paint(term::dim, "  … ")) + typed);
             std::optional<std::string> line = read_line();
             if (line) line = typed + *line;
+            // Lines pasted at the prompt are one request.
+            if (line && typing::came_with_more()) line = edit_line(*line + "\n");
             if (!line) return text.empty() ? std::nullopt : std::optional<std::string>(trim(text));
             if (!line->empty() && line->back() == '\\') { text += line->substr(0, line->size() - 1) + "\n"; continue; }
             return trim(text + *line);
@@ -850,11 +879,13 @@ private:
     bool confirm(const std::string& question) {
         if (!term::interactive) { term::line("  " + question + " Not confirmed: there is no terminal to ask."); return false; }
         term::write("  " + question + "  " + paint(term::accent, "y") + " yes   " + paint(term::accent, "n") + " no  › ");
-        const std::string answer = to_lower(trim(read_line().value_or("")));
+        const std::string answer = to_lower(answer_line());
         return answer == "y" || answer == "yes";
     }
 
-    /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it.
+    static bool stops(const typing::Press& pressed) { return pressed.kind == typing::Press::Kind::Escape || pressed.kind == typing::Press::Kind::Interrupt; }
+
+    /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it; anything else typed waits for the prompt.
     template <typename T>
     T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work, const std::string& escape = "Esc to cancel") {
         const CancelToken cancel = make_cancel();
@@ -863,12 +894,12 @@ private:
         auto progress = [&](const std::string& text) { std::lock_guard<std::mutex> guard(lock); detail = text.empty() ? label : text; };
         std::future<T> result = std::async(std::launch::async, [&] { return work(progress, cancel); });
         g_running_cancel = cancel.get();
-        term::raw(true);
+        typing::listen();
         const auto started = std::chrono::steady_clock::now();
         int frame = 0;
         while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            const int pressed = term::key_within(100);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
+            if (const typing::Press pressed = typing::press(100); stops(pressed)) cancel->store(true);
+            else typing::message.add(pressed);
             std::string shown;
             { std::lock_guard<std::mutex> guard(lock); shown = detail; }
             const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
@@ -898,8 +929,10 @@ private:
                 if (ends_with(title, " needs your OK")) {
                     // Named for the run that asks, which is not this session, with the way to answer or go to it.
                     const std::string run = title.substr(0, title.size() - std::string(" needs your OK").size());
-                    term::line("  " + paint(term::accent, "\u25cf Approval for " + run + ": " + body) +
-                               paint(term::dim, number == 0 ? "  (another project)" : "  /bg allow " + n + " · /bg deny " + n + " · /bg open " + n + " goes to it"));
+                    const TaskStatus state = background::status(id, store_.home());
+                    term::line("  " + paint(term::accent, "\u25cf Approval for " + run) +
+                               paint(term::dim, number == 0 ? "  (another project)" : "  ·  " + background::how_to_answer(number, state) + "  ·  /bg open " + n + " goes to it"));
+                    if (const auto& asked = state.approval) show_request({asked->tool, asked->title, asked->detail, asked->subject, asked->choices});
                     return;
                 }
                 term::line("  " + paint(term::accent, "\u25cf " + title) + paint(term::dim, "  " + body + (number == 0 ? "" : "  /bg apply " + n)));
@@ -912,87 +945,99 @@ private:
 
     /// /bg: the list, the numbered actions, and starting a run. Choices the engine leaves to the user are asked here.
     void background_command(const std::string& rest) {
-        const std::vector<std::string> words = split(trim(rest), ' ', false);
-        const std::string verb = words.empty() ? "" : to_lower(words[0]);
+        const fs::path home = store_.home();
+        const background::Runs runs = background::all(&workspace_, home);
+        const background::BgCommand asked = background::read_bg_command(rest, runs.size());
         auto say = [&](const std::string& text) {
             for (const std::string& line : split(text, '\n')) term::line("  " + line);
         };
-        auto run = [&](const std::string& arguments) { return background::bg_command(arguments, workspace_, endpoint, run_permission(), background::own_program(), store_.home()); };
-        const bool numbered = words.size() >= 2 && words[1].find_first_not_of("0123456789") == std::string::npos;
-        static const std::set<std::string> actions = {"allow", "deny", "open", "apply", "discard", "stop"};
-        const bool inspect = verb.empty() || (words.size() == 1 && (verb == "help" || verb == "list")) ||
-                             (numbered && actions.contains(verb));
-        if (!inspect && !ensure_model(endpoint, endpoint_name, pinned)) return;
-        if (verb == "apply" && numbered && words.size() == 2) {
-            say(run(rest));
-            if (!term::interactive) return;
-            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
-            if (state.active() || !chosen.isolated() || background::discarded(chosen.id, store_.home())) return;
-            term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
-            const std::string answer = trim(read_line().value_or(""));
-            if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + words[1] + " shows them again.")); return; }
-            say(run("apply " + words[1] + " " + answer));
+        if (asked.verb == "start") {
+            if (asked.doubtful && !confirm("There is no /bg " + asked.request + ". Start it as a request?")) {
+                term::line(paint(term::dim, "  Nothing was started. /bg help lists the commands."));
+                return;
+            }
+            if (!enter_folder(workspace_.root(), store_.home()) || !ensure_model(endpoint, endpoint_name, pinned)) return;
+            auto start = [&](const std::string& git) { say(background::start_command(asked.request, git, workspace_, endpoint, run_permission(), background::own_program(), home)); };
+            try {
+                start(asked.git);
+            } catch (const background::NotARepository&) {
+                // Asked once per project: initialise Git so the run gets its own copy, or run in the project folder.
+                if (!term::interactive) {
+                    start("here");
+                    return;
+                }
+                term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
+                term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
+                const std::string answer = to_lower(answer_line());
+                if (answer == "y" || answer == "yes") start("init");
+                else {
+                    background::remember_here(workspace_, home);
+                    start("here");
+                }
+            }
             return;
         }
-        if (verb == "open" && numbered && words.size() == 2) {
-            say(run(rest));
-            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
+        // The run is kept while a question about it is open: a new one can move the numbers meanwhile.
+        const std::string n = asked.numbers.empty() ? "" : std::to_string(asked.numbers[0]);
+        if (asked.verb == "apply" && asked.files.empty()) {
+            const auto& [chosen, state] = runs[static_cast<size_t>(asked.numbers[0]) - 1];
+            say(background::apply_text(n, chosen, "", home));
+            if (!term::interactive || state.active() || !chosen.isolated() || background::discarded(chosen.id, home)) return;
+            term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
+            const std::string answer = answer_line();
+            if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + n + " shows them again.")); return; }
+            say(background::apply_text(n, chosen, answer, home));
+            return;
+        }
+        if (asked.verb == "open") {
+            const auto& [chosen, state] = runs[static_cast<size_t>(asked.numbers[0]) - 1];
+            say(background::open_text(chosen, state, home));
             if (state.active() || state.session.empty()) return;
             // A finished run's session can be continued here, in its worktree.
             if (!term::interactive) { term::line(paint(term::dim, "  /resume lists its session; continuing it works in the run's worktree.")); return; }
             term::write("  Continue this run here? [y/N] ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
+            const std::string answer = to_lower(answer_line());
             if (answer != "y" && answer != "yes") return;
-            const std::optional<Session> found = store_.reload(state.session);
+            const std::optional<Session> found = store_.open(state.session);
             if (!found) throw Error("This run's session could not be read.");
             session_ = *found;
-            term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + words[1] + " brings its changes here" : ""));
+            term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + n + " brings its changes here" : ""));
             return;
         }
-        if (verb == "discard" && numbered && words.size() == 2) {
-            const std::string asked = run(rest);
-            if (!starts_with(asked, "Discard ")) { say(asked); return; }
-            say(asked.substr(0, asked.find(" /bg discard")));
-            if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + words[1] + " confirm does it.")); return; }
-            term::write("  Discard it? [y/N] ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
-            if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
-            say(run("discard " + words[1] + " confirm"));
+        if (asked.verb == "discard" && !asked.sure) {
+            for (const int number : asked.numbers) {
+                try {
+                    ask_discard(std::to_string(number), runs[static_cast<size_t>(number) - 1].first, say);
+                } catch (const std::exception& error) {
+                    if (asked.numbers.size() == 1) throw;
+                    say(error.what());
+                }
+            }
             return;
         }
-        try {
-            say(run(rest));
-        } catch (const background::NotARepository&) {
-            // Asked once per project: initialise Git so the run gets its own copy, or run in the project folder.
-            if (!term::interactive) {
-                say(run("--here " + rest));
-                return;
-            }
-            term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
-            term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
-            if (answer == "y" || answer == "yes") say(run("--init " + rest));
-            else {
-                background::remember_here(workspace_, store_.home());
-                say(run("--here " + rest));
-            }
-        }
+        say(background::bg_command(rest, workspace_, endpoint, run_permission(), background::own_program(), home));
+    }
+
+    /// /bg discard for one run: asks before its worktree and branch go.
+    void ask_discard(const std::string& n, const BackgroundTask& run, const std::function<void(const std::string&)>& say) {
+        const bool loses = run.isolated() && !background::discarded(run.id, store_.home());
+        const std::string said = background::discard_text(n, run, false, store_.home());
+        if (!loses) { say(said); return; }
+        say(said.substr(0, said.rfind(" /bg discard")));
+        if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + n + " yes does it.")); return; }
+        term::write("  Discard it? [y/N] ");
+        const std::string answer = to_lower(answer_line());
+        if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
+        say(background::discard_text(n, run, true, store_.home()));
     }
 
     // ---- running a request -------------------------------------------------------------------------------------
 
     void send(const std::string& input) {
+        if (!enter_folder(session_.workspace, store_.home())) return;
         // A model this session loaded that ended by itself is forgotten; another loaded one takes over.
         if (loaded_.drop_ended() && endpoint && !lists_model(*endpoint)) use_loaded();
         if (!ensure_model(endpoint, endpoint_name, pinned)) return;
-        // After /design open the session went on in Mason Agent too: read it again, and say what was done there.
-        if (handed_off_) {
-            SessionStore::flush();
-            if (const std::optional<Session> latest = store_.reload(session_.id)) {
-                for (size_t i = session_.turns.size(); i < latest->turns.size(); i++) term::line(paint(term::dim, "  In Mason Agent: ") + term::clip(replace_all(latest->turns[i].request, "\n", " "), std::max(20, term::width() - 20)));
-                session_ = *latest;
-            }
-        }
         // Files named as @path join the session's references, so the model gets their contents (at most six).
         if (input.find('@') != std::string::npos) {
             try {
@@ -1007,12 +1052,12 @@ private:
         const CancelToken cancel = make_cancel();
         const size_t first_activity = session_.activities.size(), turns_before = session_.turns.size();
         const auto started = std::chrono::steady_clock::now();
-        Agent agent(store_, model, [&](const ApprovalRequest& request) { return feed.ask(request); }, [&](const AgentEvent& event) { feed.push(event); });
+        Agent agent(store_, model, [&](const ApprovalRequest& request) { return feed.question.ask(request).value_or(false); }, [&](const AgentEvent& event) { feed.push(event); });
         agent.offers_model_switch = term::interactive;
         const Preferences chosen = Preferences::load();
         agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
         agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
-        agent.set_computer_shots(fs::path(workspace_.root()) / ".mason" / "out");   // computer-use.md §11.4
+        agent.set_computer_shots(pictures_folder());   // computer-use.md §11.4
         std::thread worker([&] {
             // /design variants: the host starts the helpers itself (design-tools.md §4.5).
             if (host_work_) {
@@ -1030,23 +1075,23 @@ private:
         });
         g_running_cancel = cancel.get();
         term::line();
-        term::raw(true);
+        typing::listen();
         LivePrinter printer([this](const Activity& activity) { show(activity); }, workspace_.root());
         bool stopping = false;
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
-        std::string typed;
+        typing::Text& typed = typing::message;
         // The app computer use is in, for the status line "● Mason is using Paint · Esc to stop".
         std::string computer_app;
         while (true) {
             std::vector<AgentEvent> events;
             std::vector<std::string> helper_now;
-            const ApprovalRequest* asking = nullptr;
             bool done;
+            // Read first, so that what happened before the question is printed above it.
+            const std::shared_ptr<const ApprovalRequest> asking = feed.question.now();
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
                 helper_now.swap(feed.helper_lines);
                 events.swap(feed.events);
-                if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
             }
             for (const std::string& line : helper_now) {
@@ -1070,24 +1115,25 @@ private:
             if (asking) {
                 term::set_rows({});
                 term::set_status("");
-                const bool allow = approve(*asking, cancel);
-                { std::lock_guard<std::mutex> guard(feed.lock); feed.answer = allow; }
-                feed.answered.notify_all();
+                feed.question.answer(asking->number, approve(*asking, cancel));
                 continue;
             }
-            const int pressed = term::key_within(40);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) {
+            const typing::Press pressed = typing::press(40);
+            if (stops(pressed)) {
                 cancel->store(true);
-            } else if (!term::interactive || pressed < 0) {
-            } else if (pressed == 13 || pressed == 10) {
-                const std::string line = trim(typed);
-                typed.clear();
-                if (!line.empty()) {
+            } else if (!term::interactive) {
+            } else if (pressed.kind == typing::Press::Kind::Enter && !typing::more_follows()) {
+                const std::string line = typed.message();
+                if (line.empty()) {
+                    typed.clear();
+                } else {
                     const bool steer = line.front() == '!';
                     const std::string text = trim(steer ? line.substr(1) : line);
                     term::set_status("");
                     try {
                         agent.send_while_running(text, steer);
+                        // A message that is refused stays where it was typed.
+                        typed.clear();
                         // A steer prints at once as the user's line, with when Mason reads it (docs/design/run-fixes.md §2).
                         if (steer) term::line("  › " + term::clip(text, std::max(20, term::width() - 44)) + " " + paint(term::dim, std::string("(") + live::kSteerCaption + ")"));
                         else term::line(paint(term::dim, "  ＋ queued: ") + term::clip(text, std::max(20, term::width() - 18)));
@@ -1095,15 +1141,8 @@ private:
                         term::line(paint(term::yellow, std::string("  ") + error.what()));
                     }
                 }
-            } else if (pressed == 127 || pressed == 8) {
-                // Remove one whole character, which may be several bytes.
-                while (!typed.empty()) {
-                    const unsigned char last = static_cast<unsigned char>(typed.back());
-                    typed.pop_back();
-                    if ((last & 0xC0) != 0x80) break;
-                }
-            } else if (pressed >= 32) {
-                typed += static_cast<char>(pressed);
+            } else {
+                typed.add(pressed);
             }
             if (cancel->load() && !stopping) { stopping = true; term::line(paint(term::dim, "  Stopping…")); }
             // One status line: the phase and the whole run's time (`Writing · 4s`), then the strip. Rows carry the rest.
@@ -1125,7 +1164,7 @@ private:
                                  (strip.empty() ? "" : paint(term::accent, strip) + "  ·  ") + "Esc to stop · type to queue");
             } else {
                 term::set_status("  " + spin + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
-                                 utf8_suffix(typed, static_cast<size_t>(std::max(10, term::width() - 50))));
+                                 typed.tail(std::max(10, term::width() - 50)));
             }
         }
         worker.join();
@@ -1163,11 +1202,12 @@ private:
         const std::string mark = activity.state == "completed" ? paint(term::green, "✓") : exited ? paint(term::yellow, "•") : activity.state == "failed" ? paint(term::red, "✗")
                                : activity.state == "denied" ? paint(term::yellow, "⊘") : activity.state == "skipped" ? paint(term::yellow, "↻") : paint(term::dim, "·");
         const std::string label = label_of(activity.tool);
-        const std::string note = exited ? "  Exit " + std::to_string(*exit) : activity.state == "denied" ? "  declined" : activity.state == "skipped" ? "  skipped · repeated" : "";
+        const std::string note = exited ? "  Exit " + std::to_string(*exit) : activity.state == "denied" ? "  " + (activity.rule.empty() ? "declined" : term::clip(activity.rule, 80))
+                               : activity.state == "skipped" ? "  skipped · repeated" : "";
         term::line("  " + mark + " " + paint(term::bold, label) + " " + term::clip(replace_all(activity.subject, "\n", " "), std::max(10, term::width() - static_cast<int>(label.size() + note.size()) - 8)) + paint(term::dim, note));
         if (activity.state == "skipped" || (activity.tool != "run_shell" && activity.state != "failed")) return;
         std::vector<std::string> lines;
-        for (const std::string& line : split(activity.result, '\n', false)) {
+        for (const std::string& line : term::lines_of(activity.result)) {
             if (!trim(line).empty()) lines.push_back(line);
         }
         const size_t limit = activity.state == "failed" ? 10 : 6;
@@ -1196,9 +1236,10 @@ private:
                 const FileChange& change = turn->changes[i];
                 const std::string mark = paint(term::accent, change.deleted() ? "D" : change.created() ? "A" : "M");
                 const std::string source = change.by_command ? paint(term::dim, "  by a command") : "";
-                if (change.opaque()) { term::line("  " + mark + " " + change.path + "  " + paint(term::dim, "binary or large file") + source); continue; }
-                const DiffCounts counts = diff_counts(change.before, change.deleted() ? "" : change.after);
-                term::line("  " + mark + " " + change.path + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
+                const std::string name = visible::line(change.path);
+                if (change.opaque()) { term::line("  " + mark + " " + name + "  " + paint(term::dim, "binary or large file") + source); continue; }
+                const DiffCounts counts = diff_counts(change.from(), change.deleted() ? "" : change.after);
+                term::line("  " + mark + " " + name + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) + source);
             }
             term::line(paint(term::dim, "  /diff shows the changes · /undo puts the files back"));
             drew_lines(*turn);
@@ -1270,11 +1311,15 @@ private:
             auto say = [&](const std::string& text) { for (const std::string& line : term::wrap(text, room)) term::line("    " + paint(term::dim, line)); };
             if (code == "model_loop" && session_.repeat_stop) say(session_.repeat_stop->explanation());
             else if (code != "stopped" && code != "done" && code != "question" && !session_.detail.empty()) say(session_.detail);
+            if (const std::string note = finished_note(session_); !note.empty()) say(note);
             if (const std::string hint = ending_hint(code); !hint.empty()) say(hint);
         } else if (!session_.detail.empty()) {
             term::line("  " + paint(term::dim, session_.detail));
         }
-        if (turn && session_.ask) show_ask(*session_.ask);
+        if (turn && session_.ask) {
+            show_ask(*session_.ask);
+            typing::comes_into_view(true);
+        }
         if (turn && !session_.suggested_note.empty()) suggested_note();
     }
 
@@ -1313,7 +1358,7 @@ private:
         term::line("  “" + text + "”");
         if (!term::interactive) return;
         term::write("  " + paint(term::accent, "y") + " remember   " + paint(term::accent, "n") + " dismiss   " + paint(term::dim, "Enter to skip") + "  › ");
-        const std::string answer = to_lower(trim(read_line().value_or("")));
+        const std::string answer = to_lower(answer_line());
         if (answer != "y" && answer != "yes" && answer != "n" && answer != "no") return;
         try {
             if (answer[0] == 'y') {
@@ -1332,58 +1377,35 @@ private:
 
     // ---- approvals ---------------------------------------------------------------------------------------------
 
+    /// Whether the question on the screen has gone: the request was stopped, or nobody needs the answer any more.
+    static bool taken_back(const ApprovalRequest& request, const CancelToken& cancel) { return cancel->load() || (request.over && request.over()); }
+
     /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines.
     bool approve(const ApprovalRequest& request, const CancelToken& cancel) {
         if (!request.choices.empty()) return choose(request, cancel);
-        const std::string tool = label_of(request.tool), bar = paint(term::yellow, "  ▌ ");
+        const std::string bar = paint(term::yellow, "  ▌ ");
         term::line();
-        // small-model-harness.md §4: a command is headed "Run this command?" with the command as the model wrote it,
-        // wrapped (not clipped) up to about eight lines, and the shell and folder on a dim line under it.
-        const bool command = !request.heading.empty();
-        term::line(bar + paint(term::bold, command ? request.heading : "Review " + tool));
-        const std::vector<std::string> title = split(request.title, '\n');
-        if (command) {
-            const size_t width = static_cast<size_t>(std::max(20, term::width() - 8));
-            std::vector<std::string> wrapped;
-            for (const std::string& line : title) {
-                std::string rest = line;
-                do {
-                    wrapped.push_back(utf8_prefix(rest, width));
-                    rest = rest.substr(wrapped.back().size());
-                } while (!rest.empty());
-            }
-            for (size_t i = 0; i < wrapped.size() && i < 8; i++) term::line(bar + paint(term::cyan, wrapped[i]));
-            if (wrapped.size() > 8) term::line(bar + paint(term::dim, "… " + std::to_string(wrapped.size() - 8) + " more lines"));
-        } else {
-            for (size_t i = 0; i < title.size() && i < 6; i++) term::line(bar + term::clip(title[i], term::width() - 6));
-        }
-        const std::vector<std::string> detail = split(request.detail, '\n');
-        for (size_t i = 0; i < detail.size() && i < 40; i++) {
-            const std::string& row = detail[i];
-            term::line(bar + paint(!command && starts_with(row, "+") ? term::green : !command && starts_with(row, "-") ? term::red : term::dim, term::clip(row, term::width() - 6)));
-        }
-        if (detail.size() > 40) term::line(bar + paint(term::dim, "… " + std::to_string(detail.size() - 40) + " more lines"));
+        // small-model-harness.md §4: a command is headed "Run this command?" with the command as the model wrote it, and the
+        // shell and folder on a dim line under it.
+        term::line(bar + paint(term::bold, request.heading.empty() ? "Review " + label_of(request.tool) : request.heading));
+        show_request(request);
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return false; }
         // A command's ask (docs/design/access.md, board B): 1 Yes, 2 Yes, all commands this session, 3 Always allow, 4 No.
-        const bool commands = ApprovalRules::is_command(request.tool);
+        // "Always allow" only when a rule could answer for it; the other numbers stay as they are.
+        const bool commands = saved_rules::is_command(request.tool), rule = request.offer.has_value();
         while (true) {
             if (commands) {
-                term::line("  " + paint(term::accent, "1") + " Yes   " + paint(term::accent, "2") + " Yes, all commands this session   " + paint(term::accent, "3") + " Always allow \"" +
-                           ApprovalRules::suggestion(request.tool, request.subject) + "” in this project   " + paint(term::accent, "4") + " No");
+                term::line("  " + paint(term::accent, "1") + " Yes   " + paint(term::accent, "2") + " Yes, all commands this session   " +
+                           (rule ? paint(term::accent, "3") + " Always allow \"" + *request.offer + "\" in this project   " : "") + paint(term::accent, "4") + " No");
                 term::write("  " + paint(term::bold, "Allow?") + "  › ");
             } else {
-                term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + " always for this project…   " + paint(term::accent, "n") + " decline  › ");
+                term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + (rule ? paint(term::accent, "a") + " always for this project…   " : "") +
+                            paint(term::accent, "n") + " decline  › ");
             }
-            term::drain_keys();
-            char choice = 0;
-            while (choice == 0) {
-                if (cancel->load()) { term::line("cancelled"); return false; }
-                const int pressed = term::key();
-                if (pressed < 0) continue;
-                if (pressed == 3 || pressed == 27) choice = 'n';
-                else if (commands && pressed >= '1' && pressed <= '4') choice = "ysan"[pressed - '1'];
-                else if (std::string(commands ? "ysan" : "yan").find(static_cast<char>(std::tolower(pressed))) != std::string::npos) choice = static_cast<char>(std::tolower(pressed));
-            }
+            char choice = typing::answer(std::string(commands ? "124ysn" : "yn") + (!rule ? "" : commands ? "3a" : "a"), [&] { return taken_back(request, cancel); });
+            if (choice == 0) { term::line("cancelled"); return false; }
+            if (choice == 27) choice = 'n';
+            if (choice >= '1' && choice <= '4') choice = "ysan"[choice - '1'];
             if (choice == 'n') { term::line(paint(term::yellow, "declined")); return false; }
             if (choice == 'y') { term::line(paint(term::green, "allowed once")); return true; }
             if (choice == 's') {
@@ -1393,26 +1415,53 @@ private:
                 return true;
             }
             term::line("always");
-            if (request.tool == "network") {
+            if (request.tool == saved_rules::kHosts) {
                 // A host is kept exactly as named, in the project's one list of always-allowed hosts.
-                ApprovalRules(store_.home(), session_.workspace).add("network", request.subject);
-                term::line(paint(term::green, "  Saved: always allow " + request.subject + " for this project") + paint(term::dim, "  ·  /rules lists and revokes"));
+                try {
+                    ApprovalRules(store_.home(), session_.listed_under()).add(saved_rules::kHosts, request.subject);
+                } catch (const std::exception& error) {
+                    term::line(paint(term::red, std::string("  ") + error.what()));
+                    continue;
+                }
+                term::line(paint(term::green, "  Saved: always allow " + request.subject + " for this project") + paint(term::dim, "  ·  /rules lists and removes them"));
                 return true;
             }
-            const std::string suggested = ApprovalRules::suggestion(request.tool, request.subject);
+            // What was offered, or what the user types instead.
+            const bool edit = !request.files.empty();
             term::raw(false);
-            term::write("  Allow " + tool + " when it starts with [" + paint(term::cyan, suggested) + "] (Enter keeps it, a single - cancels): ");
-            const std::optional<std::string> typed = read_line();
-            term::raw(true);
-            if (!typed || trim(*typed) == "-") continue;
-            try {
-                const std::string prefix = trim(*typed).empty() ? suggested : trim(*typed);
-                ApprovalRules(store_.home(), session_.workspace).add(request.tool, prefix);
-                term::line(paint(term::green, "  Saved: always allow " + tool + " · " + prefix) + paint(term::dim, "  ·  /rules lists and revokes"));
-                return true;
-            } catch (const Error& error) {
-                term::line(paint(term::red, std::string("  ") + error.what()));
-            }
+            term::write((edit ? std::string("  Allow changes to [") : "  Allow " + label_of(request.tool) + (commands ? " when it starts with [" : " for [")) + paint(term::cyan, *request.offer) + "] (Enter keeps it, a single - cancels): ");
+            typing::comes_into_view();
+            const std::string typed = typing::answered(trim(read_line().value_or("-")));
+            typing::listen();
+            if (typed != "-" && add_rule(edit ? saved_rules::kEdits : request.tool, typed.empty() ? *request.offer : typed, true)) return true;
+        }
+    }
+
+    /// What is asked about (docs/design/review-fixes.md §22). A command is shown whole, wrapped to the window; a long diff
+    /// says how much it leaves out.
+    static void show_request(const ApprovalRequest& request) {
+        const std::string bar = paint(term::yellow, "  ▌ ");
+        const int width = std::max(20, term::width() - 6);
+        const bool command = saved_rules::is_command(request.tool), edit = saved_rules::is_edit(request.tool);
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + (command ? paint(term::cyan, row) : row));
+        const std::vector<std::string> detail = edit ? edits::cut(term::lines_of(request.detail), 40) : term::fold(request.detail, width);
+        const size_t shown = command || edit ? detail.size() : std::min<size_t>(40, detail.size());
+        for (size_t i = 0; i < shown; i++) {
+            const std::string& row = detail[i];
+            term::line(bar + paint(edit && starts_with(row, "+") ? term::green : edit && starts_with(row, "-") ? term::red : term::dim, edit ? term::clip(row, width) : row));
+        }
+        if (const size_t more = detail.size() - shown; more > 0) term::line(bar + paint(term::dim, "… " + std::to_string(more) + (more == 1 ? " more line" : " more lines")));
+    }
+
+    /// Keeps a rule for this project, or says what is wrong with it. True when it is saved.
+    bool add_rule(const std::string& tool, const std::string& typed, bool allow) {
+        try {
+            const ApprovalRules::Rule rule = ApprovalRules(store_.home(), session_.listed_under()).add(tool, typed, allow);
+            term::line(paint(term::green, "  Saved: " + rule.label()) + paint(term::dim, "  ·  /rules lists and removes them"));
+            return true;
+        } catch (const std::exception& error) {
+            term::line(paint(term::red, std::string("  ") + error.what()));
+            return false;
         }
     }
 
@@ -1428,11 +1477,12 @@ private:
         };
         // Computer use's ask (computer-use.md §11.4, board D): the numbered choices with periods, the warning in amber.
         const bool app_ask = request.tool == "request_app_access";
+        const int width = std::max(20, term::width() - 6);
         term::line();
-        term::line(bar + paint(term::bold, request.title));
-        for (const std::string& line : split(request.detail, '\n')) {
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + paint(term::bold, row));
+        for (const std::string& line : term::lines_of(request.detail)) {
             const bool warning = line == computer::kWarnCommands || line == computer::kWarnFiles || line == computer::kWarnSettings;
-            term::line(bar + (warning ? paint(term::yellow, term::clip(line, term::width() - 6)) : term::clip(line, term::width() - 6)));
+            for (const std::string& row : term::fold(line, width)) term::line(bar + (warning ? paint(term::yellow, row) : row));
         }
         if (!term::interactive) {
             term::line(bar + "Kept blocked: there is no terminal to ask.");
@@ -1442,14 +1492,11 @@ private:
         std::string offered;
         for (size_t i = 0; i < request.choices.size(); i++) offered += paint(term::accent, std::to_string(i + 1) + (app_ask ? "." : "")) + " " + request.choices[i] + (app_ask ? "  " : "   ");
         term::write("  " + offered + "› ");
-        term::drain_keys();
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return pick(last) && false; }
-            const int pressed = term::key();
-            if (pressed < 0) continue;
-            if (pressed == 3 || pressed == 27) return pick(last);
-            if (pressed >= '1' && pressed < '1' + static_cast<int>(request.choices.size())) return pick(static_cast<size_t>(pressed - '1'));
-        }
+        std::string numbers;
+        for (size_t i = 0; i < request.choices.size() && i < 9; i++) numbers += static_cast<char>('1' + i);
+        const char answer = typing::answer(numbers, [&] { return taken_back(request, cancel); });
+        if (answer == 0) { term::line("cancelled"); return pick(last) && false; }
+        return pick(answer == 27 ? last : static_cast<size_t>(answer - '1'));
     }
 
     /// "NAME can't read images": keep going without, or switch to a model here that can. The request waits and carries on.
@@ -1464,14 +1511,9 @@ private:
         term::line(bar + model_card::image_ask(request.detail, found));
         const std::string keep = request.choices.front(), change = request.choices.back();
         term::write("  " + paint(term::accent, "1") + " " + keep + (found ? "   " + paint(term::accent, "2") + " " + change : paint(term::dim, "   ·  /models search finds one that can")) + "  › ");
-        term::drain_keys();
-        bool switching = false;
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return false; }
-            const int pressed = term::key();
-            if (pressed == '1' || pressed == 3 || pressed == 27) break;
-            if (pressed == '2' && found) { switching = true; break; }
-        }
+        const char answer = typing::answer(found ? "12" : "1", [&] { return taken_back(request, cancel); });
+        if (answer == 0) { term::line("cancelled"); return false; }
+        const bool switching = answer == '2';
         term::line(paint(switching ? term::green : term::yellow, switching ? change : keep));
         if (request.chosen) *request.chosen = switching ? 1 : 0;
         if (!switching) return true;
@@ -1495,7 +1537,7 @@ private:
             if (before) start(*before, kept.context, kept.cpu, kept.cache);
         }
         g_running_cancel = running;
-        term::raw(true);
+        typing::listen();
         if (endpoint && request.switched) *request.switched = *endpoint;
         return true;
     }
@@ -1513,11 +1555,11 @@ private:
         if (name == "/exit" || name == "/quit") return false;
         if (name == "/help" || name == "/?") { help(); return true; }
         if (name == "/new") {
-            if (!session_.turns.empty()) {
-                const Session previous = session_;
-                session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
-                session_.ask_only = previous.ask_only;
-                store_.save(session_);
+            if (!session_.turns.empty() || !ours_) {
+                Session fresh = store_.create(workspace_.root());
+                access_tools::start_after(session_, fresh, store_.home());
+                store_.save(fresh);
+                session_ = std::move(fresh);
             }
             term::line(paint(term::dim, "  New session · " + mode_name()));
             if (!rest.empty()) send(rest);
@@ -1535,27 +1577,28 @@ private:
                 const int chosen = words.size() == 2 ? std::atoi(words[1].c_str()) : 0;
                 if (chosen < 1 || static_cast<size_t>(chosen) > mine.size()) throw Error("Use /sessions delete NUMBER. /sessions lists them.");
                 const Session doomed = mine[static_cast<size_t>(chosen) - 1];
+                if (background::works_on(doomed.id, store_.home())) throw Error("Stop the run before deleting this session.");
                 const std::string question = "Delete session " + std::to_string(chosen) + ", " + doomed.title + "?";
                 if (!term::interactive) { term::line("  " + question + " Not confirmed: there is no terminal to ask."); return true; }
                 term::write("  " + question + " y/n ");
-                const std::string answer = to_lower(trim(read_line().value_or("")));
+                const std::string answer = to_lower(answer_line());
                 if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept.")); return true; }
                 store_.remove(doomed.id);
                 term::line(paint(term::dim, "  Deleted " + doomed.title + "."));
                 if (doomed.id == session_.id) {
-                    // The session in use is gone: carry on in a fresh one with the same permission.
-                    const Session previous = session_;
-                    session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
-                    session_.ask_only = previous.ask_only;
-                    store_.save(session_);
+                    // The session in use is gone: carry on in a fresh one.
+                    Session fresh = store_.create(workspace_.root());
+                    access_tools::start_after(session_, fresh, store_.home());
+                    store_.save(fresh);
+                    session_ = std::move(fresh);
                     term::line(paint(term::dim, "  New session · " + mode_name()));
                 }
                 return true;
             }
             const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= mine.size()) {
-                const std::optional<Session> whole = store_.load(mine[static_cast<size_t>(number) - 1].id);
-                if (!whole) throw Error("That session could not be read.");
+                const std::optional<Session> whole = store_.open(mine[static_cast<size_t>(number) - 1].id);
+                if (!whole) throw Error(store_.unreadable_words().empty() ? "That session is gone." : store_.unreadable_words());
                 session_ = *whole;
                 term::line("  Resumed " + paint(term::bold, session_.title) + paint(term::dim, "  ·  " + mode_name()));
                 return true;
@@ -1564,12 +1607,13 @@ private:
             for (size_t i = 0; i < mine.size(); i++) {
                 const bool current = mine[i].id == session_.id;
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (current ? paint(term::bold, term::clip(mine[i].title, 60)) : term::clip(mine[i].title, 60)) +
-                           paint(term::dim, "  ·  " + mine[i].state + (current ? "  ← current" : "")));
+                           paint(term::dim, "  ·  " + mine[i].state + (current ? "  ← current" : !starts_with(mine[i].title, "Background: ") && store_.elsewhere(mine[i].id) ? "  ·  open in another mason" : "")));
             }
             if (std::any_of(mine.begin(), mine.end(), [&](const Session& item) { return item.workspace != workspace_.root(); })) {
                 term::line(paint(term::dim, "  A Background: session works in its run's worktree; continuing it changes the worktree, and /bg apply brings the changes here."));
             }
             term::line(paint(term::dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."));
+            if (const std::string words = store_.unreadable_words(); !words.empty()) term::line(paint(term::yellow, "  " + words));
             return true;
         }
         if (name == "/ask") {
@@ -1604,7 +1648,7 @@ private:
         }
         if (name == "/status") { status(); return true; }
         if (name == Agent::kContinue) {
-            // Resumes the request paused at its step or time limit, with a fresh step budget (the app's Continue).
+            // Goes on with a paused request from where it stopped (the app's Continue).
             if (!session_.ending || !resumable_ending(session_.ending->code)) {
                 term::line(paint(term::dim, "  There is no paused request to continue."));
                 return true;
@@ -1613,7 +1657,7 @@ private:
             return true;
         }
         if (name == "/steps") {
-            Preferences preferences = Preferences::load();
+            Preferences preferences = rest.empty() ? Preferences::read() : Preferences::to_change();
             // docs/design/harness-like-codex-claude.md §1: no limit by default; /steps off clears a number.
             if (!rest.empty()) {
                 const std::string digits = to_lower(trim(rest));
@@ -1625,7 +1669,7 @@ private:
                     }
                     preferences.step_limit = std::stoi(digits);
                 }
-                preferences.save();
+                preferences.save(true);
             }
             const int limit = Agent::step_limit(preferences.step_limit);
             term::line("  Step limit: " + (limit > 0 ? std::to_string(limit) : std::string("none")) +
@@ -1633,13 +1677,13 @@ private:
             return true;
         }
         if (name == "/timelimit") {
-            Preferences preferences = Preferences::load();
             const std::string word = to_lower(trim(rest));
+            Preferences preferences = word.empty() ? Preferences::read() : Preferences::to_change();
             if (!word.empty()) {
                 if (word == "off" || word == "none" || word == "0") preferences.time_limit_minutes = 0;
                 else if (word.size() <= 4 && word.find_first_not_of("0123456789") == std::string::npos && std::stoi(word) >= 1 && std::stoi(word) <= 1440) preferences.time_limit_minutes = std::stoi(word);
                 else throw Error("Use /timelimit with minutes from 1 to 1440, or off.");
-                preferences.save();
+                preferences.save(true);
             }
             term::line("  Time limit: " + (preferences.time_limit_minutes > 0 ? std::to_string(preferences.time_limit_minutes) + " minutes per request" : std::string("none")) +
                        paint(term::dim, "  ·  time waiting for you never counts · /timelimit MINUTES|off"));
@@ -1651,7 +1695,7 @@ private:
         if (name == "/changes") {
             // Review changes when done, the commit switch, and keeping or undoing what it changed (docs/design/access.md).
             const std::string said = keep::command(rest, session_, store_.home());
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
         }
@@ -1660,7 +1704,9 @@ private:
             const std::optional<UndoResult> result = Agent::undo_latest(session_, store_, redo);
             if (!result) { term::line(paint(term::dim, redo ? "  Nothing to redo." : "  Nothing to undo in this session.")); return true; }
             term::line(paint(term::green, "  ✓ " + std::to_string(result->restored.size()) + " file" + (result->restored.size() == 1 ? "" : "s") + (redo ? " reapplied" : " put back")) +
-                       (result->skipped.empty() ? "" : paint(term::yellow, "  ·  changed since, left alone: " + join(result->skipped, ", "))));
+                       (result->skipped.empty() ? "" : paint(term::yellow, "  ·  changed since, left alone: " + join(result->skipped, ", "))) +
+                       (result->kept.empty() ? "" : paint(term::yellow, "  ·  could not be put back: " + result->kept)));
+            if (!result->saved.empty()) term::line(paint(term::dim, "  " + result->saved));
             return true;
         }
         if (name == "/rules") { rules(rest); return true; }
@@ -1698,7 +1744,7 @@ private:
             if (starts_with(to_lower(rest), "run ")) {
                 const std::string wanted = to_lower(trim(rest.substr(4)));
                 std::optional<Schedule> found;
-                for (const Schedule& item : schedules::load(store_.home())) {
+                for (const Schedule& item : schedules::read_list(store_.home())) {
                     if (to_lower(item.name) == wanted) found = item;
                 }
                 if (!found) throw Error("No schedule named " + wanted + ". /schedule lists them.");
@@ -1728,7 +1774,7 @@ private:
                 if (count > 0) {
                     if (!term::interactive) { term::line("  Not cleared: there is no terminal to ask."); return true; }
                     term::write("  Clear all " + std::to_string(count) + (count == 1 ? " note" : " notes") + "? [y/N] ");
-                    const std::string answer = to_lower(trim(read_line().value_or("")));
+                    const std::string answer = to_lower(answer_line());
                     if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept them.")); return true; }
                 }
             }
@@ -1749,16 +1795,16 @@ private:
             return true;
         }
         if (name == "/policy") {
-            for (const std::string& line : split(policies::command(rest, workspace_, store_.home()), '\n')) term::line("  " + line);
+            for (const std::string& line : split(policies::command(rest, project(), store_.home()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/network") {
             for (const std::string& line : split(network_settings::session_command(rest, session_, store_.home()), '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/sandbox") {
-            for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
+            for (const std::string& line : split(sandbox::command(rest, store_.home(), project().project()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/search") {
@@ -1775,7 +1821,7 @@ private:
             return true;
         }
         if (name == "/task" || name == "/tasks") {
-            if (starts_with(to_lower(rest), "start ") && !ensure_model(endpoint, endpoint_name, pinned)) return true;
+            if (starts_with(to_lower(rest), "start ") && (!enter_folder(workspace_.root(), store_.home()) || !ensure_model(endpoint, endpoint_name, pinned))) return true;
             const std::string said = background::command(rest, workspace_, endpoint, auto_or_full(session_.permission) && !session_.ask_only, background::own_program(), store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
@@ -1793,17 +1839,17 @@ private:
                 else send(" ");
             } else {
                 for (const std::string& line : split(review::command(rest, workspace_, session_), '\n')) term::line("  " + line);
-                store_.save(session_);
+                if (ours_) store_.save(session_);
             }
             return true;
         }
         if (name == "/milestone" || name == "/milestones") {
             // A check can run a workflow, so it shows progress and can be stopped.
             const std::string said = starts_with(to_lower(rest), "check")
-                ? busy<std::string>("Checking the milestone", [&](const std::function<void(const std::string&)>&, const CancelToken& cancel) { return milestones::command(rest, workspace_, session_, store_.home(), cancel); })
-                : milestones::command(rest, workspace_, session_, store_.home());
+                ? busy<std::string>("Checking the milestone", [&](const std::function<void(const std::string&)>&, const CancelToken& cancel) { return milestones::command(rest, project(), session_, store_.home(), cancel); })
+                : milestones::command(rest, project(), session_, store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/review") {
@@ -1833,12 +1879,12 @@ private:
             return true;
         }
         if (name == "/export") {
-            const std::vector<std::string> words = split(rest, ' ', false);
-            if (words.empty()) throw Error("Use /export FILE, or /export FILE sanitized.");
-            const bool sanitized = words.size() > 1 && to_lower(words[1]) == "sanitized";
-            const fs::path file = fs::absolute(starts_with(words[0], "~/") ? fs::path(home_dir()) / words[0].substr(2) : fs::path(words[0]));
-            write_file_atomic(file, transfer::export_session(session_, sanitized));
-            term::line(std::string("  Saved ") + (sanitized ? "a sanitized copy of " : "") + "this session to " + file.string());
+            const auto [name_given, sanitize] = transfer::export_line(rest);
+            if (name_given.empty()) throw Error("Use /export FILE, or /export FILE sanitized.");
+            const fs::path file = fs::absolute(starts_with(name_given, "~/") ? fs::path(home_dir()) / name_given.substr(2) : fs::path(name_given));
+            write_file_atomic(file, transfer::export_session(session_, sanitize));
+            term::line(std::string("  Saved ") + (sanitize ? "a sanitized copy of " : "") + "this session to " + file.string());
+            term::line(paint(term::dim, std::string("  ") + (sanitize ? sanitized::kSanitized : sanitized::kWhole)));
             return true;
         }
         if (name == "/import") {
@@ -1854,7 +1900,7 @@ private:
         }
         if (name == "/computer") {
             for (const std::string& line : split(computer::command(rest, store_.home()), '\n')) term::line("  " + line);
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             return true;
         }
         if (name == "/skills") { skills_command(rest); return true; }
@@ -1882,12 +1928,12 @@ private:
                 for (const char* bullet : access_tools::full_bullets()) term::line(paint(term::dim, "  · ") + bullet);
                 if (!term::interactive) { term::line(paint(term::dim, "  Not turned on: there is no terminal to ask. mason --full-access starts a session at Full access.")); return true; }
                 term::write("  " + std::string(access_tools::kFullConfirm) + "? y/N ");
-                const std::string answer = to_lower(trim(read_line().value_or("")));
+                const std::string answer = to_lower(answer_line());
                 if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept " + mode_name() + ".")); return true; }
                 access_tools::confirm_full_access(store_.home());
             }
             const std::vector<std::string> lines = split(access_tools::command(rest, session_, store_.home()), '\n');
-            store_.save(session_);
+            if (ours_) store_.save(session_);
             for (size_t i = 0; i < lines.size(); i++) {
                 // The listing: its title in bold and the hint dim.
                 if (rest.empty() && i == 0) term::line("  " + paint(term::bold, lines[i]));
@@ -1910,7 +1956,7 @@ private:
         }
         if (name == "/update" || name == "/updates") {
             if (to_lower(trim(rest)) == "install") { install_update(); return true; }
-            if (rest.empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
+            if (rest.empty() && updates::problem(store_.home()).empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
             for (const std::string& line : split(updates::command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }
@@ -1929,7 +1975,10 @@ private:
     /// Set while /design variants runs: what the worker does in place of a request.
     std::function<void(Agent&, const CancelToken&)> host_work_;
     /// Set once the session was handed to Mason Agent: the next request reads it again, with what was done there.
-    bool handed_off_ = false;
+    /// The session /design open handed to Mason Agent.
+    std::string handed_off_;
+    /// False while Mason Agent works in that session: a command that runs then leaves it as it is, and saves nothing.
+    bool ours_ = true;
     /// The project's design state (no watcher): the checks Mason made of each frame.
     std::unique_ptr<design::DesignState> design_state_;
     /// "See it live: /design open home.html" is printed once, after the first frame.
@@ -1942,12 +1991,21 @@ private:
         return *frame;
     }
 
+    /// Where the pictures of a run go: in the project, or in Mason's data folder when .mason/out leads out of the project.
+    fs::path pictures_folder() const {
+        try {
+            return workspace_.resolve(".mason/out");
+        } catch (const InvalidPath&) {
+            return {};
+        }
+    }
+
     /// /design compare NAME [PAGE] (design-live.md §2): the frame and the built page, and what differs.
     void design_compare(const design::Snapshot& snapshot, const std::vector<std::string>& words) {
         if (words.size() < 2) throw Error("Use /design compare NAME [PAGE].");
         const design::Frame& frame = frame_named(snapshot, words[1]);
         const std::string page = design::built_page(workspace_, frame, words.size() > 2 ? words[2] : "", design::launch_address(workspace_.root()));
-        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
+        const fs::path out = workspace_.resolve(".mason/out");
         const design::Comparison result = busy<design::Comparison>("Comparing", [&](const auto&, const CancelToken& cancel) { return design::compare(workspace_, frame.path, page, out, cancel); });
         if (!result.error.empty()) {
             term::line("  " + result.error);
@@ -1991,7 +2049,7 @@ private:
         }
         design::restore_version(workspace_, session_, frame.path, version.file);
         store_.save(session_);
-        term::line("  Restored " + frame.name() + " to " + design::version_title(version) + paint(term::dim, "  · /undo puts it back"));
+        term::line("  Restored " + frame.name() + " to " + design::version_title(version));
     }
 
     /// /design system with code in the project (design-live.md §4): the proposal, numbered; numbers to drop; then
@@ -2005,13 +2063,13 @@ private:
             items = design_state_->proposal();
             sources = design_state_->proposal_sources();
             term::write("  " + std::string(design::kSystemToReview) + " · " + design::kept_line(items) + ". " + design::kOpenReview + "? Y/n ");
-            const std::string again = to_lower(trim(read_line().value_or("")));
+            const std::string again = to_lower(answer_line());
             if (again == "n" || again == "no") items.clear();
         }
         if (items.empty()) {
             if (!design::has_code(workspace_.root())) return false;
             term::write("  " + std::string(design::kReadFromProject) + "? Y/n ");
-            const std::string answer = to_lower(trim(read_line().value_or("")));
+            const std::string answer = to_lower(answer_line());
             if (answer == "n" || answer == "no") return false;
             items = busy<std::vector<design::Proposal>>("Reading the project", [&](const auto&, const CancelToken&) { return design::read_system_from(workspace_.root(), &sources); });
             if (items.empty()) {
@@ -2028,7 +2086,7 @@ private:
                        item.value + (item.detail.empty() ? "" : paint(term::dim, "  " + item.detail)) + (item.kept ? "" : paint(term::dim, "  dropped")));
         }
         term::write("  Numbers to drop (Enter keeps the rest): ");
-        for (const std::string& part : split(replace_all(read_line().value_or(""), ",", " "), ' ', false)) {
+        for (const std::string& part : split(replace_all(answer_line(), ",", " "), ' ', false)) {
             const int number = std::atoi(part.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= items.size()) items[static_cast<size_t>(number - 1)].kept = false;
         }
@@ -2076,13 +2134,13 @@ private:
         const std::optional<design::FramesCard> card = design::frames_card(turn, snapshot);
         if (!card) return;
         const bool browser = !browser::find().empty();
-        const fs::path out = fs::path(workspace_.root()) / ".mason" / "out";
         for (const std::string& path : card->paths) {
             const design::Frame* frame = snapshot.find(path);
             if (!frame) continue;
             std::string picture = ".mason/out/" + frame->stem() + ".png";
             if (browser) {
                 try {
+                    const fs::path out = workspace_.resolve(".mason/out");
                     std::error_code failure;
                     fs::create_directories(out, failure);
                     browser::render(workspace_, frame->path, frame->width, frame->height, "", out / (frame->stem() + ".png"));
@@ -2161,7 +2219,7 @@ private:
         }
         if (verb == "open") {
             const std::string line = design::hand_off(store_, session_, words.size() > 1 ? words[1] : "");
-            handed_off_ = true;
+            handed_off_ = session_.id;
             term::line("  " + line);
             return;
         }
@@ -2205,7 +2263,7 @@ private:
             if (frames.empty()) throw Error("No frame or deck named " + name + " in " + snapshot.folder + "/. /design lists them.");
             const std::string shown_format = format == "png" && words.size() > 3 && (words[3] == "2x" || words[3] == "2×") ? "png2x" : format;
             const std::vector<design::Saved> saved = busy<std::vector<design::Saved>>("Exporting", [&](const auto&, const CancelToken& cancel) {
-                return design::export_frames(workspace_, frames, shown_format, fs::path(workspace_.root()) / ".mason" / "out", ".mason/out", file_name, cancel);
+                return design::export_frames(workspace_, frames, shown_format, workspace_.resolve(".mason/out"), ".mason/out", file_name, cancel);
             });
             for (const design::Saved& item : saved) term::line("  " + item.line());
             return;
@@ -2230,7 +2288,7 @@ private:
             {"/compact", "Replace the conversation so far with a summary to free context"},
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
-            {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
+            {"/continue", "Continue the last request from where it stopped"},
             {"/steps [1-500|off]", "Show or set the step limit for one request (none unless you choose)"},
             {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
             {"/thinking auto|off|low|medium|high", "How much the model thinks in this session. /reasoning does the same"},
@@ -2268,7 +2326,7 @@ private:
             {"/update install", "Download, verify and install the newer release"},
             {"/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"},
             {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
-            {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
+            {"/bg", "Background runs, numbered; /bg allow|deny|pick|open|apply|discard|stop N (see /bg help)"},
             {"/task", "Background runs by id, for scripts and older habits (see /task help)"},
             {"/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"},
             {"/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"},
@@ -2280,10 +2338,13 @@ private:
             {"/schedule", "List scheduled requests; add, switch, remove or run one (see /schedule help)"},
             {"/mcp", "List your MCP servers and the tools Mason may call"},
             {"/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"},
+            {"/mcp add NAME --env X=VALUE PROGRAM", "Give the program an environment variable; ${X} is read when it starts"},
             {"/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"},
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
             {"/mcp import", "Register the servers in this project's .mcp.json"},
-            {"/rules [revoke NUMBER]", "Saved always-allow rules for this project"},
+            {"/rules [revoke NUMBER]", "Saved rules for this project, or remove one"},
+            {"/rules allow|deny COMMAND", "Never ask about commands that start with it, or never run them: /rules deny git push"},
+            {"/rules allow|deny edits PATH", "The same for changes to a file or a folder: /rules deny edits secrets/"},
             {"/model [NUMBER|NAME]", "List the loaded and connected models, or use one"},
             {"/models", "The model in use, other loaded models and the files on this computer"},
             {"/models list", "The files on this computer with what fits; choose one with the arrow keys"},
@@ -2384,7 +2445,7 @@ private:
             open_in_editor(made);
             return;
         }
-        const std::string said = skills::command(rest, workspace_, store_.home());
+        const std::string said = skills::command(rest, project(), store_.home());
         const bool listing = words.empty() || to_lower(words[0]) == "list";
         for (const std::string& line : split(said, '\n')) {
             if (listing && line.find("  hidden  ") != std::string::npos) term::line("  " + paint(term::dim, line));
@@ -2403,8 +2464,9 @@ private:
 
     /// MCP servers are registered in Mason's data folder, for every project, and can only do what is allowed here.
     void mcp_command(const std::string& rest) {
-        const std::vector<std::string> words = split(rest, ' ', false);
-        std::vector<McpServer> servers = mcp::all(store_.home());
+        const std::vector<std::string> words = mcp::command_words(rest);
+        const std::string verb = words.empty() ? "list" : to_lower(words[0]);
+        std::vector<McpServer> servers = verb == "list" || verb == "tools" ? mcp::all(store_.home()) : mcp::to_change(store_.home());
         auto index = [&](size_t word) -> size_t {
             const std::string wanted = word < words.size() ? to_lower(words[word]) : "";
             for (size_t i = 0; i < servers.size(); i++) {
@@ -2426,9 +2488,8 @@ private:
                 term::line(paint(term::yellow, "  " + server.name + " did not answer: ") + error.what());
             }
         };
-        const std::string verb = words.empty() ? "list" : to_lower(words[0]);
         if (verb == "import") {
-            term::line("  " + mcp::import_project(workspace_.root(), store_.home()));
+            for (const std::string& line : split(mcp::import_project(workspace_.root(), store_.home()), '\n')) term::line("  " + line);
             return;
         }
         if (verb == "list") {
@@ -2436,27 +2497,20 @@ private:
                 term::line(paint(term::dim, "  This project's .mcp.json lists " + join(offered, ", ") + ". /mcp import registers them."));
             }
             if (servers.empty()) {
-                term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments]."));
+                term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME [--env NAME=VALUE] PROGRAM [ARGS]."));
                 return;
             }
             term::line();
             for (const McpServer& server : servers) {
                 term::line("  " + paint(server.enabled ? term::accent : term::dim, term::pad(server.name, 16)) + " " + term::clip(server.transport(), std::max(20, term::width() - 44)) + (server.enabled ? "" : paint(term::dim, "  off")));
                 term::line(paint(term::dim, "    " + (server.tools.empty() ? std::string("no tools allowed yet") : "may call: " + join(server.tools, ", "))));
+                if (!server.env.empty()) term::line(paint(term::dim, "    environment: " + mcp::variable_names(server)));
             }
             term::line(paint(term::dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."));
         } else if (verb == "add") {
-            if (words.size() < 3) throw Error("Use /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments].");
+            const McpServer server = mcp::typed({words.begin() + 1, words.end()});
             for (const McpServer& existing : servers) {
-                if (to_lower(existing.name) == to_lower(words[1])) throw Error("An MCP server named " + words[1] + " is already registered.");
-            }
-            McpServer server;
-            server.name = words[1];
-            if (words[2].front() == '/') {
-                server.executable = words[2];
-                server.arguments.assign(words.begin() + 3, words.end());
-            } else {
-                server.endpoint = words[2];
+                if (to_lower(existing.name) == to_lower(server.name)) throw Error("An MCP server named " + server.name + " is already registered.");
             }
             mcp::validate(server);
             servers.push_back(server);
@@ -2552,7 +2606,8 @@ private:
             for (size_t i = 0; i < shown; i++) {
                 const file_mentions::TreeRow& row = rows[i];
                 const std::string mark = row.mark.empty() ? "" : paint(term::yellow, row.mark) + " ";
-                term::line("  " + std::string(static_cast<size_t>(row.depth) * 2, ' ') + mark + (row.folder ? paint(term::dim, row.name) : row.name));
+                const std::string name = visible::line(row.name);
+                term::line("  " + std::string(static_cast<size_t>(row.depth) * 2, ' ') + mark + (row.folder ? paint(term::dim, name) : name));
             }
             if (rows.size() > shown) term::line(paint(term::dim, "  … " + std::to_string(rows.size() - shown) + " more. /files TEXT finds a file."));
             return;
@@ -2563,7 +2618,7 @@ private:
             return;
         }
         last_files_ = found;
-        for (size_t i = 0; i < found.size(); i++) term::line(term::left_pad(std::to_string(i + 1), 3) + "  " + marked(found[i]) + found[i]);
+        for (size_t i = 0; i < found.size(); i++) term::line(term::left_pad(std::to_string(i + 1), 3) + "  " + marked(found[i]) + visible::line(found[i]));
     }
 
     /// /files show PATH|N [LINE]: 200 lines from LINE, with dim line numbers.
@@ -2628,30 +2683,23 @@ private:
     }
 
     void diff(const std::string& filter) {
-        std::vector<FileChange> merged;
-        for (const Turn& turn : session_.turns) {
-            if (turn.undone) continue;
-            for (const FileChange& change : turn.changes) {
-                if (!filter.empty() && !contains_ci(change.path, filter)) continue;
-                auto existing = std::find_if(merged.begin(), merged.end(), [&](const FileChange& item) { return item.path == change.path; });
-                if (existing != merged.end()) { existing->after = change.after; existing->after_blob = change.after_blob; existing->after_missing = change.after_missing; }
-                else merged.push_back(change);
-            }
+        // As /changes lists them: from the version the user last had, so no line of theirs shows as Mason's.
+        std::vector<keep::File> found;
+        for (keep::File& file : keep::files(session_, store_.home())) {
+            if (filter.empty() || contains_ci(file.path, filter)) found.push_back(std::move(file));
         }
-        if (merged.empty()) { term::line(paint(term::dim, filter.empty() ? "  This session has not changed any files." : "  No changed file matches " + filter + ".")); return; }
+        if (found.empty()) { term::line(paint(term::dim, filter.empty() ? "  This session has not changed any files." : "  No changed file matches " + filter + ".")); return; }
         int budget = 400;
-        for (const FileChange& change : merged) {
-            if (change.opaque()) {
+        for (const keep::File& file : found) {
+            if (file.opaque) {
                 term::line();
-                term::line("  " + paint(term::bold, change.path) + paint(term::dim, std::string("  binary or large file, ") + (change.deleted() ? "deleted" : change.created() ? "created" : "changed")));
+                term::line("  " + paint(term::bold, visible::line(file.path)) + paint(term::dim, std::string("  binary or large file, ") + (file.deleted ? "deleted" : file.created ? "created" : "changed")));
                 continue;
             }
-            const std::string after = change.deleted() ? "" : change.after;
-            const std::vector<DiffLine> rows = diff_lines(change.before, after);
-            const DiffCounts counts = diff_counts(change.before, after);
+            const std::vector<DiffLine> rows = diff_lines(file.before, file.after.value_or(""));
             term::line();
-            term::line("  " + paint(term::bold, change.path) + "  " + paint(term::green, "+" + std::to_string(counts.added)) + " " + paint(term::red, "−" + std::to_string(counts.removed)) +
-                       (change.deleted() ? paint(term::dim, "  deleted") : change.created() ? paint(term::dim, "  new file") : "") + (change.by_command ? paint(term::dim, "  by a command") : ""));
+            term::line("  " + paint(term::bold, visible::line(file.path)) + "  " + paint(term::green, "+" + std::to_string(file.added)) + " " + paint(term::red, "−" + std::to_string(file.removed)) +
+                       (file.deleted ? paint(term::dim, "  deleted") : file.created ? paint(term::dim, "  new file") : "") + (file.by_command ? paint(term::dim, "  by a command") : ""));
             // Two lines of context around each change, with gaps marked.
             std::vector<bool> keep(rows.size(), false);
             for (size_t i = 0; i < rows.size(); i++) {
@@ -2672,21 +2720,43 @@ private:
         }
     }
 
+    /// /rules: the project's saved rules (docs/design/review-fixes.md §1), and adding or removing one.
     void rules(const std::string& rest) {
-        ApprovalRules saved(store_.home(), session_.workspace);
-        if (starts_with(to_lower(rest), "revoke")) {
-            const int number = std::atoi(trim(rest.substr(6)).c_str());
-            if (number < 1 || static_cast<size_t>(number) > saved.rules().size()) throw Error("Use /rules revoke NUMBER from the /rules list.");
-            const ApprovalRules::Rule removed = saved.rules()[static_cast<size_t>(number) - 1];
-            saved.remove(static_cast<size_t>(number) - 1);
-            term::line(paint(term::dim, "  Revoked: " + label_of(removed.tool) + " · " + removed.prefix));
+        const std::string text = trim(rest);
+        const size_t gap = text.find_first_of(" \t\n");
+        const std::string verb = to_lower(text.substr(0, gap)), given = gap == std::string::npos ? "" : trim(text.substr(gap));
+        ApprovalRules saved(store_.home(), session_.listed_under());
+        if (verb.empty()) {
+            if (const std::string problem = saved.problem(); !problem.empty()) {
+                term::line(paint(term::red, "  " + problem));
+                return;
+            }
+            if (saved.rules().empty()) {
+                term::line(paint(term::dim, "  No saved rules. Add one with /rules allow COMMAND or /rules deny COMMAND; for changes to files, /rules allow edits PATH or /rules deny edits PATH."));
+                return;
+            }
+            term::line();
+            for (size_t i = 0; i < saved.rules().size(); i++) {
+                const ApprovalRules::Rule& rule = saved.rules()[i];
+                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (rule.allow ? paint(term::green, "allow") : paint(term::red, "deny ")) + "  " + label_of(rule.tool) + "  " +
+                           paint(term::cyan, !rule.prefix.empty() ? rule.prefix : rule.idle() ? "(any, no longer used)" : "(any)"));
+            }
+            term::line(paint(term::dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
             return;
         }
-        if (saved.rules().empty()) { term::line(paint(term::dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
-        for (size_t i = 0; i < saved.rules().size(); i++) {
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (saved.rules()[i].allow ? paint(term::green, "allow") : paint(term::red, "deny ")) + "  " + label_of(saved.rules()[i].tool) + "  " + paint(term::cyan, saved.rules()[i].prefix));
+        if (verb == "revoke") {
+            saved.may_change();
+            const bool number = !given.empty() && given.size() < 6 && given.find_first_not_of("0123456789") == std::string::npos;
+            const size_t index = number ? static_cast<size_t>(std::atoi(given.c_str())) : 0;
+            if (index < 1 || index > saved.rules().size()) throw Error("Use /rules revoke NUMBER from the /rules list.");
+            const ApprovalRules::Rule removed = saved.rules()[index - 1];
+            saved.remove(index - 1);
+            term::line(paint(term::dim, "  Revoked: " + removed.label()));
+            return;
         }
-        term::line(paint(term::dim, "  Remove one with /rules revoke NUMBER. Rules never widen the sandbox."));
+        if (verb != "allow" && verb != "deny") throw Error("Use /rules, /rules allow or deny COMMAND, /rules allow or deny edits PATH, or /rules revoke NUMBER.");
+        const bool edits = to_lower(given) == saved_rules::kEdits || starts_with(to_lower(given), std::string(saved_rules::kEdits) + " ");
+        add_rule(edits ? saved_rules::kEdits : "run_command", edits ? trim(given.substr(std::string(saved_rules::kEdits).size())) : given, verb == "allow");
     }
 
     // ---- models ------------------------------------------------------------------------------------------------
@@ -2780,7 +2850,7 @@ private:
 
     /// "Best fit", "Suggested", "Largest that fits in memory" or "Too big for this computer": the card's labels.
     static std::string best_label(const sizes::BestFit& best) {
-        return best.too_big ? "Too big for this computer" : best.processor ? "Largest that fits in memory" : best.partly ? "Suggested" : "Best fit";
+        return best.too_big ? "Too big for this computer" : best.processor && best.largest ? "Largest that fits in memory" : best.processor || best.partly ? "Suggested" : "Best fit";
     }
 
     /// A model that is already answering: the one used last, else the first local server found. Which one, and why, is
@@ -2879,7 +2949,7 @@ private:
                 change_model_folder(argument.substr(0, split), split == std::string::npos ? "" : trim(argument.substr(split + 1)));
                 listed_.clear();
             }
-            term::line(Preferences::load().include_common ? "Common folders on" : "Common folders off");
+            term::line(Preferences::read().include_common ? "Common folders on" : "Common folders off");
             for (const ModelFolder& folder : model_folders()) term::line(folder.name + (folder.name == folder.path.string() ? "" : " · " + folder.path.string()));
             term::line("New downloads go to " + download_folder().string());
         }
@@ -2891,9 +2961,9 @@ private:
         else if (verb == "python") {
             if (!argument.empty()) {
                 if (access(argument.c_str(), X_OK) != 0) throw Error(argument + " is not a program.");
-                Preferences preferences = Preferences::load();
+                Preferences preferences = Preferences::to_change();
                 preferences.python = argument;
-                preferences.save();
+                preferences.save(true);
             }
             const std::string found = transformers::python();
             term::line(paint(term::dim, "  Transformers models run with ") + (found.empty() ? paint(term::yellow, "no python3 found") : found) + paint(term::dim, "  ·  it needs PyTorch and Transformers installed"));
@@ -2917,7 +2987,7 @@ private:
         else if (verb == "runtime") {
             // /models runtime PATH uses the user's own llama-server; /models runtime managed goes back to Mason's build.
             if (!argument.empty()) {
-                Preferences preferences = Preferences::load();
+                Preferences preferences = Preferences::to_change();
                 if (to_lower(argument) == "managed") preferences.runtime.clear();
                 else {
                     std::error_code failure;
@@ -2925,7 +2995,7 @@ private:
                     if (failure || ::access(chosen.c_str(), X_OK) != 0 || fs::is_directory(chosen, failure)) throw Error(argument + " is not a llama-server Mason can run.");
                     preferences.runtime = chosen.string();
                 }
-                preferences.save();
+                preferences.save(true);
                 term::line(paint(term::green, "  ✓ ") + (preferences.runtime.empty() ? "Using the llama.cpp Mason manages" : "Using your own llama-server") + paint(term::dim, "  " + llama::find()));
                 return;
             }
@@ -3100,7 +3170,7 @@ private:
             const DeclaredAbilities declared = declared_of(model);
             const std::string quant = model_card::quant(model, &profile_of(model)), name = model_card::display_name(model) + (quant.empty() ? "" : "  " + quant);
             std::string fits = "Doesn't run here";
-            const char* style = term::dim;
+            std::string style = term::dim;
             if (runs) {
                 const model_card::Room own = room_of(now, model);
                 const model_card::Fits fit = model_card::fits(model_card::under(model, profile_of(model), {}, runtime, own.memory), own.free_for(model.path));
@@ -3182,7 +3252,7 @@ private:
 
     // ---- step 1: the list ----
 
-    static const char* tone_style(Tone tone) {
+    static const std::string& tone_style(Tone tone) {
         switch (tone) {
             case Tone::Good: return term::green;
             case Tone::Tight: return term::yellow;
@@ -3409,8 +3479,8 @@ private:
             if (verdict == sizes::Verdict::Fits) mark = "●";
             else if (verdict == sizes::Verdict::JustFits) mark = "◐";
             else if (verdict == sizes::Verdict::TooBig) mark = fit.lower_bound ? "✕" : "○";
-            const char* tone = tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
-            auto cell = [&](const std::string& text, const char* style) {
+            const std::string& tone = tone_style(verdict == sizes::Verdict::Fits ? Tone::Good : verdict == sizes::Verdict::JustFits ? Tone::Tight : verdict == sizes::Verdict::TooBig && fit.lower_bound ? Tone::Over : Tone::Muted);
+            auto cell = [&](const std::string& text, const std::string& style) {
                 if (i != chosen) return paint(style, term::right_align(text, 7) + " ");
                 return term::styled ? paint(term::selected, term::right_align(text, 7) + " ") : term::right_align("[" + text + "]", 8);
             };
@@ -3542,12 +3612,8 @@ private:
         term::write("    " + paint(term::accent, "y") + " start anyway   " +
                     (smaller ? paint(term::accent, "s") + " use " + context_label(suggestion.context) + " instead   " : paint(term::accent, "c") + " use CPU   ") +
                     paint(term::accent, "n") + " cancel  " + paint(term::accent, "› "));
-        term::raw(true);
-        int pressed = term::kNoKey;
-        while (!g_ending) {
-            pressed = term::read_key();
-            if (pressed == 'y' || pressed == 'n' || pressed == term::kEscape || pressed == 3 || (smaller && pressed == 's') || (!smaller && pressed == 'c')) break;
-        }
+        typing::listen();
+        const char pressed = typing::answer(smaller ? "yns" : "ync", [] { return g_ending != 0; });
         term::raw(false);
         if (pressed == 'y') { term::line("start anyway"); return std::make_pair(context, false); }
         if (pressed == 's') { term::line("use " + context_label(suggestion.context)); return std::make_pair(suggestion.context, false); }
@@ -3702,9 +3768,9 @@ private:
         const auto settled = by_hand ? check_typed_size(chosen, context, cpu, plan, alongside) : std::make_optional(std::make_pair(context, cpu));
         if (settled && start(chosen, settled->first, settled->second, plan, alongside) && setup) {
             if (const ModelServer* server = loaded_.find(chosen.path)) {
-                auto prefs = Preferences::load();
+                auto prefs = Preferences::to_change();
                 prefs.setups[chosen.path] = {server->context, server->cpu_only, server->cache, by_hand};
-                prefs.save();
+                prefs.save(true);
             }
         }
     }
@@ -3715,7 +3781,7 @@ private:
         for (int i = 0; i < 4; i++) {
             const std::string name = kStartStages[i];
             std::string piece;
-            const char* style = term::dim;
+            std::string style = term::dim;
             if (done || i < current) { piece = "✓ " + name; style = term::green; }
             else if (i == current) { piece = (failed ? "✗ " : std::string(kSpinner[frame % 10]) + " ") + name; style = failed ? term::red : term::accent; }
             else piece = "· " + name;
@@ -3852,6 +3918,7 @@ private:
     /// /update install: downloads the release file for this kind of install, checks it, and installs it.
     void install_update() {
         const fs::path home = store_.home();
+        if (const std::string unread = updates::problem(home); !unread.empty()) throw Error(unread);
         std::string problem;
         term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
         const updates::State state = updates::check(home, true, std::time(nullptr), nullptr, &problem);
@@ -3998,7 +4065,7 @@ private:
     bool fetch(const HubBuild& build, const HubRepository& repository) {
         term::line("  " + paint(term::bold, repository.id) + " · " + build.file + " · " + byte_text(build.bytes) + " · license " + (repository.license.empty() ? "not stated" : repository.license));
         term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
-        if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
+        if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. If the download is refused, accept them at https://huggingface.co/" + repository.id + " and download the file there."));
         // A repository whose card says image-text-to-text: its projector comes along, so the model reads pictures
         // (docs/design/run-fixes.md §4).
         std::optional<HubBuild> companion;
@@ -4015,12 +4082,17 @@ private:
         try {
             file = busy<fs::path>("Downloading " + download.name, [&](const auto& progress, const CancelToken& cancel) {
                 auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                // While nothing arrives the line says only why, so it isn't cut off.
+                bool waiting = false;
                 return downloads::run(download, [&](int64_t done, int64_t total) {
                     const auto now = std::chrono::steady_clock::now();
-                    if (now - last < std::chrono::milliseconds(250)) return;
+                    if (waiting || now - last < std::chrono::milliseconds(250)) return;
                     last = now;
                     progress("Downloading " + download.name + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
-                }, cancel, store_.home());
+                }, cancel, store_.home(), downloads::Source(), [&](const std::string& note) {
+                    waiting = !note.empty();
+                    if (waiting) progress(note);
+                });
             }, "Esc to pause");
         } catch (const DownloadPaused& paused) {
             term::line(paint(term::yellow, std::string("  ⏸ ") + paused.what()) + paint(term::dim, "  /models resume continues it · /models cancel deletes it"));
@@ -4028,6 +4100,11 @@ private:
         } catch (const Cancelled&) {
             term::line(paint(term::dim, "  Cancelled " + download.name + " and deleted its partial file."));
             return false;
+        } catch (const Error& error) {
+            // One that stopped by itself stays on the list.
+            const auto left = downloads::find(download.key(), store_.home());
+            if (!left || left->problem.empty()) throw;
+            throw Error(std::string(error.what()) + " /models resume tries again.");
         }
         term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
         if (std::any_of(download.files.begin(), download.files.end(), [](const HubBuild& part) { return part.is_projector(); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));
@@ -4112,7 +4189,7 @@ private:
         term::line(paint(term::dim, picks_note()));
         if (!term::interactive) return;
         term::write("  Download which? Type a number, or press Enter to skip: ");
-        const int number = std::atoi(trim(read_line().value_or("")).c_str());
+        const int number = std::atoi(answer_line().c_str());
         if (number < 1 || static_cast<size_t>(number) > picks.size()) return;
         fetch(picks[static_cast<size_t>(number) - 1].build, picks[static_cast<size_t>(number) - 1].repository);
     }
@@ -4153,7 +4230,7 @@ private:
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].bytes)));
             }
             term::write("  Start which? Type a number, or press Enter to skip: ");
-            const int number = std::atoi(trim(read_line().value_or("")).c_str());
+            const int number = std::atoi(answer_line().c_str());
             if (number >= 1 && static_cast<size_t>(number) <= choices.size()) start(choices[static_cast<size_t>(number) - 1]);
             else term::line(paint(term::dim, "  Later: /models list shows them · /models setup suggests a download · /model switches to a running server."));
         } catch (const Cancelled&) {
@@ -4202,11 +4279,12 @@ public:
             needs_choice = found.multiple;
             if (needs_choice) term::line(paint(term::yellow, choose_running));
         }
-        if (resume && !store_.conversations().empty()) conversation_ = store_.conversations().front();
-        else fresh();
+        // A chat of its own: one in the list that has no message yet may be open in another Mason.
+        if (resume) conversation_ = store_.latest().value_or(ChatConversation());
         term::line();
         term::line("  " + paint(std::string(term::bold) + term::accent, "Mason Chat") + paint(term::dim, "  ·  not tied to a project: no files, no commands"));
         term::line("  " + paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, needs_choice ? "choose with /model" : "none running")) + paint(term::dim, "  ·  /help for commands"));
+        name_unreadable();
         if (resume && conversation_.messages.size() > 1) {
             term::line("  " + paint(term::dim, "resumed ") + conversation_.title + paint(term::dim, "  ·  " + std::to_string(conversation_.messages.size()) + " messages"));
             show_last_answer();
@@ -4218,10 +4296,13 @@ public:
                 for (const ChatAttachment& file : attachments_) names.push_back(file.name);
                 term::line(paint(term::dim, "  attached: " + join(names, ", ")));
             }
-            term::write(paint(std::string(term::accent) + term::bold, "chat › "));
-            const std::optional<std::string> input = read_line();
+            const std::string prompt = paint(std::string(term::accent) + term::bold, "chat › "), start = typing::message.message();
+            typing::message.clear();
+            if (start.empty() || !term::interactive) term::write(prompt);
+            // What was typed while the answer was written is at the prompt to go on with.
+            const std::optional<std::string> input = start.empty() || !term::interactive ? read_line() : typing::edit(prompt, start, [] { return g_ending != 0; });
             if (!input) { term::line(); return; }
-            const std::string text = trim(*input);
+            const std::string text = trim(start.empty() && typing::came_with_more() ? typing::edit(prompt, *input + "\n", [] { return g_ending != 0; }).value_or("") : *input);
             if (text.empty()) continue;
             try {
                 if (text[0] == '/') { if (!command(text)) return; }
@@ -4262,19 +4343,11 @@ private:
         }
     }
 
-    /// A new conversation, or the newest one when it has not been used yet, as the app does.
-    void fresh() {
-        for (const ChatConversation& item : store_.conversations()) {
-            if (item.messages.size() <= 1) { conversation_ = item; return; }
-        }
-        conversation_ = store_.create();
-    }
-
     ChatTools tools() const {
         ChatTools made;
         made.home = home_;
         // A server that refused tools earlier in this run is sent none.
-        if (endpoint) made.calls_tools = chat::calls_tools(OpenAIClient(*endpoint));
+        if (endpoint) made.calls_tools = chat::calls_tools(*endpoint);
         return made;
     }
 
@@ -4298,22 +4371,18 @@ private:
     /// One key: y once, a always, n no. Esc or Ctrl+C is no.
     ChatAnswer approve(const ApprovalRequest& request, const CancelToken& cancel) {
         const std::string bar = paint(term::yellow, "  ▌ ");
+        const int width = std::max(20, term::width() - 6);
         term::line();
-        term::line(bar + paint(term::bold, request.title));
-        const std::vector<std::string> detail = split(request.detail, '\n');
-        for (size_t i = 0; i < detail.size() && i < 20; i++) term::line(bar + paint(term::dim, term::clip(detail[i], term::width() - 6)));
+        for (const std::string& row : term::fold(request.title, width)) term::line(bar + paint(term::bold, row));
+        for (const std::string& row : term::fold(request.detail, width)) term::line(bar + paint(term::dim, row));
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return ChatAnswer::No; }
         const bool host = request.tool == "network";
         term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + (host ? " always in Chat   " : " always   ") + paint(term::accent, "n") + " no  › ");
-        term::drain_keys();
-        while (true) {
-            if (cancel->load()) { term::line("cancelled"); return ChatAnswer::No; }
-            const int pressed = term::key();
-            if (pressed < 0) continue;
-            const int lowered = std::tolower(pressed);
-            if (pressed == 3 || pressed == 27 || lowered == 'n') { term::line(paint(term::yellow, "no")); return ChatAnswer::No; }
-            if (lowered == 'y') { term::line(paint(term::green, "once")); return ChatAnswer::Once; }
-            if (lowered == 'a') { term::line(paint(term::green, "always")); return ChatAnswer::Always; }
+        switch (typing::answer("yan", [&] { return cancel->load(); })) {
+            case 0: term::line("cancelled"); return ChatAnswer::No;
+            case 'y': term::line(paint(term::green, "once")); return ChatAnswer::Once;
+            case 'a': term::line(paint(term::green, "always")); return ChatAnswer::Always;
+            default: term::line(paint(term::yellow, "no")); return ChatAnswer::No;
         }
     }
 
@@ -4329,6 +4398,7 @@ private:
             feed.events.push_back(event);
         };
         with.step = [emit](const Activity& step) { emit({step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step}); };
+        with.event = emit;
         const CancelToken cancel = make_cancel();
         ChatConversation working = conversation_;
         const std::vector<ChatAttachment> files = attachments_;
@@ -4346,7 +4416,7 @@ private:
             feed.done = true;
         });
         g_running_cancel = cancel.get();
-        term::raw(true);
+        typing::listen();
         const auto started = std::chrono::steady_clock::now();
         LivePrinter printer([this](const Activity& step) { show_step(step); });
         while (true) {
@@ -4369,15 +4439,17 @@ private:
                 feed.answered.notify_all();
                 continue;
             }
-            const int pressed = term::key_within(40);
-            if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
+            const typing::Press pressed = typing::press(40);
+            if (pressed.kind == typing::Press::Kind::Escape || pressed.kind == typing::Press::Kind::Interrupt) cancel->store(true);
+            else typing::message.add(pressed);
             const auto now = std::chrono::steady_clock::now();
             const std::vector<std::string> rows = printer.rows(now);
             term::set_rows(rows);
             const std::string shown = printer.doing(now);
             const int room = std::max(20, term::width() - 34);
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
-            term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
+            if (!typing::message.empty()) term::set_status(typing::message_line());
+            else term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
                              (static_cast<int>(utf8_length(shown)) > room ? utf8_prefix(shown, static_cast<size_t>(room - 1)) + "…" : shown) + " · " + term::pad(live::elapsed(seconds), 6) + "  ·  Esc to stop");
         }
         worker.join();
@@ -4386,7 +4458,9 @@ private:
         term::set_rows({});
         term::set_status("");
         term::raw(false);
-        // Whatever happened, the store has the conversation as far as it got.
+        // Whatever happened, the store has the conversation as far as it got. The files of a message it did not take, such as
+        // one that is too long, wait for the next one.
+        if (!message_box::took(conversation_, &working)) attachments_ = files;
         conversation_ = working;
         if (could_call_tools && !chat::calls_tools(model)) {
             term::line(paint(term::yellow, std::string("  ") + chat::kNoTools) + paint(term::dim, " The message was sent without them; this chat's tools stay off until mason restarts."));
@@ -4397,6 +4471,11 @@ private:
         }
         // The answer streamed into scrollback as it was written; it is printed here only if it did not.
         if (!answered_with(printer.last_text())) show_last_answer();
+    }
+
+    /// The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).
+    void name_unreadable() const {
+        if (const std::string words = store_.unreadable_words(); !words.empty()) term::line(paint(term::yellow, "  " + words));
     }
 
     bool answered_with(const std::string& streamed) const {
@@ -4437,7 +4516,7 @@ private:
             return true;
         }
         if (name == "/new") {
-            fresh();
+            conversation_ = ChatConversation();
             attachments_.clear();
             term::line(paint(term::dim, "  New chat."));
             return true;
@@ -4449,7 +4528,7 @@ private:
             for (const ChatConversation& item : store_.conversations()) {
                 if (item.messages.size() > 1 && recent.size() < 20) recent.push_back(item);
             }
-            if (recent.empty()) { term::line(paint(term::dim, "  No saved chats yet.")); return true; }
+            if (recent.empty()) { term::line(paint(term::dim, "  No saved chats yet.")); name_unreadable(); return true; }
             int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number < 1) {
                 term::line();
@@ -4458,6 +4537,7 @@ private:
                     term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (current ? paint(term::bold, term::clip(recent[i].title, 60)) : term::clip(recent[i].title, 60)) +
                                paint(term::dim, "  ·  " + recent[i].updated.substr(0, 10) + (current ? "  ← current" : "")));
                 }
+                name_unreadable();
                 if (!term::interactive) { term::line(paint(term::dim, "  Continue one with /resume NUMBER.")); return true; }
                 term::write("  Which one? Type a number, or press Enter to stay: ");
                 number = std::atoi(trim(read_line().value_or("")).c_str());
@@ -4480,7 +4560,7 @@ private:
             return true;
         }
         if (name == "/thinking" || name == "/reasoning") {
-            if (thinking_command(conversation_.reasoning, rest, endpoint, endpoint_name)) store_.save(conversation_);
+            if (thinking_command(conversation_.reasoning, rest, endpoint, endpoint_name)) store_.save_setting(conversation_);
             return true;
         }
         if (name == "/roles" || name == "/role") { term::line(std::string("  ") + model_words::kOneModel); return true; }
@@ -4490,7 +4570,7 @@ private:
             const auto [on, said] = compaction::auto_text(asked.substr(4), conversation_.automatic_compaction, true);
             if (on != conversation_.automatic_compaction) {
                 conversation_.automatic_compaction = on;
-                store_.save(conversation_);
+                store_.save_setting(conversation_);
             }
             term::line("  " + said);
             return true;
@@ -4501,7 +4581,7 @@ private:
                 const std::string verb = to_lower(words[0]);
                 if ((verb != "on" && verb != "off") || words.size() != 2) throw Error("Use /tools on|off web|skills|mcp.");
                 chat::set_tool(conversation_, words[1], verb == "on");
-                store_.save(conversation_);
+                store_.save_setting(conversation_);
             }
             for (const std::string& line : split(chat::describe_tools(conversation_, tools()), '\n')) term::line("  " + line);
             return true;
@@ -4538,8 +4618,10 @@ private:
 
 const char* const kUsage =
     "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access]\n"
+    "      [--trust]\n"
     "  Opens an interactive session in the current folder. No options are needed: mason uses a model that is\n"
     "  already running, restarts the one you used last, or helps you choose or download one.\n"
+    "  The first time in a folder mason asks whether you trust it; --trust answers that beforehand.\n"
     "  New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works),\n"
     "  --edits at Edit files, --auto at Auto and --full-access at Full access (no asks; deny rules still refuse).\n"
     "  /access changes the level in a session.\n"
@@ -4568,7 +4650,7 @@ int main(int argc, char** argv) {
             theme_command(join(std::vector<std::string>(arguments.begin() + 1, arguments.end()), " "));
             return 0;
         } catch (const std::exception& error) {
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
@@ -4582,7 +4664,7 @@ int main(int argc, char** argv) {
             if (name == "--resume") resume_chat = true;
             else if ((name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) (name == "--endpoint" ? url : id) = arguments[++i];
             else {
-                std::cerr << "Unknown option " << name << ", or it needs a value. Run mason chat --help.\n";
+                term::problem("Unknown option " + name + ", or it needs a value. Run mason chat --help.");
                 return 1;
             }
         }
@@ -4609,7 +4691,7 @@ int main(int argc, char** argv) {
             return 0;
         } catch (const std::exception& error) {
             term::raw(false);
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
@@ -4640,24 +4722,25 @@ int main(int argc, char** argv) {
                 result = 0;
             } catch (const std::exception& error) {
                 term::raw(false);
-                std::cerr << error.what() << "\n";
+                term::problem(error.what());
             }
             cli.shutdown();
             return result;
         } catch (const std::exception& error) {
             term::raw(false);
-            std::cerr << error.what() << "\n";
+            term::problem(error.what());
             return 1;
         }
     }
     // A script operation prints JSON Lines and exits; everything else opens the interactive session.
     if (!arguments.empty() && script::names().count(arguments[0])) {
+        trust::first_start(data_home());
         return script::run(arguments, [](const std::string& line) { std::cout << line << std::endl; });
     }
     std::string workspace_path, endpoint_url, model_id;
     std::optional<Permission> permission;
     bool resume = false;
-    bool run_due = false;
+    bool run_due = false, trusts = false;
     for (size_t i = 0; i < arguments.size(); i++) {
         const std::string& name = arguments[i];
         if (name == "--help" || name == "-h") { std::cout << kUsage << script::kUsage; return 0; }
@@ -4670,37 +4753,45 @@ int main(int argc, char** argv) {
         else if (name == "--plan" || name == "--read-only") permission = Permission::ReadOnly;
         else if (name == "--resume") resume = true;
         else if (name == "--run-due") run_due = true;
+        else if (name == "--trust") trusts = true;
         else if ((name == "--workspace" || name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) {
             (name == "--workspace" ? workspace_path : name == "--endpoint" ? endpoint_url : model_id) = arguments[++i];
         } else {
-            std::cerr << "Unknown option " << name << ", or it needs a value. Run mason --help.\n";
+            term::problem("Unknown option " + name + ", or it needs a value. Run mason --help.");
             return 1;
         }
     }
     try {
+        // Before anything is added: the projects Mason knows now are the ones trusted without asking.
+        trust::first_start(data_home());
         if (run_due) {
             // For a system timer (cron, systemd): run whatever is due, say what happened, and leave.
             SessionStore store;
-            const std::vector<Schedule> due = schedules::due(schedules::load(store.home()));
-            if (due.empty()) std::cout << "No schedule is due.\n";
-            for (const Schedule& schedule : due) {
-                std::cout << schedule.name << " in " << schedule.workspace << ": " << schedules::start(schedule, store.home(), background::own_program()) << std::endl;
+            bool any = false;
+            for (const Schedule& schedule : schedules::due(schedules::read_list(store.home()))) {
+                const std::string outcome = schedules::start(schedule, store.home(), background::own_program(), true);
+                if (outcome.empty()) continue;  // the app has this one
+                term::line(schedule.name + " in " + schedule.workspace + ": " + outcome);
+                any = true;
             }
+            if (!any) std::cout << "No schedule is due.\n";
             return 0;
         }
         if (endpoint_url.empty() != model_id.empty()) throw Error("Use --endpoint and --model together.");
         Workspace workspace(workspace_path.empty() ? fs::current_path().string() : workspace_path);
+        if (!enter_folder(workspace.root(), data_home(), trusts)) return 0;
         // Looking for a running model starts now, beside reading the sessions; the prompt does not wait for a scan.
         std::future<Discovered> discovery;
         if (endpoint_url.empty()) discovery = std::async(std::launch::async, discover_running_model);
         SessionStore store;
-        std::optional<Session> session;
-        // The session index lists them; only the one used is read whole.
-        for (const Session& item : store.listing()) {
-            if (item.workspace != workspace.root() && item.project != workspace.root()) continue;
-            if ((item.turn_count() == 0) != resume) { session = store.load(item.id); break; }
+        // One that no other program has open: the session used last with --resume, or one still waiting for its first
+        // request.
+        std::vector<std::string> skipped;
+        std::optional<Session> session = store.open_newest(workspace.root(), resume, skipped);
+        if (resume && !session) {
+            const std::string words = store.unreadable_words();
+            throw Error(skipped.empty() ? "No saved session to resume in this folder." + (words.empty() ? "" : "\n" + words) : session_lock::kElsewhere);
         }
-        if (resume && !session) throw Error("No saved session to resume in this folder.");
         if (!session) {
             session = store.create(workspace.root());
             // A new session starts at Ask before changes, with "Review changes when done" from Settings.
@@ -4735,12 +4826,13 @@ int main(int argc, char** argv) {
             }
             cli.remember(ModelEndpoint{validated_endpoint(endpoint_url), model_id, ""}, model_id);
         }
-        cli.loop(resume);
+        cli.loop(resume, resume ? session_lock::skipped(skipped) : "");
         cli.shutdown();
+        store.leave();
         return 0;
     } catch (const std::exception& error) {
         term::raw(false);
-        std::cerr << error.what() << "\n";
+        term::problem(error.what());
         return 1;
     }
 }

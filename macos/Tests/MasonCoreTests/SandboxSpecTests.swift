@@ -51,6 +51,27 @@ final class SandboxSpecTests: XCTestCase {
         XCTAssertTrue(profile.contains(#"(deny file-write-unlink (literal "/Users/me/shop/.git") (with message"#), "renaming .git would carry its hooks away from the rule")
     }
 
+    /// `mason exec` keeps its session in a journal of its own: the project's choices come from Mason's data folder, and both
+    /// folders are hidden.
+    func testARunTakesTheProjectsChoicesAndHidesItsJournalToo() throws {
+        let journal = base.appendingPathComponent("journal")
+        try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+        try SandboxSettings.setBlockHomeReads(true, home: home)
+        var choices = ProjectSandbox(), run = policy()
+        choices.writable = ["/opt/cache"]; choices.unreadable = ["/Users/me/private"]; choices.localServers = true
+        run.take(choices, home: home, journal: journal)
+        XCTAssertEqual(run.writable, ["/opt/cache"])
+        // The sandbox goes by real paths, and a Mac's temporary folder is behind a link.
+        let folders = [home, journal].map { realPath($0.path) }
+        XCTAssertEqual(run.unreadable, ["/Users/me/private", folders[1]])
+        XCTAssertEqual([run.localServers, run.blockHomeReads], [true, true])
+        let hidden = SandboxProfile.profile(run).components(separatedBy: "\n").filter { $0.hasPrefix("(deny file-read* ") && $0.contains("/Users/me/.ssh") }
+        XCTAssertFalse(hidden.isEmpty)
+        for line in hidden { for folder in folders { XCTAssertTrue(line.contains("(subpath \"\(folder)\")"), folder) } }
+        run.take(ProjectSandbox(), home: home, journal: home)
+        XCTAssertTrue(run.unreadable.isEmpty, "the app keeps its sessions in the data folder")
+    }
+
     func testCredentialsMasonDataAndProjectPathsAreUnreadable() {
         let profile = SandboxProfile.profile(policy())
         let denied = line(profile, "(deny file-read* (subpath \"/Users/me/.ssh\")")

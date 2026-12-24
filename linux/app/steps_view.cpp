@@ -71,7 +71,7 @@ std::pair<int, int> edit_counts(const Turn& turn, const std::vector<std::string>
     for (const std::string& path : paths) {
         const FileChange* change = change_of(turn, path);
         if (!change || change->opaque()) continue;
-        const DiffCounts counts = diff_counts(change->before, change->deleted() ? "" : change->after);
+        const DiffCounts counts = diff_counts(change->from(), change->deleted() ? "" : change->after);
         added += counts.added;
         removed += counts.removed;
     }
@@ -100,7 +100,7 @@ Gtk::Widget* diff_peek(const FileChange& change, bool full, const std::function<
         box->append(*words("A binary or large file, so there are no lines to show.", "step-note"));
         return box;
     }
-    const std::vector<DiffLine> rows = visible_rows(diff_lines(change.before, change.deleted() ? "" : change.after));
+    const std::vector<DiffLine> rows = visible_rows(diff_lines(change.from(), change.deleted() ? "" : change.after));
     size_t changed = 0;
     for (const DiffLine& row : rows) changed += row.kind == '+' || row.kind == '-' ? 1 : 0;
     const size_t limit = full ? std::min<size_t>(rows.size(), 400) : std::min<size_t>(rows.size(), change.created() ? 4 : 8);
@@ -159,13 +159,12 @@ Gtk::Widget* terminal_box(const Activity& call, bool full) {
     if (!trim(shown).empty()) {
         auto* output = words(shown, "step-terminal-output");
         output->set_selectable(true);
-        output->set_wrap(true);
-        output->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        wrap_text(*output);
         box->append(*output);
     }
     std::string ending;
     if (call.state == "running") ending = "Running…";
-    else if (call.state == "denied") ending = "Declined";
+    else if (call.state == "denied") ending = call.rule.empty() ? "Declined" : call.rule;
     else if (call.state == "skipped") ending = "Skipped: the model asked for this exact call three times in a row";
     else if (summary.exit_code) ending = *summary.exit_code == 0 ? "Finished · exit 0" : "Exit " + std::to_string(*summary.exit_code);  // a nonzero exit is a result, not a failure to run
     else ending = call.state == "failed" ? "Failed" : "Finished";
@@ -187,6 +186,9 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
             const TurnNote& note = turn.notes[next_note];
             if (note.kind != "check" || note.state != kNoteState) continue;
             auto* line = words(note.text, "step-note");
+            // A long note wraps rather than widening the window.
+            line->set_wrap(true);
+            line->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
             line->add_css_class("dim-label");
             line->set_margin_start(30);
             line->set_margin_top(4);
@@ -278,6 +280,10 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                 break;
             }
             case Kind::Other: break;
+        }
+        // A step a saved rule refused says which one (review-fixes.md §1).
+        for (size_t i = scene.first; i <= scene.last() && i < activities.size(); i++) {
+            if (!activities[i].rule.empty()) detail = activities[i].rule;
         }
         auto* mark = words(glyph, failed && scene.kind != Kind::Read ? "step-glyph-bad" : glyph_css);
         mark->set_size_request(14, -1);
@@ -383,8 +389,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                     if (full_steps_ && !trim(call.result).empty()) {
                         auto* result = words(utf8_prefix(trim(call.result), 4000), "step-output");
                         result->set_selectable(true);
-                        result->set_wrap(true);
-                        result->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+                        wrap_text(*result);
                         files->append(*result);
                     }
                 }
@@ -432,8 +437,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                     if (!result.empty()) {
                         auto* text = words(full_steps_ ? utf8_prefix(result, 12000) : utf8_prefix(result, 600), "step-output");
                         text->set_selectable(true);
-                        text->set_wrap(true);
-                        text->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+                        wrap_text(*text);
                         body->append(*text);
                     }
                 }

@@ -159,10 +159,10 @@ public enum DesignRender {
         var shot = (width, height)
         if let box = object["region"] as? [String: Any], let x = box["x"] as? Double, let y = box["y"] as? Double, let w = box["w"] as? Double, let h = box["h"] as? Double, w >= 1, h >= 1 {
             var crop = URLComponents()
-            crop.queryItems = [URLQueryItem(name: "page", value: "/" + path), URLQueryItem(name: "x", value: String(Int(x))), URLQueryItem(name: "y", value: String(Int(y))),
+            crop.queryItems = [URLQueryItem(name: "page", value: "/" + path), URLQueryItem(name: "x", value: String(Int(bounded: x))), URLQueryItem(name: "y", value: String(Int(bounded: y))),
                                URLQueryItem(name: "fw", value: String(width)), URLQueryItem(name: "fh", value: String(height))]
             address = "http://127.0.0.1:\(server.port)/__mason/design-crop?" + (crop.percentEncodedQuery ?? "")
-            shot = (Int(w.rounded(.up)), Int(h.rounded(.up)))
+            shot = (Int(bounded: w.rounded(.up)), Int(bounded: h.rounded(.up)))
         }
         view.picture = await screenshot(browser: browser, address: address, width: shot.0, height: shot.1, scale: 1)
         return view
@@ -477,30 +477,28 @@ public enum DesignExport {
         guard !frames.isEmpty else { throw MasonError("There is no frame to export.") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var written: [URL] = []
+        // The name is chosen when the file is ready: an export takes a moment, and another may have taken the name by then.
+        func save(_ data: Data, as name: String) throws {
+            let target = free(name, in: folder)
+            try data.write(to: target, options: .atomic)
+            written.append(target)
+        }
         switch format {
         case .svg:
             let svgs = frames.filter { $0.kind == .svg }
             guard !svgs.isEmpty else { throw MasonError("SVG exports SVG frames only; this is an HTML frame. Use png, pdf or html.") }
-            for frame in svgs {
-                let target = folder.appendingPathComponent(stem(frame.path) + ".svg")
-                try (workspace.data(frame.path) ?? Data()).write(to: target, options: .atomic)
-                written.append(target)
-            }
+            for frame in svgs { try save(workspace.data(frame.path) ?? Data(), as: stem(frame.path) + ".svg") }
             return Saved(files: written)
         case .html:
             for frame in frames {
-                let target = folder.appendingPathComponent(stem(frame.path) + (frame.kind == .svg ? ".svg" : ".html"))
                 let text = frame.kind == .svg ? try workspace.read(frame.path) : try standalone(workspace, path: frame.path)
-                try Data(text.utf8).write(to: target, options: .atomic)
-                written.append(target)
+                try save(Data(text.utf8), as: stem(frame.path) + (frame.kind == .svg ? ".svg" : ".html"))
             }
             return Saved(files: written)
         case .png, .png2:
             let scale = format == .png2 ? 2 : 1
             for frame in frames {
-                let target = folder.appendingPathComponent(stem(frame.path) + (scale == 2 ? "@2x" : "") + ".png")
-                try await DesignRender.picture(workspace, frame: frame, scale: scale).write(to: target, options: .atomic)
-                written.append(target)
+                try save(await DesignRender.picture(workspace, frame: frame, scale: scale), as: stem(frame.path) + (scale == 2 ? "@2x" : "") + ".png")
             }
             return Saved(files: written)
         case .pdf:
@@ -522,13 +520,12 @@ public enum DesignExport {
             let decks = Set(frames.compactMap(\.deck))
             let deckName = decks.count == 1 && frames.allSatisfy { $0.deck != nil } ? decks.first.map { DesignState.name(of: $0).replacingOccurrences(of: "/", with: "-") } : nil
             let name = pdfName ?? ((frames.count == 1 ? stem(frames[0].path) : deckName ?? "design") + ".pdf")
-            let target = folder.appendingPathComponent(name)
             let output = scratch.appendingPathComponent("out.pdf")
             await DesignRender.run(browser: browser, arguments: DesignRender.frameArguments(profile: scratch.appendingPathComponent("profile"), width: frames[0].width, height: frames[0].height, scale: 1)
                 + ["--no-pdf-header-footer", "--print-to-pdf-no-header", "--print-to-pdf=" + output.path, page.absoluteString])
             guard let pdf = try? Data(contentsOf: output), !pdf.isEmpty else { throw MasonError("The browser did not make the PDF.") }
-            try pdf.write(to: target, options: .atomic)
-            return Saved(files: [target], pages: frames.count)
+            try save(pdf, as: name)
+            return Saved(files: written, pages: frames.count)
         }
     }
 
@@ -578,8 +575,8 @@ public enum DesignExport {
             guard let target = Rx.first(#"["']([^"']+)["']"#, in: rule)?[1], let file = local(target, from: folder, workspace: workspace), let inner = try? workspace.read(file) else { return rule }
             return inlineCSS(inner, from: (file as NSString).deletingLastPathComponent, workspace: workspace)
         }
-        text = replace(#"url\(\s*["']?([^"')]+)["']?\s*\)"#, in: text) { found in
-            guard let target = Rx.first(#"url\(\s*["']?([^"')]+)["']?\s*\)"#, in: found)?[1], !target.hasPrefix("data:"),
+        text = replace(#"url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\)"#, in: text) { found in
+            guard let target = Rx.first(#"url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\)"#, in: found)?[1], !target.hasPrefix("data:"),
                   let file = local(target, from: folder, workspace: workspace), let data = try? workspace.data(file) else { return found }
             return "url(\"" + Documents.dataURL(data, path: file) + "\")"
         }
@@ -588,7 +585,7 @@ public enum DesignExport {
 
     /// A reference to a file of the project, resolved from the frame's folder; nil for anything else.
     static func local(_ reference: String, from folder: String, workspace: Workspace) -> String? {
-        let clean = reference.split(separator: "?").first.map(String.init)?.split(separator: "#").first.map(String.init) ?? reference
+        let clean = String(reference.prefix { $0 != "?" && $0 != "#" })
         guard !clean.isEmpty, !clean.contains(":"), !clean.hasPrefix("//") else { return nil }
         let joined = clean.hasPrefix("/") ? String(clean.dropFirst()) : (folder.isEmpty ? clean : folder + "/" + clean)
         var parts: [String] = []
@@ -619,15 +616,17 @@ public enum DesignExport {
 
     /// References a standalone page still makes to other files: what the export check looks for.
     public static func references(_ html: String) -> [String] {
-        Rx.matches(#"(?:\b(?:src|href|poster)\s*=\s*["']([^"'#][^"']*)["']|url\(\s*["']?([^"')]+)["']?\s*\))"#, in: html, options: [.caseInsensitive])
+        // The length has an end, or each of many url( without a bracket behind would be looked for through the whole page.
+        Rx.matches(#"(?:\b(?:src|href|poster)\s*=\s*["']([^"'#][^"']*)["']|url\(\s*+["']?([^"')]{1,2048}+)["']?\s*\))"#, in: html, options: [.caseInsensitive])
             .map { $0[1].isEmpty ? $0[2] : $0[1] }.filter { !$0.hasPrefix("data:") && !$0.hasPrefix("#") && !$0.hasPrefix("about:") && !$0.hasPrefix("javascript:") }
     }
 
-    /// A name for a new file in a folder that does not overwrite one: home.png, home 2.png…
-    public static func free(_ name: String, in folder: URL) -> URL {
+    /// A name for a new file in a folder that does not overwrite one: home.png, home 2.png, home 3.png… A file of the
+    /// project has a hyphen before the number (docs/design/review-fixes.md §25).
+    public static func free(_ name: String, in folder: URL, mark: String = " ") -> URL {
         var target = folder.appendingPathComponent(name), number = 2
         let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
-        while FileManager.default.fileExists(atPath: target.path) { target = folder.appendingPathComponent("\(stem)-\(number)" + (ext.isEmpty ? "" : "." + ext)); number += 1 }
+        while FileManager.default.fileExists(atPath: target.path) { target = folder.appendingPathComponent(stem + mark + String(number) + (ext.isEmpty ? "" : "." + ext)); number += 1 }
         return target
     }
 }

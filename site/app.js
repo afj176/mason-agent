@@ -80,15 +80,22 @@
     for (var i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] > b[i]; }
     return true;
   }
-  function setText(selector, text) { document.querySelectorAll(selector).forEach(function (el) { el.textContent = text; }); }
+  // The page itself names no version, so it can never show an old one: the words appear once GitHub has answered.
+  function setVersion(selector, text) {
+    document.querySelectorAll(selector).forEach(function (el) {
+      el.textContent = text;
+      var line = el.closest("[data-version-line]");
+      if (line) line.hidden = false;
+    });
+  }
   function apply(found) {
     (found.assets || []).forEach(function (asset) {
       if (!(asset.size > 0) || typeof asset.browser_download_url !== "string") return;
       var megabytes = asset.size / 1048576;
       var size = megabytes >= 10 ? Math.round(megabytes) + " MB" : megabytes.toFixed(1) + " MB";
       document.querySelectorAll("[data-size]").forEach(function (el) {
-        // The macOS and Linux buttons have no static size, so theirs follows the label after a separator.
-        if (el.getAttribute("data-size") === asset.name) el.textContent = (/macos|linux/.test(asset.name) ? " · " : "") + size;
+        // The page names no size of its own, so it follows the label after a separator.
+        if (el.getAttribute("data-size") === asset.name) el.textContent = " · " + size;
       });
       document.querySelectorAll("a[data-asset]").forEach(function (el) {
         if (el.getAttribute("data-asset") === asset.name && asset.browser_download_url.indexOf("https://github.com/afj176/mason-agent/releases/download/") === 0) el.href = asset.browser_download_url;
@@ -101,14 +108,14 @@
     if (preview) {
       apply(preview);
       var previewVersion = versionOf(preview.name);
-      if (previewVersion) setText("[data-preview-version]", previewVersion);
+      if (previewVersion) setVersion("[data-preview-version]", previewVersion);
     }
     if (latest && typeof latest.tag_name === "string") {
       var version = versionOf(latest.tag_name);
       apply(latest);
       if (version) {
-        setText("[data-version]", version);
-        if ((latest.assets || []).some(function (asset) { return asset.name === "MasonAgent-macos.pkg"; })) setText("[data-preview-version]", version);
+        setVersion("[data-version]", version);
+        if ((latest.assets || []).some(function (asset) { return asset.name === "MasonAgent-macos.pkg"; })) setVersion("[data-preview-version]", version);
         document.querySelectorAll("[data-before]").forEach(function (el) { el.hidden = atLeast(version, el.getAttribute("data-before")); });
         document.querySelectorAll("[data-from]").forEach(function (el) { el.hidden = !atLeast(version, el.getAttribute("data-from")); });
       }

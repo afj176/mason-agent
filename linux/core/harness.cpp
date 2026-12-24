@@ -1,12 +1,14 @@
 #include "harness.hpp"
 #include "abilities.hpp"
 #include "git_state.hpp"
+#include "turn_places.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <map>
 #include <mutex>
-#include <regex>
 #include <set>
+#include <sys/stat.h>
 
 namespace mason {
 
@@ -38,89 +40,124 @@ void keep_for(const std::string& root, const Map& map) {
 }  // namespace
 
 namespace {
-/// The Git capture: git status names the files that differ from HEAD; only those are read.
-std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, bool* complete) {
-    const std::optional<git_state::Status> status = git_state::status(workspace);
-    if (!status) return std::nullopt;
+Time file_clock() {
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME_COARSE, &now);
+    return Time(std::chrono::duration_cast<Time::duration>(std::chrono::seconds(now.tv_sec) + std::chrono::nanoseconds(now.tv_nsec)));
+}
+
+/// Reads a file, or takes it over when `known` is this version of it. False when it can't be read or is over the limits.
+bool read_entry(const fs::path& file, const Entry* known, uintmax_t& total, Entry& entry) {
+    // A file written this close to being read is read again next time instead of trusted by size and time.
     const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
+    std::error_code failure;
+    struct stat info {};
+    if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    entry.size = static_cast<uintmax_t>(info.st_size);
+    entry.runs = (info.st_mode & S_IXUSR) != 0;
+    entry.modified = fs::last_write_time(file, failure);
+    if (failure) return false;
+    if (known && known->data && !known->unread && known->settled && known->size == entry.size && known->modified == entry.modified) {
+        entry.data = known->data;
+        total += entry.size;
+        return true;
+    }
+    if (entry.size > kMaxFileBytes || total + entry.size > kMaxTotalBytes) return false;
+    try {
+        entry.data = std::make_shared<const std::string>(read_file(file));
+    } catch (const std::exception&) {
+        return false;
+    }
+    entry.size = entry.data->size();
+    entry.settled = entry.modified < settled_before;
+    total += entry.size;
+    return true;
+}
+
+const Entry* find(const Map& map, const std::string& path) {
+    const auto found = map.find(path);
+    return found == map.end() ? nullptr : &found->second;
+}
+
+/// What the run knew stays known (docs/design/review-fixes.md §2): a file its last capture held, and this one leaves out
+/// for a new ignore rule or at the file limit, is looked at in the folder. One that can't be read keeps what it was.
+void look_again(const Workspace& workspace, const Map& last, Map& entries, uintmax_t& total) {
+    for (const auto& [path, was] : last) {
+        if (entries.count(path) || !(entries.stopped || was.unread || entries.left_out->cover(path))) continue;
+        std::optional<Entry> now = look(workspace, path, &was, total);
+        if (!now) {
+            now = was;
+            now->unread = true;
+        }
+        now->base = was.base;
+        entries[path] = std::move(*now);
+    }
+}
+
+/// The Git capture: git status names the files that differ from HEAD; only those are read.
+std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, const Map& last, bool* complete) {
     Map entries;
+    entries.began = file_clock();
+    const std::optional<git_state::Status> status = git_state::status(workspace.root());
+    if (!status) return std::nullopt;
+    entries.git = true;
+    entries.head = status->head;
+    const auto left_out = std::make_shared<Names>();
+    for (const std::string& name : status->left_out) left_out->add(name);
+    entries.left_out = left_out;
     bool all = true;
     uintmax_t total = 0;
-    std::vector<std::string> need_base;
     for (const git_state::Dirty& dirty : status->files) {
-        // Mason's own scratch space is never part of the project.
-        if (starts_with(dirty.path, ".mason-sandbox/") || starts_with(dirty.path, ".git/")) continue;
-        if (entries.size() >= kMaxFiles) { all = false; break; }
-        const fs::path file = fs::path(workspace.root()) / dirty.path;
-        Entry entry;
-        entry.git = true;
-        entry.head = status->head;
-        const auto known = previous.find(dirty.path);
-        const bool same_head = known != previous.end() && known->second.git && known->second.head == status->head;
-        if (same_head) entry.base = known->second.base;
-        else if (dirty.in_head) need_base.push_back(dirty.path);
-        std::error_code failure;
-        const fs::file_status kind = fs::symlink_status(file, failure);
-        if (failure && failure != std::errc::no_such_file_or_directory) all = false;
-        if (failure || !fs::exists(kind)) {
-            entry.missing = true;
-            entries[dirty.path] = entry;
-            continue;
-        }
-        if (!fs::is_regular_file(kind)) { all = false; continue; }
-        const uintmax_t size = fs::file_size(file, failure);
-        if (failure) { all = false; continue; }
-        const fs::file_time_type modified = fs::last_write_time(file, failure);
-        if (failure) { all = false; continue; }
-        if (size > kMaxFileBytes || total + size > kMaxTotalBytes) {
+        // Mason's own scratch space and protected names are never part of the project.
+        if (starts_with(dirty.path, ".mason-sandbox/") || Workspace::forbidden_path(dirty.path)) continue;
+        if (entries.size() >= kMaxFiles) {
+            entries.stopped = true;
             all = false;
-            continue;
+            break;
         }
-        if (known != previous.end() && known->second.git && !known->second.missing && known->second.settled && known->second.size == size && known->second.modified == modified) {
-            entry.data = known->second.data;
-            entry.size = size;
-            entry.modified = modified;
-            entries[dirty.path] = entry;
-            total += size;
-            continue;
+        std::optional<Entry> entry = look(workspace, dirty.path, find(previous, dirty.path), total);
+        if (dirty.link) {
+            // Mason keeps no versions of links.
+            if (entry && entry->missing) continue;
+            entry.reset();
         }
-        try {
-            auto data = std::make_shared<const std::string>(read_file(file));
-            total += data->size();
-            entry.size = data->size();
-            entry.modified = modified;
-            entry.settled = modified < settled_before;
-            entry.data = std::move(data);
-            entries[dirty.path] = entry;
-        } catch (const std::exception&) {
+        if (!entry) {
             all = false;
+            left_out->add(dirty.path);
+            left_out->add(dirty.path + "/");  // what a link leads to
+            // What HEAD has of the file is known, even when what is there now can't be read.
+            if (dirty.link || dirty.base.empty() || last.count(dirty.path)) continue;
+            entry = Entry{};
+            entry->unread = true;
         }
+        entry->base = dirty.base;
+        if (entry->missing) entry->runs = dirty.runs;
+        entries[dirty.path] = std::move(*entry);
     }
-    // What HEAD has of the files that changed since the last capture, in one git call.
-    std::vector<std::string> asked;
-    for (const std::string& path : need_base) {
-        if (entries.count(path)) asked.push_back(path);
-    }
-    const std::vector<std::optional<std::string>> bases = git_state::head_contents(workspace, asked);
-    for (size_t i = 0; i < asked.size(); i++) {
-        if (bases[i]) entries[asked[i]].base = std::make_shared<const std::string>(*bases[i]);
-    }
+    look_again(workspace, last, entries, total);
     if (complete) *complete = all;
     return entries;
 }
 }  // namespace
 
-bool from_git(const Map& map) {
-    return std::any_of(map.begin(), map.end(), [](const auto& item) { return item.second.git; });
-}
-
-std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other) {
-    const auto found = map.find(path);
-    if (found != map.end()) return found->second.missing ? nullptr : found->second.data;
-    if (!from_git(map) && !map.empty()) return nullptr;
-    const auto there = other.find(path);
-    if (there != other.end() && there->second.git) return there->second.base;
-    return nullptr;
+std::optional<Entry> look(const Workspace& workspace, const std::string& path, const Entry* known, uintmax_t& total) {
+    Entry entry;
+    fs::path at = workspace.root();
+    fs::file_status kind;
+    const std::vector<std::string> parts = split(path, '/', false);
+    for (size_t i = 0; i < parts.size(); i++) {
+        std::error_code failure;
+        kind = fs::symlink_status(at /= parts[i], failure);
+        // No access, or a link: what can be read behind a link is not this file.
+        if (kind.type() == fs::file_type::none || fs::is_symlink(kind)) return std::nullopt;
+        // A folder in the file's place, or a file in a folder's place: the file is gone.
+        if (!fs::exists(kind) || fs::is_directory(kind) == (i + 1 == parts.size())) {
+            entry.missing = true;
+            return entry;
+        }
+    }
+    if (!fs::is_regular_file(kind) || !read_entry(at, known, total, entry)) return std::nullopt;
+    return entry;
 }
 
 Map capture(const Workspace& workspace, const Map& given, bool* complete) {
@@ -128,91 +165,52 @@ Map capture(const Workspace& workspace, const Map& given, bool* complete) {
     const Map remembered = given.empty() ? kept_for(workspace.root()) : Map{};
     const Map& previous = given.empty() ? remembered : given;
     if (git_state::is_repository(workspace.root())) {
-        if (std::optional<Map> from = capture_git(workspace, previous, complete)) {
+        if (std::optional<Map> from = capture_git(workspace, previous, given, complete)) {
+            from->commits = given.commits;
             keep_for(workspace.root(), *from);
             return *from;
         }
     }
-    // A file written within this window of the capture is read again next time instead of trusted by size and time.
-    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     Map entries;
+    entries.began = file_clock();
+    const auto left_out = std::make_shared<Names>();
+    entries.left_out = left_out;
     bool all = true;
     uintmax_t total = 0;
     FileListing listing;
     try {
-        listing = workspace.files(".", kMaxFiles);
+        listing = workspace.files(".", kMaxFiles, [&](const std::string& name) { left_out->add(name); });
     } catch (const Error&) {
+        entries.stopped = true;
         if (complete) *complete = false;
         return entries;
     }
     if (listing.truncated) all = false;
+    entries.stopped = listing.truncated;
     for (const std::string& path : listing.paths) {
-        const fs::path file = fs::path(workspace.root()) / path;
-        std::error_code failure;
-        const uintmax_t size = fs::file_size(file, failure);
-        if (failure) { all = false; continue; }
-        const fs::file_time_type modified = fs::last_write_time(file, failure);
-        if (failure) { all = false; continue; }
-        if (size > kMaxFileBytes || total + size > kMaxTotalBytes) {
+        Entry entry;
+        if (read_entry(fs::path(workspace.root()) / path, find(previous, path), total, entry)) {
+            entries[path] = std::move(entry);
+        } else {
+            left_out->add(path);
             all = false;
-            continue;
         }
-        const auto known = previous.find(path);
-        if (known != previous.end() && known->second.settled && known->second.size == size && known->second.modified == modified) {
-            entries[path] = known->second;
-            total += size;
-            continue;
-        }
+    }
+    look_again(workspace, given, entries, total);
+    entries.commits = given.commits;
+    if (entries.commits && git_state::in_repository(workspace.root())) {
         try {
-            auto data = std::make_shared<const std::string>(read_file(file));
-            total += data->size();
-            const size_t length = data->size();
-            entries[path] = Entry{length, modified, std::move(data), modified < settled_before};
-        } catch (const std::exception&) {
-            all = false;
-            // Unreadable right now (removed meanwhile, or no permission): not tracked.
+            const git_state::Status status = git_state::read_status(workspace.root());
+            entries.head = status.head;
+            entries.uncommitted.emplace();
+            for (const git_state::Dirty& file : status.files) entries.uncommitted->insert(file.path);
+        } catch (const Error&) {
+            // Then nobody knows what was uncommitted (other_changes.hpp).
         }
     }
     if (complete) *complete = all;
     keep_for(workspace.root(), entries);
     return entries;
-}
-
-std::vector<Change> changes(const Map& before, const Map& after) {
-    // A Git capture leaves out files as HEAD has them; a full one lists every file. An empty capture is either, so it
-    // takes the other side's kind. When the kinds differ (git init or a removed .git during a run), a file only one side
-    // can speak for is taken as unchanged.
-    const int before_kind = before.empty() ? -1 : from_git(before) ? 1 : 0;
-    const int after_kind = after.empty() ? -1 : from_git(after) ? 1 : 0;
-    const bool before_git = before_kind == 1 || (before_kind == -1 && after_kind == 1);
-    const bool after_git = after_kind == 1 || (after_kind == -1 && before_kind == 1);
-    std::set<std::string> paths;
-    for (const auto& item : before) paths.insert(item.first);
-    for (const auto& item : after) paths.insert(item.first);
-    std::vector<Change> found;
-    for (const std::string& path : paths) {
-        const auto b = before.find(path), a = after.find(path);
-        const Entry* old_entry = b == before.end() ? nullptr : &b->second;
-        const Entry* new_entry = a == after.end() ? nullptr : &a->second;
-        std::shared_ptr<const std::string> old_data, new_data;
-        if (old_entry) old_data = old_entry->missing ? nullptr : old_entry->data;
-        if (new_entry) new_data = new_entry->missing ? nullptr : new_entry->data;
-        if (!old_entry) {
-            if (!before_git) old_data = nullptr;
-            else if (new_entry->git) old_data = new_entry->base;
-            else continue;
-        }
-        if (!new_entry) {
-            if (!after_git) new_data = nullptr;
-            else if (old_entry->git) new_data = old_entry->base;
-            else continue;
-        }
-        if (!old_data && !new_data) continue;
-        // The same shared data (taken over from the previous capture) is the same text: no comparison needed.
-        if (old_data && new_data && (old_data == new_data || *old_data == *new_data)) continue;
-        found.push_back({path, old_data, new_data});
-    }
-    return found;
 }
 
 namespace {
@@ -361,8 +359,8 @@ const std::vector<std::string> kCommandFolders = {".mason/commands", ".claude/co
 constexpr size_t kMaxBody = 8000, kMaxFiles = 64;
 
 bool valid_name(const std::string& name) {
-    static const std::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
-    return std::regex_match(name, pattern);
+    static const rx::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
+    return rx::regex_match(name, pattern);
 }
 
 std::vector<Definition> load(const fs::path& home, const std::string& workspace, const std::vector<std::string>& project_folders, const std::string& profile_folder) {
@@ -542,8 +540,9 @@ std::string with_commas(size_t number) {
 }
 }  // namespace
 
-std::string fit(const std::string& tool, const std::string& text, int window) {
-    const size_t cap = characters(window);
+std::string fit(const std::string& tool, const std::string& text, int window) { return fit_in(tool, text, characters(window)); }
+
+std::string fit_in(const std::string& tool, const std::string& text, size_t cap) {
     if (utf8_length(text) <= cap) return text;
     const size_t head = cap * 2 / 3, tail = cap - head;
     // Byte positions of the head's end and the tail's start, on character boundaries.
@@ -616,7 +615,9 @@ std::vector<std::string> files_touched(const Session& session, size_t to) {
         if (!path.empty() && std::find(files.begin(), files.end(), path) == files.end() && files.size() < 60) files.push_back(path);
     };
     for (const Turn& turn : session.turns) {
-        for (const FileChange& change : turn.changes) add(change.path);
+        for (const std::vector<FileChange>* made : {&turn.changes, &turn.design}) {
+            for (const FileChange& change : *made) add(change.path);
+        }
     }
     for (size_t index = 0; index < to && index < session.messages.size(); index++) {
         for (const ToolCall& call : session.messages[index].tool_calls) {
@@ -643,6 +644,23 @@ std::string tokens_text(long long tokens) {
 }
 }  // namespace
 
+/// What a message weighs in a prompt, at about four bytes a token; a picture counts as a thousand tokens.
+static size_t bytes_of(const ChatMessage& message) {
+    size_t size = message.content.size() + 16 + message.images.size() * 4000;
+    for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
+    return size;
+}
+
+int next_prompt(int prompt_tokens, const std::vector<ChatMessage>& messages) {
+    size_t bytes = 0;
+    for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
+        bytes += bytes_of(*message);
+        // The last accepted prompt ended where the model's last reply begins.
+        if (prompt_tokens > 0 && message->role == "assistant") break;
+    }
+    return prompt_tokens + static_cast<int>(std::min<size_t>(bytes / 4, 1u << 30));
+}
+
 std::string line(int before, int after) {
     if (before <= 0 || after <= 0) return kLineLabel;
     return std::string(kLineLabel) + " · " + tokens_text(before) + " → " + tokens_text(after);
@@ -658,7 +676,9 @@ int estimate_tokens(const std::vector<ChatMessage>& messages) {
 }
 
 bool needed(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && prompt_tokens >= window * kThreshold; }
-bool needed(const Session& session, int window) { return needed(session.prompt_tokens, window); }
+bool needed(const Session& session, int prompt, int window) { return needed(prompt, window) && !(prompt < session.summary_again_at && has_room(prompt, window)); }
+
+bool has_room(int prompt_tokens, int window) { return window - prompt_tokens >= std::clamp(window / 8, 256, 4096); }
 
 bool full(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && window - prompt_tokens < 128; }
 
@@ -676,18 +696,54 @@ size_t cut(const std::vector<ChatMessage>& messages, size_t keep) {
     return start;
 }
 
+size_t beside_summary(const std::vector<ChatMessage>& messages, size_t most, int window) {
+    size_t bytes = 0, keep = 0;
+    while (keep < most && keep < messages.size()) {
+        bytes += bytes_of(messages[messages.size() - 1 - keep]);
+        if (keep > 0 && window > 0 && bytes / 4 > static_cast<size_t>(window) / 3) break;
+        keep++;
+    }
+    return keep;
+}
+
+/// The place of the request being worked on, 0 when a summary took it.
+static size_t request_at(const Session& session) {
+    return session.turns.empty() ? 0 : static_cast<size_t>(std::max<std::ptrdiff_t>(0, session.turns.back().first_message.value_or(0)));
+}
+
+size_t unanswered(const Session& session) {
+    const std::vector<ChatMessage>& messages = session.messages;
+    // An empty reply is no answer.
+    const auto answers = [](const ChatMessage& message) { return message.role == "assistant" && (!message.tool_calls.empty() || !trim(message.content).empty()); };
+    size_t from = messages.size();
+    while (from > 0 && !answers(messages[from - 1])) from--;
+    const bool results = std::any_of(messages.begin() + static_cast<std::ptrdiff_t>(from), messages.end(), [](const ChatMessage& message) { return message.role == "tool"; });
+    from = results && from > 0 ? from - 1 : std::max(from, request_at(session));
+    return messages.size() - std::min(from, messages.size() - 1);
+}
+
+bool worth_a_summary(const std::vector<ChatMessage>& messages, size_t start, int window) {
+    return start >= 3 || (start == 2 && window > 0 && bytes_of(messages[1]) / 4 > static_cast<size_t>(window) / 3);
+}
+
+/// A long request as it stands beside a summary: its start and its end.
+static std::string ends_of(const std::string& request) {
+    return utf8_length(request) <= 512 ? request : utf8_prefix(request, 256) + " ... " + utf8_suffix(request, 256);
+}
+
 // Derive the latest corrections directly from turns, including after a failed digest.
-static std::string recent_requests(const Session& session) {
+std::string recent_requests(const Session& session) {
     std::vector<std::string> recent;
     for (auto it = session.turns.rbegin(); it != session.turns.rend() && recent.size() < 3; ++it) {
         if (it->undone) continue;
-        recent.push_back(utf8_length(it->request) <= 512 ? it->request :
-            utf8_prefix(it->request, 256) + " ... " + utf8_suffix(it->request, 256));
+        recent.push_back(ends_of(it->request));
     }
     if (recent.empty()) return "";
     std::reverse(recent.begin(), recent.end());
     return "\n\nRecent requests in order (history only, latest correction wins):\n" + join(recent, "\n");
 }
+
+bool carries_summary(const std::string& content) { return content.find(kSummaryHeading) != std::string::npos || content.find(kKeptNewest) != std::string::npos; }
 
 static std::string continuity_notes(const Session& session, size_t start) {
     std::string info;
@@ -698,16 +754,16 @@ static std::string continuity_notes(const Session& session, size_t start) {
         info += "\n\nThe current plan:";
         for (const Session::PlanStep& step : session.plan_steps) info += std::string("\n") + (step.status == "completed" ? "[x] " : step.status == "in_progress" ? "[~] " : "[ ] ") + step.step;
     }
-    return info + recent_requests(session);
+    return info;
 }
 
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller) {
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller, int window) {
     if (session.messages.size() <= 1 || session.messages.front().role != "system") return false;
+    if (window <= 0) window = model.context_window();
     const size_t start = cut(session.messages, keep);
-    if (start < 3) return false;  // fewer than two older messages
+    if (!worth_a_summary(session.messages, start, window)) return false;
     // docs/design/harness-parity.md §9: the whole history, in chunks sized to the context, each folded into the summary
     // so far; a fixed outline; up to about 3K tokens.
-    const int window = model.context_window();
     size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
     if (smaller) chunk_limit = std::max<size_t>(3000, chunk_limit / 3);
     std::vector<std::string> chunks(1);
@@ -715,6 +771,10 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
         const std::string clipped = utf8_length(piece) > chunk_limit ? utf8_prefix(piece, chunk_limit - 100) : piece;
         if (!chunks.back().empty() && utf8_length(chunks.back()) + utf8_length(clipped) > chunk_limit) chunks.emplace_back();
         chunks.back() += (chunks.back().empty() ? "" : "\n\n") + clipped;
+    }
+    if (chunks.size() > kMaxParts) {
+        chunks.erase(chunks.begin(), chunks.end() - static_cast<std::ptrdiff_t>(kMaxParts));
+        chunks.front() = "[earlier messages omitted]\n\n" + chunks.front();
     }
     const RequestPurpose purpose("digest");
     std::string summary;
@@ -736,10 +796,12 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
         const size_t most = smaller ? 4500 : 14000;
         summary = utf8_length(folded) > most ? utf8_prefix(folded, most) + "\n[…]" : folded;
     }
-    const std::string block = std::string(kSummaryHeading) + "\n" + summary + continuity_notes(session, start);
+    session.earlier = Session::Earlier{std::string(kSummaryHeading) + "\n" + summary + continuity_notes(session, start), recent_requests(session)};
+    const std::string block = session.earlier->text();
     auto split = session.messages.begin() + static_cast<std::ptrdiff_t>(start);
     session.archived.insert(session.archived.end(), std::make_move_iterator(session.messages.begin() + 1), std::make_move_iterator(split));
     std::vector<ChatMessage> tail(std::make_move_iterator(split), std::make_move_iterator(session.messages.end()));
+    turn_places::shortened(session, start, !tail.empty() && tail.front().role != "user");
     if (tail.empty()) {
         // Nothing follows, so the summary travels with the next request, like an undo note.
         session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + block;
@@ -751,6 +813,7 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
     session.messages.resize(1);
     session.messages.insert(session.messages.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
     session.prompt_tokens = 0;
+    session.summary_again_at = 0;
     session.compactions++;
     return true;
 }
@@ -759,26 +822,24 @@ bool keep_newest(Session& session, int window, size_t keep) {
     if (session.messages.size() <= 2 || session.messages.front().role != "system") return false;
     // About four characters a token; the kept steps may fill half the context.
     const size_t budget = window > 0 ? static_cast<size_t>(window) * 2 : 64000;
-    auto size_of = [](const ChatMessage& message) {
-        size_t size = message.content.size() + 16;
-        for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
-        return size;
-    };
     size_t start = session.messages.size();
     size_t used = 0;
     while (start > 1) {
-        const size_t size = size_of(session.messages[start - 1]);
+        const size_t size = bytes_of(session.messages[start - 1]);
         if (session.messages.size() - start >= keep && used + size > budget) break;
         used += size;
         start--;
     }
-    // A tool result never starts the kept part without the call that asked for it.
+    // A tool result never starts the kept part without the call that asked for it; the last step stays whole.
     while (start < session.messages.size() && session.messages[start].role == "tool") start++;
+    if (start == session.messages.size() && keep > 0) start = cut(session.messages, 1);
     if (start <= 1) return false;
-    const std::string continuity = std::string(kKeptNewest) + continuity_notes(session, start);
+    session.earlier = Session::Earlier{std::string(kKeptNewest) + continuity_notes(session, start), recent_requests(session)};
+    const std::string continuity = session.earlier->text();
     auto split = session.messages.begin() + static_cast<std::ptrdiff_t>(start);
     session.archived.insert(session.archived.end(), std::make_move_iterator(session.messages.begin() + 1), std::make_move_iterator(split));
     std::vector<ChatMessage> tail(std::make_move_iterator(split), std::make_move_iterator(session.messages.end()));
+    turn_places::shortened(session, start, !tail.empty() && tail.front().role != "user");
     if (tail.empty()) {
         session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + continuity;
     } else if (tail.front().role == "user") {
@@ -797,7 +858,14 @@ std::string cleared_text(const std::string& tool, const std::string& subject, si
     return "[Cleared to save room: " + named + ", " + std::to_string(lines) + (lines == 1 ? " line" : " lines") + ". Run it again if you need it.]";
 }
 
-size_t clear_old_results(std::vector<ChatMessage>& messages) {
+namespace {
+/// The plan and the user's answers are the user's and the model's own words, not output to read again.
+bool own_words(const std::string& tool) { return tool.find("plan") != std::string::npos || starts_with(tool, "ask"); }
+/// The newest result is never cut to less than this many characters.
+constexpr size_t kLeastResult = 400;
+}  // namespace
+
+size_t clear_old_results(std::vector<ChatMessage>& messages, size_t kept) {
     std::map<std::string, const ToolCall*> calls;
     for (const ChatMessage& message : messages) {
         for (const ToolCall& call : message.tool_calls) calls[call.id] = &call;
@@ -806,12 +874,11 @@ size_t clear_old_results(std::vector<ChatMessage>& messages) {
     size_t seen = 0, changed = 0;
     for (auto message = messages.rbegin(); message != messages.rend(); ++message) {
         if (message->role != "tool") continue;
-        if (++seen <= kKeptResults) continue;
+        if (++seen <= kept) continue;
         if (utf8_length(message->content) <= kClearAbove || starts_with(message->content, "[Cleared to save room")) continue;
         const auto found = calls.find(message->tool_call_id);
         const std::string tool = found == calls.end() ? "tool" : found->second->name;
-        // The plan and the user's answers are the user's and the model's own words, not output to read again.
-        if (tool.find("plan") != std::string::npos || starts_with(tool, "ask")) continue;
+        if (own_words(tool)) continue;
         if (records::tool_family(tool) == "edit") {
             // An edit or a write keeps its one-line result.
             const std::string first = trim(split(message->content, '\n').front());
@@ -838,6 +905,39 @@ size_t clear_old_results(std::vector<ChatMessage>& messages) {
         changed++;
     }
     return changed;
+}
+
+bool make_room(Session& session, const prompt_size::Measure& measure, int window) {
+    std::vector<ChatMessage>& messages = session.messages;
+    const auto crowded = [&] { return !has_room(measure.usual(messages), window); };
+    bool cleared = false;
+    // A request that fitted no prompt can stand between such results and the next request. It would stop every later one.
+    for (size_t index = messages.size() - unanswered(session); index < request_at(session) && crowded(); index++) {
+        const std::string shorter = ends_of(messages[index].content);
+        if (messages[index].role != "user" || carries_summary(messages[index].content) || shorter.size() >= messages[index].content.size()) continue;
+        messages[index].content = shorter;
+        cleared = true;
+    }
+    // The oldest results give way one at a time, so as many of the newest stay as fit.
+    size_t kept = std::max(kKeptResults, unanswered(session));
+    while (kept > 1 && crowded()) cleared = clear_old_results(messages, --kept) > 0 || cleared;
+    const auto newest = std::find_if(messages.rbegin(), messages.rend(), [](const ChatMessage& message) { return message.role == "tool"; });
+    if (newest == messages.rend() || !crowded()) return cleared;
+    std::string tool = "tool";
+    for (const ChatMessage& message : messages) {
+        for (const ToolCall& call : message.tool_calls) {
+            if (call.id == newest->tool_call_id) tool = call.name;
+        }
+    }
+    if (own_words(tool)) return cleared;
+    const std::string whole = newest->content;
+    for (size_t most = result_budget::characters(window);; most = std::max<size_t>(kLeastResult, most / 2)) {
+        if (const std::string fitted = result_budget::fit_in(tool, whole, most); fitted.size() < whole.size()) {
+            newest->content = fitted;
+            cleared = true;
+        }
+        if (most <= kLeastResult || !crowded()) return cleared;
+    }
 }
 
 }  // namespace compaction

@@ -37,28 +37,38 @@ public static class CodeBundles
         if(p.Servers.Select(s=>s.Name).Distinct().Count()!=p.Servers.Length||p.Docs.Select(d=>d.Name).Distinct().Count()!=p.Docs.Length)throw new InvalidDataException("Duplicate extension member.");
         return p;
     }
-    public static InstalledBundle[] List(string root)
+    /// <summary>The installed extensions. A damaged file hides only its own extension; <see cref="Damaged"/> names it.</summary>
+    public static InstalledBundle[] List(string root)=>Read(root).Found;
+    /// <summary>The installed extensions that can't be read, each with the line that says so (docs/design/review-fixes.md §26).</summary>
+    public static (string Name,string Line)[] Damaged(string root)=>Read(root).Damaged;
+    static (InstalledBundle[] Found,(string Name,string Line)[] Damaged) Read(string root)
     {
-        var folder=Path.Combine(root,"harness-bundles");if(!Directory.Exists(folder))return [];
+        var folder=Path.Combine(root,"harness-bundles");if(!Directory.Exists(folder))return ([],[]);
         var files=Directory.GetFiles(folder,"*.json");
         if(files.Length>32)throw new InvalidDataException("Too many installed extensions.");
-        return files.Select(f=>{
-            using var stream=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
-            if(stream.Length>1024*1024)throw new InvalidDataException("Installed extension exceeds its limit.");
-            var entry=JsonSerializer.Deserialize<InstalledBundle>(stream,Json)??throw new InvalidDataException("Missing extension entry.");
-            // Bundles saved before the install time was kept fall back to when their file was created.
-            return entry.Installed!=null?entry:entry with{Installed=File.GetCreationTimeUtc(f)};
-        }).OrderBy(b=>b.Installed).ThenBy(b=>b.Package.Name,StringComparer.Ordinal).ToArray();
+        var found=new List<InstalledBundle>();var damaged=new List<(string Name,string Line)>();
+        foreach(var f in files)
+        {
+            string name=Path.GetFileNameWithoutExtension(f),what="The extension "+name,line=what+" could not be read: "+Path.GetFileName(f);
+            if(new FileInfo(f) is {Exists:true,Length:>1024*1024}){damaged.Add((name,line+" is larger than 1 MiB."));continue;}
+            try
+            {
+                if(CodeSavedFile.Read<InstalledBundle>(f,what,Json) is not {} entry)continue;
+                if(entry.Package is not {Name:not null,Version:not null,Skills:not null,Servers:not null,Docs:not null} p||p.Servers.Any(s=>s?.Name==null)||p.Docs.Any(d=>d?.Name==null)||p.Skills.ContainsValue(null!)){damaged.Add((name,line+"."));continue;}
+                // Bundles saved before the install time was kept fall back to when their file was created.
+                found.Add(entry.Installed!=null?entry:entry with{Installed=File.GetCreationTimeUtc(f)});
+            }
+            catch(IOException){damaged.Add((name,line+"."));}
+        }
+        return (found.OrderBy(b=>b.Installed).ThenBy(b=>b.Package.Name,StringComparer.Ordinal).ToArray(),damaged.ToArray());
     }
     public static void Save(string root,HarnessBundle bundle,bool enabled)
     {
         Inspect(JsonSerializer.Serialize(bundle));
         var path=BundlePath(root,bundle.Name);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var existing=File.Exists(path)?List(root).FirstOrDefault(b=>b.Package.Name==bundle.Name):null;
-        if(existing==null && List(root).Length>=32)throw new InvalidOperationException("32 extensions are already installed.");
-        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try{File.WriteAllText(temp,JsonSerializer.Serialize(new InstalledBundle(bundle,enabled){Installed=existing?.Installed??DateTimeOffset.UtcNow}));File.Move(temp,path,true);}
-        finally{if(File.Exists(temp))File.Delete(temp);}
+        if(!File.Exists(path) && Directory.GetFiles(Path.GetDirectoryName(path)!,"*.json").Length>=32)throw new InvalidOperationException("32 extensions are already installed.");
+        ModelRecords.WriteAtomic(path,JsonSerializer.Serialize(new InstalledBundle(bundle,enabled){Installed=existing?.Installed??DateTimeOffset.UtcNow}));
     }
     public static void Remove(string root,string name)
     {
@@ -164,8 +174,8 @@ public static class CodeBundles
         switch(verb)
         {
             case "":
-                var installed=List(root);
-                return installed.Length==0?"No bundles are installed.\n"+Usage:string.Join("\n",installed.Select(b=>b.Package.Name+" "+b.Package.Version+(b.Package.Description is {Length:>0} d?"  ·  "+d:"")+(b.Enabled?"":"  ·  off")));
+                var (installed,damaged)=Read(root);
+                return installed.Length+damaged.Length==0?"No bundles are installed.\n"+Usage:string.Join("\n",installed.Select(b=>b.Package.Name+" "+b.Package.Version+(b.Package.Description is {Length:>0} d?"  ·  "+d:"")+(b.Enabled?"":"  ·  off")).Concat(damaged.Select(b=>b.Line)));
             case "install":
             {
                 if(argument.Length==0)throw new ArgumentException("Use /bundle install FOLDER.");
@@ -188,9 +198,10 @@ public static class CodeBundles
                 return string.Join("\n",bundle.Servers.Select(s=>s.Name+"  ·  "+(s.Executable??s.Endpoint)+"  ·  tools: "+(s.Tools.Length==0?"none listed":string.Join(", ",s.Tools))))+"\n/bundle servers "+bundle.Name+" add puts them in your list, switched off.";
             }
             case "remove":
-                if(List(root).FirstOrDefault(b=>b.Package.Name.Equals(argument,StringComparison.OrdinalIgnoreCase)) is not {} found)throw new ArgumentException("No bundle named "+argument+" is installed.");
-                Remove(root,found.Package.Name);
-                return "Removed "+found.Package.Name+".";
+                var (whole,unread)=Read(root);
+                var name=whole.Select(b=>b.Package.Name).Concat(unread.Select(b=>b.Name)).FirstOrDefault(n=>n.Equals(argument,StringComparison.OrdinalIgnoreCase))??throw new ArgumentException("No bundle named "+argument+" is installed.");
+                Remove(root,name);
+                return "Removed "+name+".";
             default:
                 return Usage;
         }

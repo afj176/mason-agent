@@ -66,15 +66,16 @@ public sealed partial class MainWindow
         {
             var read = ModelLibrarySettings.ReadSaved(LibraryFile) ?? DiscoveredSettings();
             if (read.Locations == null || read.Locations.Count > 30 || read.Locations.Any(x => x == null || string.IsNullOrWhiteSpace(x.Path) || !Path.IsPathFullyQualified(x.Path))) throw new InvalidDataException("Invalid model location settings.");
-            librarySettings = NormalizeRuntimePaths(read);
+            librarySettings = NormalizeRuntimePaths(read); libraryReadable = true;
         }
         catch { librarySettings = new([], "", ""); libraryReadable = false; }
     }
+    static string LibraryUnread => "The model settings could not be read. Repair or remove this file first: " + LibraryFile;
     /// <summary>Saves the library settings. A runtime path chosen elsewhere meanwhile is kept unless this call edits it
     /// (0 llama.cpp, 1 Python, 2 the quantized runtime).</summary>
     void SaveLibrary(ModelLibrarySettings next, int editedRuntime = -1)
     {
-        if (!libraryReadable) throw new InvalidOperationException("Your model settings file can't be read. Repair or remove model-library.json, then open Mason again.");
+        if (!libraryReadable) throw new InvalidOperationException(LibraryUnread);
         next = next.MergeRuntimeSelection(ModelLibrarySettings.ReadSaved(LibraryFile) ?? next, editedRuntime);
         Store.Write("model-library.json", next);
         librarySettings = next;
@@ -83,6 +84,14 @@ public sealed partial class MainWindow
     void ReloadRuntimePaths()
     {
         if (libraryReadable) librarySettings = librarySettings.MergeRuntimeSelection(NormalizeRuntimePaths(ModelLibrarySettings.ReadSaved(LibraryFile) ?? DiscoveredSettings()));
+    }
+    /// <summary>The build in use is gone: the terminal installed another one, and removed this one when that had answered.</summary>
+    async Task FollowRuntime()
+    {
+        var before = librarySettings.LlamaServer;
+        if (before.Length == 0 || File.Exists(before)) return;
+        try { ReloadRuntimePaths(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { return; }
+        if (librarySettings.LlamaServer != before) await RefreshRuntimeFacts();
     }
     async Task RefreshRuntimeFacts()
     {
@@ -148,7 +157,7 @@ public sealed partial class MainWindow
         var pending = libraryFiles.Where(m => m.Launchable && !declarations.ContainsKey(m.Path)).ToArray();
         if (pending.Length == 0) return;
         describing = true; int generation = describeGeneration;
-        _ = Task.Run(() => (About: pending.Select(m => (m.Path, Value: ModelAbilities.Describe(m))).ToArray(), Records: ModelRecords.Load(Store.Root).Models)).ContinueWith(done => DispatcherQueue.TryEnqueue(() =>
+        _ = Task.Run(() => (About: pending.Select(m => (m.Path, Value: ModelAbilities.Describe(m))).ToArray(), Records: ModelRecords.Load(Store.Root).Models)).ContinueWith(done => DispatcherQueue.Later(() =>
         {
             describing = false;
             if (generation != describeGeneration) { DescribeAll(); return; }
@@ -211,7 +220,7 @@ public sealed partial class MainWindow
             // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept, so what
             // their card declares shows like a Mason download's.
             var cards = ModelAbilities.ReposWithoutCards(libraryFiles.Where(m => m.Launchable));
-            if (cards.Length > 0) _ = Task.Run(async () => { try { using var http = new HttpClient(); if (await ModelCards.FetchMissing(http, Store.Root, cards, CancellationToken.None) > 0) DispatcherQueue.TryEnqueue(ForgetDeclarations); } catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException) { } });
+            if (cards.Length > 0) _ = Task.Run(async () => { try { using var http = new HttpClient(); if (await ModelCards.FetchMissing(http, Store.Root, cards, CancellationToken.None) > 0) DispatcherQueue.Later(ForgetDeclarations); } catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException) { } });
         }
         catch (OperationCanceledException) { }
         catch (Exception e) { scanProblem = "Some folders couldn't be checked."; scanDetails = e.Message; }
@@ -369,7 +378,8 @@ public sealed partial class MainWindow
             return null;
         }
         try { ReloadRuntimePaths(); } catch (Exception error) when (error is IOException or InvalidDataException or System.Text.Json.JsonException) { await Notice("Model settings", "Your model settings couldn't be read: " + error.Message); return null; }
-        if (!libraryReadable) { await Notice("Model settings", "Your model settings file can't be read. Repair or remove model-library.json, then open Mason again."); return null; }
+        if (!libraryReadable) ReadLibrarySettings();
+        if (!libraryReadable) { await Notice("Model settings", LibraryUnread); return null; }
         if (!ModelServing.HasRuntime(m, librarySettings)) { engineNote = "Set up the engine for " + ModelsPage.Name(m) + " here, then load it."; OpenModels(ModelsView.Engine); return null; }
 
         var setup = ModelsCard.Valid(chosen ?? SetupFor(m), ProfileOf(m));
@@ -379,7 +389,7 @@ public sealed partial class MainWindow
         StopMeasuring();
         // The device is the one the room says; the start chooses again if it is gone.
         var device = setup.Gpu && m.Format == "GGUF" ? RoomFor(m)?.Adapters.FirstOrDefault()?.Device ?? "" : "";
-        using var ct = new CancellationTokenSource(); modelLoad = ct; loadingModel = m.Path; if (takesOver) cardPath = m.Path; modelServing.ClearFailure(); ModelsChanged?.Invoke();
+        using var ct = new CancellationTokenSource(); modelLoad = ct; modelLoaded = false; loadingModel = m.Path; if (takesOver) cardPath = m.Path; modelServing.ClearFailure(); ModelsChanged?.Invoke();
         try
         {
             Task<ServedModel> Start(bool gpu) => modelServing.Start(m, librarySettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token, null,
@@ -392,14 +402,18 @@ public sealed partial class MainWindow
                 if (!await OfferModelCpuRetry(error.Message)) throw;
                 served = await Start(false);
             }
-            try { SaveConnection(served.Profile); } catch { modelServing.Stop(served); throw; }
+            // The model runs, whatever is wrong with the list of connections (docs/design/review-fixes.md §26); its note says so.
+            string? unsaved = null;
+            try { SaveConnection(served.Profile); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { unsaved = "It loaded, but its connection isn’t saved. " + e.Message; }
             var ran = SetupOf(served);
             LaunchPreset.Save(Store.Root, m.Path, ran.Context, ran.Gpu, ran.Gpu ? ran.Cache : null, ran.ByHand);
             setupDrafts.Remove(m.Path);
             if (takesOver) modelInUse.Use(served.Profile.Id);
-            if (served.Profile.Checks.LastOrDefault() is { } check && check.State != "Passed") modelNote = (m.Path, "It loaded, but its test reply needs attention: " + check.Detail);
-            else if (served.StartNote is { } smaller) modelNote = (m.Path, smaller);
+            var note = served.Profile.Checks.LastOrDefault() is { } check && check.State != "Passed" ? "It loaded, but its test reply needs attention: " + check.Detail : served.StartNote;
+            if ((unsaved ?? note) != null) modelNote = (m.Path, string.Join("\n", new[] { unsaved, note }.Where(n => n != null)));
             if (served.ReaderNote != null) _ = RefreshLlamaNotice(false);
+            modelLoaded = true;
             return served;
         }
         catch (OperationCanceledException) { return null; }
@@ -408,9 +422,9 @@ public sealed partial class MainWindow
     }
     void SaveConnection(AiEndpointProfile profile)
     {
-        var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
-        Store.Write("ai-connections.json", saved.Where(x => x.Id != profile.Id).Append(profile with { Sampling = profile.Sampling ?? saved.FirstOrDefault(x => x.Id == profile.Id)?.Sampling }).ToList());
         aiSessionKeys[profile.Id] = "";
+        var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+        Store.Write("ai-connections.json", saved.Where(x => x.Id != profile.Id).Append(profile with { Sampling = profile.Sampling ?? saved.FirstOrDefault(x => x.Id == profile.Id)?.Sampling }).ToList());
     }
     /// <summary>Stops a loaded model, after the request it is answering. Another loaded one is used next, if there is one.</summary>
     async Task UnloadModel(ServedModel s)
@@ -421,7 +435,7 @@ public sealed partial class MainWindow
         {
             await modelServing.Idle(s.Profile.Id, CancellationToken.None);
             if (modelServing.Running.Any(x => x.Id == s.Id)) modelServing.Stop(s);
-            var saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            var saved = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
             if (saved.Any(x => x.Id == s.Profile.Id && x.Endpoint == s.Profile.Endpoint)) Store.Write("ai-connections.json", saved.Select(x => x.Id == s.Profile.Id ? x with { Checks = [] } : x).ToList());
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { await Notice("Unload", e.Message); }
@@ -475,8 +489,9 @@ public sealed partial class MainWindow
     async Task RefreshGpu()
     {
         if (gpuRead != null || loadedPreview != null) return;
-        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(25)); gpuRead = ct;
-        try { var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
+        // Every program it asks has a limit of its own, so a slow engine still gives a reading: the computer's own.
+        using var ct = new CancellationTokenSource(); gpuRead = ct;
+        try { await FollowRuntime(); var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
         catch (OperationCanceledException) { return; }
         finally { gpuRead = null; }
         ModelsChanged?.Invoke();
@@ -493,29 +508,29 @@ public sealed partial class MainWindow
         var page = BuildModelsPage(connections);
         // Readings follow while a Models page is open; the title bar list asks for its own when it opens.
         var readings = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-        readings.Tick += async (_, _) => await RefreshGpu();
+        readings.Tick += async (_, _) => await WindowWork.Run(RefreshGpu);
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
         {
             if (page.Visibility == Visibility.Visible) { readings.Start(); _ = RefreshGpu(); } else readings.Stop();
         });
         // Downloads move the pages, and a finished one joins the files wherever the user is.
         var downloads = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; string moved = "";
-        downloads.Tick += (_, _) =>
+        downloads.Tick += (_, _) => WindowWork.Run(() =>
         {
             var jobs = Queue();
             if (downloadsPreview == null) foreach (var j in jobs) if (j.State == "Ready in library") _ = RegisterDownload(j);
-            var now = string.Join(",", jobs.Where(j => !j.Terminal).Select(j => j.State + j.Received)) + "|" + jobs.Count(j => j.Terminal);
+            var now = string.Join(",", jobs.Where(j => !j.Terminal).Select(j => j.State + j.Received + j.Notice)) + "|" + jobs.Count(j => j.Terminal);
             if (now != moved) { moved = now; ModelsChanged?.Invoke(); }
-        };
+        });
         downloads.Start();
         // The llama.cpp check is due once a day; looking every hour keeps a long-running window current.
         var runtime = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
-        runtime.Tick += async (_, _) => await RefreshLlamaNotice(false); runtime.Start();
+        runtime.Tick += async (_, _) => await WindowWork.Run(() => RefreshLlamaNotice(false)); runtime.Start();
         bool started = false;
         root.Loaded += async (_, _) =>
         {
             if (started) return; started = true;
-            ModelNeeds.Changed += () => DispatcherQueue.TryEnqueue(() => { exactNeeds.Clear(); ModelsChanged?.Invoke(); });
+            ModelNeeds.Changed += () => DispatcherQueue.Later(() => { exactNeeds.Clear(); ModelsChanged?.Invoke(); });
             await ShowLastModels(); await RefreshRuntimeFacts(); _ = RefreshLlamaNotice(false); await RefreshGpu(); await ScanModels();
         };
         // Every server Mason started stops with it, loaded alongside or not.

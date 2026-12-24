@@ -3,7 +3,9 @@ using Microsoft.UI.Xaml.Controls;
 namespace Mason;
 public sealed partial class MainWindow
 {
-    CancellationTokenSource? aiOperation;
+    CancellationTokenSource? aiOperation { get; set { field = value; if (value == null) AiIdle?.Invoke(); } }
+    /// <summary>Raised when the request that was going on has ended, in Coding, in Chat or in a connection check.</summary>
+    event Action? AiIdle;
     readonly Dictionary<Guid,string> aiSessionKeys = [];
     FrameworkElement BuildAiConnections()
     {
@@ -21,9 +23,11 @@ public sealed partial class MainWindow
         // Shown once the saved connection has passed a check for some use.
         var connectedPose = MascotImage(PoseConnected, 72, "connection verified"); connectedPose.HorizontalAlignment = HorizontalAlignment.Left; connectedPose.Visibility = Visibility.Collapsed;
         List<AiEndpointProfile> saved;
-        bool readable=true;
+        string? unread=null; var unreadLine=Text("",13); unreadLine.TextWrapping=TextWrapping.Wrap;
         try { saved=Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; }
-        catch { saved=[]; readable=false; }
+        catch(Exception e) { saved=[]; unread=e.Message; }
+        // A change starts from the file as it is now: mason in a terminal may have saved a connection since this page was opened.
+        List<AiEndpointProfile> Now()=>Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
         AiEndpointProfile? selected=null;
         CancellationTokenSource? running=null;
         var fields=Stack(name,endpoint,picker,model,key,remember);
@@ -44,7 +48,8 @@ public sealed partial class MainWindow
                 var observation=selected?.Checks.LastOrDefault(c=>c.Capability==capability);
                 var row=SurfaceCard(Toolbar(Text(capability.ToString(),12),Badge(observation==null?"Not checked":AiCheck.Label(observation.State)),Text(observation?.At.LocalDateTime.ToString("g")??"—",11)));row.Padding=new Thickness(10,7,10,7);ToolTipService.SetToolTip(row,observation==null?"No result yet":observation.At.LocalDateTime.ToString("g")+" · "+observation.Detail);capabilityRows.Children.Add(row);
             }
-            if (!readable) { report.Text="AI settings could not be read. The existing file is preserved. Repair ai-connections.json before saving."; return; }
+            unreadLine.Text=unread??""; unreadLine.Visibility=unread==null?Visibility.Collapsed:Visibility.Visible;
+            if (unread!=null) { report.Text=unread; return; }
             var ready=selected?.Checks.Where(x=>x.State=="Passed" && x.Capability==AiCapability.Chat).Select(x=>Purpose(x.Capability)).ToArray() ?? [];
             connectedPose.Visibility=ready.Length>0?Visibility.Visible:Visibility.Collapsed;
             report.Text=(ready.Length>0 ? "Ready for: "+string.Join("; ",ready) : "Nothing verified yet. Test & save runs the checks.")+"\n\n"+
@@ -59,8 +64,8 @@ public sealed partial class MainWindow
         void Enable(bool enabled) { list.IsEnabled=enabled; foreach(var panel in new[]{fields,mutations,probes}) foreach(var c in panel.Children.OfType<Control>()) c.IsEnabled=enabled; }
         refreshAiConnectionList=()=> {
             var id=selected?.Id;
-            try { saved=Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; Refresh(saved.FirstOrDefault(x=>x.Id==id)); ShowChecks(); }
-            catch { readable=false; ShowChecks(); }
+            try { saved=Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; unread=null; Refresh(saved.FirstOrDefault(x=>x.Id==id)); ShowChecks(); }
+            catch(Exception e) { unread=e.Message; ShowChecks(); }
         };
         selectManagedAiConnection=id=>list.SelectedItem=saved.FirstOrDefault(p=>p.Id==id);
         list.SelectionChanged+=(_,_)=> {
@@ -96,13 +101,12 @@ public sealed partial class MainWindow
         AiEndpointProfile SaveFields()
         {
             if(aiOperation!=null) throw new InvalidOperationException("Finish or cancel the active AI request first.");
-            if(!readable) throw new InvalidOperationException("Repair ai-connections.json before saving; the existing file is preserved.");
             var uri=LocalAiClient.ValidateEndpoint(endpoint.Text);
             if(string.IsNullOrWhiteSpace(name.Text)) throw new ArgumentException("Enter a connection name.");
             bool same=selected!=null&&selected.Endpoint==uri.AbsoluteUri&&selected.Model==model.Text.Trim();
             var p=new AiEndpointProfile { Id=selected?.Id ?? Guid.NewGuid(), Name=name.Text.Trim(), Endpoint=uri.AbsoluteUri, Model=model.Text.Trim(), Sampling=SamplingFields(),ManagedCapability=same?selected!.ManagedCapability:null,Secret=remember.IsChecked==true ? Store.Protect(key.Password) : "",
                 Checks=selected!=null && selected.Endpoint==uri.AbsoluteUri && key.Password==(aiSessionKeys.GetValueOrDefault(selected.Id) ?? Store.Unprotect(selected.Secret)) ? selected.Checks.Where(x=>x.Capability==AiCapability.Models || selected.Model==model.Text.Trim()).ToList() : [] };
-            var next=saved.Where(x=>x.Id!=p.Id).Append(p).ToList(); Store.Write("ai-connections.json",next); saved=next; aiSessionKeys[p.Id]=key.Password; Refresh(p); NotifyProfiles();Edited();
+            var next=Now().Where(x=>x.Id!=p.Id).Append(p).ToList(); Store.Write("ai-connections.json",next); saved=next; unread=null; aiSessionKeys[p.Id]=key.Password; Refresh(p); NotifyProfiles();Edited();
             return p;
         }
         async Task<AiCheck?> RunCheck(AiCapability capability)
@@ -112,8 +116,8 @@ public sealed partial class MainWindow
             try {
                 using var client=new LocalAiClient(); var result=await client.Check(p,capability,aiSessionKeys.GetValueOrDefault(p.Id,""),cancellation.Token);
                 var updated=p with { Checks=p.Checks.Where(x=>x.Capability!=capability).Append(result).ToList() };
-                var next=saved.Select(x=>x.Id==p.Id ? updated : x).ToList(); Store.Write("ai-connections.json",next); saved=next; Refresh(updated); ShowChecks(); NotifyProfiles();
-                if(result.State=="Passed"&&capability==AiCapability.Chat)_=ModelAbilities.RememberDeclaration(updated);
+                var next=Now().Select(x=>x.Id==p.Id ? updated : x).ToList(); Store.Write("ai-connections.json",next); saved=next; Refresh(updated); ShowChecks(); NotifyProfiles();
+                if(result.State=="Passed"&&capability==AiCapability.Chat)_=ModelAbilities.RememberDeclaration(updated,aiSessionKeys.GetValueOrDefault(p.Id,""));
                 return result;
             } catch(OperationCanceledException) { report.Text="Check cancelled. Previous results are kept. The server may still be finishing the request."; return null; }
             catch(Exception e) { report.Text="The check couldn't complete: "+e.Message; return null; }
@@ -127,8 +131,9 @@ public sealed partial class MainWindow
             var ask=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.RequestedTheme,Title="Use a model server on another computer?",
                 Content=new TextBlock{Text=Mason.Code.RemoteModelServers.Root(text)+" is not on this computer. Mason will send your requests to it"+(key.Password.Length>0?", and the API key above to that host only.":".")+" It is marked as remote wherever it is listed.",TextWrapping=TextWrapping.Wrap},
                 PrimaryButtonText="Add server",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary};
-            if(await ask.ShowAsync()!=ContentDialogResult.Primary)return false;
-            try{Mason.Code.RemoteModelServers.Add(text,key.Password);return true;}catch(ArgumentException e){await Notice("AI connection",e.Message);return false;}
+            if(await ShowDialog(ask)!=ContentDialogResult.Primary)return false;
+            try{Mason.Code.RemoteModelServers.Add(text,key.Password);return true;}
+            catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException){await Notice("AI connection",e.Message);return false;}
         }
         // One pass: save, list the server's models, pick one if needed, then check that it answers.
         var testAndSave=Button("Test & save",async(_,_)=> {
@@ -145,7 +150,7 @@ public sealed partial class MainWindow
         mutations.Children.Add(Button("Remove",async(_,_)=> {
             if(selected==null) return;
             if(aiOperation!=null) { await Notice("AI request active","Finish or cancel the active request first."); return; }
-            try { var next=saved.Where(x=>x.Id!=selected.Id).ToList(); Store.Write("ai-connections.json",next); aiSessionKeys.Remove(selected.Id); saved=next; Refresh(null); ShowChecks(); NotifyProfiles(); }
+            try { var next=Now().Where(x=>x.Id!=selected.Id).ToList(); Store.Write("ai-connections.json",next); aiSessionKeys.Remove(selected.Id); saved=next; Refresh(null); ShowChecks(); NotifyProfiles(); }
             catch(Exception e) { await Notice("AI connection",e.Message); }
         }));
         mutations.Children.Add(Button("Revert edits",(_,_)=>{var prior=selected;Refresh(null);Refresh(prior);Edited();}));
@@ -183,7 +188,7 @@ public sealed partial class MainWindow
             Content=Stack(Muted("Applied to the coding agent's actions with this connection. Reviews keep their own settings. Save the connection to keep changes.",12),FormGrid(temperature,topP,topK,minP,repeat,seed),resetSampling)};
         var editor=ScrollPage(Stack(editHeading,Text("A connection points the agent at a model server running on this PC. Mason doesn't start or stop servers it didn't launch.",13),fields,sampling,editStatus,ScrollTools(mutations)));
         var capabilityPanel=ScrollPage(Stack(Text("Dated results from short synthetic requests. No project content is sent.",12),connectedPose,capabilityRows,ScrollTools(probes),stop,new Expander{Header="Check details",Content=report,HorizontalAlignment=HorizontalAlignment.Stretch,IsExpanded=true}));
-        var inventory=Stack(Text("Found on this PC",16),foundList,foundStatus,Button("Scan again",async(_,_)=>await Detect()),Text("Saved connections",16),list,Button("New connection",(_,_)=>{Refresh(null);ShowChecks();Edited();}));
+        var inventory=Stack(Text("Found on this PC",16),foundList,foundStatus,Button("Scan again",async(_,_)=>await Detect()),Text("Saved connections",16),unreadLine,list,Button("New connection",(_,_)=>{Refresh(null);ShowChecks();Edited();}));
         bool detected=false;inventory.Loaded+=async(_,_)=>{if(detected)return;detected=true;await Detect();};
         var content=InspectorLayout(editor,capabilityPanel,"Checks");
         var layout=new Grid{ColumnSpacing=16,RowSpacing=12};layout.ColumnDefinitions.Add(new(){Width=new GridLength(280)});layout.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});layout.RowDefinitions.Add(new(){Height=GridLength.Auto});layout.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});

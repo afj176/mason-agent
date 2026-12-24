@@ -44,11 +44,12 @@ public sealed partial class CodeEngine
             try
             {
                 session.Detail = "Comparing " + Path.GetFileName(frame) + " with the built page"; Changed();
-                var result = await CodeDesignRender.Compare(scope.Root, frame, page, ct, startPreview: false);
+                var result = await CodeDesignRender.Compare(scope.Root, frame, page, ct);
                 live.Compare = result; CodeDesign.RaiseLive(scope.Root);
                 if (result.Diffs.Count > 0) return result.Check();
             }
-            catch (Exception e) when (e is InvalidOperationException or IOException or ArgumentException or Microsoft.Playwright.PlaywrightException or TimeoutException or UnauthorizedAccessException or InvalidDataException)
+            // The comparison is Mason's own look at the page: without one, the run ends as it would have.
+            catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
             { diagnostic?.Invoke(e); }
         }
         return null;
@@ -79,7 +80,9 @@ public sealed partial class CodeEngine
         store.BeginRun();
         try
         {
-            var before = await Task.Run(() => Snapshot(session));
+            Guid? before;
+            (userSaves, before) = await Task.Run(() => CodeUserSaves.Start(store.SettingsRoot, session.Workspace, () => Snapshot(session)));
+            ownVersions = null;
             var text = VariantsRequest(frame, count, direction);
             var user = new CodeTurn { Text = text, FirstActivity = session.Activities.Count, FirstCaught = session.Caught.Count, MessageIndex = session.Messages.Count, SnapshotBefore = before };
             session.Turns.Add(user);
@@ -108,9 +111,9 @@ public sealed partial class CodeEngine
                     if (File.Exists(scope.Resolve(one.File))) done = one.File;
                     design.Variant(new(frame, one.File, one.Activity.Id, done != null ? "done" : "failed"));
                 }
-                catch (Exception e) when (e is not OperationCanceledException)
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
-                    one.Activity.State = "Failed"; one.Activity.Result = e.Message;
+                    one.Activity.State = "Failed"; one.Activity.Result = CodeToolFailure.Words(e);
                     design.Variant(new(frame, one.File, one.Activity.Id, "failed"));
                 }
                 CodeDesign.Raise(session.Workspace, [one.File]);
@@ -130,7 +133,7 @@ public sealed partial class CodeEngine
             var reply = written.Count == 0 ? "No variant was drawn." : CodeDesign.Words.VariantsHeader(frame) + ": " + string.Join(", ", written.Select(Path.GetFileName)) + ".";
             session.Turns.Add(new CodeTurn { Role = "assistant", Text = reply, FirstActivity = session.Activities.Count });
             session.Messages.Add(new("assistant", reply));
-            user.SnapshotAfter = await Task.Run(() => Snapshot(session));
+            user.SnapshotAfter = await Task.Run(() => Snapshot(session, user.SnapshotBefore));
             session.State = "Completed"; session.Detail = reply; session.Updated = DateTimeOffset.UtcNow;
             store.Save(session);
             return written.ToArray();
@@ -143,7 +146,7 @@ public sealed partial class CodeEngine
         finally
         {
             live.Sync(session.Activities, session.Turns); live.Finish();
-            activeSession = null; CodeLive.Sink.Value = priorSink;
+            activeSession = null; CodeLive.Sink.Value = priorSink; userSaves = null;
             try { store.EndRun(session); }
             finally { Changed(); }
         }

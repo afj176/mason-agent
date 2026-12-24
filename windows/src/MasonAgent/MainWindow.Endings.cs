@@ -24,7 +24,7 @@ public sealed partial class MainWindow
     {
         CodeRunEnding.Done => "", CodeRunEnding.Question => "",
         CodeRunEnding.ModelLoop => "", CodeRunEnding.ModelStuck or CodeRunEnding.Blocked => "",
-        CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped =>"", CodeRunEnding.Stopped => "", _ => ""
+        CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.EmptyReply =>"", CodeRunEnding.Stopped => "", _ => ""
     };
 
     /// <summary>The ending's pill for the status row, or null while running or for an ending this version does not know.</summary>
@@ -61,7 +61,7 @@ public sealed partial class MainWindow
         {
             var go = new Button { Content = CodeContinue.Button, Style = (Style)Application.Current.Resources["AccentButtonStyle"], Margin = new Thickness(0, 6, 0, 0) };
             go.Click += (_, _) => { go.IsEnabled = false; resume(); };
-            AutomationProperties.SetName(go, CodeContinue.Button + " with a fresh step budget");
+            AutomationProperties.SetName(go, CodeContinue.Name);
             words.Children.Add(go);
         }
         var grid = new Grid { ColumnSpacing = 12 };

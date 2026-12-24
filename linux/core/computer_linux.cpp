@@ -26,6 +26,7 @@
 #ifdef MASON_HAVE_XTEST
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xproto.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xrandr.h>
@@ -504,11 +505,16 @@ std::set<::Display*>& ours() {
     static auto* set = new std::set<::Display*>();
     return *set;
 }
+/// How many keys X did not give to Mason, because another program has them.
+std::atomic<unsigned> keys_refused{0};
 XErrorHandler previous_handler = nullptr;
 int on_error(::Display* display, XErrorEvent* event) {
     {
         std::lock_guard<std::mutex> guard(errors_lock);
-        if (ours().count(display)) return 0;
+        if (ours().count(display)) {
+            if (event->request_code == X_GrabKey) keys_refused++;
+            return 0;
+        }
     }
     return previous_handler ? previous_handler(display, event) : 0;
 }
@@ -551,6 +557,8 @@ public:
             return any;
         };
     }
+
+    void set_home(const fs::path& home) override { home_ = home; }
 
     ~X11Driver() override {
         unwatch_escape();
@@ -753,7 +761,11 @@ public:
             if (points.size() == 1) sym = keysym_for(points[0]);
         }
         if (sym == NoSymbol) throw Error("There is no key named " + name + ".");
-        if (sym == XK_Escape) injecting_->store(true);
+        if (sym == XK_Escape) {
+            injecting_->store(true);
+            // Mason's own Esc is for the app, and what the watch has does not get there: it lets go of the key first.
+            for (int tries = 0; tries < 100 && down && holding_->load(); tries++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         press_keysym(sym, down);
         if (sym == XK_Escape && !down) {
             const auto flag = injecting_;
@@ -909,17 +921,35 @@ public:
         watch_stop_ = std::make_shared<std::atomic<bool>>(false);
         auto grabbed = std::make_shared<std::atomic<int>>(0);
         const auto stop = watch_stop_;
-        const auto injecting = injecting_;
-        watcher_ = std::thread([pressed, stop, grabbed, injecting] {
+        const auto injecting = injecting_, holding = holding_;
+        watcher_ = std::thread([pressed, stop, grabbed, injecting, holding, home = home_] {
             ::Display* display = open_display();
             if (!display) { grabbed->store(-1); return; }
             const Window root = DefaultRootWindow(display);
             const KeyCode escape = XKeysymToKeycode(display, XK_Escape);
-            // Any modifier, so Esc stops the run whatever else is held.
-            XGrabKey(display, escape, AnyModifier, root, True, GrabModeAsync, GrabModeAsync);
-            XSync(display, False);
-            grabbed->store(1);
+            // X gives a key to one program only, so Esc goes with the computer: when another Mason takes that over, this one
+            // lets go of the key, and the other one asks until it has it.
             while (!stop->load()) {
+                const std::optional<Lock> user = lock_holder(home);
+                const bool wanted = !injecting->load() && (!user || user->pid == static_cast<int>(getpid()));
+                if (wanted && !holding->load()) {
+                    holding->store(true);
+                    const unsigned refused = keys_refused.load();
+                    XGrabKey(display, escape, 0, root, True, GrabModeAsync, GrabModeAsync);
+                    XSync(display, False);
+                    if (keys_refused.load() == refused) {
+                        // Esc stops the run whatever else is held: Caps Lock, Shift and so on, each asked for on its own. Many
+                        // desktops use Alt+Esc or Ctrl+Esc themselves, and asked for "any modifier" X would give Mason none at all.
+                        for (unsigned with = 1; with < 256; with++) XGrabKey(display, escape, with, root, True, GrabModeAsync, GrabModeAsync);
+                        grabbed->store(1);
+                    } else {
+                        holding->store(false);
+                    }
+                } else if (!wanted && holding->load()) {
+                    XUngrabKey(display, escape, AnyModifier, root);
+                    XSync(display, False);
+                    holding->store(false);
+                }
                 while (XPending(display)) {
                     XEvent event;
                     XNextEvent(display, &event);
@@ -930,9 +960,10 @@ public:
             }
             XUngrabKey(display, escape, AnyModifier, root);
             close_display(display);
+            holding->store(false);
         });
         for (int tries = 0; tries < 100 && grabbed->load() == 0; tries++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        return grabbed->load() == 1;
+        return grabbed->load() >= 0;
     }
 
     void unwatch_escape() override {
@@ -959,7 +990,8 @@ private:
     std::vector<std::pair<Window, std::string>> hidden_;
     std::thread watcher_, owner_;
     std::shared_ptr<std::atomic<bool>> watch_stop_, owner_stop_;
-    std::shared_ptr<std::atomic<bool>> injecting_ = std::make_shared<std::atomic<bool>>(false);
+    fs::path home_;
+    std::shared_ptr<std::atomic<bool>> injecting_ = std::make_shared<std::atomic<bool>>(false), holding_ = std::make_shared<std::atomic<bool>>(false);
     KeyCode spare_ = 0;
     std::map<KeyCode, bool> shifted_;
 

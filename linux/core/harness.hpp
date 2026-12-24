@@ -1,8 +1,13 @@
 // Pieces the agent loop builds on: what a command changed, custom agents and commands, and conversation compaction.
 #pragma once
+#include <chrono>
 #include <map>
+#include <optional>
+#include <set>
+#include <unordered_set>
 
 #include "model.hpp"
+#include "prompt_size.hpp"
 #include "workspace.hpp"
 
 namespace mason {
@@ -13,25 +18,63 @@ namespace mason {
 /// created, changed or deleted can be recorded and undone. Excluded folders are not followed.
 namespace snapshot {
 
+using Data = std::shared_ptr<const std::string>;
+using Time = std::chrono::system_clock::time_point;
+
 struct Entry {
     uintmax_t size = 0;
     fs::file_time_type modified;
-    std::shared_ptr<const std::string> data;
+    Data data;
     /// False when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
     bool settled = true;
-    /// From Git (docs/design/agent-loop.md §9): in a repository a capture holds only the files that differ from HEAD,
-    /// and a file it leaves out is as HEAD has it. `base` is the file in HEAD (null when HEAD lacks it), `missing` a
-    /// file HEAD has that is deleted, and `head` the commit `base` came from.
-    bool git = false, missing = false;
-    std::shared_ptr<const std::string> base;
-    std::string head;
+    /// There is no file: HEAD has it and it is deleted, or the run knew it before the ignore rules hid it.
+    bool missing = false;
+    /// In a repository, Git's name for HEAD's version of this file; empty when HEAD does not have it.
+    std::string base = "";
+    /// What is there now can't be read: it is too large, a link, or Mason has no access. `data` is what the file was when
+    /// the run could last read it, or null when only HEAD's version is known.
+    bool unread = false;
+    /// The file can be run; for a missing one, HEAD's version of it.
+    bool runs = false;
 };
-using Map = std::map<std::string, Entry>;
+
+/// Paths, where one that ends in "/" is a folder and stands for all it holds.
+class Names {
+public:
+    void add(const std::string& name) { all_.insert(name); }
+    bool cover(const std::string& path) const;
+
+private:
+    std::unordered_set<std::string> all_;
+};
+
+/// One capture. In a repository it holds only the files that differ from HEAD, and a file it leaves out is as HEAD has
+/// it (docs/design/agent-loop.md §9); elsewhere it holds every file.
+struct Map : std::map<std::string, Entry> {
+    bool git = false;
+    std::string head;  ///< In a repository, HEAD's commit; empty before the first one.
+    /// What was on disk and is not held (docs/design/review-fixes.md §2): what the ignore rules hide, files over the size
+    /// limits, links, nested repositories and what could not be read.
+    std::shared_ptr<const Names> left_out;
+    bool stopped = false;  ///< The file limit cut it off.
+    Time began;            ///< When it began, by the clock that gives files their creation times.
+    /// In a project that is a folder inside a repository every file is held. When the run is to be committed, this names the
+    /// ones that Git showed as changed, against `head`; nothing when Git couldn't say.
+    std::optional<std::set<std::string>> uncommitted;
+    bool commits = false;  ///< The run is to be committed. The next capture takes it over from the one before.
+};
 
 struct Change {
     std::string path;
-    std::shared_ptr<const std::string> before, after;  ///< Null when the file did not exist on that side.
+    Data before, after;  ///< Null when the file did not exist on that side.
+    /// What the file was before can't be read any more: Git no longer has that version, or only a filter program could
+    /// make the file from it.
+    bool lost = false;
+    /// What the file is now can't be read; `after` is null.
+    bool unread = false;
+    /// The file is gone, and it could be run.
+    bool ran = false;
 };
 
 constexpr uintmax_t kMaxFileBytes = 8 * 1024 * 1024;
@@ -41,15 +84,20 @@ constexpr size_t kMaxFiles = 5000;
 /// Reads the project. In a Git repository only the files that differ from HEAD are read (git status), so there is no
 /// walk of the whole tree; elsewhere every file is listed. A file whose size and modification time match `previous` is
 /// taken from there instead of being read again. `complete` is set to false when a limit left some files out; those
-/// are not tracked.
+/// are not tracked. `previous` is this run's last capture: what it held stays known when the ignore rules or the file
+/// limit leave it out now (docs/design/review-fixes.md §2).
 Map capture(const Workspace& workspace, const Map& previous = {}, bool* complete = nullptr);
-/// Whether a capture came from Git: it then holds only the files that differ from HEAD.
-bool from_git(const Map& map);
-/// A file's content in a capture: its own entry, else (for a Git capture) as HEAD has it, taken from `other`'s base.
-/// Null when the file did not exist.
-std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other = {});
-/// What differs between two captures, in path order.
-std::vector<Change> changes(const Map& before, const Map& after);
+/// What the folder has at a path, taken over from `known` when it is that version. Nothing when Mason can't say: no
+/// access, a link on the way, or over the limits. `total` counts the bytes held.
+std::optional<Entry> look(const Workspace& workspace, const std::string& path, const Entry* known, uintmax_t& total);
+/// What differs between two captures of a project, in path order (docs/design/review-fixes.md §2 and §3). `after` was
+/// taken just now, so a file it leaves out is as the folder has it. A file `before` can't speak for counts as unchanged,
+/// and one that was committed meanwhile is compared with the version in the earlier capture's own commit. Without
+/// `workspace` the two lists alone are compared. `looked_at` gets the files `after` does not tell enough of, though they
+/// were known before: with them in `after`, the run's next command knows them too.
+std::vector<Change> changes(const Map& before, const Map& after, const Workspace* workspace = nullptr, std::map<std::string, Entry>* looked_at = nullptr);
+/// When the file system says a file was created; nothing when it does not say.
+std::optional<Time> created_at(const fs::path& file);
 
 /// Mason 2.13 to 2.21 put the original code in place for a moment to run a project's tests on it, and recorded the
 /// swap in home/test-proof/<project key>.json first. When such a record is still there, that run was interrupted: each
@@ -112,6 +160,8 @@ size_t characters(int window);
 /// at line breaks when one is near, with "[N characters left out of the middle to fit the model's context. …]" saying
 /// how to get the rest for this tool.
 std::string fit(const std::string& tool, const std::string& text, int window);
+/// The same with a cap of `most` characters.
+std::string fit_in(const std::string& tool, const std::string& text, size_t most);
 /// How to get what was left out, for one tool.
 std::string how_to_get_more(const std::string& tool);
 }  // namespace result_budget
@@ -122,10 +172,16 @@ std::string how_to_get_more(const std::string& tool);
 /// model's context. The messages it replaces are kept in the session's archive; nothing is thrown away.
 namespace compaction {
 
-/// Compaction starts by itself when the last request used this share of the model's context.
+/// Compaction starts by itself when the next prompt takes this share of the model's context.
 constexpr double kThreshold = 0.75;
-bool needed(const Session& session, int window);
+/// About how many tokens the next prompt takes: the last accepted one, and what was said since. All of it by its size
+/// when no server counted yet.
+int next_prompt(int prompt_tokens, const std::vector<ChatMessage>& messages);
 bool needed(int prompt_tokens, int window);
+/// The same for a session whose next prompt takes this much. After a summary that did not help, the next one waits.
+bool needed(const Session& session, int prompt, int window);
+/// Whether an unshortened prompt can still be sent when no summary came: about an eighth of the context is left for the reply.
+bool has_room(int prompt_tokens, int window);
 /// What a coding run stops with when its context is full and automatic compaction is off (the same words as Windows).
 constexpr const char* kFullMessage = "Coding context is full and automatic compaction is off. Originals are retained; compact manually or load a larger context.";
 /// What a chat stops with in the same case. Chat has no manual compaction.
@@ -137,9 +193,22 @@ std::pair<bool, std::string> auto_text(const std::string& argument, bool current
 /// Where the kept tail begins when `keep` recent messages stay as they are. A tool result is never separated from
 /// the assistant message that asked for it.
 size_t cut(const std::vector<ChatMessage>& messages, size_t keep);
+/// How many of the newest messages stay word for word beside a summary: `most`, or fewer when they take more than a third
+/// of the context.
+size_t beside_summary(const std::vector<ChatMessage>& messages, size_t most, int window);
+/// How many of the newest messages the model has not answered yet: the calls whose results it has not seen, or the request,
+/// and all that follows. They stay as they are while the rest is shortened.
+size_t unanswered(const Session& session);
+/// Whether what stands before `start` is worth a summary: two messages, or one that takes more than a third of the context.
+/// A request that fits no prompt would stop every later one too.
+bool worth_a_summary(const std::vector<ChatMessage>& messages, size_t start, int window);
+/// The most requests one summary makes. A longer history gives up its oldest part first: a session that grew in a large
+/// context can go on in a small one.
+constexpr size_t kMaxParts = 64;
 /// Summarises everything before the most recent `keep` messages. Returns false when there was nothing to compact.
 /// `smaller` asks for a shorter summary in smaller pieces: the retry after a failed compaction (agent-loop.md §17).
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr, bool smaller = false);
+/// `window` is the context's size when it is not what the model's server says (0: ask it).
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr, bool smaller = false, int window = 0);
 /// When summarizing failed twice: archives the oldest messages without a summary, keeping the newest that fit in
 /// about half the context (at least the last `keep`), with a note saying so. Returns false when nothing was archived.
 bool keep_newest(Session& session, int window, size_t keep);
@@ -157,15 +226,25 @@ constexpr size_t kKeptResults = 8;
 constexpr size_t kClearAbove = 300;
 /// Clearing alone is enough when the prompt is then under this share of the window: no summary is asked for.
 constexpr double kClearedEnough = 0.6;
+/// The thread's line when no summary came and the run goes on with the whole conversation.
+constexpr const char* kNotShortened = "No summary came from the model, so nothing was shortened";
 /// The thread's line for a compaction that only cleared old results.
 constexpr const char* kClearedLine = "Cleared old tool results to make room";
+/// The latest three requests in the user's words, as they stand after a summary; "" when there are none.
+std::string recent_requests(const Session& session);
+/// Whether a message holds what stands for the conversation before it.
+bool carries_summary(const std::string& content);
 /// What a cleared result says: "[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need
 /// it.]", naming the tool and its main argument.
 std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines);
-/// Replaces each tool result older than the newest kKeptResults and longer than kClearAbove characters with
+/// Replaces each tool result older than the newest `kept` and longer than kClearAbove characters with
 /// cleared_text. Edits and writes keep their first line. The user's messages, the model's words, the plan and the
 /// user's answers are never cleared. Returns how many results changed.
-size_t clear_old_results(std::vector<ChatMessage>& messages);
+size_t clear_old_results(std::vector<ChatMessage>& messages, size_t kept = kKeptResults);
+/// What the model has not answered yet can fill a small context by itself. Its older results are then cleared too, until the
+/// prompt has room. The newest one stays, and gives up its middle when it alone is too long, as after a change to a
+/// smaller context.
+bool make_room(Session& session, const prompt_size::Measure& measure, int window);
 /// The note the kept messages start with after keep_newest.
 constexpr const char* kKeptNewest = "Earlier steps of this conversation were archived without a summary, because summarizing them failed. Read files again if you need them.";
 

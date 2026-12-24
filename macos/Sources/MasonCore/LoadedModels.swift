@@ -19,7 +19,7 @@ extension ModelServer: OwnedServer {
     public var use: LoadedUse {
         func estimated() -> Int64 {
             let fit = ModelMemory.assess(cache.configured(ModelMemory.read(model)), memory: nil, context: context)
-            return Int64((fit.lowGiB ?? fit.weightsGiB) * ModelMemory.gib)
+            return Int64(bounded: (fit.lowGiB ?? fit.weightsGiB) * ModelMemory.gib)
         }
         return LoadedUse(path: model.path, name: model.displayName, bytes: measuredBytes ?? estimated())
     }

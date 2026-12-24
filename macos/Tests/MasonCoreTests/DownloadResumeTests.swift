@@ -7,7 +7,8 @@ import FoundationNetworking
 /// A file server on 127.0.0.1 that speaks just enough HTTP for resumed downloads: Range, If-Range and ETag.
 final class RangeFileServer: @unchecked Sendable {
     enum Mode { case honour, ignore, badTotal, slow }
-    struct Seen { let range: String?; let ifRange: String?; let status: Int; let sent: Int }
+    /// A request, noted before its answer goes out, so they stand in the order they came. What was sent is known at the end.
+    struct Seen { let range: String?; let ifRange: String?; let status: Int; var sent: Int? }
 
     let port: Int
     var content: Data
@@ -107,6 +108,7 @@ final class RangeFileServer: @unchecked Sendable {
         }
         let reason = status == 206 ? "Partial Content" : "OK"
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/octet-stream\r\nContent-Length: \(slice.count)\r\nETag: \(tag)\r\nAccept-Ranges: bytes\r\n\(extra)Connection: close\r\n\r\n"
+        lock.lock(); let number = log.count; log.append(Seen(range: range, ifRange: ifRange, status: status)); lock.unlock()
         var sent = 0
         if send(client, Data(header.utf8)) {
             if mode == .slow {
@@ -120,7 +122,7 @@ final class RangeFileServer: @unchecked Sendable {
                 }
             } else if send(client, slice) { sent = slice.count }
         }
-        lock.lock(); log.append(Seen(range: range, ifRange: ifRange, status: status, sent: sent)); lock.unlock()
+        lock.lock(); log[number].sent = sent; lock.unlock()
     }
 }
 
@@ -174,6 +176,7 @@ final class DownloadResumeTests: XCTestCase {
         XCTAssertEqual(server.seen[0].range, "bytes=100000-")
         XCTAssertEqual(server.seen[0].ifRange, "\"v1\"")
         XCTAssertEqual(server.seen[0].status, 206)
+        for _ in 0..<100 where server.seen[0].sent == nil { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertEqual(server.seen[0].sent, 200_000, "only the rest travels")
         XCTAssertFalse(FileManager.default.fileExists(atPath: PartialDownloads.partial(file).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: PartialDownloads.state(file).path))

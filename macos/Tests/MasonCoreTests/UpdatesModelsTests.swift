@@ -57,7 +57,7 @@ final class UpdatesModelsTests: XCTestCase {
         let release = try XCTUnwrap(UpdateCheck.available(UpdateCheck.load(home: folder), current: "2.13.4"))
         XCTAssertEqual(release.notes, "Faster reviews.")
         XCTAssertEqual(release.assets.count, 1)
-        UpdateCheck.setAutoInstall(true, home: folder)
+        try UpdateCheck.setAutoInstall(true, home: folder)
         XCTAssertTrue(UpdateCheck.load(home: folder).autoInstall)
         XCTAssertFalse(UpdateCheck.settingNote.lowercased().contains("never download"))
     }
@@ -216,7 +216,7 @@ final class UpdatesModelsTests: XCTestCase {
     }
 
     func testManualRuntimeCheckCachesVerifiedBuildEvenWithDailyChecksOff() async throws {
-        UpdateCheck.setEnabled(false, home: folder)
+        try UpdateCheck.setEnabled(false, home: folder)
         let name = "llama-b7240-\(LlamaRuntime.assetSuffix)"
         let asset = asset(name, tag: "b7240", path: "/ggml-org/llama.cpp/releases/download/b7240/\(name)")
         let json = #"{"tag_name":"b7240","assets":[\#(asset)]}"#
@@ -311,9 +311,10 @@ final class UpdatesModelsTests: XCTestCase {
         try FileManager.default.createDirectory(at: server.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("""
         #!\(python)
-        import sys, time, json
+        import sys, time, json, socket
         from http.server import BaseHTTPRequestHandler, HTTPServer
         args = sys.argv[1:]
+        if "--help" in args: sys.exit(0)
         open("\(seen.path)", "a").write(" ".join(args) + "\\n")
         mode = open("\(mode.path)").read()
         if "--mmproj" in args and mode != "ok":
@@ -330,6 +331,8 @@ final class UpdatesModelsTests: XCTestCase {
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 self.send({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+        # HTTPServer looks up the name of its address, which takes half a minute on some Macs.
+        socket.getfqdn = lambda *name: "localhost"
         HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         """.utf8).write(to: server)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: server.path)

@@ -86,21 +86,28 @@ public enum Hooks {
         return names.contains { parts.contains($0) }
     }
 
+    /// The commands for `event` whose matcher covers `subject` (the tool, for tool events).
+    static func chosen(_ commands: [HookCommand], event: String, subject: String) -> [HookCommand] {
+        commands.filter { $0.event == event && (!["PreToolUse", "PostToolUse"].contains(event) || matches($0.matcher, tool: subject)) }
+    }
+
     /// Runs the commands for `event` whose matcher covers `subject` (the tool, for tool events) in `project`, with
-    /// `input` on stdin (hook_event_name, cwd and session_id are added).
+    /// `input` on stdin (hook_event_name, cwd and session_id are added). When the request is stopped, the one that runs is
+    /// ended and no other is started.
     public static func run(_ commands: [HookCommand], event: String, subject: String = "", input: [String: Any], project: URL, sessionId: String) async -> HookOutcome {
-        let chosen = commands.filter { $0.event == event && (!["PreToolUse", "PostToolUse"].contains(event) || matches($0.matcher, tool: subject)) }
+        let chosen = Hooks.chosen(commands, event: event, subject: subject)
         guard !chosen.isEmpty else { return HookOutcome() }
         var body = input
         body["hook_event_name"] = event; body["cwd"] = project.path; body["session_id"] = sessionId
         let data = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data("{}".utf8)
-        return await withCheckedContinuation { continuation in
+        let stop = AsyncSignal()
+        return await withTaskCancellationHandler { await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
                 var outcome = HookOutcome()
                 func add(_ text: String, to field: inout String) { field += (field.isEmpty ? "" : "\n") + text }
-                for command in chosen {
+                for command in chosen where !stop.hasFired {
                     let ran = execute(command.command, input: data, folder: project, seconds: command.timeout,
-                                      environment: ["MASON_PROJECT_DIR": project.path, "CLAUDE_PROJECT_DIR": project.path])
+                                      environment: ["MASON_PROJECT_DIR": project.path, "CLAUDE_PROJECT_DIR": project.path], until: stop)
                     outcome.ran.append(command.command)
                     if ran.timedOut {
                         add("[The \(event) hook \"\(command.command.prefix(80))\" ran past its time limit and was stopped.]", to: &outcome.context)
@@ -139,24 +146,24 @@ public enum Hooks {
                 if outcome.deny { outcome.allow = false }
                 continuation.resume(returning: outcome)
             }
-        }
+        } } onCancel: { stop.fire() }
     }
 
     final class Collected: @unchecked Sendable { var out = Data(), err = Data() }
 
     /// One command with /bin/sh in `folder`, `input` on stdin, for at most `seconds`; it and what it started are ended
-    /// at the deadline.
-    static func execute(_ command: String, input: Data, folder: URL, seconds: TimeInterval, environment: [String: String]) -> (code: Int32, out: String, err: String, timedOut: Bool) {
-        signal(SIGPIPE, SIG_IGN)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", command]
+    /// at the deadline, or when `stop` fires.
+    static func execute(_ command: String, input: Data, folder: URL, seconds: TimeInterval, environment: [String: String],
+                        until stop: AsyncSignal = AsyncSignal()) -> (code: Int32, out: String, err: String, timedOut: Bool) {
+        BrokenPipe.handle()
+        let process = Process(), ended = DispatchSemaphore(value: 0)
+        process.prepare("/bin/sh", ["-c", command], environment: LoginPath.shared.environment.merging(environment) { $1 })
         process.currentDirectoryURL = folder
-        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
+        process.terminationHandler = { _ in ended.signal() }
         do { try process.run() } catch { return (127, "", error.localizedDescription, false) }
-        let tree = ProcessTree(root: process.processIdentifier)
+        let deadline = DispatchTime.now() + seconds, root = process.processIdentifier, tree = ProcessTree(root: root)
         let collected = Collected(), group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async { collected.out = stdout.fileHandleForReading.readDataToEndOfFile(); group.leave() }
@@ -167,15 +174,21 @@ public enum Hooks {
             try? stdin.fileHandleForWriting.write(contentsOf: input)
             try? stdin.fileHandleForWriting.close()
         }
-        let timedOut = group.wait(timeout: .now() + seconds) == .timedOut
-        if timedOut {
-            tree.killAll()
-            kill(process.processIdentifier, SIGKILL)
-            _ = group.wait(timeout: .now() + 2)
+        func inTime(_ wait: (DispatchTime) -> DispatchTimeoutResult) -> Bool {
+            while !stop.hasFired, .now() < deadline { if wait(min(deadline, .now() + 0.1)) == .success { return true } }
+            return false
         }
-        process.waitUntilExit()
+        // One that sends its output elsewhere is at work until it has ended.
+        guard inTime(group.wait(timeout:)), inTime(ended.wait(timeout:)) else {
+            // Held first, so that it starts nothing more while what it started is ended.
+            if process.isRunning { kill(root, SIGSTOP) }
+            tree.killAll()
+            if process.isRunning { kill(root, SIGKILL) }
+            _ = ended.wait(timeout: .now() + 2)
+            return (-1, "", "", !stop.hasFired)
+        }
         let out = String(decoding: collected.out.prefix(256 * 1024), as: UTF8.self), err = String(decoding: collected.err.prefix(64 * 1024), as: UTF8.self)
-        return (timedOut ? -1 : process.terminationStatus, out, err, timedOut)
+        return (process.terminationStatus, out, err, false)
     }
 
     /// A stable key for the project's hook commands, so approving them once covers them until they change.
@@ -188,15 +201,14 @@ public enum Hooks {
     }
 
     /// The project hook sets the user allowed, by project folder: asked once, and again whenever they change.
-    static func approvedFile(_ home: URL) -> URL { home.appendingPathComponent("hooks-approved.json") }
+    static func approvals(_ home: URL) -> SavedFile<[String: String]> { SavedFile(home.appendingPathComponent("hooks-approved.json")) }
     public static func approved(_ project: String, fingerprint: String, home: URL) -> Bool {
-        let saved = (try? Data(contentsOf: approvedFile(home))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        let saved = (try? approvals(home).read()) ?? [:]
         return saved[project] == fingerprint
     }
     public static func approve(_ project: String, fingerprint: String, home: URL) {
-        var saved = (try? Data(contentsOf: approvedFile(home))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        guard var saved = try? approvals(home).toChange() ?? [:] else { return }
         saved[project] = fingerprint
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(saved) { try? data.write(to: approvedFile(home), options: .atomic) }
+        if let data = try? JSONEncoder().encode(saved) { try? approvals(home).write(data) }
     }
 }

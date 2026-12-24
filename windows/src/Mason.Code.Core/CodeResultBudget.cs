@@ -12,14 +12,15 @@ public static class CodeResultBudget
 
     /// <summary>The model's copy of a tool result: a file write is one line; anything longer than the cap keeps its
     /// start and end and says how much was left out and how to get it.</summary>
-    public static string Fit(string tool, string state, string text, int? windowTokens)
+    public static string Fit(string tool, string state, string text, int? windowTokens) => FitIn(tool, state, text, Characters(windowTokens));
+    /// <summary>The same with a cap of <paramref name="most"/> characters.</summary>
+    public static string FitIn(string tool, string state, string text, int most)
     {
         // A write keeps its first line and any notes (type errors, checks); the echoed numbered file lines go.
         if (state == "Completed" && tool is "write_file" or "create_file" or "replace_file")
             text = string.Join("\n", text.ReplaceLineEndings("\n").Split('\n').Where((line, i) => i == 0 || !EchoedLine(line)));
-        int cap = Characters(windowTokens);
-        if (text.Length <= cap) return text;
-        int head = cap * 2 / 3, tail = cap - head;
+        if (text.Length <= most) return text;
+        int head = most * 2 / 3, tail = most - head;
         // Cut at line breaks when one is near, so a line is not split in the middle.
         int headEnd = text.LastIndexOf('\n', head); if (headEnd < head / 2) headEnd = head;
         int tailStart = text.IndexOf('\n', text.Length - tail); if (tailStart < 0 || tailStart > text.Length - tail / 2) tailStart = text.Length - tail;

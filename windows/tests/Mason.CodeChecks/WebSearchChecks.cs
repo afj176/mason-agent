@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Mason;
 using Mason.Code;
+using static ScriptedModelServer;
 
 /// <summary>Search providers (search-providers.md): request shapes, parsing, every §4 failure, the settings files, and
 /// that a search goes only where the user chose. Stub answers only: no network and no real keys.</summary>
@@ -167,7 +168,7 @@ internal static class WebSearchChecks
         var file = Path.Combine(settings, CodeWebSearchSettings.FileName);
         check(CodeWebSearchSettings.Load(settings) == new CodeWebSearchChoice(CodeWebSearchProvider.DuckDuckGo) && CodeWebSearchSettings.Status(settings) == "Web search: DuckDuckGo", "No file means DuckDuckGo");
         File.WriteAllText(file, "{not json");
-        check(CodeWebSearchSettings.Load(settings).Provider == CodeWebSearchProvider.DuckDuckGo, "An unreadable file means DuckDuckGo");
+        check(CodeWebSearchSettings.Status(settings) == Unread, "An unreadable file is named: /search shows no provider");
         File.WriteAllText(file, "{\"provider\":\"bing\",\"searxng\":\"http://localhost:8888\"}");
         check(CodeWebSearchSettings.Saved(settings) == (CodeWebSearchProvider.DuckDuckGo, "http://localhost:8888"), "An unknown provider means DuckDuckGo");
         check(CodeWebSearchSettings.SetSearXNG(settings, " http://localhost:8888/ ") == "http://localhost:8888", "The SearXNG address is saved without a trailing slash");
@@ -216,5 +217,57 @@ internal static class WebSearchChecks
         result = await ChatTools.Execute("web_search", "{\"query\":\"third\"}", chat, new ChatToolSwitches(), step, default);
         check(result == CodeWeb.AllowanceUsed(CodeWebSearchProvider.Brave) && seen.Last().Url.StartsWith("https://api.search.brave.com/") && !result.Contains(Secret) && !step.Label.Contains(Secret),
             "The key never reaches the model or the step row");
+
+        await Unreadable(Directory.CreateDirectory(Path.Combine(data, "unreadable")).FullName, check);
+    }
+
+    const string Unread = "The web search settings could not be read: web-search.json.";
+
+    /// <summary>docs/design/review-fixes.md §26: Mason never switches to another provider on its own, so when it can't read
+    /// which one was chosen it asks none, and says why: in Chat, for Test and in a run.</summary>
+    static async Task Unreadable(string home, Action<bool, string> check)
+    {
+        var file = Path.Combine(home, CodeWebSearchSettings.FileName); var asked = new List<string>();
+        var chat = new ChatTools.Session(home, (_, _) => Task.FromResult(ChatApprovalAnswer.No))
+        {
+            Send = (request, _) => { asked.Add(request.RequestUri!.Authority); return Task.FromResult(Json("""{"results":[{"title":"A","url":"https://a.example.com/","content":"a"}]}""")); },
+            Resolve = (_, _) => Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") })
+        };
+        async Task<(string Answer, ChatToolStep Step)> Chat()
+        {
+            asked.Clear(); var step = new ChatToolStep();
+            return (await ChatTools.Execute("web_search", "{\"query\":\"bread\"}", chat, new ChatToolSwitches(), step, default), step);
+        }
+        // What Test uses in Settings and in mason, or why there is none.
+        string Test() { try { return CodeWebSearchSettings.Load(home).ToString(); } catch (CodeSearchException e) { return e.Message; } }
+
+        CodeWebSearchSettings.SetSearXNG(home, "http://localhost:8888");
+        var whole = File.ReadAllText(file); var wrong = new List<string>();
+        foreach (var damaged in new[] { whole[..^3], "not json", "[\"brave\"]" })
+        {
+            File.WriteAllText(file, damaged); var (answer, step) = await Chat();
+            if (asked.Count > 0 || answer != Unread || !step.Failed || step.Outcome != Unread) wrong.Add("Chat asked " + string.Join(", ", asked) + ": " + answer.Split('\n')[0]);
+            if (Test() is var used && used != Unread) wrong.Add("Test uses " + used);
+        }
+        check(wrong.Count == 0, "A choice that can't be read asks no provider, in Chat or for Test, and names the file" + (wrong.Count == 0 ? "" : ": " + string.Join(" | ", wrong)));
+
+        // A run has no stand-in for the internet, so this one only runs when no search can leave.
+        if (Test() == Unread)
+        {
+            using var store = new CodeStore(home); var session = store.New(Directory.CreateDirectory(Path.Combine(home, "project")).FullName); session.Mode = "build";
+            var model = new ScriptedModelServer((_, turn) => turn switch { 0 => Calls("tool_calls", Call("enable_tools", new { group = "web" })), 1 => Calls("tool_calls", Call("web_search", new { query = "bread" })), _ => Words("I could not search.") });
+            await new CodeEngine(store, model.Coder(), (_, _) => Task.FromResult(false), () => { }).Run(session, "Search for bread.", default);
+            var searches = session.Activities.Where(a => a.Tool == "web_search").ToArray();
+            check(searches is [{ State: "Failed", Result: Unread }] && Said(model.Chats[^1], "tool").Contains(Unread) && session.State == "Completed" && session.Turns[^1].Text == "I could not search.", "In a run the model and the step get the same words, and the run goes on: " + session.State);
+        }
+
+        File.WriteAllText(file, whole); await Chat(); var chosen = string.Join(", ", asked);
+        File.Delete(file); await Chat(); var none = string.Join(", ", asked);
+        File.WriteAllText(file, ""); await Chat(); var empty = string.Join(", ", asked);
+        check(chosen == "localhost:8888" && none == "html.duckduckgo.com" && empty == none, "Once the file is right again the chosen provider is asked; no file, or one with nothing in it, means DuckDuckGo: " + chosen + " | " + none + " | " + empty);
+
+        string[] failures = [CodeWeb.Refusal, CodeWeb.NotJson, CodeWeb.NoAddress, Unread, .. CodeWebSearchSettings.All.SelectMany(p => new[] { CodeWeb.KeyMissing(p), CodeWeb.KeyRejected(p), CodeWeb.AllowanceUsed(p), CodeWeb.Unreachable(p, "http://localhost:8888"), CodeWeb.ProviderError(p, 500) })];
+        check(failures.All(CodeWebSearchSettings.FixedInSettings) && !CodeWebSearchSettings.FixedInSettings("Give a search of 1 to 400 characters.") && !CodeWebSearchSettings.FixedInSettings("This session has no internet. The user can turn it on with /network ask."),
+            "The step of every search that failed leads to Settings › Web search; a wrong call or a refusal doesn't");
     }
 }

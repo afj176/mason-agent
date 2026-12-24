@@ -1,4 +1,5 @@
 #include "search_settings.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 
@@ -12,16 +13,15 @@ namespace {
 
 fs::path choice_path(const fs::path& home) { return home / "web-search.json"; }
 
-json read_keys(const fs::path& home) {
-    std::error_code failure;
-    const fs::path file = keys_path(home);
-    if (!fs::is_regular_file(file, failure)) return json::object();
-    try {
-        const json saved = json::parse(read_file(file), nullptr, false);
-        return saved.is_object() ? saved : json::object();
-    } catch (const std::exception&) {
-        return json::object();
-    }
+constexpr const char* kSettings = "The web search settings";
+constexpr const char* kKeys = "The saved web search keys";
+
+Choice choice_from(const json& given) {
+    Choice choice;
+    const json saved = saved_file::object(given);
+    if (const std::string provider = saved.value("provider", ""); known(provider)) choice.provider = provider;
+    choice.searxng = saved.value("searxng", "");
+    return choice;
 }
 
 void write_keys(const fs::path& home, const json& keys) {
@@ -84,37 +84,32 @@ std::string key_link(const std::string& provider) {
 
 std::string key_link_text(const std::string& provider) { return needs_key(provider) ? "Get a " + name(provider) + " key" : ""; }
 
-Choice load(const fs::path& home) {
-    Choice choice;
-    std::error_code failure;
-    if (!fs::is_regular_file(choice_path(home), failure)) return choice;
-    try {
-        const json saved = json::parse(read_file(choice_path(home)), nullptr, false);
-        if (!saved.is_object()) return choice;
-        if (saved.contains("provider") && saved["provider"].is_string() && known(saved["provider"].get<std::string>())) choice.provider = saved["provider"].get<std::string>();
-        if (saved.contains("searxng") && saved["searxng"].is_string()) choice.searxng = saved["searxng"].get<std::string>();
-    } catch (const std::exception&) {
-    }
-    return choice;
+Choice load(const fs::path& home) { return saved_file::read_or_nothing(choice_path(home), choice_from); }
+
+Choice to_change(const fs::path& home) { return saved_file::to_change(choice_path(home), kSettings, choice_from); }
+
+std::string problem(const fs::path& home) {
+    const std::string choice = saved_file::problem(choice_path(home), kSettings, choice_from);
+    return choice.empty() && needs_key(load(home).provider) ? saved_file::problem(keys_path(home), kKeys, saved_file::object) : choice;
 }
 
 void save(const fs::path& home, const Choice& choice) {
     json saved = {{"provider", known(choice.provider) ? choice.provider : std::string(kDuckDuckGo)}};
     if (!choice.searxng.empty()) saved["searxng"] = choice.searxng;
-    write_file_atomic(choice_path(home), saved.dump());
+    saved_file::write(choice_path(home), saved.dump(), kSettings, choice_from);
 }
 
 fs::path keys_path(const fs::path& home) { return home / "web-search-keys.json"; }
 
 std::string key(const fs::path& home, const std::string& provider) {
     if (!needs_key(provider)) return "";
-    const json keys = read_keys(home);
+    const json keys = saved_file::read_or_nothing(keys_path(home), saved_file::object);
     return keys.contains(provider) && keys[provider].is_string() ? trim(keys[provider].get<std::string>()) : "";
 }
 
 void save_key(const fs::path& home, const std::string& provider, const std::string& value) {
     if (!needs_key(provider)) return;
-    json keys = read_keys(home);
+    json keys = saved_file::to_change(keys_path(home), kKeys, saved_file::object);
     const std::string kept = trim(value);
     if (kept.empty()) keys.erase(provider);
     else keys[provider] = kept;
@@ -158,6 +153,7 @@ std::optional<std::string> searxng_address(const std::string& typed) {
 }
 
 std::string summary(const fs::path& home) {
+    if (const std::string unread = problem(home); !unread.empty()) return unread;
     const Choice choice = load(home);
     const std::string shown = name(choice.provider);
     if (choice.provider == kSearxng) return shown + " · " + (choice.searxng.empty() ? std::string("no address") : choice.searxng);

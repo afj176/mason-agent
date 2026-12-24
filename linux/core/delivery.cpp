@@ -1,10 +1,14 @@
 #include "delivery.hpp"
 
+#include "git_state.hpp"
+#include "patch_places.hpp"
+#include "programs.hpp"
 #include "shell.hpp"
+#include "saved_file.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 
 namespace mason::delivery {
 
@@ -12,12 +16,12 @@ namespace {
 
 void check_branch(const std::string& name) {
     const bool lock = name.size() >= 5 && name.compare(name.size() - 5, 5, ".lock") == 0;
-    if (!std::regex_match(name, std::regex(R"([A-Za-z0-9][A-Za-z0-9_./-]{0,99})")) || name.find("..") != std::string::npos || name.find("//") != std::string::npos || name.back() == '/' || lock) {
+    if (!rx::regex_match(name, rx::regex(R"([A-Za-z0-9][A-Za-z0-9_./-]{0,99})")) || name.find("..") != std::string::npos || name.find("//") != std::string::npos || name.back() == '/' || lock) {
         throw Error("Use the target branch name, such as main.");
     }
 }
 
-bool is_commit(const std::string& value) { return std::regex_match(value, std::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})")); }
+bool is_commit(const std::string& value) { return rx::regex_match(value, rx::regex("(?:[0-9a-f]{40}|[0-9a-f]{64})")); }
 
 std::string real(const std::string& path) {
     std::error_code ignored;
@@ -31,25 +35,24 @@ struct Removed {
 };
 
 std::string gh(const Workspace& workspace, const std::vector<std::string>& arguments) {
+    const std::string program = programs::find("gh", workspace.root());
+    if (program.empty()) throw Error("The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login");
     const Removed printed{fs::temp_directory_path() / ("mason-gh-" + new_id())};
-    std::string command = "gh";
+    std::string command = shell::quote(program);
     for (const std::string& argument : arguments) command += " " + shell::quote(argument);
     command += " > " + shell::quote(printed.path.string());
     const CommandResult result = shell::run(command, workspace, false, 60);
-    if (result.exit_code == 127) throw Error("The GitHub command line (gh) is not installed. Install it and sign in with: gh auth login");
     if (result.exit_code != 0 || result.timed_out) throw Error("gh " + (arguments.empty() ? std::string() : arguments[0]) + " failed: " + trim(result.output));
     return fs::exists(printed.path) ? trim(read_file(printed.path)) : "";
 }
 
-std::vector<DeliveryDraft> load(const fs::path& home) {
+constexpr const char* kDrafts = "The list of draft pull requests";
+
+std::vector<DeliveryDraft> drafts_from(const json& saved) {
     std::vector<DeliveryDraft> all;
-    if (!fs::exists(home / "deliveries.json")) return all;
-    const json parsed = json::parse(read_file(home / "deliveries.json"), nullptr, false);
-    if (!parsed.is_array()) return all;
-    for (const json& item : parsed) {
-        if (!item.is_object()) continue;
+    for (const json& item : saved_file::list(saved)) {
         DeliveryDraft draft;
-        draft.id = item.value("id", "");
+        draft.id = item.at("id").get<std::string>();
         draft.workspace = item.value("workspace", "");
         draft.base = item.value("base", "");
         draft.base_commit = item.value("baseCommit", "");
@@ -59,15 +62,14 @@ std::vector<DeliveryDraft> load(const fs::path& home) {
         draft.repository = item.value("repository", "");
         draft.branch = item.value("branch", "");
         draft.url = item.value("url", "");
-        if (item.contains("paths") && item["paths"].is_array()) {
-            for (const json& path : item["paths"]) {
-                if (path.is_string()) draft.paths.push_back(path.get<std::string>());
-            }
-        }
-        if (!draft.id.empty()) all.push_back(draft);
+        if (item.contains("paths")) draft.paths = item["paths"].get<std::vector<std::string>>();
+        all.push_back(draft);
     }
     return all;
 }
+
+std::vector<DeliveryDraft> load(const fs::path& home) { return saved_file::read(home / "deliveries.json", kDrafts, drafts_from); }
+std::vector<DeliveryDraft> to_change(const fs::path& home) { return saved_file::to_change(home / "deliveries.json", kDrafts, drafts_from); }
 
 void save(const std::vector<DeliveryDraft>& all, const fs::path& home) {
     json list = json::array();
@@ -77,8 +79,7 @@ void save(const std::vector<DeliveryDraft>& all, const fs::path& home) {
         if (!draft.url.empty()) item["url"] = draft.url;
         list.push_back(item);
     }
-    fs::create_directories(home);
-    write_file_atomic(home / "deliveries.json", list.dump(2));
+    saved_file::write(home / "deliveries.json", list.dump(2), kDrafts, drafts_from);
 }
 
 std::string field(const json& object, const char* name) {
@@ -108,9 +109,9 @@ const char* const kUsage =
     "/deliver feedback send               The same, sent to the model as your next request";
 
 std::string repository(const std::string& remote) {
-    std::smatch match;
+    rx::smatch match;
     const std::string text = trim(remote);
-    if (!std::regex_match(text, match, std::regex(R"((?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?)", std::regex::icase))) throw Error("Choose a checkout with a GitHub origin.");
+    if (!rx::regex_match(text, match, rx::regex(R"((?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?)", rx::regex::icase))) throw Error("Choose a checkout with a GitHub origin.");
     for (const std::string& part : split(match[1].str(), '/')) {
         if (part == "." || part == "..") throw Error("Choose a checkout with a GitHub origin.");
     }
@@ -128,12 +129,16 @@ DeliveryReview review(const Workspace& workspace, const std::string& base) {
         }
     }
     if (!is_commit(reviewed.revision)) throw Error("There is no branch " + base + " here, as origin/" + base + " or locally.");
+    // The project can be a folder inside the checkout. The files are named from the checkout's top, as in a pull request.
     Experiment against;
-    against.parent = against.path = real(workspace.root());
+    against.parent = against.path = real(git_state::top(workspace.root()).string());
     against.revision = reviewed.revision;
+    const std::string way = git_state::way_from_top(workspace.root());
     size_t bytes = 0;
-    for (const std::string& path : experiments::changed(against)) {
-        for (const ExperimentHunk& hunk : experiments::hunks(against, path)) {
+    // What the user picks here becomes a commit, so its files go through their filters as with "git add".
+    for (const std::string& path : experiments::changed(against, own_git::Use::Add)) {
+        if (!starts_with(path, way)) continue;
+        for (const ExperimentHunk& hunk : experiments::hunks(against, path, own_git::Use::Add)) {
             bytes += hunk.patch.size();
             reviewed.patches.push_back({path, hunk});
         }
@@ -147,6 +152,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     if (title.empty() || utf8_length(title) > 120 || title.find('\n') != std::string::npos || selected.empty() || selected.size() > 128) {
         throw Error("Choose reviewed hunks and a pull request title of up to 120 characters.");
     }
+    to_change(home);  // before a commit is made that could not be kept
     const DeliveryReview reviewed = review(workspace, base);
     if (reviewed.revision != pinned) throw Error(base + " moved since you reviewed. Review again.");
     std::vector<ReviewedPatch> patches;
@@ -155,26 +161,29 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     }
     if (patches.size() != selected.size()) throw Error("A chosen hunk changed. Review it again.");
     const Removed index{fs::temp_directory_path() / ("mason-delivery-" + new_id())};
-    const Removed file{fs::temp_directory_path() / ("mason-patch-" + new_id())};
-    experiments::git(workspace, {"read-tree", pinned}, index.path.string());
-    // Hunks of one file share its header, so the file's later hunks are added without theirs.
+    experiments::git(workspace, {"read-tree", pinned}, {.index = index.path.string()});
+    // Hunks of one file share its header, so it comes once.
     std::string combined;
+    long moved = 0;
     DeliveryDraft made;
     for (const ReviewedPatch& patch : patches) {
-        if (!made.paths.empty() && made.paths.back() == patch.path) {
-            const size_t at = patch.hunk.patch.find("\n@@ ");
-            if (at == std::string::npos) throw Error("A hunk of " + patch.path + " could not be combined with the others.");
-            combined += patch.hunk.patch.substr(at + 1);
-        } else {
-            combined += patch.hunk.patch;
+        const std::string& text = patch.hunk.patch;
+        const bool first = made.paths.empty() || made.paths.back() != patch.path;
+        if (first) {
             made.paths.push_back(patch.path);
+            moved = 0;
         }
+        if (patch_places::one_piece(text)) {
+            combined += text;
+            continue;
+        }
+        if (first) combined += text.substr(0, patch_places::starts(text)[0]);
+        combined += patch_places::placed(text, moved);
     }
-    write_file_atomic(file.path, combined);
-    experiments::git(workspace, {"apply", "--cached", "--whitespace=nowarn", file.path.string()}, index.path.string());
-    const std::string tree = trim(experiments::git(workspace, {"write-tree"}, index.path.string()));
+    experiments::git(workspace, {"apply", "--cached", "--whitespace=nowarn", "-"}, {.input = combined, .index = index.path.string()});
+    const std::string tree = trim(experiments::git(workspace, {"write-tree"}, {.index = index.path.string()}));
     // The commit carries the user's own name, as any commit of theirs would.
-    made.commit = trim(experiments::git(workspace, {"commit-tree", tree, "-p", pinned, "-m", title}, "", false));
+    made.commit = trim(experiments::git(workspace, {"commit-tree", tree, "-p", pinned, "-m", title}, {}, false));
     try {
         made.repository = repository(experiments::git(workspace, {"remote", "get-url", "origin"}));
     } catch (const Error&) {
@@ -188,9 +197,10 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
     made.branch = "mason/review-" + made.id.substr(0, 12);
     made.body = "## Changes\n\n";
     for (const std::string& path : made.paths) made.body += "- " + path + "\n";
-    made.body += patches.size() != reviewed.patches.size() ? "\nThis is a selection of the checkout's changes." : "\nThis is every change in the checkout against " + base + ".";
+    const bool every = patches.size() == reviewed.patches.size() && git_state::is_repository(workspace.root());
+    made.body += every ? "\nThis is every change in the checkout against " + base + "." : "\nThis is a selection of the checkout's changes.";
     std::vector<DeliveryDraft> kept;
-    for (const DeliveryDraft& other : load(home)) {
+    for (const DeliveryDraft& other : to_change(home)) {
         if (other.workspace != made.workspace) kept.push_back(other);
     }
     kept.push_back(made);
@@ -199,6 +209,7 @@ DeliveryDraft draft(const Workspace& workspace, const std::string& base, const s
 }
 
 std::string publish(const Workspace& workspace, const DeliveryDraft& draft, const fs::path& home) {
+    to_change(home);  // before anything goes to GitHub whose address could not be kept
     check_branch(draft.base);
     check_branch(draft.branch);
     const std::string origin = repository(experiments::git(workspace, {"remote", "get-url", "origin"}));
@@ -211,15 +222,15 @@ std::string publish(const Workspace& workspace, const DeliveryDraft& draft, cons
     }
     if (gh(workspace, {"api", "repos/" + draft.repository + "/commits/" + escaped, "--jq", ".sha"}) != draft.base_commit) throw Error(draft.base + " on GitHub has moved. Fetch it and review again.");
     // No force: a retry can only publish the same commit again.
-    experiments::git(workspace, {"push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch});
+    experiments::git(workspace, {"push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch}, {.use = own_git::Use::Push});
     std::string url;
-    const json earlier = json::parse(gh(workspace, {"pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"}), nullptr, false);
+    const json earlier = outside_json(gh(workspace, {"pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"}));
     if (earlier.is_array() && !earlier.empty()) {
         if (field(earlier[0], "headRefOid") != draft.commit) throw Error("A pull request already uses this branch with other content.");
         url = field(earlier[0], "url");
     }
     if (url.empty()) url = gh(workspace, {"pr", "create", "--draft", "--repo", draft.repository, "--base", draft.base, "--head", draft.branch, "--title", draft.title, "--body", draft.body});
-    std::vector<DeliveryDraft> all = load(home);
+    std::vector<DeliveryDraft> all = to_change(home);
     for (DeliveryDraft& other : all) {
         if (other.id == draft.id) other.url = url;
     }
@@ -237,9 +248,9 @@ DeliveryFeedback feedback(const Workspace& workspace, const DeliveryDraft& draft
 }
 
 DeliveryFeedback parse_feedback(const std::string& state, const std::string& comments) {
-    const json root = json::parse(state, nullptr, false);
+    const json root = outside_json(state);
     if (!root.is_object()) throw Error("GitHub's answer about the pull request could not be read.");
-    const json notes = json::parse(comments, nullptr, false);
+    const json notes = outside_json(comments);
     DeliveryFeedback found;
     auto add = [&](const std::string& text) {
         if (!trim(text).empty() && found.observations.size() < 64) found.observations.push_back(utf8_length(text) > 1200 ? utf8_prefix(text, 1200) : text);

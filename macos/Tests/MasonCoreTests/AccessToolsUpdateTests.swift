@@ -199,7 +199,8 @@ final class AccessToolsUpdateTests: XCTestCase {
         var (workspace, current) = try session(.auto)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent(".mason/skills/release"), withIntermediateDirectories: true)
         try "---\ndescription: Cut a release\n---\nTag it.".write(to: folder.appendingPathComponent(".mason/skills/release/SKILL.md"), atomically: true, encoding: .utf8)
-        try Mcp.save([McpServer(name: "notes", endpoint: "http://127.0.0.1:9/mcp", tools: ["search", "add"], enabled: true)], home: home)
+        try Mcp.save([McpServer(name: "notes", endpoint: "http://127.0.0.1:9/mcp", tools: ["search", "add"], enabled: true),
+                      McpServer(name: "wiki", endpoint: "https://Docs.example.com/mcp", tools: ["search"], enabled: true)], home: home)
 
         var rows = ToolRows.rows(current, workspace: workspace, home: home)
         XCTAssertEqual(Array(rows.filter { $0.kind == .builtIn }.map(\.name).prefix(5)), ["Files and search", "Run commands", "Web search and pages", "Browser preview", "Computer use"])
@@ -207,6 +208,7 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertEqual(ToolRows.find("files", in: rows)?.detail, "Read, list and search this project")
         XCTAssertEqual(ToolRows.find("release", in: rows)?.detail, "Project skill")
         XCTAssertEqual(ToolRows.find("notes", in: rows)?.detail, "HTTP on this computer · 2 tools")
+        XCTAssertEqual(ToolRows.find("wiki", in: rows)?.detail, "HTTPS on docs.example.com · 1 tool")
         XCTAssertEqual(ToolRows.find("NOTES", in: rows)?.accessibleName, "Use notes")
         let all = ToolRows.count(rows)
         XCTAssertEqual(all, rows.count)

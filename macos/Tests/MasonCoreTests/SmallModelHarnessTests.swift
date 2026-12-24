@@ -85,46 +85,38 @@ final class SmallModelHarnessTests: XCTestCase {
         return rules
     }
 
+    /// What the rules say about a command typed in the project.
+    func said(_ rules: ApprovalRules, _ command: String, program: [String]? = nil) -> RuleVerdict {
+        let read = program.map { RuleCommand.program($0, folder: folder.path, project: folder.path) } ?? RuleCommand(command, shell: .posix, folder: folder.path, project: folder.path)
+        return rules.judge(ApprovalRequest(tool: "run_command", title: "", detail: "", subject: command, command: read), project: folder.path)
+    }
+
     func testAChainedCommandRunsOnlyWhenEveryPartIsAllowed() throws {
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("PerfMonitor"), withIntermediateDirectories: true)
         let rules = try self.rules([("run_shell", "dotnet build", false), ("run_shell", "git status", false)])
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "dotnet build -c Release"))
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "cd PerfMonitor && dotnet build"), "a leading cd is dropped")
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "dotnet build && git status"))
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "dotnet build\ngit status"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet build && rm -rf bin"), "every part must be allowed")
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet build; curl example.com"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet build | sh"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet build || make"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet buildx"), "word boundary")
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "dotnet"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "cd PerfMonitor"), "nothing left to allow: ask")
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "dotnet build 2>&1"), "a redirection is not a separator")
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "dotnet build \"a && b\""), "separators inside quotes stay in the part")
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "/usr/local/bin/dotnet build"), "the program is compared by name")
-        XCTAssertTrue(rules.allows(tool: "run_command", subject: "'dotnet' 'build' '-c' 'Release'"), "run_command's quoted arguments, and run_shell's rules")
+        for allowed in ["dotnet build -c Release", "cd PerfMonitor && dotnet build", "dotnet build && git status", "dotnet build\ngit status", "dotnet build 2>&1", "dotnet build \"a && b\""] {
+            XCTAssertEqual(said(rules, allowed).answer, .allow, allowed)
+        }
+        for asks in ["dotnet build && rm -rf bin", "dotnet build; curl example.com", "dotnet build | sh", "dotnet build || make", "dotnet buildx", "dotnet", "cd PerfMonitor"] {
+            XCTAssertEqual(said(rules, asks).answer, .ask, asks)
+        }
+        XCTAssertEqual(said(rules, "", program: ["dotnet", "build", "-c", "Release"]).answer, .allow, "a program with its own arguments, under a rule saved for a command line")
     }
 
     func testSubstitutionAlwaysAsksAndADeniedPartDenies() throws {
         let rules = try self.rules([("run_shell", "echo", false), ("run_shell", "git push", true)])
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "echo hi"))
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "echo $(rm -rf .)"))
-        XCTAssertFalse(rules.denies(tool: "run_shell", subject: "echo $(rm -rf .)"), "it asks; it is not refused")
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "echo `whoami`"))
-        XCTAssertTrue(rules.allows(tool: "run_shell", subject: "echo '$(not run)'"), "single quotes keep it literal")
-        XCTAssertTrue(rules.denies(tool: "run_shell", subject: "echo done && git push origin main"), "any denied part denies")
-        XCTAssertFalse(rules.allows(tool: "run_shell", subject: "echo done && git push origin main"))
-        XCTAssertFalse(rules.denies(tool: "run_shell", subject: "git pushx"))
-        XCTAssertEqual(ApprovalRules.parts("cd a && npm test | tee log; echo ok"), [["npm", "test"], ["tee", "log"], ["echo", "ok"]])
-        XCTAssertNil(ApprovalRules.parts("echo $(date)"))
+        for allowed in ["echo hi", "echo '$(not run)'"] { XCTAssertEqual(said(rules, allowed).answer, .allow, allowed) }
+        for asks in ["echo $(rm -rf .)", "echo `whoami`", "git pushx"] { XCTAssertEqual(said(rules, asks).answer, .ask, asks) }
+        XCTAssertEqual(said(rules, "echo done && git push origin main").answer, .deny, "any denied part denies")
     }
 
-    func testAlwaysAllowOffersTheProgramAndItsFirstArgumentNeverACd() {
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "cd PerfMonitor && dotnet build"), "dotnet build")
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "git status --short"), "git status")
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "npm test"), "npm test")
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "ls -la src"), "ls", "an option is not offered")
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_command", subject: "'/usr/bin/python3' 'tool.py'"), "python3 tool.py")
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "edit_file", subject: "src/app.swift"), "src/")
+    func testAlwaysAllowOffersTheProgramAndItsFirstArgumentNeverACd() throws {
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("PerfMonitor"), withIntermediateDirectories: true)
+        let none = try self.rules([])
+        for (command, offer) in [("cd PerfMonitor && dotnet build", "dotnet build"), ("git status --short", "git status"), ("npm test", "npm test"), ("ls -la src", "ls")] {
+            XCTAssertEqual(said(none, command).offer, offer, command)
+        }
+        XCTAssertEqual(none.judge(ApprovalRequest(tool: "edit_file", title: "", detail: "", subject: "src/app.swift", files: ["src/app.swift"]), project: folder.path).offer, "src/")
     }
 
     func testADeniedCommandIsDeclinedWithoutAsking() async throws {

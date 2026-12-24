@@ -85,9 +85,20 @@ public enum SitePreview {
         })();
         """#
 
-    /// Content rules for the Website panel's web view: nothing is loaded from anywhere but this computer.
+    /// Content rules for the web views that show the project's pages: nothing is loaded from anywhere but this computer.
+    /// WebKit takes only a small part of regular expressions here and refuses the whole list otherwise: no `|`, and `$`
+    /// only at the very end. So every address has a rule of its own.
     public static let loopbackOnly = #"""
-        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^(about|data|blob):"},"action":{"type":"ignore-previous-rules"}}]
+        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+        {"trigger":{"url-filter":"^https?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^https?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^https?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^wss?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+        {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}]
         """#
 
     /// Run in the page when the user chooses to pick an element.
@@ -131,12 +142,17 @@ public enum SitePreview {
         public var address: String { "http://127.0.0.1:\(port)/" }
 
         /// Starts the workflow and waits until something answers on the port.
-        public init(workspace: Workspace, workflow name: String, port: Int) async throws {
-            guard (1024...65535).contains(port) else { throw MasonError("Use a port from 1024 to 65535.") }
+        public convenience init(workspace: Workspace, workflow name: String, port: Int) async throws {
             guard let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(name) in mason.workflows.json.") }
+            try await self.init(workspace: workspace, workflow: name, command: ProjectWorkflows.commandLine(workflow), port: port)
+        }
+
+        /// The same with the workflow's command line as the user saw it: its file may say something else by now.
+        public init(workspace: Workspace, workflow name: String, command: String, port: Int) async throws {
+            guard (1024...65535).contains(port) else { throw MasonError("Use a port from 1024 to 65535.") }
             guard !SitePreview.listening(port) else { throw MasonError("Something is already listening on port \(port). Stop it, or choose another port.") }
             self.port = port
-            id = try jobs.start(ProjectWorkflows.commandLine(workflow), workspace: workspace, sandboxed: false)
+            id = try jobs.start(command, workspace: workspace, sandboxed: false)
             let deadline = Date().addingTimeInterval(45)
             while !SitePreview.listening(port) {
                 let state = try await jobs.observe(id, stop: false, waitMs: 0)
@@ -158,6 +174,7 @@ public enum SitePreview {
 
     /// True when something accepts connections on 127.0.0.1 at `port`.
     public static func listening(_ port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
         #if canImport(Darwin)
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         #else

@@ -368,11 +368,19 @@ public enum ToolRows {
                             on: skill.enabled, locked: false, alwaysOn: false, tools: []))
         }
         for server in (try? Mcp.all(home: home)) ?? [] {
-            let how = server.executable == nil ? "HTTP on this computer" : "Local program"
+            let how = server.executable != nil ? "Local program" : server.remoteHost.map { "HTTPS on " + $0 } ?? "HTTP on this computer"
             let count = server.tools.isEmpty ? "" : " · \(server.tools.count) tool\(server.tools.count == 1 ? "" : "s")"
             made.append(Row(kind: .connector, id: server.name, name: server.name, detail: how + count, on: server.enabled, locked: false, alwaysOn: false, tools: []))
         }
         return made
+    }
+
+    /// Why a section can't show what is saved: this project's policy or the list of MCP servers can't be read.
+    public static func problems(_ workspace: Workspace, home: URL = DataHome.url) -> [Kind: String] {
+        var found: [Kind: String] = [:]
+        if let policy = Policies.problem(home: home, workspace: workspace.project) { found[.builtIn] = policy; found[.skill] = policy }
+        if let servers = Mcp.problem(home: home) { found[.connector] = servers }
+        return found
     }
 
     /// How many rows are effectively on: the Tools chip's count.
@@ -402,7 +410,7 @@ public enum ToolRows {
         case .skill:
             _ = try Skills.set(row.id, on: on, workspace: workspace, home: home)
         case .connector:
-            var servers = try Mcp.all(home: home)
+            var servers = try Mcp.toChange(home: home)
             for index in servers.indices where servers[index].name == row.id { servers[index].enabled = on }
             try Mcp.save(servers, home: home)
         }
@@ -454,14 +462,14 @@ public enum ToolRows {
     }
 
     /// What /tools prints: the popover as text.
-    public static func render(_ rows: [Row]) -> String {
+    public static func render(_ rows: [Row], problems: [Kind: String] = [:]) -> String {
         var lines = ["What Mason can use · in this project · \(count(rows)) on"]
         let idWidth = min(20, max(10, (rows.map(\.id.count).max() ?? 0) + 2))
         let nameWidth = min(28, max(22, (rows.map(\.name.count).max() ?? 0) + 2))
         for section in sections {
             lines.append(section.title.uppercased())
             let members = rows.filter { $0.kind == section.kind }
-            if members.isEmpty { lines.append("  " + empty) }
+            if let problem = problems[section.kind] { lines.append("  " + problem) } else if members.isEmpty { lines.append("  " + empty) }
             for row in members {
                 let mark = row.effectivelyOn ? "●" : "○"
                 let detail = row.alwaysOn ? "Always on · " + row.detail : row.detail
@@ -476,7 +484,7 @@ public enum ToolRows {
     /// A NAME that is not a row but is a tool in the catalogue switches that one tool, as /tools did before.
     public static func command(_ rest: String, session: Session, workspace: Workspace, home: URL = DataHome.url) throws -> String {
         switch parse(rest) {
-        case .list: return render(rows(session, workspace: workspace, home: home))
+        case .list: return render(rows(session, workspace: workspace, home: home), problems: problems(workspace, home: home))
         case .usage: return usage
         case .addMenu, .add: return addMenu
         case .set(let name, let on):
@@ -532,11 +540,11 @@ public enum AddTools {
     public static let allLanguagesTitle = "All languages"
     public static let findLanguage = "Find a language"
 
-    static func languageRow(_ language: LanguageServers.Language, home: URL) -> LanguageRow {
-        if let server = LanguageServers.server(for: language.extensions[0], home: home) {
+    static func languageRow(_ language: LanguageServers.Language, home: URL, in workspace: Workspace?) -> LanguageRow {
+        if let server = LanguageServers.server(for: language.extensions[0], home: home, in: workspace) {
             return LanguageRow(id: language.key, name: language.name, state: "Installed · " + server.name, canInstall: false, hint: "")
         }
-        let said = LanguageServers.described(language, home: home)
+        let said = LanguageServers.described(language, home: home, in: workspace)
         return LanguageRow(id: language.key, name: language.name, state: "", canInstall: said.canInstall, hint: said.canInstall ? "" : said.text)
     }
 
@@ -544,12 +552,12 @@ public enum AddTools {
     /// project has scripts), then every other language in the catalogue. A language in the first is not repeated.
     public static func languages(workspace: Workspace?, home: URL = DataHome.url) -> (project: [LanguageRow], all: [LanguageRow]) {
         let present = workspace.map { LanguageServers.present(in: $0) } ?? []
-        var project = present.map { languageRow($0, home: home) }
+        var project = present.map { languageRow($0, home: home, in: workspace) }
         if let workspace, LanguageServers.present(scripts: workspace) {
             project.append(LanguageRow(id: "typescript", name: "TypeScript and JavaScript", state: "Built in", canInstall: false, hint: ""))
         }
         let listed = Set(present.map(\.key))
-        let all = LanguageServers.known.filter { !listed.contains($0.key) }.map { languageRow($0, home: home) }
+        let all = LanguageServers.known.filter { !listed.contains($0.key) }.map { languageRow($0, home: home, in: workspace) }
         return (project, all)
     }
 

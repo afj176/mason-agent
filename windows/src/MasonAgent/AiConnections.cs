@@ -166,12 +166,13 @@ public sealed record AiEndpointProfile
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CodeSampling? Sampling { get; init; }
     public Guid Id { get; init; } = Guid.NewGuid();
-    public string Name { get; init; } = "Local AI connection";
-    public string Endpoint { get; init; } = "";
-    public string Model { get; init; } = "";
+    // A saved one may hold null where a text belongs.
+    public string Name { get; init => field = value ?? "Local AI connection"; } = "Local AI connection";
+    public string Endpoint { get; init => field = value ?? ""; } = "";
+    public string Model { get; init => field = value ?? ""; } = "";
     public AiCapability? ManagedCapability { get; init; }
-    public string Secret { get; init; } = "";
-    public List<AiCheck> Checks { get; init; } = [];
+    public string Secret { get; init => field = value ?? ""; } = "";
+    public List<AiCheck> Checks { get; init => field = value ?? []; } = [];
     /// <summary>Chat-capable for agent roles: not a managed or verified embeddings/reranking-only server.</summary>
     [System.Text.Json.Serialization.JsonIgnore] public bool ForChat => ManagedCapability is null or AiCapability.Chat &&
         !(ManagedCapability == null && Checks.Any(c => c.State == "Passed" && c.Capability is AiCapability.Embeddings or AiCapability.Reranking) && !Checks.Any(c => c.State == "Passed" && c.Capability == AiCapability.Chat));
@@ -202,12 +203,17 @@ public sealed partial class LocalAiClient : IDisposable
 
     /// <summary>One connection pool for every client: a new handler per call paid a fresh TCP connect each time.</summary>
     static readonly SocketsHttpHandler Shared = new() { AllowAutoRedirect = false, UseProxy = false, PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30) };
+    /// <summary>For a question to a model server beside the chat. These connections use no proxy and follow no redirect, so
+    /// neither the question nor the server's key reaches another one (docs/design/review-fixes.md §21).</summary>
+    internal static HttpClient ToServer() => new(Shared, disposeHandler: false);
     public LocalAiClient() { http = new(Shared, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }; transport = "network"; }
     public LocalAiClient(HttpMessageHandler handler) { http = new(handler) { Timeout = Timeout.InfiniteTimeSpan }; transport = "handler:" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(handler); }
     /// <summary>Whether anything listens on the endpoint's loopback port. Windows takes about 2 s to refuse a connect to a
-    /// closed loopback port, so probes read the listener table first (well under a millisecond). True when it can't be read.</summary>
+    /// closed loopback port, so probes read the listener table first (well under a millisecond). True when it can't be read,
+    /// and for a server on another computer: this PC's table says nothing about that one.</summary>
     public static bool Listening(Uri endpoint)
     {
+        if (!endpoint.IsLoopback) return true;
         try
         {
             int port = endpoint.Port;

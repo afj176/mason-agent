@@ -32,16 +32,11 @@ public sealed record ModelLibrarySettings(List<ModelLocation> Locations, string 
 {
     public static ModelLibrarySettings? ReadSaved(string path)
     {
-        // File.Exists also returns false for access errors. Only a genuinely
-        // missing settings file is allowed to trigger initial discovery.
-        try
-        {
-            using var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
-            if(stream.Length>1024*1024)throw new InvalidDataException("Model settings exceed 1 MiB.");
-            return JsonSerializer.Deserialize<ModelLibrarySettings>(stream)??throw new InvalidDataException("Model settings contain null.");
-        }
-        catch(FileNotFoundException){return null;}
-        catch(DirectoryNotFoundException){return null;}
+        // Only a settings file that is genuinely missing, or that has nothing in it, is allowed to trigger initial
+        // discovery: one that can't be opened is an error here.
+        if(File.Exists(path)&&new FileInfo(path).Length>1024*1024)throw new InvalidDataException("Model settings exceed 1 MiB.");
+        try{return Mason.Code.CodeSavedFile.Read<ModelLibrarySettings>(path,"The model settings");}
+        catch(IOException error){throw new IOException("The model settings could not be read. Repair or remove this file first: "+path,error);}
     }
     // Runtime edits affect only the explicitly selected field. Folder saves must not
     // overwrite a runtime selection made after this view was constructed.

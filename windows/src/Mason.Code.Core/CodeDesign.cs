@@ -207,7 +207,7 @@ public static partial class CodeDesign
         session.State is "Running" or "Awaiting review" && session.Turns.LastOrDefault(t => t.Role == "user") is { SubmittedDesign: { Length: > 0 } sent } ? sent : [];
 
     // ── frames ──────────────────────────────────────────────────────────────────────────────────────
-    public static string Normalize(string path) => path.Replace('\\', '/').TrimStart('.', '/').Trim();
+    public static string Normalize(string path) => CodeScenes.Inside(path).Trim();
 
     /// <summary>design/, else designs/ (doop's exports), else null.</summary>
     public static string? FolderOf(string workspace)
@@ -254,6 +254,9 @@ public static partial class CodeDesign
     /// <summary>Whether the text already says its size (mason:frame).</summary>
     public static bool StatesSize(string text) => Meta.IsMatch(text);
 
+    /// <summary>A side as a frame's text states it; one that isn't a number counts as not stated.</summary>
+    static double Side(string text) => double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var side) ? Math.Min(side, 1_000_000) : 0;
+
     /// <summary>A frame's size, kind, deck and variant from its path and text (§9.1).</summary>
     public static DesignFrame Describe(string path, string folder, string text)
     {
@@ -265,13 +268,13 @@ public static partial class CodeDesign
         int w = 0, h = 0;
         if (Meta.Match(text) is { Success: true } m)
         {
-            w = int.Parse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[3].Value);
-            h = int.Parse(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[4].Value);
+            w = (int)Side(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[3].Value);
+            h = (int)Side(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[4].Value);
         }
         else if (svg)
         {
-            if (ViewBox.Match(text) is { Success: true } v) { w = (int)Math.Round(double.Parse(v.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)); h = (int)Math.Round(double.Parse(v.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture)); }
-            else if (SvgWidth.Match(text) is { Success: true } sw && SvgHeight.Match(text) is { Success: true } sh) { w = (int)double.Parse(sw.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture); h = (int)double.Parse(sh.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture); }
+            if (ViewBox.Match(text) is { Success: true } v) { w = (int)Math.Round(Side(v.Groups[1].Value)); h = (int)Math.Round(Side(v.Groups[2].Value)); }
+            else if (SvgWidth.Match(text) is { Success: true } sw && SvgHeight.Match(text) is { Success: true } sh) { w = (int)Side(sw.Groups[1].Value); h = (int)Side(sh.Groups[1].Value); }
         }
         if (w <= 0 || h <= 0) (w, h) = kind == "slide" ? (SlideWidth, SlideHeight) : (DesktopWidth, DesktopHeight);
         w = Math.Clamp(w, 16, 8192); h = Math.Clamp(h, 16, 8192);
@@ -329,7 +332,7 @@ public static partial class CodeDesign
         return last.Length == 0 ? folder : char.ToUpperInvariant(last[0]) + last[1..];
     }
 
-    static string ChoiceFile(string workspace) => Path.Combine(workspace, ".mason", "design.json");
+    static string ChoiceFile(string workspace) => CodePaths.InMason(workspace, "design.json");
     /// <summary>The design system picked in the tab for this project (saved in .mason/design.json), or null.</summary>
     public static string? ChosenSystem(string workspace)
     {
@@ -379,6 +382,8 @@ public static partial class CodeDesign
             var value = m.Groups[2].Value.Trim();
             var kind = KindOf(value);
             if (kind != "color" && min == null) (min, max) = LengthRange(value);
+            if (min > max) (min, max) = (max, min); // written the other way round
+            if (min is { } low && max is { } high && !(double.IsFinite(low) && double.IsFinite(high))) (min, max) = (null, null);
             knobs.Add(new(m.Groups[3].Value.Trim(), m.Groups[1].Value, value, kind, min, max, "frame", frame));
         }
         return knobs;
@@ -390,6 +395,7 @@ public static partial class CodeDesign
         var number = Regex.Match(value, @"-?\d*\.?\d+");
         if (!number.Success) return (null, null);
         var n = double.Parse(number.Value, System.Globalization.CultureInfo.InvariantCulture);
+        if (!double.IsFinite(n)) return (null, null);
         return (0, Math.Max(value.EndsWith("rem") || value.EndsWith("em") ? 8 : 64, Math.Ceiling(n * 2)));
     }
 
@@ -414,13 +420,12 @@ public static partial class CodeDesign
     public static string KeepKnob(string workspace, DesignKnob knob, string value)
     {
         if (value.IndexOfAny([';', '{', '}']) >= 0 || value.Contains("*/")) throw new ArgumentException("A knob value cannot contain ; { } or */.");
-        var full = Full(workspace, knob.File);
-        var text = File.ReadAllText(full);
+        var text = Needed(workspace, knob.File);
         var pattern = new Regex("(" + Regex.Escape(knob.Variable) + @"\s*:\s*)([^;{}]+?)(\s*(?:;|(?=\})))");
         var match = pattern.Match(text);
         if (!match.Success) throw new InvalidOperationException(knob.Variable + " is no longer in " + knob.File + ".");
         var next = text[..match.Groups[2].Index] + value.Trim() + text[(match.Groups[2].Index + match.Groups[2].Length)..];
-        WriteKeepingBytes(full, next);
+        Write(workspace, knob.File, next);
         Raise(workspace, [knob.File]);
         return knob.File;
     }
@@ -428,8 +433,7 @@ public static partial class CodeDesign
     /// <summary>Keep on Look (design-canvas.md §6): writes every value into the tokens file at once. Returns how many it wrote.</summary>
     public static int KeepLook(string workspace, string file, IReadOnlyList<(string Name, string Value)> values)
     {
-        var full = Full(workspace, file);
-        var text = File.ReadAllText(full);
+        var text = Needed(workspace, file);
         int kept = 0;
         foreach (var (name, value) in values)
         {
@@ -441,13 +445,10 @@ public static partial class CodeDesign
             kept++;
         }
         if (kept == 0) return 0;
-        WriteKeepingBytes(full, text);
+        Write(workspace, file, text);
         Raise(workspace, [Normalize(file)]);
         return kept;
     }
-
-    /// <summary>Writes a frame the user changed (a match), keeping its byte order mark.</summary>
-    public static void WriteFrame(string workspace, string frame, string text) { WriteKeepingBytes(Full(workspace, frame), text); Raise(workspace, [Normalize(frame)]); }
 
     /// <summary>Edit text: replaces that exact text in the source when it appears once. Returns false when it appears
     /// more than once (or not at all), and the change becomes a comment instead (§4.2).</summary>
@@ -455,46 +456,57 @@ public static partial class CodeDesign
     {
         oldText = oldText.Trim(); newText = newText.Trim();
         if (oldText.Length == 0 || oldText == newText) return false;
-        var full = Full(workspace, frame);
-        var text = File.ReadAllText(full);
+        var text = Needed(workspace, frame);
         int first = text.IndexOf(oldText, StringComparison.Ordinal);
         if (first < 0 || text.IndexOf(oldText, first + oldText.Length, StringComparison.Ordinal) >= 0) return false;
-        WriteKeepingBytes(full, text[..first] + newText + text[(first + oldText.Length)..]);
+        Write(workspace, frame, text[..first] + newText + text[(first + oldText.Length)..]);
         Raise(workspace, [Normalize(frame)]);
         return true;
     }
 
     /// <summary>Keep this one: the chosen variant replaces the original; the original and the other variants move to
     /// design/old/. Returns every path that changed.</summary>
-    public static string[] KeepVariant(string workspace, string chosen)
+    public static string[] KeepVariant(string workspace, string chosen) => KeepVariant(workspace, chosen, out _, out _);
+
+    /// <summary>Also gives the page it replaces, and what each file held before.</summary>
+    static string[] KeepVariant(string workspace, string chosen, out string original, out Dictionary<string, (string Text, bool Marked)?> before)
     {
         chosen = Normalize(chosen);
         var folder = FolderOf(workspace) ?? Folder;
         var frame = Describe(chosen, folder, "");
-        var original = frame.VariantOf ?? throw new ArgumentException(chosen + " is not a variant (name.vN.html).");
+        var page = original = frame.VariantOf ?? throw new ArgumentException(chosen + " is not a variant (name.vN.html).");
         var state = DesignState.Load(workspace);
-        var rest = state.Frames.Where(f => f.VariantOf != null && f.VariantOf.Equals(original, StringComparison.OrdinalIgnoreCase) && !f.Path.Equals(chosen, StringComparison.OrdinalIgnoreCase)).Select(f => f.Path).ToList();
+        var rest = state.Frames.Where(f => f.VariantOf != null && f.VariantOf.Equals(page, StringComparison.OrdinalIgnoreCase) && !f.Path.Equals(chosen, StringComparison.OrdinalIgnoreCase)).Select(f => f.Path).ToList();
+        // Unless each of them can be read, none is moved.
+        before = rest.Append(chosen).Append(page).ToDictionary(path => path, path => Found(workspace, path, write: false), StringComparer.OrdinalIgnoreCase);
+        if (before[chosen] == null) throw new IOException(chosen + " is not there any more.");
         var old = Path.Combine(workspace, folder, "old");
         Directory.CreateDirectory(old);
-        var changed = new List<string>();
+        var changed = new List<string>(); var moved = new List<(string From, string To)>();
         string OldPath(string path)
         {
             var target = Path.Combine(old, Path.GetFileName(path));
             for (int i = 2; File.Exists(target); i++) target = Path.Combine(old, Path.GetFileNameWithoutExtension(path) + "-" + i + Path.GetExtension(path));
             return target;
         }
-        var originalFull = Full(workspace, original);
-        // design-live.md §5: the versions Keep this one replaces are saved in the frame's history, so nothing is lost.
-        try
+        void Move(string path, string to)
         {
-            if (File.Exists(originalFull)) DesignVersions.Save(workspace, original, File.ReadAllText(originalFull), "mason", "Before Keep this one");
-            foreach (var other in rest) DesignVersions.Save(workspace, original, File.ReadAllText(Full(workspace, other)), "mason", "Variant " + Path.GetFileName(other));
+            var from = Full(workspace, path);
+            try { File.Move(from, to); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // The ones before it go back to their places.
+                foreach (var (place, now) in moved.AsEnumerable().Reverse()) try { File.Move(now, place); } catch (Exception again) when (again is IOException or UnauthorizedAccessException) { }
+                throw new IOException(CodeToolFailure.CouldNot(path, from, "moved", e), e);
+            }
+            moved.Add((from, to)); changed.Add(path); changed.Add(Normalize(Path.GetRelativePath(workspace, to)));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        if (File.Exists(originalFull)) { var to = OldPath(original); File.Move(originalFull, to); changed.Add(original); changed.Add(Normalize(Path.GetRelativePath(workspace, to))); }
-        File.Move(Full(workspace, chosen), originalFull);
-        changed.Add(chosen);
-        foreach (var other in rest) { var to = OldPath(other); File.Move(Full(workspace, other), to); changed.Add(other); changed.Add(Normalize(Path.GetRelativePath(workspace, to))); }
+        if (before[original] != null) Move(original, OldPath(original));
+        Move(chosen, Full(workspace, original));
+        foreach (var other in rest) Move(other, OldPath(other));
+        // design-live.md §5: the versions Keep this one replaces are saved in the frame's history, so nothing is lost.
+        if (before[original] is var (replaced, _)) DesignVersions.Save(workspace, original, replaced, "mason", "Before Keep this one");
+        foreach (var other in rest) if (before[other] is var (variant, _)) DesignVersions.Save(workspace, original, variant, "mason", "Variant " + Path.GetFileName(other));
         Raise(workspace, changed.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
         return changed.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
@@ -525,36 +537,38 @@ public static partial class CodeDesign
         return scope.Resolve(Normalize(relative));
     }
 
-    static void WriteKeepingBytes(string full, string text)
-    {
-        var bom = File.ReadAllBytes(full) is [0xEF, 0xBB, 0xBF, ..];
-        File.WriteAllText(full, text, new UTF8Encoding(bom));
-    }
-
     /// <summary>Records a change Mason made for the user (a text edit, Keep on a knob, Keep this one) in the session, so
-    /// Changes lists it and Undo can put it back.</summary>
-    public static void Record(CodeStore store, CodeSession session, string path, string? before, string? after, string action = "Changed the design")
+    /// Changes lists it and Undo can put it back. <paramref name="mark"/> says whether the text before had a byte order mark, when another
+    /// file has its place now.</summary>
+    public static void Record(CodeStore store, CodeSession session, string path, string? before, string? after, string action = "Changed the design", bool? mark = null)
     {
         path = Normalize(path);
-        // The change joins the latest request's changes, merged per file like a model write, so Undo run and rewind go
-        // back to before that request. A session with no request yet gets a turn of its own, named by what was done.
+        // The change joins the latest request's changes, merged per file like a model write. A session with no request yet
+        // gets a turn of its own, named by what was done.
         var turn = session.Turns.LastOrDefault(t => t.Role == "user" && !t.Rewound);
         if (turn == null)
         {
             turn = new CodeTurn { Text = action, FirstActivity = session.Activities.Count, FirstCaught = session.Caught.Count, MessageIndex = session.Messages.Count };
             session.Turns.Add(turn);
         }
-        var afterHash = "";
-        try { var full = Path.Combine(session.Workspace, path); if (File.Exists(full)) afterHash = CodeProtocol.Hash(File.ReadAllBytes(full)); }
+        // The text is read without its byte order mark, and an edit here keeps the one the file has.
+        var afterHash = ""; bool marked = false;
+        try { var full = Path.Combine(session.Workspace, path); if (File.Exists(full)) { var now = File.ReadAllBytes(full); afterHash = CodeProtocol.Hash(now); marked = before != null && now is [0xEF, 0xBB, 0xBF, ..]; } }
         catch (IOException) { }
+        marked = mark ?? marked;
         int at = turn.Edits.FindIndex(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
-        if (at < 0) turn.Edits.Add(new(path, before, before != null && before.StartsWith('﻿'), afterHash));
-        else turn.Edits[at] = turn.Edits[at] with { AfterHash = afterHash };
-        var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
-        if (change == null) { change = new() { Path = path, Before = before }; session.Changes.Add(change); }
+        if (at < 0) turn.Edits.Add(new(path, before, marked, afterHash));
+        // What the user typed in the file since is where the request's part of it begins now (docs/design/review-fixes.md §2).
+        else turn.Edits[at] = CodeOwnVersions.Same(turn.Edits[at], before) ? turn.Edits[at] with { AfterHash = afterHash } : new(path, before, marked, afterHash);
+        var change = session.Changes.LastOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
+        // A file the user edited outside Mason since begins a change of its own (docs/design/review-fixes.md §2).
+        if (change != null && !CodeOwnVersions.Same(change, before)) { CodeFileEdit.Close(change); change = null; }
+        if (change == null) { change = new() { Path = path, Before = before, BeforeBom = marked }; session.Changes.Add(change); }
         else change.Decision = null;
         change.After = after ?? ""; change.AfterMissing = after == null;
         change.AfterHash = after == null ? "" : CodeProtocol.Hash(Encoding.UTF8.GetBytes(after));
+        // This edit is the user's: what Mason changes after it is a change of its own too.
+        change.Own = "";
         try
         {
             var bytes = File.Exists(Path.Combine(session.Workspace, path)) ? File.ReadAllBytes(Path.Combine(session.Workspace, path)) : null;
@@ -660,10 +674,9 @@ public static partial class CodeDesign
     public static IReadOnlyList<string> SaveSvgBlocks(string workspace, string reply, int replyNumber)
     {
         var saved = new List<string>();
-        var outDir = Path.Combine(workspace, ".mason", "out");
         foreach (var block in Blocks(reply).Where(b => b.Language == "svg" && b.Finished))
         {
-            Directory.CreateDirectory(outDir);
+            var outDir = Directory.CreateDirectory(CodePaths.InMason(workspace, "out")).FullName;
             var name = FreeName(outDir, "reply-" + replyNumber, ".svg");
             File.WriteAllText(Path.Combine(outDir, name), SafeSvg(block.Text));
             saved.Add(".mason/out/" + name);
@@ -828,6 +841,9 @@ public static class CodeDesignHandoff
         return file;
     }
 
+    /// <summary>The folder a handed-off session works in, to ask about before it is imported.</summary>
+    public static string? Folder(string json) => JsonSerializer.Deserialize<CodeSessionTransfer.Exported>(json)?.Session?.Workspace;
+
     /// <summary>The app's side: imports the handed-off session keeping its id. An id the store already has takes the
     /// newer run and comments instead of making a copy.</summary>
     public static CodeSession Import(CodeStore store, string json)
@@ -841,6 +857,7 @@ public static class CodeDesignHandoff
         if (incoming.State is "Running" or "Awaiting review") incoming.State = "Ready";
         if (store.Find(incoming.Id) is { } known)
         {
+            if (known.State is "Running" or "Awaiting review") throw new InvalidOperationException("Finish or stop the active run, then open the design again.");
             if (incoming.Updated >= known.Updated) Take(known, incoming);
             store.Save(known);
             return known;

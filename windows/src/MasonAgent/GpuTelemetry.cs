@@ -32,6 +32,9 @@ public sealed record GpuSample(DateTimeOffset At, GpuReading[] Adapters, GpuComp
     public GpuReading[] Driver { get; init; } = [];
     public double? SystemTotalGiB { get; init; }
     public double? SystemFreeGiB { get; init; }
+    /// <summary>What the prompts a llama.cpp model keeps may take of system memory (<see cref="SavedPrompts"/>). It is free for a
+    /// model; the size Mason suggests leaves it when it can.</summary>
+    public double PromptsGiB { get; init; }
 }
 
 /// <summary>Read-only NVIDIA telemetry. Never loads weights or changes driver configuration.</summary>

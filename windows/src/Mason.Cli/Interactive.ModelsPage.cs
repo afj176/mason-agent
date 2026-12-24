@@ -250,31 +250,56 @@ internal sealed partial class Interactive
 
     // ---- connections -------------------------------------------------------------------------------------------
 
-    /// <summary>/models connections [add URL]: servers found on this PC's usual ports and the saved connections; add saves
-    /// a loopback server the desktop app's Connections editor then lists too.</summary>
+    /// <summary>/models connections [add URL [MODEL]]: servers found on this PC's usual ports and the saved connections; add
+    /// saves a server with its model, which /model and the desktop app's Connections editor then list too.</summary>
     async Task ConnectionsTable(string argument)
     {
         if (argument.StartsWith("add", StringComparison.OrdinalIgnoreCase))
         {
-            var url = argument[3..].Trim();
-            if (url.Length == 0) throw new ArgumentException("Use /models connections add http://127.0.0.1:PORT/");
-            var endpoint = LocalAiClient.ValidateEndpoint(url).AbsoluteUri;
-            List<AiEndpointProfile> list; try { list = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { list = []; }
-            if (list.Any(p => p.Endpoint.TrimEnd('/').Equals(endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))) { Term.Line(Term.Paint(Term.Dim, "  Already saved: " + endpoint)); return; }
-            Store.Write("ai-connections.json", list.Append(new AiEndpointProfile { Name = new Uri(endpoint).Authority, Endpoint = endpoint }).ToList());
-            Term.Line(Term.Paint(Term.Green, "  ✓ Saved ") + endpoint + Term.Paint(Term.Dim, " · choose its model with /model"));
+            var words = argument[3..].Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (words.Length == 0) throw new ArgumentException("Use /models connections add http://127.0.0.1:PORT/ [MODEL]");
+            var endpoint = LocalAiClient.ValidateEndpoint(words[0]).AbsoluteUri;
+            await AddConnection(endpoint, words.Length > 1 ? words[1] : null);
             return;
         }
         using var client = new LocalAiClient();
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var found = await Busy("Looking for model servers on this PC…", (ct, _) => client.Detect(ct));
         double seconds = clock.Elapsed.TotalSeconds;
-        List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { saved = []; }
+        List<AiEndpointProfile> saved; string? unread = null;
+        try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (IOException e) { saved = []; unread = e.Message; }
         Term.Line();
+        if (unread != null) Term.Line(Term.Paint(Term.Yellow, "  " + unread));
         foreach (var s in found)
             Term.Line("  " + Cell(s.Name, 22) + Cell(new Uri(s.Endpoint).Authority + " · " + (s.Models.Length == 1 ? s.Models[0] : $"{s.Models.Length} models"), 48) + Term.Paint(Term.Green, $"● Answered in {seconds:0.0} s"));
         foreach (var p in saved.Where(p => p.ManagedCapability == null && !found.Any(f => p.Endpoint.StartsWith(f.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))))
             Term.Line("  " + Cell(p.DisplayName, 22) + Cell((Uri.TryCreate(p.Endpoint, UriKind.Absolute, out var u) ? u.Authority : p.Endpoint) + (p.Model.Length > 0 ? " · " + p.Model : ""), 48) + Term.Paint(Term.Dim, "○ Saved"));
-        if (found.Length == 0 && saved.Count == 0) Term.Line(Term.Paint(Term.Dim, "  No other model servers found on this PC."));
+        if (found.Length == 0 && saved.Count == 0 && unread == null) Term.Line(Term.Paint(Term.Dim, "  No other model servers found on this PC."));
+    }
+    /// <summary>A connection is a server and one of its models: the one named, else the first the server lists.</summary>
+    async Task AddConnection(string endpoint, string? model)
+    {
+        string[] others = [];
+        if (model == null)
+        {
+            using var client = new LocalAiClient();
+            var asked = await Busy("Asking " + new Uri(endpoint).Authority + " for its models…", (ct, _) => client.Check(new() { Endpoint = endpoint }, AiCapability.Models, "", ct));
+            if (asked.Models is not { Length: > 0 } models)
+                throw new InvalidOperationException((asked.State == "Unreachable" ? "Nothing answered at " + endpoint + "." : asked.State == "Passed" ? endpoint + " lists no model." : asked.Detail) +
+                    " Nothing was saved. With its model's name it can be saved without asking the server: /models connections add " + endpoint + " MODEL");
+            (model, others) = (models[0], models[1..]);
+        }
+        var list = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+        var here = list.Where(p => p.Endpoint.TrimEnd('/').Equals(endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (here.Any(p => p.Model == model)) Term.Line(Term.Paint(Term.Dim, "  Already saved: " + model + " at " + endpoint));
+        else
+        {
+            // One that was saved without a model gets it.
+            if (here.FirstOrDefault(p => p.Model.Length == 0) is { } bare) list[list.IndexOf(bare)] = bare with { Name = model, Model = model };
+            else list.Add(new() { Name = model, Endpoint = endpoint, Model = model });
+            Store.Write("ai-connections.json", list);
+            Term.Line(Term.Paint(Term.Green, "  ✓ Saved ") + model + Term.Paint(Term.Dim, " at " + endpoint + " · choose it with /model"));
+        }
+        if (others.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + Term.Clip("The server also has " + string.Join(", ", others), 100) + "\n  /models connections add " + endpoint + " MODEL saves one of them."));
     }
 }

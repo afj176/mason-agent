@@ -121,6 +121,9 @@ final class ModelsPage: ObservableObject {
 
     // The engine
     @Published var connections: [ConnectionRow] = []
+    /// Why the servers and the folders the user added can't be read.
+    @Published var unreadConnections: String?
+    @Published var unreadPlaces: String?
     @Published var connectionsRead = false
     @Published var connectionsBusy = false
     /// The servers the user added on other computers were asked too, which only the Engine tab does.
@@ -422,6 +425,7 @@ extension AppModel {
     /// The folders with what they hold.
     func readFolders() {
         modelsPage.places = LibraryPlaces.load(home: dataHome)
+        modelsPage.unreadPlaces = LibraryPlaces.problem(home: dataHome)
         modelsPage.folders = LibraryFolder.list(localModels, places: modelsPage.places)
     }
 
@@ -462,7 +466,6 @@ extension AppModel {
     func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?) {
         guard download == nil else { return }
         let files = [projector, build].compactMap { $0 }
-        let started = Date()
         let running = RunningDownload(build: build, repository: repository, projector: projector)
         let total = running.total
         modelsPage.running = running
@@ -472,17 +475,20 @@ extension AppModel {
         let already = files.reduce(Int64(0)) { $0 + PartialDownloads.received($1, repository: repository.id) }
         download = DownloadState(received: already, total: total)
         refreshPausedDownloads()
+        let meter = DownloadMeter(received: already)
+        // Comes from the download's own thread. One that arrives after the end changes nothing.
+        let show: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.download != nil else { return }
+                self.download = DownloadState(received: meter.received, total: total, bytesPerSecond: meter.bytesPerSecond, note: meter.note)
+            }
+        }
         modelsPage.downloadTask = Task {
             do {
                 var before: Int64 = 0
                 for file in files {
                     let offset = before
-                    _ = try await Hub.download(file, from: repository) { [weak self] done, _ in
-                        Task { @MainActor in
-                            let all = offset + done, seconds = Date().timeIntervalSince(started)
-                            self?.download = DownloadState(received: all, total: total, bytesPerSecond: seconds > 1 && all > already ? Double(all - already) / seconds : nil)
-                        }
-                    }
+                    _ = try await Hub.download(file, from: repository, note: { meter.say($0); show() }) { done, _ in meter.moved(to: offset + done); show() }
                     before += file.bytes
                 }
                 self.download = nil
@@ -572,6 +578,7 @@ extension AppModel {
     /// Asks the servers for their models. The panel asks only the ones on this Mac and keeps what was known of the others.
     func readConnections(onlyHere: Bool = false) {
         let page = modelsPage, all = Connections.load(home: dataHome)
+        page.unreadConnections = Connections.problem(home: dataHome)
         page.connectionsBusy = true
         if !onlyHere { page.connectionsAll = true }
         Task {

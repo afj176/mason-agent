@@ -43,7 +43,8 @@ std::string projector_for(const fs::path& weights);
 
 /// Runs a small helper program and returns what it printed, or nothing when it is missing or fails.
 /// Runs a program to its end and returns what it printed, or nothing when it failed. With a limit it is stopped, with
-/// anything it started, when the time is up or `cancel` is set. `errors` adds what it wrote to its error output.
+/// anything it started, when the time is up or `cancel` is set. `errors` adds what it wrote to its error output. A name
+/// without a folder is looked up as Mason's own programs are (programs.hpp).
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit = std::chrono::milliseconds(0), bool errors = false, const CancelToken& cancel = nullptr);
 
 /// Where new downloads go: Mason's own folder, or the one the user chose.
@@ -129,11 +130,13 @@ Release latest(const CancelToken& cancel = nullptr, bool vulkan = false, int bey
 /// Throws when a build that is too old for a model here is the newest there is.
 void require_newer(const Release& release, int beyond);
 /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
-/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept. `bytes` hears how
-/// much of the download is here.
+/// name when the build's folder is in use) and returns the llama-server path. The other builds stay until this one has
+/// answered. `bytes` hears how much of the download is here.
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr, const std::function<void(int64_t, int64_t)>& bytes = nullptr);
-/// Removes managed builds older than `kept` that no running process uses, once the new build has served a reply.
-void prune_older(const std::string& kept);
+/// Once a build Mason installed has served a reply, the ones it replaces go (docs/design/review-fixes.md §21): never a newer
+/// one, the one chosen in settings, one a running process uses, a link, or anything else in that folder. One that can't go
+/// now is left for the next time.
+void prune_older(const std::string& answered);
 
 /// The architectures a llama.cpp build can load, read from the bytes of its libllama (or llama-server when it is
 /// linked in one piece): every architecture name llama.cpp knows is stored there as text.
@@ -210,8 +213,9 @@ int load_percent(const std::string& line);
 namespace transformers {
 /// The folder holding Serve-Transformers.py: beside the program as installed, or `MASON_TRANSFORMERS_DIR`. Empty when missing.
 fs::path script_folder();
-/// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH. Empty when there is none.
-std::string python();
+/// The Python to use: `MASON_PYTHON`, the one the user chose, else the first python3 on the PATH that didn't come with
+/// `project`. Empty when there is none.
+std::string python(const std::string& project = "");
 /// Where PyTorch runs the model: an NVIDIA GPU where its driver is installed, else the CPU.
 std::string device(bool cpu_only = false);
 /// True for a folder with a model config, a tokenizer and safetensors weights.
@@ -260,6 +264,8 @@ public:
     ModelServer& operator=(const ModelServer&) = delete;
     bool running() const;
     void stop();
+    /// Waits until the servers that were stopped have ended, a few seconds at most: what they held is free again then.
+    static void wait_for_stopped(const CancelToken& cancel = nullptr);
 
     LocalModel model;
     ModelEndpoint endpoint;
@@ -277,7 +283,8 @@ public:
 private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
-                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader);
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader,
+                                                      const std::vector<std::string>& prompts);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;
@@ -359,7 +366,13 @@ struct Preferences {
     /// Where new downloads go when the user chose a folder, and where they went before: still looked in.
     std::string model_destination;
     std::vector<std::string> previous_downloads;
+    /// The defaults when the file can't be read; `problem` says so then. It isn't written over (docs/design/review-fixes.md §26).
     static Preferences load();
+    static std::string problem();
+    /// For what the user looks at, and for what they change: these throw when the file can't be read.
+    static Preferences read();
+    static Preferences to_change();
+    /// Pass true for what the user changes: it throws when it can't be saved.
     void save(bool report_failure = false) const;
 };
 

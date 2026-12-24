@@ -1,8 +1,10 @@
 // Sessions: the conversation with the model, what the tools did, and what each request changed.
 #pragma once
+#include <functional>
 #include <mutex>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "util.hpp"
 
@@ -24,7 +26,9 @@ Permission permission_from_key(const std::string& key);
 
 struct ToolCall {
     std::string id, name;
-    std::string arguments;  ///< JSON object text, exactly as the model produced it.
+    std::string arguments;  ///< JSON object text, as the model produced it.
+    /// The reply stopped inside this call, so it is not run (docs/design/review-fixes.md §6). Known while the step runs only.
+    bool cut = false;
 };
 
 struct ChatMessage {
@@ -44,6 +48,8 @@ struct Activity {
     std::string image = "";
     /// For delegate_task: the helper's card as JSON (helpers::Card), updated while the helper works.
     std::string helper = "";
+    /// For a denied step a saved rule refused: "Denied by project rule · git push".
+    std::string rule = "";
 };
 
 /// Something Mason caught and dealt with during a run: a repaired reply, a stopped loop, a corrected path.
@@ -98,11 +104,12 @@ struct RunEnding {
 struct EndingStyle {
     std::string glyph, tone, headline, cause;
 };
-/// The one table of endings: done, question, model_loop, model_stuck, step_limit, time_limit, blocked,
-/// stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
+/// The one table of endings: done, question, model_loop, model_stuck, step_limit, time_limit, model_dropped, empty_reply,
+/// blocked, stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
 std::optional<EndingStyle> ending_style(const std::string& code);
-/// Whether Continue resumes a run that ended this way: the step and time limits, and a model server that kept dropping.
-inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped"; }
+/// Whether Continue resumes a run that ended this way: the step and time limits, a model server that kept dropping, and a
+/// model that sent no answer.
+inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "empty_reply"; }
 /// The line said after an ending's detail, or empty when the ending has none.
 std::string ending_hint(const std::string& code, bool terminal = true);
 
@@ -115,10 +122,34 @@ struct FileChange {
     std::string before_blob = "", after_blob = "";
     bool after_missing = false;  ///< A command deleted the file.
     bool by_command = false;     ///< A command, not an edit tool, made the change.
+    /// Mason looked at everything in the folder before the command ran, ignored files too, so a file it made is new
+    /// (docs/design/review-fixes.md §2). Sessions of Mason 2.38 and earlier don't say so.
+    bool noted = false;
+    /// Set when someone else wrote the file between two of the request's steps: what it was then, as text or by its name
+    /// in the blob store (neither: there was no file). The change begins there, so nothing that takes it back goes past
+    /// what the user wrote (docs/design/review-fixes.md §2).
+    struct Version {
+        std::optional<std::string> text;
+        std::string blob = "";
+    };
+    std::optional<Version> since = std::nullopt;
+    /// The user's own step, in the Design tab: what Mason does to the file after it is a change of its own.
+    bool yours = false;
+    /// The file could be run when it was last taken away, by the request or by an undo: brought back, it can be again.
+    bool executable = false;
 
-    bool opaque() const { return !before_blob.empty() || !after_blob.empty(); }
+    /// before_blob of a file whose earlier version could not be read from Git. No blob has this name.
+    static constexpr const char* kLost = "lost";
+    bool lost() const { return before_blob == kLost; }
+    /// The text the change begins with.
+    const std::optional<std::string>& from() const { return since ? since->text : before; }
+    bool opaque() const { return !(since ? since->blob : before_blob).empty() || !after_blob.empty(); }
+    /// Whether the change begins at a file the user saved while the request ran.
+    bool from_saved() const { return since && (since->text || !since->blob.empty()) && (since->text != before || since->blob != before_blob); }
     bool created() const { return !before && before_blob.empty(); }
     bool deleted() const { return after_missing; }
+    /// Whether this change left the file as this version: its text, or its name in the blob store; neither is no file.
+    bool left(const std::string* text, const std::string& blob = "") const;
 };
 
 /// A message sent while a request was running. A steering message joins the running request before its next model
@@ -142,14 +173,40 @@ struct TurnNote {
 /// (small-model-harness.md §6).
 inline constexpr const char* kNoteState = "note";
 
+/// The files a request leaves out of its commit ("Also commit after each run"): they hold uncommitted changes that aren't
+/// Mason's (other_changes.hpp).
+struct OtherChanges {
+    /// By their path from the project, each with the commit that was current when these changes were noticed: a
+    /// `git commit` after it that has the file took them in. Nothing when that can't be said, as with a file that was only
+    /// staged in part.
+    std::map<std::string, std::optional<std::string>> files;
+    /// False when the folder was no Git repository when the request began, so nothing in it was uncommitted.
+    bool repository = true;
+    /// The project was a folder inside the repository. A repository that the request makes of it is another one.
+    bool inside = false;
+};
+
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
     /// Messages the user sent to steer this request while it ran, in order (docs/design/agent-loop.md §7).
     std::vector<std::string> steering;
     std::vector<FileChange> changes;
+    /// What the user changed in the Design tab after this request. It is in the Changes list, but it isn't the request's,
+    /// so undoing or rewinding that leaves these files as they are (docs/design/review-fixes.md §2).
+    std::vector<FileChange> design = {};
+    /// Files whose content could not be read any more after a command (too large, a link, no access), each with what it
+    /// was before. They are in no list; Undo compares them with the folder and names the ones that differ
+    /// (docs/design/review-fixes.md §2).
+    std::vector<FileChange> unread = {};
     bool undone = false;
+    /// The place of this request's undo among all undos in the session, counted up; nothing when it is not undone, or when
+    /// a version undid it that kept no order (docs/design/review-fixes.md §2).
+    std::optional<int> undo_number = std::nullopt;
     size_t first_activity = 0;
+    /// Where this request's messages begin in the conversation (turn_places.hpp); nothing in sessions saved before it was
+    /// kept.
+    std::optional<std::ptrdiff_t> first_message = std::nullopt;
     /// What Mason caught during this request.
     std::vector<Caught> caught;
     /// Steps a stopped loop would have used up to the step limit; 0 when none was stopped.
@@ -167,12 +224,26 @@ struct Turn {
     /// The generation speed of this request's last reply, when its server reported one; it goes on the model's record
     /// when the request ends and is not kept with the session.
     double tokens_per_second = 0;
+
+    /// Nothing when "Also commit after each run" was off, or when Git couldn't say.
+    std::optional<OtherChanges> others = std::nullopt;
+
+    /// What the Changes list has of it, in order: its own changes, unless it is undone, and then (`tab`) the user's.
+    std::vector<const FileChange*> listed(bool tab = true) const;
+    /// Whether an undo has something to put back or to name.
+    bool touched_files() const { return !changes.empty() || !unread.empty(); }
+    /// Adds what a step did to a file (add_change). The first version the file had in this request stays, so Undo goes
+    /// back to that.
+    void add(FileChange change);
+    /// Adds a file to `unread`. The first version it had in this request stays.
+    void add_unread(const FileChange& file);
 };
 
 /// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's
 /// version it was decided on, so a later change to the file asks again.
 struct FileDecision {
     std::string path, state, version;
+    bool operator==(const FileDecision&) const = default;
 };
 
 /// A note on one line of a file. `revision` is the file's SHA-256 when the note was made; a note on a line the
@@ -189,6 +260,7 @@ struct ReviewComment {
     std::string selector = "", description = "";
     double x = 0, y = 0;
     bool design() const { return !selector.empty(); }
+    bool operator==(const ReviewComment&) const = default;
 };
 
 struct MilestoneReceipt {
@@ -196,6 +268,7 @@ struct MilestoneReceipt {
     std::string at = now_iso();
     std::string revision, detail;
     bool manual = false;  ///< True when a person recorded what they saw; false when a workflow passed.
+    bool operator==(const MilestoneReceipt&) const = default;
 };
 
 /// One step of a saved plan: what it decides, the files it covers, what must come first, and how it is checked
@@ -206,6 +279,7 @@ struct Milestone {
     std::vector<std::string> files, depends_on;
     std::string workflow;
     std::optional<MilestoneReceipt> receipt;
+    bool operator==(const Milestone&) const = default;
 };
 
 /// What the model asked the user and is waiting on (docs/design/asks.md): a question from ask_user, with its short
@@ -239,6 +313,9 @@ struct Session {
     std::vector<Activity> activities;
     std::vector<Turn> turns;
     int prompt_tokens = 0;
+    /// Set when no summary came, or when the prompt was still large after one: it has to grow to this before another is
+    /// asked for. Known while Mason runs only.
+    int summary_again_at = 0;
     /// Told to the model with the next request: what the user undid or redid outside the conversation.
     std::string pending_note;
     /// A note Mason suggested with suggest_note in the latest request, until the user keeps or dismisses it.
@@ -248,6 +325,14 @@ struct Session {
     /// Messages a compaction replaced with a summary, oldest first.
     std::vector<ChatMessage> archived;
     int compactions = 0;
+    /// What stands for the messages that the latest compaction took out: the summary, and the list of the newest requests
+    /// written after it. It is part of the first message after them, and is kept here for a rewind that takes that
+    /// message away.
+    struct Earlier {
+        std::string summary, requests;
+        std::string text() const { return summary + requests; }
+    };
+    std::optional<Earlier> earlier = std::nullopt;
     /// Follow-ups waiting their turn, oldest first. "/queue" resumes them after a stop.
     std::vector<FollowUp> pending_input;
     /// Comments on lines of the project, sent with the next request.
@@ -305,10 +390,27 @@ bool untouched(const Session& session);
 /// disk, and New session in that project opens it again.
 bool listed_in_sidebar(const Session& session, const std::string& open_id);
 
+/// What the end of a session's row in the list says.
+enum class RowMark { None, NeedsYou, Working, Review };
+/// A session needs the user while its running request asks something (`asking` is that session), while its background run
+/// needs an OK (`waiting`), or when its last answer was a question. That goes before everything else: the question shows
+/// nowhere but there (docs/design/review-fixes.md §5). `running` is the session whose request runs, or empty.
+RowMark row_mark(const Session& session, const std::string& running, const std::string& asking, const std::set<std::string>& waiting, bool review);
+
 json message_json(const ChatMessage& message);
 ChatMessage message_from_json(const json& item);
 json to_json(const Session& session);
 Session session_from_json(const json& value);
+
+/// Adds what a step did to a file to the session's latest request.
+void add_change(Session& session, FileChange change);
+
+/// What a finished request has to say besides its check, on one line: what became of "Also commit after each run", for
+/// one. Empty when there is nothing, and for a request that ended in another way.
+std::string finished_note(const Session& session);
+
+/// What the user changed in a session, to be made in another copy of it (session_changes.hpp).
+using SessionChange = std::vector<std::function<void(Session&)>>;
 
 /// Sessions as one JSON file each, written atomically. A session interrupted mid-run is marked so on load; nothing is replayed.
 /// Sessions are written on a background thread, newest first: a save replaces any write of the same session still
@@ -329,12 +431,32 @@ public:
     std::string take_write_error(const std::string& id);
     /// Newest first, as the index has them: a session not opened yet is `partial` (its summary only).
     const std::vector<Session>& listing() const { return sessions_; }
+    /// The names of the files that can't be read as a session. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    std::vector<std::string> unreadable() const;
+    /// What a list of sessions says about them: "1 session could not be read: NAME.json". Empty when there are none.
+    std::string unreadable_words() const;
     /// The whole session, read from disk when only its summary was loaded.
     std::optional<Session> load(const std::string& id);
     /// A store that keeps its sessions in memory only, for a helper's private conversation. It reads nothing from disk.
     static std::unique_ptr<SessionStore> in_memory(fs::path home);
     /// Reads one session from disk again (another process may have written it), or adds it when it is new here.
     std::optional<Session> reload(const std::string& id);
+
+    /// Makes a session this program's to change (docs/design/review-fixes.md §14): false while another program has it
+    /// open. It stays so until `leave`, and at the latest until the program ends. Saving a session takes it too.
+    bool take(const std::string& id);
+    /// Whether this program has it, and whether another one does.
+    bool has(const std::string& id) const;
+    bool elsewhere(const std::string& id) const;
+    /// Leaves every session but these to other programs, once what was saved is on disk. Returns the ones it left.
+    std::vector<std::string> leave(const std::set<std::string>& keep = {});
+    /// Takes a session and reads it from disk again, as the program that had it before may have changed it. Throws
+    /// while another program has it open; nothing when it can't be read.
+    std::optional<Session> open(const std::string& id);
+    /// The newest session of a folder that no other program has open, opened: with `used` the last one with requests,
+    /// otherwise one that waits for its first. `skipped` gets the titles of the newer ones that are open elsewhere.
+    std::optional<Session> open_newest(const std::string& workspace, bool used, std::vector<std::string>& skipped);
     const fs::path& home() const { return home_; }
     const fs::path& folder() const { return folder_; }
     /// Newest first, every one whole (each partial one is read now).
@@ -344,6 +466,13 @@ public:
     Session create(const std::string& workspace, Permission permission = Permission::ReviewEdits);
     void save(Session& session);
     void remove(const std::string& id);
+    /// The user changed the session while a run works on a copy of its own (docs/design/review-fixes.md §19). The change
+    /// is written into what was saved last, and goes into every copy saved until end_run.
+    void change_during_run(const Session& before, const Session& after);
+    /// The run's copy as the user should see it: with what they changed meanwhile.
+    Session with_changes(Session session) const;
+    /// The run is over: its copy gets what the user changed meanwhile, and is saved with it.
+    void end_run(Session& session);
 
 private:
     SessionStore(fs::path home, bool persist);
@@ -353,8 +482,18 @@ private:
     /// The latest saved copy of each session: kept for a store in memory, shared with the writer otherwise.
     std::map<std::string, std::shared_ptr<const Session>> kept_;
     mutable std::map<std::string, std::weak_ptr<const Session>> recent_;
+    mutable std::set<std::string> unreadable_;
+    /// A session that can't be read is listed no more, and its file is named when it is there. Called with lock_ held.
+    void leave_out(const std::string& id) const;
     /// The whole session for `stub`, from the latest save or from disk. Called with lock_ held.
     std::optional<Session> whole(const Session& stub) const;
+    std::optional<Session> read_again(const std::string& id, bool interrupted);
+    fs::path lock_file(const std::string& id) const { return folder_ / (id + ".lock"); }
+    bool running_elsewhere(const Session& session) const;
+    /// What the user changed in the sessions runs work on, oldest first.
+    std::map<std::string, std::vector<SessionChange>> meanwhile_;
+    /// Saves this copy as it is. Called with lock_ held.
+    void write(Session& session);
     /// The app saves from the engine thread and the main thread; saving, creating and removing take this lock.
     mutable std::mutex lock_;
 };

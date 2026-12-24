@@ -71,7 +71,7 @@ public sealed partial class MainWindow
             "<FontIcon Glyph='{Binding Glyph}' FontSize='14' Opacity='.8'/><TextBlock Grid.Column='1' Text='{Binding Label}' TextTrimming='CharacterEllipsis' VerticalAlignment='Center'/><TextBlock Grid.Column='2' Text='{Binding Kind}' FontSize='12' Opacity='.6' VerticalAlignment='Center'/></Grid></DataTemplate>");
         // Open the list once focus has settled; the box closes it again while it is still taking focus.
         // Open the full list when the text field itself takes focus; focus moving onto a suggestion must not reopen it.
-        titleSearch.GotFocus += (_, e) => { if (e.OriginalSource is not TextBox || titleSearchClosing) return; titleHits = TitleHits(); FilterTitleSearch(); DispatcherQueue.TryEnqueue(() => titleSearch.IsSuggestionListOpen = true); };
+        titleSearch.GotFocus += (_, e) => { if (e.OriginalSource is not TextBox || titleSearchClosing) return; titleHits = TitleHits(); FilterTitleSearch(); DispatcherQueue.Later(() => titleSearch.IsSuggestionListOpen = true); };
         titleSearch.TextChanged += (_, e) => { if (e.Reason == AutoSuggestionBoxTextChangeReason.UserInput) FilterTitleSearch(); };
         titleSearch.SuggestionChosen += (_, _) => { /* keep the typed text; QuerySubmitted runs the choice */ };
         titleSearch.QuerySubmitted += (_, e) =>
@@ -132,7 +132,7 @@ public sealed partial class MainWindow
         paletteLayer.Visibility = Visibility.Collapsed;
         if (pages.TryGetValue(currentRoute, out var page) && page is Control control) control.Focus(FocusState.Programmatic);
         else sidebar.Focus(FocusState.Programmatic);
-        DispatcherQueue.TryEnqueue(() => { titleSearch.IsSuggestionListOpen = false; titleSearchClosing = false; });
+        DispatcherQueue.Later(() => { titleSearch.IsSuggestionListOpen = false; titleSearchClosing = false; });
     }
 
     void FilterTitleSearch()

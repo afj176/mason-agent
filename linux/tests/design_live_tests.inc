@@ -466,6 +466,8 @@ static void test_design_live_system() {
     }
     SessionStore store(box.home);
     Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+    session.turns.emplace_back();
+    session.turns.back().request = "Which colours are there?";
     const std::vector<std::string> written = design::write_system(workspace, session, state.proposal(), "Shop");
     CHECK(!fs::exists(box.project / ".mason/design-proposal"));
     CHECK(written == (std::vector<std::string>{"design/DESIGN.md", "design/tokens.css"}));
@@ -476,6 +478,9 @@ static void test_design_live_system() {
     for (const char* section : {"## Purpose", "## Colours", "## Type", "## Spacing", "## Components", "## Do and don't"}) CHECK(doc.find(section) != std::string::npos);
     CHECK(session.pending_note.find("You kept") != std::string::npos);
     CHECK(state.now()->system && state.now()->system->name == "Shop");
+    // The thread has its card under the latest request.
+    const std::optional<design::SystemCard> card = design::system_card(session.turns.back(), *state.now(), workspace.root());
+    CHECK(session.turns.size() == 1 && card && card->headline == "Made the Shop design system");
 
     // Off-system: colours and fonts in a frame that the system does not have.
     const std::vector<design::Token> system = design::tokens_of(":root{--color-brand:#3b5bdb;--font-body:Inter, sans-serif}");
@@ -543,6 +548,45 @@ static void test_design_live_versions() {
     for (const auto& entry : fs::directory_iterator(box.project / ".mason/design-versions/design__home.html")) files += entry.path().filename() != "index.json";
     CHECK(files == 51);
     CHECK_THROWS(design::version_text(workspace.root(), "design/home.html", "../../secret"));
+    // A repository can bring its own list: what it names besides Mason's versions is neither opened nor deleted.
+    {
+        const fs::path outside = box.home / "outside";
+        const std::string there = "20250101-000000-000-you.html", own = ".mason/design-versions/design__own.html/";
+        fs::create_directories(outside / "years");
+        write_file_atomic(outside / "years" / "thesis.txt", "the only copy");
+        write_file_atomic(outside / "notes.txt", "mine");
+        const std::string up = "../../../" + fs::relative(outside, box.project).string() + "/";
+        std::vector<std::string> named = {up + "years", up + "notes.txt", (outside / "notes.txt").string(), up + there};
+        for (int i = 0; i < 51; i++) named.push_back("x" + std::to_string(i) + ".html");
+        named.push_back(there);
+        json list_there = json::array();
+        for (size_t i = 0; i < named.size(); i++) list_there.push_back({{"file", named[i]}, {"at", "2025-01-01T00:00:" + std::string(i < 10 ? "0" : "") + std::to_string(i) + ".000Z"}, {"who", "you"}, {"request", ""}, {"name", nullptr}});
+        box.write(own + there, "theirs");
+        box.write(own + "index.json", list_there.dump());
+        std::vector<design::Version> brought = design::versions(workspace.root(), "design/own.html");
+        CHECK(brought.size() == 1 && brought[0].file == there && design::version_text(workspace.root(), "design/own.html", there) == "theirs");
+        CHECK_THROWS(design::version_text(workspace.root(), "design/own.html", "x0.html"));
+        CHECK(!design::save_version(workspace.root(), "design/own.html", "new", "mason", "New").empty());
+        CHECK(design::versions(workspace.root(), "design/own.html").size() == 2 && json::parse(box.read(own + "index.json")).size() == 2);
+        CHECK(fs::exists(outside / "years" / "thesis.txt") && fs::exists(outside / "notes.txt"));
+        // Where a link leads out of the project, nothing is read or written.
+        fs::create_directory_symlink(outside, box.project / ".mason/design-versions/design__led.html");
+        write_file_atomic(outside / "index.json", list_there.dump());
+        write_file_atomic(outside / there, "a file of the user's");
+        CHECK(design::save_version(workspace.root(), "design/led.html", "new", "mason", "New").empty() && design::versions(workspace.root(), "design/led.html").empty());
+        CHECK_THROWS(design::version_text(workspace.root(), "design/led.html", there));
+        CHECK(std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 4);
+        // Neither is a single file that is such a link, nor a picture saved.
+        fs::create_symlink(outside / "notes.txt", box.project / own / "20250102-000000-000-you.html");
+        CHECK_THROWS(design::version_text(workspace.root(), "design/own.html", "20250102-000000-000-you.html"));
+        fs::create_directory_symlink(outside, box.project / ".mason/out");
+        const std::string picture = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>\n```";
+        CHECK_THROWS(design::save_reply_pictures(workspace, picture, 1));
+        CHECK(design::save_reply_pictures(workspace, "No picture.", 1).empty());
+        CHECK(std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 4);
+        fs::remove(box.project / ".mason/out");
+        fs::remove(box.project / ".mason/design-versions/design__led.html");
+    }
     // Restore: written back as a user change, Undo and the model told, versioned.
     const size_t changes_before = session.turns.back().changes.size();
     design::restore_version(workspace, session, "design/home.html", list.back().file);
@@ -557,6 +601,77 @@ static void test_design_live_versions() {
     list = design::versions(workspace.root(), "design/home.html");
     CHECK(box.read("design/home.html") == "<h1>Two</h1>" && list[0].who == "you" && starts_with(list[0].request, "Kept "));
     CHECK(std::any_of(list.begin(), list.end(), [](const design::Version& item) { return item.request.find("Variant") != std::string::npos; }));
+}
+
+/// What is in a file that isn't UTF-8 text, or is too large to read, can't be kept for Undo. So nothing in the tab writes
+/// over such a file or moves it.
+static void test_design_live_unreadable() {
+    const std::string page = "design/home.html", second = "design/home.v2.html", third = "design/home.v3.html", rules = "design/DESIGN.md", tokens = "design/tokens.css";
+    for (const auto& [why, more] : std::vector<std::pair<std::string, std::string>>{{"is not UTF-8 text.", "\xFC"}, {"is larger than 2 MiB.", std::string(Workspace::kMaxFileBytes, ' ')}}) {
+        // A project with a page, two variants of it and a design system, of which Mason can't read `unread`.
+        struct Project {
+            Sandbox box;
+            Workspace workspace{box.project.string()};
+            SessionStore store{box.home};
+            Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+            std::map<std::string, std::string> files() const {
+                std::map<std::string, std::string> all;
+                for (const auto& entry : fs::recursive_directory_iterator(box.project)) {
+                    if (entry.is_regular_file()) all[entry.path().string()] = read_file(entry.path());
+                }
+                return all;
+            }
+        };
+        const auto make = [&](const std::string& unread) {
+            auto made = std::make_unique<Project>();
+            for (const auto& [path, text] : std::vector<std::pair<std::string, std::string>>{{page, "<style>:root { --gap: 8px; }</style><h1>Hi</h1>"}, {second, "<h1>Hi there</h1>"}, {third, "<h1>Hey</h1>"},
+                                                                                             {rules, "# Shop design system\n"}, {tokens, ":root { --accent: #2563eb; }\n"}}) {
+                made->box.write(path, path == unread ? text + more : text);
+            }
+            design::save_version(made->workspace.root(), page, "<h1>Old</h1>", "mason", "Draw it");
+            return made;
+        };
+        using Act = std::function<void(const Workspace&, Session&)>;
+        const auto refuses = [&](const std::string& name, const std::string& unread, const Act& act) {
+            const std::unique_ptr<Project> project = make(unread);
+            const std::map<std::string, std::string> files = project->files();
+            const std::string recorded = to_json(project->session).dump();
+            std::string said;
+            try {
+                act(project->workspace, project->session);
+            } catch (const std::exception& error) {
+                said = error.what();
+            }
+            const int before = failures;
+            CHECK(said == unread + " " + why);
+            CHECK(project->files() == files);
+            CHECK(to_json(project->session).dump() == recorded);
+            if (failures != before) std::cerr << "    " << name << ", " << unread << " " << why << " Said: " << said << "\n";
+        };
+        const design::Values accent = {{"--accent", "#112233"}};
+        refuses("Restore", page, [&](const Workspace& workspace, Session& session) { design::restore_version(workspace, session, page, design::versions(workspace.root(), page)[0].file); });
+        for (const std::string& unread : {page, second, third}) refuses("Keep this one", unread, [&](const Workspace& workspace, Session& session) { design::keep_variant(workspace, session, page, second); });
+        for (const std::string& unread : {rules, tokens}) {
+            refuses("Done in the review", unread, [&](const Workspace& workspace, Session& session) { design::write_system(workspace, session, {{"colour", "Accent", "--accent", "#112233", ""}}, "Shop"); });
+        }
+        for (const std::string& unread : {page, tokens}) {
+            refuses("Keep on two knobs", unread, [&](const Workspace& workspace, Session& session) { design::keep_knobs(workspace, session, {{page, {{"--gap", "9px"}}}, {tokens, {{"--accent", "#112233"}}}}); });
+        }
+        refuses("Keep on Look", tokens, [&](const Workspace& workspace, Session& session) { design::keep_look(workspace, session, tokens, accent); });
+        refuses("Use 72 px", page, [&](const Workspace& workspace, Session& session) { design::use_match(workspace, session, {"72 px", "--big", 72, {second, page}}); });
+        refuses("Edit text", page, [&](const Workspace& workspace, Session& session) { design::edit_text(workspace, session, page, "Hi", "Hello"); });
+        refuses("Link to…", page, [&](const Workspace& workspace, Session& session) { design::link_element(workspace, session, page, "h1", "Hi", second); });
+
+        // Only what is changed has to be readable.
+        const std::unique_ptr<Project> one = make(tokens);
+        CHECK(design::keep_knobs(one->workspace, one->session, {{page, {{"--gap", "9px"}}}}) == std::vector<std::string>{page});
+        CHECK(one->box.read(page) == "<style>:root { --gap: 9px; }</style><h1>Hi</h1>");
+        // Apply myself skips what it can't write, and says so.
+        const std::unique_ptr<Project> two = make(page);
+        const std::map<std::string, std::string> files = two->files();
+        const design::Applied applied = design::apply_adjustments(two->workspace, two->session, {{page, "h1", "Hi", "color", "#000", "#333"}});
+        CHECK(applied.written.empty() && applied.skipped == std::vector<std::string>{"h1 color"} && two->files() == files && two->session.turns.empty());
+    }
 }
 
 // 6. Start: the panel's choices end up in the request; the CLI prompt.

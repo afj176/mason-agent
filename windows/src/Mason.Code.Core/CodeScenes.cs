@@ -51,7 +51,14 @@ public static partial class CodeScenes
 
     /// <summary>The workspace path a call worked on, normalised to forward slashes, or null.</summary>
     public static string? PathOf(CodeActivity activity) => Argument(activity, "path") is { Length: > 0 } path ? Normalize(path) : null;
-    public static string Normalize(string path) => path.Replace('\\', '/').TrimStart('.', '/') is { Length: > 0 } trimmed ? trimmed : path.Replace('\\', '/');
+    public static string Normalize(string path) => Inside(path) is { Length: > 0 } trimmed ? trimmed : path.Replace('\\', '/');
+    /// <summary>A path with /, without the ./, ../ and / it starts with. The first dot of a name such as .gitignore stays.</summary>
+    internal static string Inside(string path)
+    {
+        path = path.Replace('\\', '/');
+        while (path.StartsWith('/') || path.StartsWith("./", StringComparison.Ordinal) || path.StartsWith("../", StringComparison.Ordinal)) path = path[(path.IndexOf('/') + 1)..];
+        return path is "." or ".." ? "" : path;
+    }
 
     /// <summary>A string argument of the call, or null when the arguments do not have it.</summary>
     public static string? Argument(CodeActivity activity, string name)
@@ -107,7 +114,7 @@ public static partial class CodeScenes
             case CodeSceneKind.Helper:
                 return items.Length == 1 ? "Helper · " + (Argument(items[0], "task") is { } task ? task.ReplaceLineEndings("\n").Split('\n')[0] : "task") : $"{items.Length} helpers";
             default:
-                return items.Length == 1 ? items[0].Tool.Replace('_', ' ') : $"{items.Length} other steps";
+                return items.Length > 1 ? $"{items.Length} other steps" : items[0].Tool == CodeCommitStart.Tool ? CodeActivityText.Command(items[0]) : items[0].Tool.Replace('_', ' ');
         }
     }
 
@@ -123,6 +130,8 @@ public static partial class CodeScenes
             {
                 // A command that could not run keeps its runtime failure and shows no exit code.
                 if (root.TryGetProperty("Failure", out var failure) && failure.ValueKind == JsonValueKind.Object) exit = null;
+                // Nor does one Mason stopped at its time limit; its output says so.
+                else if (root.TryGetProperty("TimedOut", out var over) && over.ValueKind == JsonValueKind.True) exit = null;
                 else if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
                 if (root.TryGetProperty("Truncated", out var clipped) && clipped.ValueKind is JsonValueKind.True) truncated = true;
                 output = CodeActivityText.Result(activity);
@@ -134,7 +143,7 @@ public static partial class CodeScenes
         if (passed == null && Count(output, UnittestRan()) is { } ran)
         {
             var broken = UnittestFailed().Match(output);
-            int bad = broken.Success ? broken.Groups["n"].Captures.Sum(c => int.Parse(c.Value)) : 0;
+            int bad = broken.Success ? broken.Groups["n"].Captures.Sum(c => int.TryParse(c.Value, out int n) && n < 1_000_000 ? n : 0) : 0;
             passed = ran - bad; failed ??= bad > 0 ? bad : null;
         }
         var failures = output.Replace("\r\n", "\n").Split('\n')

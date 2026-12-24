@@ -9,7 +9,7 @@ public sealed partial class MainWindow
     FrameworkElement ExperimentReview(CodeSession session,CodeWorkspace scope,CodeViewerEntry entry)
     {
         var origin=session.Experiment??throw new InvalidOperationException("Open an experiment session.");
-        var parent=codeStore!.Sessions.Single(s=>s.Id==origin.Session && s.Workspace.Equals(origin.Parent,StringComparison.OrdinalIgnoreCase));
+        var parent=codeStore!.Sessions.FirstOrDefault(s=>s.Id==origin.Session && s.Workspace.Equals(origin.Parent,StringComparison.OrdinalIgnoreCase))??throw new InvalidOperationException("The session this experiment was made from can't be found.");
         var files=new ComboBox{Header="Changed file",HorizontalAlignment=HorizontalAlignment.Stretch};
         var list=new ComboBox{Header="Hunk",HorizontalAlignment=HorizontalAlignment.Stretch};
         var preview=new TextBox{IsReadOnly=true,AcceptsReturn=true,MaxHeight=360,TextWrapping=TextWrapping.NoWrap};
@@ -43,7 +43,7 @@ public sealed partial class MainWindow
             var hunk=hunks[index];
             var dlg=new ContentDialog{Title="Apply reviewed change?",XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,
                 Content=CodeNote(path+"\n"+hunk.Title+"\nDestination: "+parent.Workspace),PrimaryButtonText="Apply hunk",CloseButtonText="Cancel"};
-            if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(await ShowDialog(dlg)!=ContentDialogResult.Primary)return;
             await CodeExperiment.Apply(new CodeWorkspace(branch.Workspace),branch.Experiment!,path,hunk.Id,entry.Cancellation.Token);
             status.Text="Applied "+path+" to "+parent.Workspace;
         }));

@@ -309,6 +309,9 @@ menubutton.composer-icon > button, button.composer-icon { min-width: 28px; min-h
 .segmented { min-height: 28px; border-radius: 6px; background: alpha(@view_fg_color, 0.05); padding: 2px; }
 .segmented > button.segment { min-height: 24px; padding: 0 10px; border-radius: 5px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 .segmented > button.segment:checked { background: @card_bg_color; color: @window_fg_color; font-weight: 500; box-shadow: 0 1px 1px alpha(black, 0.06); }
+/* The row that adds a saved rule: its choices are as high as the text box and the button beside them. */
+.rule-line .segmented { min-height: 30px; }
+.rule-line .segmented > button.segment { min-height: 30px; font-size: 13px; }
 menubutton.composer-chip > button, button.composer-chip { min-height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 menubutton.thinking-chip > button { min-height: 26px; border: 1px solid @mason_seam; }
 menubutton.composer-chip > button:hover, button.composer-chip:hover { background: alpha(@view_fg_color, 0.05); }
@@ -547,8 +550,8 @@ button.table-sort { min-height: 0; padding: 0; font-size: 12px; font-weight: 600
 .block-footer { min-height: 30px; padding: 0 12px; border-top: 1px solid alpha(@view_fg_color, 0.05); }
 .block-footer-text { font-size: 12px; color: @mason_muted; }
 .block-footer button { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }
-.block-problem { font-size: 12px; color: @error_color; padding: 8px 12px 0 12px; }
 .block-note { font-size: 12px; color: @mason_muted; padding: 8px 12px 0 12px; }
+.code-body + .block-note { padding: 0 12px 10px 12px; }
 .block-drawing { padding: 10px 12px; }
 .block-picture { padding: 10px 12px; }
 .code-body { padding: 10px 12px; }

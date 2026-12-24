@@ -1,7 +1,10 @@
 #include "model_memory.hpp"
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
+#include "numbers.hpp"
 #include "planning.hpp"
+#include "rx.hpp"
+#include "saved_prompts.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -11,7 +14,6 @@
 #include <cmath>
 #include <fstream>
 #include <map>
-#include <regex>
 #include <set>
 
 namespace mason {
@@ -36,21 +38,15 @@ std::string without_period(std::string text) {
     return text;
 }
 
-std::string fixed(double value, int decimals) {
-    char buffer[64];
-    std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
-    return buffer;
-}
-
 }  // namespace
 
 // ---- reading metadata --------------------------------------------------------------------------------------------
 
 std::vector<fs::path> gguf_parts(const fs::path& file) {
-    static const std::regex part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
-    std::smatch match;
+    static const rx::regex part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
+    rx::smatch match;
     const std::string name = file.filename().string();
-    if (!std::regex_match(name, match, part)) return {file};
+    if (!rx::regex_match(name, match, part)) return {file};
     const int count = std::stoi(match[3].str());
     std::vector<fs::path> parts;
     std::error_code failure;
@@ -206,7 +202,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
             const double state_bytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2;
             profile.kv_bytes_per_token = (attention + mtp) * kv_heads * (key_length + value_length) * 2;
             profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
-            profile.basis = "Qwen hybrid: " + fixed(attention, 0) + " full-attention + " + fixed(recurrent, 0) + " recurrent layers; " + fixed(mtp, 0) +
+            profile.basis = "Qwen hybrid: " + fixed_text(attention, 0) + " full-attention + " + fixed_text(recurrent, 0) + " recurrent layers; " + fixed_text(mtp, 0) +
                             " optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding";
             return profile;
         }
@@ -252,7 +248,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
         }
         profile.kv_bytes_per_token = cached_heads * (key_length + value_length) * 2;
         profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
-        profile.basis = recurrent_layers > 0 || kv_map ? "GGUF header: " + fixed(attention_layers, 0) + " layers keep a per-token cache, " + fixed(recurrent_layers, 0) +
+        profile.basis = recurrent_layers > 0 || kv_map ? "GGUF header: " + fixed_text(attention_layers, 0) + " layers keep a per-token cache, " + fixed_text(recurrent_layers, 0) +
                                                               " recurrent layers keep a fixed state. FP16 KV cache and bounded prompt batching"
                                                         : "GGUF file size, FP16 KV cache and bounded prompt batching";
         return profile;
@@ -289,7 +285,7 @@ std::string precision_label(const MemoryProfile& profile, const std::string& fil
     if (quant.empty()) quant = quant_in_name(file_name);
     const std::optional<double> bits = profile.bits_per_weight();
     if (!bits) return quant;
-    return (quant.empty() ? "" : quant + " · ") + fixed(*bits, 1) + " bits/weight";
+    return (quant.empty() ? "" : quant + " · ") + fixed_text(*bits, 1) + " bits/weight";
 }
 
 std::string precision_warning(const MemoryProfile& profile) {
@@ -346,7 +342,7 @@ MemoryProfile read_transformers_profile(const fs::path& folder) {
             header_budget -= static_cast<int64_t>(size);
             std::string header(static_cast<size_t>(size), '\0');
             in.read(header.data(), static_cast<std::streamsize>(size));
-            if (!in) throw Invalid{};
+            if (!in || nests_too_deep(header)) throw Invalid{};
             const json tensors = json::parse(header);
             if (!tensors.is_object()) throw Invalid{};
             for (const auto& [name, tensor] : tensors.items()) {
@@ -455,6 +451,7 @@ MemoryReading MemoryReading::processor() const {
     MemoryReading system{"System memory", system_free_bytes, system_total_bytes, false};
     system.system_free_bytes = system_free_bytes;
     system.system_total_bytes = system_total_bytes;
+    system.prompt_bytes = prompt_bytes;
     return system;
 }
 
@@ -507,10 +504,14 @@ MemoryReading read_memory() {
         std::lock_guard<std::mutex> guard(reading_lock);
         began = reading_age;
     }
+    // What a server that was stopped held is free once it has ended.
+    ModelServer::wait_for_stopped();
     const std::string server = llama::find();
     const SystemGraphics system = devices::read_system();
     const auto engine = devices::ask(server, [&](const std::vector<EngineDevice>& named) { return devices::measured(named, system); });
-    const MemoryReading reading = devices::combine(engine, server.empty() ? "" : llama::backend_of(server), system);
+    MemoryReading reading = devices::combine(engine, server.empty() ? "" : llama::backend_of(server), system);
+    reading.prompt_bytes = saved_prompts::room(server, system.system.total_bytes);
+    for (MemoryReading& card : reading.cards) card.prompt_bytes = reading.prompt_bytes;
     std::lock_guard<std::mutex> guard(reading_lock);
     if (began == reading_age) last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
     return reading;
@@ -712,7 +713,7 @@ std::optional<int> parse_context_size(const std::string& text) {
     const std::string whole = value.substr(0, point), part = point == std::string::npos ? "" : value.substr(point + 1);
     const auto digits = [](const std::string& s) { return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); }); };
     if (whole.empty() || whole.size() > 10 || !digits(whole) || !digits(part) || part.size() > 3 || (point != std::string::npos && (multiplier == 1 || part.empty()))) return std::nullopt;
-    const double tokens = std::round(std::stod(value) * multiplier);
+    const double tokens = std::round(decimal_number(value).value_or(0) * multiplier);
     if (tokens < 512 || tokens > INT32_MAX) return std::nullopt;
     return static_cast<int>(tokens);
 }
@@ -728,7 +729,7 @@ std::string group_digits(int64_t value) {
     return (value < 0 ? "-" : "") + out;
 }
 
-std::string gib_text(double gib) { return fixed(gib, 1); }
+std::string gib_text(double gib) { return fixed_text(gib, 1); }
 
 std::string gib_range(const FitAssessment& fit) {
     const std::string low = gib_text(fit.low_gib), high = gib_text(fit.high_gib);

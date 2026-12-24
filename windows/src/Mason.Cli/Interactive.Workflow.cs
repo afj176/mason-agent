@@ -33,14 +33,14 @@ internal sealed partial class Interactive
     /// <summary>Runs work off the console thread with a spinner. Esc or Ctrl+C cancels it.</summary>
     async Task<T> Busy<T>(string label, Func<CancellationToken, Task<T>> work)
     {
-        using var stop = new CancellationTokenSource(); var outer = run; run = stop;
+        using var stop = new CancellationTokenSource(); var outer = run; run = stop; progress = "";
         try
         {
             var task = Task.Run(() => work(stop.Token));
             var clock = Stopwatch.StartNew(); int frame = 0;
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {label}{(progress.Length > 0 ? "  ·  " + Term.Clip(progress, 40) : "")}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to stop");
                 await Task.Delay(80);
             }
@@ -79,12 +79,15 @@ internal sealed partial class Interactive
 
     void DeleteSession(string rest)
     {
-        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
+        SyncBackground();
+        var mine = CodeTerminalStores.List(store, host, projectScope.Root, session.Id, out _);
         if (!int.TryParse(rest.Trim(), out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use /sessions delete NUMBER from the /sessions list.");
-        var doomed = mine[number - 1];
+        var (doomed, root, open) = mine[number - 1];
+        if (open) throw new ArgumentException(CodeTerminalStores.Elsewhere);
         if (!Confirm("Delete \"" + Term.Clip(doomed.Title, 50) + "\" and its history? This cannot be undone.")) { Term.Line(Term.Paint(Term.Dim, "  Kept.")); return; }
         bool current = doomed.Id == session.Id;
-        if (!store.Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
+        using (var other = root == store.Root ? null : CodeTerminalStores.Take(root, host))
+            if (!(other ?? store).Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
         if (current)
         {
             Switch(Fresh(store, projectScope.Root));
@@ -97,7 +100,7 @@ internal sealed partial class Interactive
 
     const string TransferHelp =
         "/fork NUMBER [files]     A new session from before request NUMBER; \"files\" also puts the project back as it was then\n" +
-        "/export FILE [sanitized] Save this session as a file; \"sanitized\" removes the project's path and likely secrets\n" +
+        "/export FILE [sanitized] Save this session as a file; \"sanitized\" leaves out the project's path, likely secrets, pictures and the text of files\n" +
         "/import FILE             Add an exported session to this project";
 
     void Fork(string rest)
@@ -119,15 +122,14 @@ internal sealed partial class Interactive
 
     void Export(string rest)
     {
-        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-        bool sanitized = words.RemoveAll(w => w.Equals("sanitized", StringComparison.OrdinalIgnoreCase)) > 0;
-        if (words.Count > 1) throw new ArgumentException("Use /export FILE, or /export FILE sanitized.");
-        var name = words.Count == 1 ? words[0] : "mason-session-" + session.Id.ToString("N")[..8] + (sanitized ? "-sanitized" : "") + ".json";
+        var (name, sanitized) = CodeSessionTransfer.ExportWords(rest);
+        if (name.Length == 0) name = "mason-session-" + session.Id.ToString("N")[..8] + (sanitized ? "-sanitized" : "") + ".json";
         var file = Path.GetFullPath(Environment.ExpandEnvironmentVariables(name.StartsWith("~\\") || name.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), name[2..]) : name));
         var temp = file + ".tmp";
         File.WriteAllText(temp, CodeSessionTransfer.Export(session, sanitized));
         File.Move(temp, file, true);
         Term.Line("  Saved " + (sanitized ? "a sanitized copy of " : "") + "this session to " + file);
+        Term.Line(Term.Paint(Term.Dim, "  " + (sanitized ? CodeSanitizedCopy.Sanitized : CodeSanitizedCopy.Whole)));
     }
 
     void Import(string rest)
@@ -147,23 +149,32 @@ internal sealed partial class Interactive
         if (rest.StartsWith("run ", StringComparison.OrdinalIgnoreCase))
         {
             var name = rest[4..].Trim();
-            var found = CodeSchedules.Load(host).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No schedule named " + name + ". /schedule lists them.");
+            var found = CodeSchedules.Read(host).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No schedule named " + name + ". /schedule lists them.");
             Term.Line(Term.Paint(Term.Dim, "  Starting " + found.Name + " now as a background run…"));
             var outcome = CodeSchedules.Start(host, found, OwnProgram, BindSchedule(host));
             Term.Line("  " + outcome.Outcome + Term.Paint(Term.Dim, outcome.Task is { } ? "  ·  /bg lists it" : ""));
             return;
         }
         if (rest.Trim().Equals("help", StringComparison.OrdinalIgnoreCase)) { Lines(CodeSchedules.Usage + "\nUse /schedule run NAME to start one now."); return; }
-        if (profile == null && rest.TrimStart().StartsWith("add", StringComparison.OrdinalIgnoreCase)) await SelectModel(null, quiet: true);
-        Lines(CodeSchedules.Command(rest, host, scope.Root, profile is { } used ? (used.Id, used.Model) : null, DateTimeOffset.Now));
+        string? why = null; AiEndpointProfile? used = null;
+        if (rest.TrimStart().StartsWith("add", StringComparison.OrdinalIgnoreCase))
+        {
+            if (profile == null) await SelectModel(null, quiet: true);
+            // A schedule finds its model among the saved connections, long after this mason has ended. One that was given by its
+            // address may be among them too.
+            var saved = SavedConnections(host);
+            if (profile is { } asked && (used = saved.Find(p => p.Id == asked.Id) ?? saved.Find(p => p.Model == asked.Model && p.Endpoint.TrimEnd('/').Equals(asked.Endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))) == null)
+                why = InUse != null ? "A schedule can't use " + asked.DisplayName + ": it runs only as long as this mason. Load it in the Mason app, or choose a server of your own with /model."
+                    : "A schedule can't use " + asked.DisplayName + " at " + asked.Endpoint + ": it isn't a saved connection. Save it with /models connections add " + asked.Endpoint + " " + asked.Model + ".";
+        }
+        Lines(CodeSchedules.Command(rest, host, scope.Root, used == null ? null : (used.Id, used.Model), DateTimeOffset.Now, why));
     }
+    static List<AiEndpointProfile> SavedConnections(string home) => CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(home, "ai-connections.json"), "The saved connections") ?? [];
 
     /// <summary>Resolves a schedule's saved connection the way the app does: a managed model must be running.</summary>
     static Func<CodeSchedule, TaskModelConnection> BindSchedule(string home) => due =>
     {
-        var path = Path.Combine(home, "ai-connections.json");
-        var all = File.Exists(path) ? JsonSerializer.Deserialize<List<AiEndpointProfile>>(File.ReadAllText(path)) ?? [] : [];
-        var saved = all.SingleOrDefault(p => p.Id == due.Connection) ?? throw new InvalidOperationException("its model connection was removed");
+        var saved = SavedConnections(home).SingleOrDefault(p => p.Id == due.Connection) ?? throw new InvalidOperationException("its model connection was removed");
         string secret;
         try { secret = Secret(saved); } catch (System.Security.Cryptography.CryptographicException) { secret = ""; }
         if (saved.ManagedCapability != null && !Serves(saved, secret).GetAwaiter().GetResult()) throw new InvalidOperationException("its managed model is not running");
@@ -174,9 +185,12 @@ internal sealed partial class Interactive
     public static int RunDue()
     {
         var home = Path.GetFullPath(DataHome());
-        var started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now);
+        CodeTrust.FirstStart(home);
+        IReadOnlyList<(string Name, string Outcome)> started;
+        try { started = CodeSchedules.RunDue(home, OwnProgram, BindSchedule(home), DateTimeOffset.Now); }
+        catch (IOException e) { Console.Error.WriteLine(CodeVisible.Text(e.Message)); return 1; }
         if (started.Count == 0) Console.WriteLine("No schedule is due.");
-        foreach (var (name, outcome) in started) Console.WriteLine(name + ": " + outcome);
+        foreach (var (name, outcome) in started) Console.WriteLine(CodeVisible.Text(name + ": " + outcome));
         return started.Any(s => s.Outcome != "started") ? 2 : 0;
     }
 
@@ -197,7 +211,7 @@ internal sealed partial class Interactive
         }
         Lines(CodeSampling.Command(rest, current, sampling =>
         {
-            var all = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+            var all = Store.ToChange<List<AiEndpointProfile>>("ai-connections.json") ?? [];
             int index = all.FindIndex(p => p.Id == profile.Id);
             if (index < 0) throw new InvalidOperationException(profile.DisplayName + " is not a saved connection, so its generation settings cannot be kept. Save it in Mason Agent's Models first.");
             all[index] = all[index] with { Sampling = sampling };
@@ -260,7 +274,7 @@ internal sealed partial class Interactive
         {
             var id = Find(); var status = tasks.Status(id);
             var text = TaskLine(tasks, id);
-            if (status.Decision is { } waiting && status.Active) text += "\n" + waiting.Approval.Description + (waiting.Approval.Detail.Length > 0 ? "\n" + string.Join("\n", waiting.Approval.Detail.ReplaceLineEndings("\n").Split('\n').Take(20)) : "");
+            if (status.Decision is { } waiting && status.Active) text += "\n" + waiting.Approval.Description + (waiting.Approval.Detail.Length > 0 ? "\n" + string.Join("\n", FirstRows(waiting.Approval, 20)) : "");
             foreach (var line in tasks.Tail(id).TakeLast(12))
             {
                 try
@@ -287,6 +301,7 @@ internal sealed partial class Interactive
             if (parts.Length > 0) argument = parts[0];
             var id = Find(); var status = tasks.Status(id);
             if (status.Decision is not { } waiting || !status.Active) throw new ArgumentException("Task " + argument + " is not waiting for an approval.");
+            if (parts.Length > (waiting.Approval.Choices.Count > 0 ? 2 : 1)) throw new ArgumentException("Answer one task at a time: /task " + verb + " " + argument + ".");
             var answered = CodeBackground.Answer(tasks, id, waiting, verb == "allow", choice, "/task allow " + argument);
             Lines(answered + ": " + waiting.Approval.Tool.Replace('_', ' ') + "  ·  " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 80));
             return;
@@ -340,14 +355,10 @@ internal sealed partial class Interactive
             if (!System.Text.RegularExpressions.Regex.IsMatch(slug, @"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z")) throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
             if (mine.Any(s => s.Title.Equals(slug, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("An experiment named " + slug + " already exists.");
             var destination = scope.Root.TrimEnd('\\') + "-" + slug;
+            var settings = CodeCopySettings.Of(host, CodeApprovalRules.Home(session));
             var origin = await Busy("Copying the project into a worktree", token => CodeExperiment.Fork(session, destination, "mason/" + slug, token));
-            // The same fork the app makes: the conversation and plan travel with it.
-            var fork = store.New(destination); fork.Experiment = origin; fork.Model = session.Model; fork.AskedForImages = session.AskedForImages;
-            fork.Permission = session.Permission; fork.Mode = session.Mode; fork.Milestones = session.Milestones.ToArray();
-            fork.Messages.AddRange(session.Messages);
-            fork.Turns.AddRange(session.Turns.Where(t => !t.Rewound).Select(t => new CodeTurn { Role = t.Role, Text = t.Text, Evidence = t.Evidence }));
-            fork.Shell = session.Shell; fork.ShellExecutable = session.ShellExecutable; fork.Reasoning = session.Reasoning;
-            fork.Title = slug; store.Save(fork);
+            settings(destination);
+            CodeExperiment.Continue(store, session, destination, origin, slug);
             Lines("Created " + destination + " on branch mason/" + slug + ".\nWork in it with mason --workspace \"" + destination + "\"; /experiment diff " + slug + " shows what it changed.");
             return;
         }
@@ -381,8 +392,8 @@ internal sealed partial class Interactive
             var hunks = await CodeExperiment.Hunks(fork, item.Experiment!, path, CancellationToken.None);
             var chosen = wanted.Equals("all", StringComparison.OrdinalIgnoreCase) ? hunks : hunks.Where(h => h.Id.StartsWith(wanted, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (chosen.Length == 0 || !wanted.Equals("all", StringComparison.OrdinalIgnoreCase) && chosen.Length != 1) throw new ArgumentException("No hunk " + wanted + " in " + path + ". /experiment diff " + item.Title + " " + path + " lists them.");
-            // Applying a hunk changes the parent file, which shifts the hunks after it, so each is found again by its id.
-            foreach (var hunk in chosen) await CodeExperiment.Apply(fork, item.Experiment!, path, hunk.Id, CancellationToken.None);
+            if (wanted.Equals("all", StringComparison.OrdinalIgnoreCase)) await CodeExperiment.ApplyFile(fork, item.Experiment!, path, CancellationToken.None);
+            else await CodeExperiment.Apply(fork, item.Experiment!, path, chosen[0].Id, CancellationToken.None);
             Lines("Applied " + chosen.Length + (chosen.Length == 1 ? " hunk" : " hunks") + " of " + path + " to this project.");
             return;
         }
@@ -401,10 +412,9 @@ internal sealed partial class Interactive
     async Task Milestone(string rest)
     {
         bool check = rest.TrimStart().StartsWith("check", StringComparison.OrdinalIgnoreCase);
-        bool auto = session.Permission >= CodePermission.Auto && session.Mode != "ask";
         string said = check
-            ? await Busy("Checking the milestone", token => CodeMilestones.Command(rest, scope, session, auto, token))
-            : await CodeMilestones.Command(rest, scope, session, auto, CancellationToken.None);
+            ? await Busy("Checking the milestone", token => CodeMilestones.Command(rest, scope, session, store.SettingsRoot, token))
+            : await CodeMilestones.Command(rest, scope, session, store.SettingsRoot, CancellationToken.None);
         store.Save(session);
         Lines(said);
     }
@@ -487,8 +497,8 @@ internal sealed partial class Interactive
                 Term.Line(); Term.Line("  " + Term.Paint(Term.Bold, group.Key));
                 foreach (var patch in group)
                 {
-                    var body = patch.Hunk.Patch.ReplaceLineEndings("\n").Split('\n').Where(l => (l.StartsWith('+') || l.StartsWith('-')) && !l.StartsWith("+++") && !l.StartsWith("---")).ToArray();
-                    Term.Line("    " + Term.Paint(Term.Accent, patch.Hunk.Id[..8]) + "  " + Term.Clip(patch.Hunk.Title, Term.Width - 20) + Term.Paint(Term.Dim, $"  +{body.Count(l => l[0] == '+')} −{body.Count(l => l[0] == '-')}"));
+                    var (added, removed) = CodePatchPlaces.Counts(patch.Hunk.Bytes);
+                    Term.Line("    " + Term.Paint(Term.Accent, patch.Hunk.Id[..8]) + "  " + Term.Clip(patch.Hunk.Title, Term.Width - 20) + Term.Paint(Term.Dim, $"  +{added} −{removed}"));
                 }
             }
             Term.Line(Term.Paint(Term.Dim, "  /deliver draft " + words[1] + " ID,ID TITLE builds one commit from the ones you choose (or all)."));
@@ -545,7 +555,7 @@ internal sealed partial class Interactive
         switch (verb)
         {
             case "":
-                var shown = CodeComputerSettings.Load(root).Describe();
+                var shown = CodeComputerSettings.Status(root);
                 var session = CodeComputerAllows.For(this.session.Id);
                 if (session.Count > 0) shown += "\nAllowed this session: " + string.Join(", ", session.Select(a => a.Name));
                 Lines(shown + "\n/computer on|off · /computer forget NAME · /computer deny NAME");

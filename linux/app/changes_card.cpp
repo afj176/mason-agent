@@ -159,6 +159,8 @@ Gtk::Widget* MainWindow::changes_card(const Turn& turn, const std::vector<Activi
     const Session* session = controller_.session();
     if (!session) return nullptr;
     std::vector<keep::File> changed = controller_.changed_files(turn.id);
+    // A file that only the user changed, in the Design tab after the run, is in Changes but no work of the run's.
+    std::erase_if(changed, [&](const keep::File& file) { return std::none_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == file.path; }); });
     if (outside_design) changed.erase(std::remove_if(changed.begin(), changed.end(), [](const keep::File& file) { return design::in_design(file.path); }), changed.end());
     if (outside_design && changed.empty()) return nullptr;
     mason::changes_card::RunFacts facts;

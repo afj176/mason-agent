@@ -73,24 +73,19 @@ public enum SymbolService {
         return candidates.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("python-symbols.py").path) }
     }
 
-    static func onPath(_ name: String) -> String? {
-        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin"
-        return path.split(separator: ":").map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
     static let python: Set<String> = ["py", "pyi"]
     static let script: Set<String> = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"]
 
     /// The program and arguments that answer for a file of this kind, or nil when what it needs is not on this computer.
-    static func helper(for kind: String) -> [String]? {
+    static func helper(for kind: String, in workspace: Workspace? = nil) -> [String]? {
         guard let folder = folder() else { return nil }
         if python.contains(kind) {
             // Jedi ships beside the helper; without it there is nothing to ask.
-            guard let program = TransformersRuntime.python(), FileManager.default.fileExists(atPath: folder.appendingPathComponent("python/jedi").path) else { return nil }
+            guard let program = TransformersRuntime.python(for: workspace), FileManager.default.fileExists(atPath: folder.appendingPathComponent("python/jedi").path) else { return nil }
             return [program, "-I", "-B", folder.appendingPathComponent("python-symbols.py").path]
         }
         if script.contains(kind) {
-            guard let node = onPath("node"), FileManager.default.fileExists(atPath: folder.appendingPathComponent("typescript/typescript.js").path) else { return nil }
+            guard let node = OwnPrograms.find("node", for: workspace), FileManager.default.fileExists(atPath: folder.appendingPathComponent("typescript/typescript.js").path) else { return nil }
             return [node, folder.appendingPathComponent("typescript-symbols.cjs").path]
         }
         return nil
@@ -105,7 +100,7 @@ public enum SymbolService {
         let kind = (path as NSString).pathExtension.lowercased()
         let family = python.contains(kind) ? python : script.contains(kind) ? script : []
         guard !family.isEmpty else { throw MasonError("inspect_symbol answers for Python, JavaScript and TypeScript files.") }
-        guard let command = helper(for: kind) else {
+        guard let command = helper(for: kind, in: workspace) else {
             throw MasonError(python.contains(kind) ? "The Python language service is not available on this computer: it needs python3 and the Jedi that ships with Mason."
                                                    : "The TypeScript language service is not available on this computer: it needs Node.js (node on the PATH) and the TypeScript that ships with Mason.")
         }
@@ -122,20 +117,25 @@ public enum SymbolService {
             files[other] = text; size += text.count
         }
         let input = try JSONSerialization.data(withJSONObject: ["path": relative, "line": line, "column": column, "mode": mode, "files": files, "partial": partial])
-        return try await run(command, input: input)
+        return try await run(command, input: input, for: workspace)
     }
 
     /// Runs a helper with the request on its standard input and returns what it printed. It gets thirty seconds.
-    static func run(_ command: [String], input: Data) async throws -> String {
+    static func run(_ command: [String], input: Data, for workspace: Workspace? = nil) async throws -> String {
+        BrokenPipe.handle()
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = URL(fileURLWithPath: command[0])
         process.arguments = Array(command.dropFirst())
+        OwnPrograms.ready(process, for: workspace, from: await LoginPath.shared.readyEnvironment())
         process.currentDirectoryURL = URL(fileURLWithPath: command.last ?? "/").deletingLastPathComponent()
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("The language service could not start: \(error.localizedDescription)") }
         // The request can be megabytes; it is written and the answer read on other threads so neither pipe fills up.
         DispatchQueue.global().async { try? stdin.fileHandleForWriting.write(contentsOf: input); try? stdin.fileHandleForWriting.close() }
-        let answer = Task.detached { stdout.fileHandleForReading.readDataToEndOfFile() }
+        let answer = Task.detached { () -> Data in
+            defer { try? stdout.fileHandleForReading.close() }  // On Linux it stays open otherwise, one for every question.
+            return stdout.fileHandleForReading.readDataToEndOfFile()
+        }
         let deadline = Date().addingTimeInterval(30)
         while process.isRunning {
             if Task.isCancelled || Date() > deadline { process.terminate(); if Task.isCancelled { throw CancellationError() }; throw MasonError("The language service did not answer in thirty seconds.") }

@@ -27,6 +27,8 @@ bool asked(const nlohmann::json& arguments);
 bool wanted(const nlohmann::json& arguments, Permission permission);
 /// The approval's detail: the model's reason, then what allowing it means.
 std::string detail(const std::string& reason, const std::string& directory, double seconds = 120);
+/// A command as a question names it: its first line, at most 80 characters.
+std::string first_words(const std::string& command);
 /// A command's time limit in words: "2 minutes", "45 seconds".
 std::string seconds_words(double seconds);
 /// The step's receipt once the user allowed it, so the step says it ran outside the sandbox.

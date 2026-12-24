@@ -85,13 +85,13 @@ public sealed partial class MainWindow
             {
                 try
                 {
-                    var next = new CodeMilestone(old?.Id ?? Guid.NewGuid(), title.Text, decision.Text,
+                    var next = new CodeMilestone(old?.Id ?? Guid.NewGuid(), title.Text, Typed(decision),
                         paths.Text.Split(['\r','\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
                         prereqs.SelectedItems.OfType<ListViewItem>().Select(x => (Guid)x.Tag).ToArray(), workflow.Text);
                     Persist(CodeMilestones.Put(scope, session.Milestones, next)); Render(next.Id);
                 } catch (Exception e) { args.Cancel = true; error.Text = e.Message; }
             };
-            await dialog.ShowAsync();
+            await ShowDialog(dialog);
         }
         async Task Verify()
         {
@@ -100,14 +100,12 @@ public sealed partial class MainWindow
             if (item.Workflow.Length == 0)
             {
                 var observation = new TextBox { Header = "What did you verify?", AcceptsReturn = true, MaxLength = 2000 };
-                var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Record human review",
-                    Content = observation, PrimaryButtonText = "Record observation", CloseButtonText = "Cancel" };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-                note = observation.Text;
+                if (!await Form("Record human review", observation, "Record observation", () => { if (observation.Text.Trim().Length == 0) throw new ArgumentException("Write what you observed."); })) return;
+                note = Typed(observation);
             }
             var plan = session.Milestones;
             message.Text = item.Workflow.Length == 0 ? "Recording observation…" : $"Running {item.Workflow}…";
-            bool auto = session.Mode == "build" && session.Permission >= CodePermission.Auto;
+            bool auto = CodeProjectCommand.MayCheck(Store.Root, scope, session, item.Workflow);
             if (item.Workflow.Length != 0 && auto && item.Receipt != null)
             {
                 plan = plan.Select(m => m.Id == item.Id ? m with { Receipt = null } : m).ToArray();
@@ -131,7 +129,7 @@ public sealed partial class MainWindow
             if (Current() is not {} item) return;
             if (session.Milestones.Any(m => m.DependsOn.Contains(item.Id))) throw new InvalidOperationException("Remove this prerequisite from dependent milestones first.");
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Remove milestone?", Content = item.Title, PrimaryButtonText = "Remove", CloseButtonText = "Cancel" };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary) { Persist(session.Milestones.Where(m => m.Id != item.Id).ToArray()); Render(); }
+            if (await ShowDialog(dialog) == ContentDialogResult.Primary) { Persist(session.Milestones.Where(m => m.Id != item.Id).ToArray()); Render(); }
         }, true));
         var refresh = CodeLink("Recheck inputs", (_, _) => { try { Render(); } catch (Exception e) { message.Text = e.Message; } });
         var body = Stack(Heading("Session plan"), milestones, details, Row(add, edit, verify, remove), refresh,

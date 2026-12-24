@@ -4,19 +4,21 @@ using Mason.Code;
 internal static class TaskCommands
 {
     /// <summary>Whether the model server answers at all (B7): a short GET of its model list.</summary>
-    static async Task<bool> Answers(string endpoint,CancellationToken ct)
+    static async Task<bool> Answers(string endpoint,string key,CancellationToken ct)
     {
         try{
             using var http=new HttpClient(new SocketsHttpHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(3)};
-            using var reply=await http.GetAsync(new Uri(LocalAiClient.ValidateEndpoint(endpoint),"v1/models"),ct);
+            using var question=new HttpRequestMessage(HttpMethod.Get,new Uri(LocalAiClient.ValidateEndpoint(endpoint),"v1/models"));
+            if(RemoteModelServers.KeyFor(question.RequestUri!,key) is {Length:>0} sent)question.Headers.Authorization=new("Bearer",sent);
+            using var reply=await http.SendAsync(question,ct);
             return (int)reply.StatusCode<500;
         }catch(Exception e) when(e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested){return false;}
     }
-    public static async Task<int> Run(string action, Dictionary<string,string> args, bool auto, Action<string,object> emit, CancellationToken ct)
+    public static async Task<int> Run(string action, Dictionary<string,string> args, bool auto, bool trust, Action<string,object> emit, CancellationToken ct)
     {
         string Get(string key) => args.GetValueOrDefault(key) ?? throw new ArgumentException("--"+key+" is required.");
-        string home=args.GetValueOrDefault("task-home") ?? Environment.GetEnvironmentVariable("MASON_DATA_HOME") ??
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent");
+        string home=args.GetValueOrDefault("task-home") ?? Interactive.DataHome();
+        CodeTrust.FirstStart(home);
         var tasks=new LocalTasks(home);
         if(action=="terminal-start"){
             var launch=new TerminalLaunch(Get("executable"),System.Text.Json.JsonSerializer.Deserialize<string[]>(Get("arguments"))??[],args.GetValueOrDefault("directory")??".");
@@ -25,6 +27,7 @@ internal static class TaskCommands
         }
         if(action=="task-start") {
             string exe=Path.Combine(AppContext.BaseDirectory,"mason.exe");
+            if(trust&&CodeTrust.Trust(home,Get("workspace")) is {} note)Console.Error.WriteLine(CodeVisible.Text(note));
             string prompt=args.ContainsKey("prompt-file") ? File.ReadAllText(Get("prompt-file")) : Get("prompt");
             // B2: a background run works in its own worktree unless --same-folder (or the folder has no Git).
             var place=await CodeBackground.Prepare(Get("workspace"),home,prompt,args.ContainsKey("same-folder"),ct);
@@ -54,8 +57,8 @@ internal static class TaskCommands
             var spec=tasks.Spec(task);
             if(spec.Terminal!=null){
                 worker.Phase("Running","Terminal · "+spec.Terminal.Executable);
-                var result=await tasks.Terminal(task,spec,stop.Token);worker.Phase(result.ExitCode==0 && !result.Truncated?"Completed":"Failed","Terminal exit "+result.ExitCode);
-                return result.ExitCode==0 && !result.Truncated?0:2;
+                var result=await tasks.Terminal(task,spec,stop.Token);worker.Phase(result.ExitCode==0?"Completed":"Failed",result.TimedOut?"The terminal was stopped after 30 minutes.":"Terminal exit "+result.ExitCode);
+                return result.ExitCode==0?0:2;
             }
             var options=spec.Models;
             tasks.ForgetKeys(spec);
@@ -64,22 +67,19 @@ internal static class TaskCommands
             using var store=new CodeStore(tasks.Journal(task),home);
             // B3: the run is a session titled "Background: …", listed under its project and compared with where it started.
             var session=worker.Begin(store,spec);
-            CodeLocalModel Connect(TaskModelConnection binding)
+            string KeyOf(TaskModelConnection binding)
             {
-                string key="";
-                if(binding.ProtectedKey.Length!=0)
-                {
-                    if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
-                    byte[] bytes=System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(binding.ProtectedKey),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
-                    try{key=System.Text.Encoding.UTF8.GetString(bytes);}finally{System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);}
-                }
-                return new(new AiEndpointProfile{Endpoint=LocalAiClient.ValidateEndpoint(binding.Endpoint).AbsoluteUri,Model=binding.Model,ManagedCapability=AiCapability.Chat},key,options?.Reasoning??"default",_=>{});
+                if(binding.ProtectedKey.Length==0)return "";
+                if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+                byte[] bytes=System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(binding.ProtectedKey),null,System.Security.Cryptography.DataProtectionScope.CurrentUser);
+                try{return System.Text.Encoding.UTF8.GetString(bytes);}finally{System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);}
             }
-            var model=Connect(main);
+            string key=KeyOf(main);
+            var model=new CodeLocalModel(new AiEndpointProfile{Endpoint=LocalAiClient.ValidateEndpoint(main.Endpoint).AbsoluteUri,Model=main.Model,ManagedCapability=AiCapability.Chat},key,options?.Reasoning??"default",_=>{});
             // B7: a model that is not answering may be starting or in use: wait for it, never start or stop one.
-            if(!await Answers(main.Endpoint,stop.Token)){
+            if(!await Answers(main.Endpoint,key,stop.Token)){
                 worker.WaitingFor(spec.Model);
-                while(!await Answers(main.Endpoint,stop.Token))await Task.Delay(3000,stop.Token);
+                while(!await Answers(main.Endpoint,key,stop.Token))await Task.Delay(3000,stop.Token);
                 worker.WaitingFor(null);
             }
             var working=new SessionModel(model,home,background:true,waitingForGpu:worker.GpuWaiting);

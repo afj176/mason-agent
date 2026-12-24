@@ -14,11 +14,15 @@
 #include "harness.hpp"
 #include "mcp.hpp"
 #include "network.hpp"
+#include "question_line.hpp"
 #include "web.hpp"
 #include "policy.hpp"
+#include "saved_rules.hpp"
 #include "tools.hpp"
 #include "hooks.hpp"
+#include "imports.hpp"
 #include "model.hpp"
+#include "run_answers.hpp"
 #include "shell.hpp"
 
 namespace mason {
@@ -39,8 +43,21 @@ struct ApprovalRequest {
     std::string icon = "";
     /// For kReadImages: the model the request carries on with, once the user switched and it is ready.
     std::shared_ptr<std::optional<ModelEndpoint>> switched = nullptr;
+    /// What it is about to the letter, where the subject does not say it all: an edit's file and text, a command and its
+    /// folder, a call and its arguments. An answer holds for exactly this (docs/design/review-fixes.md §8).
+    std::string exact = "";
     /// The ask's tool when the model in use can't read a picture a step needs. `detail` names what it would look at.
     static constexpr const char* kReadImages = "read_images";
+    /// For the saved rules (docs/design/review-fixes.md §1): a command as its shell reads it, and the files an edit touches.
+    std::optional<saved_rules::Command> command = std::nullopt;
+    std::vector<std::string> files = {};
+    /// What "Always allow…" would save. Nothing when no rule could answer for this request; then it is not offered.
+    std::optional<std::string> offer = std::nullopt;
+    /// Whether nobody needs the answer any more: the request was stopped, or the command that wanted to reach a site has
+    /// ended. Whoever shows the question takes it away then (docs/design/review-fixes.md §16).
+    std::function<bool()> over = nullptr;
+    /// Which of the questions a program shows this is, so that an answer reaches the one it was given to (OpenQuestion).
+    size_t number = 0;
 };
 
 /// The ask's words for a command (small-model-harness.md §4), the same as Windows.
@@ -86,41 +103,48 @@ struct AgentEvent {
     std::string id = "", state = "";
 };
 
-/// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
-/// A rule with `allow` false is a deny rule (saved as "allow": false): it refuses without asking and wins over any
-/// allow rule. Commands are matched part by part (docs/design/small-model-harness.md §3); everything else by prefix.
+/// The answers a user saved for one project. They only skip the prompt or refuse; they never widen the sandbox. What a
+/// rule answers for is in saved_rules.hpp; one for a workflow or a server's tool answers for its own tool only. A rule with
+/// `allow` false refuses and wins (saved as "allow": false).
+/// When their file can't be read there are none, so none allows anything, and it is never written over
+/// (docs/design/review-fixes.md §1, §26).
 class ApprovalRules {
 public:
-    struct Rule {
-        std::string tool, prefix;
-        bool allow = true;
-    };
-    ApprovalRules(const fs::path& home, const std::string& workspace);
+    using Rule = saved_rules::Rule;
+    /// `what` is what the file holds, for the words when it can't be read.
+    ApprovalRules(const fs::path& home, const std::string& workspace, const std::string& what = "This project's saved rules");
     const std::vector<Rule>& rules() const { return rules_; }
-    /// True when the rules let this run without asking.
+    /// Where the rules are listed: "This project's saved rules could not be read: 1f2e.json." Empty when they could.
+    std::string problem() const { return problem_; }
+    /// The same where a run starts, with what follows from it.
+    std::string warning() const;
+    static constexpr const char* kUnheld = "Rules that refuse don't apply until it is put right.";
+    /// Throws, naming the file, when it can't be read.
+    void may_change();
+    /// The folder with every project's rules.
+    static fs::path folder(const fs::path& home) { return home / "approval-rules"; }
+    /// What the rules say about a request, and what "Always allow…" would save for it. The files of an edit are looked up
+    /// in `folder`, which is the project's own unless the run works in a copy. A command given only as text can be refused
+    /// but not allowed: nothing says how it is read.
+    saved_rules::Verdict judge(const ApprovalRequest& request, const std::string& folder = "") const;
     bool allows(const std::string& tool, const std::string& subject) const;
-    /// What the rules decide: true (allowed), false (a deny rule matched) or nothing (ask the user).
-    std::optional<bool> decide(const std::string& tool, const std::string& subject) const;
-    void add(const std::string& tool, const std::string& prefix, bool allow = true);
+    /// Keeps a rule and returns it as it is kept; it takes the place of one for the same thing. Throws Error when the text
+    /// can't be a rule.
+    Rule add(const std::string& tool, const std::string& prefix, bool allow = true);
     void remove(size_t index);
-    /// The program and its first argument for a command ("git status", never a cd), the folder for a file.
-    static std::string suggestion(const std::string& tool, const std::string& subject);
-    /// Whether a tool's subject is a command line, matched part by part.
-    static bool is_command(const std::string& tool);
-    /// A command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
-    /// leading `cd DIR` parts dropped. Nothing when the command has $( or a backtick: that always asks.
-    static std::optional<std::vector<std::vector<std::string>>> command_parts(const std::string& command);
-    /// Whether a rule's words start a part's words: "dotnet build" matches "dotnet build -c Release", not
-    /// "dotnet buildx". The program is compared by name, so "/usr/bin/git status" is "git status".
-    static bool part_matches(const std::string& rule, const std::vector<std::string>& part);
+    /// These take the place of all there are, each as it is.
+    void replace(std::vector<Rule> rules);
 private:
     void persist() const;
+    std::string workspace_, what_, problem_;
     fs::path file_;
     std::vector<Rule> rules_;
 };
 
 struct UndoResult {
     std::vector<std::string> restored, skipped;
+    std::string kept;  ///< The files that could not be put back, each with the reason: "a.txt (its version can't be read from Git)".
+    std::string saved;  ///< "a.txt went back to the version you saved during the run.", or nothing.
 };
 
 
@@ -173,6 +197,9 @@ public:
     static constexpr const char* kNobodyToAsk ="No one can answer during this run; decide yourself and say what you assumed.";
     /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
     static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
+    /// docs/design/review-fixes.md §7: what the model reads after an empty reply, and what the run says after the third in a row.
+    static constexpr const char* kEmptyReply = "Your reply was empty. Continue the request with a tool call, or answer in plain text.";
+    static constexpr const char* kEmptyReplies = "The model sent an empty reply three times.";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
     static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";
     /// docs/design/harness-like-codex-claude.md §3: a call under a name that is accepted but not offered, as the offered
@@ -213,8 +240,15 @@ public:
     using Approve = std::function<bool(const ApprovalRequest&)>;
     using Emit = std::function<void(const AgentEvent&)>;
 
-    /// `approve` and `emit` are called on the thread that calls `run`.
-    Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit);
+    /// What a run says when the project's saved rules can't be read; empty when they can.
+    static std::string rules_unread(const Session& session, const fs::path& rules_home);
+
+    /// `emit` is called on the thread that calls `run`. `approve` is asked one question at a time, and comes from another
+    /// thread when a command that runs wants to reach a site. `rules_home` is the data folder with what the user set up
+    /// (policy, saved rules, trust, tools, servers, skills, notes and everything else in Settings), when the session is kept
+    /// in another one.
+    Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
+    ~Agent();
 
     static const std::vector<ToolSpec>& tools();
     /// About how many tokens a new code session's instructions and tool definitions take: the system prompt and the
@@ -277,7 +311,8 @@ public:
     static void close_open_calls(Session& session);
 
 private:
-    bool commit_allowed_ = false;
+    /// Why this request's files don't go into a commit ("Also commit after each run"), as a clause; empty when they do.
+    std::string held_back_;
     void run_turn(Session& session, const std::string& request, const CancelToken& cancel);
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
@@ -286,6 +321,8 @@ private:
     /// delegate_readonly: one question about named files, answered in a separate context with checked citations.
     std::string ask_readonly(const json& arguments, const Workspace& workspace, const CancelToken& cancel);
     int depth_ = 0;
+    /// The session a helper works for. Its request keeps the list of files with other changes (Turn::others).
+    Session* works_for_ = nullptr;
     /// A helper's files: the only ones it may edit. Empty for a run that is not a helper.
     std::vector<std::string> scope_;
     /// A helper's system prompt, in place of the usual one.
@@ -294,13 +331,29 @@ private:
     int readonly_asked_ = 0;
     /// The tools for this request: the built-in ones, the extra ones that fit the session and the project, and the
     /// MCP tools when a server is registered.
-    std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace) const;
+    std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace, const CancelToken& cancel) const;
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
-    bool allowed(const ApprovalRequest& request, Session& session);
+    bool allowed(const ApprovalRequest& given, Session& session);
+    /// The same for a question of a helper's, which waits in this request's line.
+    bool allowed_for_helper(const ApprovalRequest& request, Session& session);
     /// What answers an ask without the user (docs/design/access.md): a saved rule (a deny rule first), then Full access
-    /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked.
-    std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session);
+    /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked; then
+    /// `offer` is what "Always allow…" would save.
+    std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session, std::optional<std::string>* offer = nullptr);
+    /// What the project's saved rules say about a request.
+    saved_rules::Verdict ruled(const ApprovalRequest& request, const Session& session) const;
+    /// A request whose saved rules can't be read says so once: those that refuse don't hold in it.
+    void say_rules_unread(Session& session);
+    bool rules_unread_said_ = false;
+    /// For a file a request goes on without, because it can't be read (docs/design/review-fixes.md §7): a line in the run,
+    /// once. A helper's run is part of the one that started it and says nothing.
+    void say_unread(Session& session, const std::string& line);
+    std::set<std::string> unread_said_;
+    /// A deny rule holds at every access level, also where nothing is asked (docs/design/review-fixes.md §1): these throw
+    /// saved_rules::Refused when one names a file the tool would change, or the command it would run.
+    void may_change(const std::string& tool, const std::vector<std::string>& files, const Session& session) const;
+    void may_run(const std::string& tool, const saved_rules::Command& command, const Session& session) const;
     /// The step note for the call in progress when Full access or the session allow answered its ask: "Allowed by Full access".
     std::string allowed_note_;
     /// Puts an entry on the session's and the request's "Mason caught" ledger and tells the app.
@@ -315,13 +368,20 @@ private:
     /// Sends where the request stands to the app: caught entries, speed and context.
     void report_progress(const Session& session);
     int window_ = 0;
-    /// Records what a command created, changed or deleted, and returns the paths.
-    std::vector<std::string> record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session);
+    /// Who changed the files: a command, a workflow that runs at an event, or a hook. What the last two make of a file the
+    /// request edited, as a formatter does, is part of that edit; a version the user wrote since stays the user's when they go
+    /// over it. Nothing else a hook writes, such as a log, is the request's.
+    enum class By { Command, Workflow, Hook };
+    /// Records what was created, changed or deleted, and returns the paths.
+    std::vector<std::string> record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session, By by = By::Command);
+    /// Runs your hooks for an event, and records what they made of the files this request changed.
+    hooks::Outcome ask_hooks(const std::string& event, const std::string& subject, const json& input, const Workspace& workspace, Session& session, const CancelToken& cancel);
 
     SessionStore& store_;
     ChatModel& model_;
     Approve approve_;
     Emit emit_;
+    const fs::path rules_home_;
     /// The project as last read, so each command only re-reads the files that changed.
     snapshot::Map snapshot_;
     /// Background programs started during the current request.
@@ -361,8 +421,9 @@ private:
     /// The project's policy, read when a request starts.
     std::optional<ProjectPolicy> policy_;
     bool hooks_need_sandbox_ = true;
-    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
-    /// Returns what failed, or an empty string.
+    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on: in Auto in the sandbox, at
+    /// Full access outside it, as the commands there. Below those the ones before a check are asked about, once the
+    /// request changed something to check. Returns what failed, or an empty string.
     std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel, bool* ran_all = nullptr);
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     std::unique_ptr<NetworkRelay> network_;
@@ -375,10 +436,15 @@ private:
     std::string perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::string network_note(size_t since);
     std::function<void(const std::string&, const std::string&, int)> present_;
-    /// For a variant helper run_variants started on a thread: its approvals go to the parent, one at a time.
+    /// For a variant helper run_variants started on a thread: its approvals go to the parent, in the parent's line.
     std::function<bool(const ApprovalRequest&)> helper_approve_;
-    /// What variant helpers share with the parent while they run side by side: its events, approvals and session.
+    /// Everything this request asks the user, its helpers' questions and its commands' included.
+    QuestionLine questions_;
+    /// What variant helpers share with the parent while they run side by side: its events and session. Never held while the
+    /// user decides, so that the others go on.
     std::mutex helpers_lock_;
+    /// How many questions the session awaits review for.
+    int reviewing_ = 0;
     struct Search {
         std::string query, path = ".", glob;
         bool regex = false, case_sensitive = false;
@@ -399,7 +465,14 @@ private:
     design::LookRule look_rule_;
     /// §2: a Build it request's compare was given to the model (once a request).
     bool compared_ = false;
-    std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
+    Imports imports_;  // the AGENTS.md / CLAUDE.md files this request was given, and what those may bring in
+    // docs/design/review-fixes.md §4 (project_command.cpp). In a folder the user hasn't trusted, the parts of the project
+    // that act by themselves are left out, which each request says once.
+    bool trusted_ = false;
+    bool trusts(const Session& session) const;
+    void say_left_out(Session& session);
+    /// Whether a workflow the project starts by itself may run now: a saved rule, the access level or the user says.
+    bool may_start(const std::string& name, const ProjectWorkflow& workflow, Session& session);
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<computer::Driver> computer_;
     fs::path computer_shots_;
@@ -407,7 +480,7 @@ private:
     /// This request's use of the computer, made at its first computer call and finished when the request ends.
     std::unique_ptr<computer::Run> computer_run_;
     Session* computer_session_ = nullptr;
-    /// The caller's stop for the request in progress: Esc stops the run as the Stop button does.
+    /// The caller's stop for the request in progress: Esc stops the run as the Stop button does. Set under `inbox_lock_`.
     CancelToken caller_cancel_;
     std::string perform_computer(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     /// Follow-ups that arrive while a request runs. Everything here is read and changed under the lock.
@@ -415,14 +488,29 @@ private:
     std::vector<FollowUp> inbox_;
     bool accepting_ = false;
     CancelToken turn_cancel_;
+    /// The stop of the request in progress.
+    CancelToken stop_token();
+    /// Whether the request is being stopped. Its own signal follows the caller's a moment later; whoever asks needs it now.
+    bool stopping();
+    /// What the step that was at work then says.
+    const char* stopped_words() const { return timed_out_ ? "Stopped at the request's time limit." : "Stopped by the user."; }
     /// Set when the request in progress was stopped because it reached the time limit, not by the user.
     std::atomic<bool> timed_out_{false};
-    /// Milliseconds this request spent waiting for the user (approvals), which the time limit does not count.
-    std::atomic<long long> waited_ms_{0};
-    /// Answers to approvals this run, by tool and subject (agent-loop.md §12).
-    std::map<std::string, bool> run_answers_;
-    /// When the wait for the user in progress began (steady clock, milliseconds), or 0 when nobody is being waited for.
-    std::atomic<long long> waiting_since_ms_{0};
+    /// The time this request waited for the user (approvals), which the time limit does not count.
+    WaitClock waits_;
+    /// Answers to approvals this run (agent-loop.md §12).
+    RunAnswers run_answers_;
+    /// A message from the user makes every question a new one.
+    void forget_answers();
+    /// What has answered a question by the time its turn comes, such as a rule saved on the card before it. It may change
+    /// what the card offers.
+    using Settled = std::function<std::optional<bool>(ApprovalRequest& request)>;
+    /// Asks the user once the questions before this one are answered (docs/design/review-fixes.md §16). Nothing when the
+    /// answer isn't needed any more, which is no "no" of the user's. The wait never counts toward the time limit.
+    std::optional<bool> ask(ApprovalRequest request, const Settled& settled = nullptr);
+    /// Asks about a host; "Always allow…" keeps it with the project's rules. A "no" holds for the web tools, for commands and
+    /// for helpers alike. Any thread may ask: this touches nothing of the session.
+    std::optional<bool> ask_about_host(const ApprovalRequest& request, const std::string& project);
     /// Adds the steering messages that arrived since the last model call to the conversation.
     void take_steering(Session& session);
     /// Set by perform when the latest tool call failed on a path the project does not allow.
@@ -441,13 +529,20 @@ private:
     /// The refusal for an edit of a file that changed on disk since the model saw it, with its current text; nothing when it did not.
     std::optional<std::string> stale(const Workspace& workspace, const std::string& path, const std::string& current, const std::string& old_text);
     void see(const Workspace& workspace, const std::string& path, const std::string& text);
+    /// Right before an approved edit is written: each file must still be the one its card was made from (nothing: no
+    /// such file). Otherwise it throws, so nothing is written, and the model has seen the current text from then on.
+    void still_as_shown(const Workspace& workspace, const std::vector<std::pair<std::string, std::optional<std::string>>>& files);
+    /// Called before an edit is written, with what is in the file (nothing: there is none). It may hold changes that aren't
+    /// Mason's (other_changes::look). And an edit of the ignore rules may hide files the run's next command changes, so
+    /// what is there is noted first (docs/design/review-fixes.md §2).
+    void before_edit(const Workspace& workspace, Session& session, const std::string& path, const std::optional<std::string>& now);
     /// Set by perform when the latest call was refused (by the policy or the access level), so the batch stops there.
     bool last_refused_ = false;
     /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow
     /// internet for this project, Keep blocked) and returns what came of it; nothing when the sandbox was not the cause.
-    /// `command` is what runs, `shown` what the user reads.
+    /// `command` is what ran, its folder included, and what runs again with the same time limit; `shown` is what the user reads.
     std::optional<std::pair<std::string, std::string>> ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
-                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
+                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, double seconds, const std::vector<std::string>& refused = {});
     /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
     bool resuming_ = false;
     /// When the request in progress began, and how long it has worked since (waits for the user left out).

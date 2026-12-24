@@ -12,6 +12,10 @@ public struct MarkdownBlock: Equatable, Sendable {
     public var language: String
     /// False only for the block text is still arriving into.
     public var closed: Bool
+
+    public init(kind: Kind, text: String, language: String, closed: Bool) {
+        self.kind = kind; self.text = text; self.language = language; self.closed = closed
+    }
 }
 
 public enum MarkdownBlocks {

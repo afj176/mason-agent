@@ -114,12 +114,14 @@ The estimate adds up the file's own list of tensors (section 6) instead of takin
 | --- | --- | --- | --- |
 | Best, wholly on the graphics chip | Best fit for this computer | Best fit | All on your NAME, full speed |
 | None fits wholly; part can go there | Suggested for this computer | Suggested | N GB in system memory, slower replies (own memory) / N GB runs on the processor, slower replies (shared) |
-| Runs on the processor | Largest that fits in memory | Largest that fits | Runs on the processor, slowest (just "Runs on the processor" when there is no graphics chip) |
+| Runs on the processor | Largest that fits in memory, or Suggested for this computer when a larger size fits too | Largest that fits / Suggested | Runs on the processor, slowest (just "Runs on the processor" when there is no graphics chip) |
 | Nothing fits | Too big for this computer | Too big for this computer | the headline is "Needs N GB" (board 4) |
 
 - **Best fit** is said only of a size that sits wholly on the graphics chip.
 - On the processor the size Mason picks is the largest one enough for coding that fits free system memory with the
   reserve, not the coding floor. When part goes to the chip it stays the coding floor, since a larger one is slower.
+- The size Mason suggests also leaves room for the prompts the server keeps, as long as a size enough for coding still
+  fits then ([review-fixes.md](review-fixes.md), section 21). Whether a size *fits* is judged without them.
 - **Too big** compares with system memory once. With a card that has its own memory, the overflow must fit in free
   system memory. With shared memory, the whole model must fit in it.
 - **How should it fit?** is asked only when there are two answers or more. With one, the placement line says it. When that

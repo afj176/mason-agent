@@ -83,11 +83,7 @@ internal sealed partial class Interactive
                     var versions = DesignVersions.List(scope.Root, frame.Path);
                     if (number < 1 || number > versions.Count) throw new ArgumentException("There is no version " + number + " of " + frame.Name + ".");
                     var version = versions[number - 1];
-                    var full = Path.Combine(scope.Root, frame.Path);
-                    var before = File.Exists(full) ? File.ReadAllText(full) : null;
-                    var text = DesignVersions.Read(scope.Root, frame.Path, version.File);
-                    File.WriteAllText(full, text);
-                    CodeDesign.Record(store, session, frame.Path, before, text, CodeDesign.Words.Restored(frame.Path, version));
+                    CodeDesign.Restore(store, session, frame.Path, version);
                     CodeDesign.NoteForModel(session, CodeDesign.Words.Restored(frame.Path, version));
                     try { store.Save(session); } catch (IOException) { }
                     Term.Line("  " + CodeDesign.Words.Restored(frame.Path, version));
@@ -98,9 +94,10 @@ internal sealed partial class Interactive
                 {
                     if (words.Length < 2) throw new ArgumentException("Write it as /design compare NAME [PAGE].");
                     var frame = Frame(words[1]);
+                    if (!Enter(host, session.Workspace)) return;
                     Term.Status("  " + Term.Spinner + " " + CodeDesign.Words.Comparing);
                     DesignCompareResult result;
-                    try { result = await CodeDesignRender.Compare(scope.Root, frame.Path, words.Length > 2 ? words[2] : null, CancellationToken.None); }
+                    try { result = await CodeDesignRender.Compare(host, session, frame.Path, words.Length > 2 ? words[2] : null, (request, token) => Task.FromResult(Approve(request, token)), CancellationToken.None); }
                     catch (InvalidOperationException) { Term.Status(""); Term.Line(Term.Paint(Term.Yellow, "  " + CodeDesign.Words.CompareEmpty)); return; }
                     finally { Term.Status(""); }
                     var (framePic, builtPic) = CodeDesignRender.SaveCompare(scope.Root, result);
@@ -110,7 +107,7 @@ internal sealed partial class Interactive
                     if (result.Diffs.Count > 0 && Term.Interactive)
                     {
                         Term.Line("  " + CodeDesign.Words.FixDifferences + "? (y/N)");
-                        if ((Console.ReadLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase)) await Send(result.FixRequest(framePic, builtPic));
+                        if ((AnswerLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase)) await Send(result.FixRequest(framePic, builtPic));
                     }
                     return;
                 }
@@ -174,9 +171,7 @@ internal sealed partial class Interactive
                 {
                     if (words.Length < 2) throw new ArgumentException("Name the variant to keep: /design keep home.v2.");
                     var chosen = Frame(words[1]);
-                    var changed = CodeDesign.KeepVariant(scope.Root, chosen.Path);
-                    foreach (var path in changed.Where(p => !p.StartsWith(CodeDesign.Folder + "/old/", StringComparison.OrdinalIgnoreCase)))
-                        CodeDesign.Record(store, session, path, null, File.Exists(Path.Combine(scope.Root, path)) ? File.ReadAllText(Path.Combine(scope.Root, path)) : null);
+                    CodeDesign.KeepVariant(store, session, chosen.Path);
                     Term.Line("  " + CodeDesign.Words.VariantsHint(chosen.VariantOf ?? chosen.Name));
                     return;
                 }
@@ -190,7 +185,7 @@ internal sealed partial class Interactive
                     IReadOnlyList<DesignFrame> frames = deck.Length > 0 ? deck : words[1] is "all" or "*" ? state.Frames : [Frame(words[1])];
                     Term.Status("  " + Term.Spinner + " Exporting…");
                     DesignExport done;
-                    try { done = await CodeDesignRender.Export(scope.Root, frames, format, Path.Combine(scope.Root, ".mason", "out"), null, CancellationToken.None); }
+                    try { done = await CodeDesignRender.Export(scope.Root, frames, format, CodePaths.InMason(scope.Root, "out"), null, CancellationToken.None); }
                     finally { Term.Status(""); }
                     foreach (var path in done.Files)
                         Term.Line("  Saved .mason/out/" + Path.GetFileName(path) + (format == "pdf" ? " · " + done.Pages + (done.Pages == 1 ? " page" : " pages") : ""));

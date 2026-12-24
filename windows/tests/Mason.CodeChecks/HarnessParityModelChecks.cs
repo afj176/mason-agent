@@ -168,10 +168,11 @@ static class HarnessParityModelChecks
         var several = ToolCallRecovery.RecoverAll("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call>\n<tool_call>{\"name\":\"run_shell\",\"arguments\":{\"command\":\"dir\"}}</tool_call>", tools, qwen);
         check(several.Calls.Select(c => c.Name).SequenceEqual(["read_file", "run_shell"]), "several calls in one response are read in order");
         var almost = ToolCallRecovery.RecoverAll("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\",}</tool_call>", tools, qwen);
-        check(almost.Calls is [{ Name: "read_file" }] && ToolCallRecovery.Repair("```json\n{\"path\": \"b\", \"limit\": [1, 2,]\n```") == "{\"path\":\"b\",\"limit\":[1,2]}", "almost-JSON arguments are repaired");
+        check(almost.Calls is [{ Name: "read_file" }] && CodeWrittenJson.Arguments("```json\n{\"path\": \"b\", \"limit\": [1, 2,]\n```", false) is { Cut: false } repaired &&
+            JsonSerializer.Serialize(JsonDocument.Parse(repaired.Json)) == "{\"path\":\"b\",\"limit\":[1,2]}", "almost-JSON arguments are repaired");
         var mistralCall = ToolCallRecovery.RecoverAll("[TOOL_CALLS][{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}}]", tools, mistral);
         check(mistralCall.Calls is [{ Name: "read_file" }], "a marker that runs to the end of the reply is read");
-        var unreadable = ToolCallRecovery.RecoverAll("<tool_call>read the file please</tool_call>", tools, qwen);
+        var unreadable = ToolCallRecovery.RecoverAll("<tool_call>{\"name\":\"read_file\",\"arguments\":[\"a.txt\"]}</tool_call>", tools, qwen);
         var unknown = ToolCallRecovery.RecoverAll("<tool_call>{\"name\":\"format_disk\",\"arguments\":{}}</tool_call>", tools, qwen);
         check(unreadable.Calls.Count == 0 && unreadable.Problem?.StartsWith(ToolCallRecovery.UnreadablePrefix) == true && unknown.Problem?.Contains("format_disk is not one of the offered tools") == true,
             "a marked call that cannot be read is reported with the reason");
@@ -186,7 +187,7 @@ static class HarnessParityModelChecks
         var action = await adapter.Next(messages, text => shown = text, default);
         check(action.Tool == "read_file" && action.RecoveredToolCall && action.Arguments.GetProperty("path").GetString() == "a.txt" && action.Message == "Checking." && shown == "Checking.",
             "the coding agent runs a call written in the template's markers and keeps only the words before it");
-        var badServer = new Server("<tool_call>{{ x }}</tool_call>", () => TextReply("<tool_call>please read a.txt</tool_call>"));
+        var badServer = new Server("<tool_call>{{ x }}</tool_call>", () => TextReply("<tool_call>{read a.txt}</tool_call>"));
         CodeResponseException? sentBack = null;
         try { await new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(badServer)).Next(messages, _ => { }, default); } catch (CodeResponseException e) { sentBack = e; }
         check(sentBack?.Message.StartsWith(ToolCallRecovery.UnreadablePrefix) == true, "an unreadable call goes back to the model with the reason");

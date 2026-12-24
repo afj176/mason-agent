@@ -46,6 +46,20 @@ public struct SandboxPolicy {
         self.workspace = workspace; self.scratch = scratch; self.temporary = temporary; self.caches = caches; self.relay = relay; self.tag = tag
     }
 
+    /// Takes over what the user chose for the project and for this computer. The folder with those choices is hidden from
+    /// the run, and so is the one its session is kept in: `mason exec` has one of its own. A background run works in a copy
+    /// of `project`, which holds the same files, so what is hidden in the project is hidden in the copy too.
+    mutating func take(_ choices: ProjectSandbox, of project: String? = nil, home: URL, journal: URL? = nil) {
+        let project = project ?? workspace
+        writable = choices.writable.map { SandboxPaths.absolute($0, in: project) }
+        unreadable = choices.unreadable.map { SandboxPaths.absolute($0, in: project) }
+        if realPath(project) != workspace { unreadable += unreadable.compactMap { SandboxPaths.copied($0, of: project, to: workspace) } }
+        localServers = choices.localServers
+        blockHomeReads = SandboxSettings.blockHomeReads(home: home)
+        data = realPath(home.path)
+        if let journal, realPath(journal.path) != data { unreadable.append(realPath(journal.path)) }
+    }
+
     /// Every folder the run may write.
     public var roots: [String] {
         var all = [workspace, scratch]
@@ -58,10 +72,30 @@ public struct SandboxPolicy {
 /// The macOS sandbox profile for Auto. Rules are read in order and the last one that matches wins, so each denial
 /// follows the allowance it narrows. Every deny carries the run's tag, so its refusals can be found in the log.
 public enum SandboxProfile {
-    public static let tool = "/usr/bin/sandbox-exec"
+    /// The program that applies it. Tests put another one here, which only shows what it was given.
+    public internal(set) static var tool = "/usr/bin/sandbox-exec"
 
     static func quoted(_ path: String) -> String {
         "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    /// A path, and what is in it, as an expression that takes its last name in any mix of capitals. The sandbox's
+    /// expressions can't spell every letter, as the "ë" in "/Users/zoë": any other piece of a name counts in its place.
+    static func inAnyCase(_ path: String) -> String {
+        let bytes = Array(path.utf8), slash = bytes.lastIndex(of: UInt8(ascii: "/")) ?? 0
+        var expression = "^", spelled = true
+        for (index, byte) in bytes.enumerated() {
+            let letter = Character(UnicodeScalar(byte)), before = spelled
+            spelled = byte >= 32 && byte <= 125 && letter != "\""
+            if !spelled {
+                if before { expression += "[^/]+" }
+            } else if index > slash, letter.isLetter {
+                expression += "[" + letter.lowercased() + letter.uppercased() + "]"
+            } else {
+                expression += "\\^.[]$()|*+?{}".contains(letter) ? "\\" + String(letter) : String(letter)
+            }
+        }
+        return expression + "(/|$)"
     }
 
     /// The per-user temporary folder that macOS programs use even when TMPDIR points elsewhere (mktemp, compilers).
@@ -109,6 +143,17 @@ public enum SandboxProfile {
         let home = policy.home
         func subpaths(_ paths: [String]) -> String { paths.map { "(subpath \(quoted($0)))" }.joined(separator: " ") }
         let roots = policy.roots
+        /// Folders can lie in one another several times: a hidden one in a background run's copy, which lies in Mason's
+        /// hidden data. The innermost decides, so what lies in the folders just opened is hidden again, and so on.
+        func narrowed(_ operation: String, in opened: [String], hidden: [String]) -> [String] {
+            var last = opened, hides = true, rules: [String] = []
+            while true {
+                last = (hides ? hidden : roots).filter { path in last.contains { path != $0 && SandboxPaths.within(path, $0) } }
+                if last.isEmpty { return rules }
+                rules.append(hides ? "(deny \(operation) \(subpaths(last))\(tag))" : "(allow \(operation) \(subpaths(last)))")
+                hides.toggle()
+            }
+        }
         var lines = [
             "(version 1)",
             "(deny default\(tag))",
@@ -158,17 +203,24 @@ public enum SandboxProfile {
         var inside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
         if let data = policy.data { inside += [data, realPath(data)].map { $0 + "/language-servers" } }
         if !inside.isEmpty { lines.append("(allow file-read* " + subpaths(inside) + ")") }
+        lines += narrowed("file-read*", in: inside, hidden: hidden)
         // Writes: the roots and the standard devices (§1), never a hidden folder inside a root except a root itself,
         // then the protected paths inside the project (§3).
         lines.append("(allow file-write* " + subpaths(roots) + ")")
         lines.append("(deny file-write* " + subpaths(hidden) + tag + ")")
         let writableInside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
         if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
+        lines += narrowed("file-write*", in: writableInside, hidden: hidden)
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
-        let protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
-        lines.append("(deny file-write* " + subpaths(protected) + tag + ")")
+        let git = SandboxGit(project: policy.workspace, data: policy.data)
+        var protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
+        protected += git.files.filter { !protected.contains($0) }
+        // Most Mac disks open a file under any mix of capitals, so one that isn't there can't be made under another either.
+        let missing = protected.filter { !FileManager.default.fileExists(atPath: $0) }.map(inAnyCase)
+        lines.append("(deny file-write* " + subpaths(protected) + missing.map { " (regex #\"\($0)\")" }.joined() + tag + ")")
         // Renaming the folder above a protected path would carry it away from its rule.
-        lines.append("(deny file-write-unlink (literal \(quoted(policy.workspace + "/.git")))\(tag))")
+        let above = [policy.workspace + "/.git"] + git.folders.filter { $0 != policy.workspace + "/.git" }
+        lines.append("(deny file-write-unlink " + above.map { "(literal \(quoted($0)))" }.joined(separator: " ") + tag + ")")
         // A hard link to a file outside the roots would let a write inside the project change it (§6); so would one
         // to a protected or hidden file.
         lines.append("(deny file-link (require-not (require-any " + subpaths(roots) + "))\(tag))")
@@ -210,19 +262,15 @@ public enum Shell {
         return "/bin/sh"
     }
 
-    public static var sandboxAvailable: Bool {
-        #if os(macOS)
-        return FileManager.default.isExecutableFile(atPath: SandboxProfile.tool)
-        #else
-        return false
-        #endif
-    }
+    public static var sandboxAvailable: Bool { FileManager.default.isExecutableFile(atPath: SandboxProfile.tool) }
 
     /// The command runs in its own process group under a small wrapper. Removing the run file makes the wrapper stop
     /// the whole group with SIGKILL, so a stop also ends programs the command started, and it cannot be blocked by an
     /// inherited signal mask. The wrapper also stops the group if Mason itself goes away.
     /// Inside the sandbox the wrapper may not signal Mason, so only "no such process" counts as Mason being gone.
     /// The wrapper silences its own messages (job-control notices) so only the command's output is returned.
+    /// When the command has ended, what it left running in its group has half a second for its last output and is then
+    /// ended too, so nothing keeps the output open (docs/design/review-fixes.md §25).
     /// Its fourth argument, when set, is the process-count limit for the whole tree (docs/design/sandbox.md §8).
     static let wrapper = """
         set -m
@@ -231,8 +279,12 @@ public enum Shell {
         "$1" -c "$2" <&5 >&3 2>&4 3>&- 4>&- 5<&- &
         child=$!
         exec 5<&-
-        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; sleep 0.2; done ) >/dev/null 2>&1 &
+        ( while kill -0 $child 2>/dev/null; do gone=; case "$(LC_ALL=C kill -0 $PPID 2>&1)" in *"No such process"*) gone=1;; esac; if [ ! -e "$3" ] || [ -n "$gone" ]; then kill -9 -$child 2>/dev/null; break; fi; /bin/sleep 0.2; done ) >/dev/null 2>&1 3>&- 4>&- &
         wait $child
+        code=$?
+        for moment in 1 2 3 4 5; do kill -0 -$child || exit $code; /bin/sleep 0.1; done
+        kill -9 -$child
+        exit $code
         """
 
     /// One argument as the shell reads it literally: nothing inside is expanded or interpreted.
@@ -243,9 +295,9 @@ public enum Shell {
     /// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
     /// `folder`, when given, is where the command starts (a folder inside the project); otherwise the project root.
     /// `project` is the project whose sandbox choices apply (a worktree's project, say); the workspace's own folder
-    /// otherwise. `home` is Mason's data folder those choices are kept in.
+    /// otherwise. `home` is Mason's data folder those choices are kept in, and `journal` the folder the session is kept in.
     public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, folder: URL? = nil, input: FileHandle? = nil, network: NetworkRelay? = nil,
-                           project: String? = nil, home: URL? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
+                           project: String? = nil, home: URL? = nil, journal: URL? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
         defer { try? input?.close() }
         guard !command.isEmpty, command.utf8.count <= 8000, !command.contains("\0") else { throw MasonError("Use a shell command of 1–8,000 characters.") }
         if sandboxed, !sandboxAvailable { throw MasonError("The macOS sandbox is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.") }
@@ -257,25 +309,23 @@ public enum Shell {
         let bash = FileManager.default.isExecutableFile(atPath: "/bin/bash") ? "/bin/bash" : "/bin/sh"
         let wrapped = [bash, "-c", wrapper, "mason-command", path, command, runFile.path, ProcessLimit.value().map(String.init) ?? ""]
         let process = Process()
+        // The PATH of the person's own terminal, so a command finds here what it finds there.
+        let own = await LoginPath.shared.readyEnvironment()
         var log: SandboxLog?
         if sandboxed {
             let dataHome = home ?? DataHome.url
-            let choices = SandboxSettings.project(home: dataHome, workspace: project ?? workspace.root.path)
+            // Without them Mason doesn't know what is hidden from this project's commands, so none of them runs.
+            if let problem = SandboxSettings.problem(home: dataHome) { throw MasonError(problem) }
+            let project = project ?? workspace.project, choices = SandboxSettings.project(home: dataHome, workspace: project)
             let tag = "mason-" + UUID().uuidString.prefix(12).lowercased()
             var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,
                                        caches: SandboxProfile.userCaches, relay: network?.port, tag: tag)
-            policy.writable = choices.writable.map(SandboxPaths.absolute)
-            policy.unreadable = choices.unreadable.map(SandboxPaths.absolute)
-            policy.localServers = choices.localServers
-            policy.blockHomeReads = SandboxSettings.blockHomeReads(home: dataHome)
-            policy.data = realPath(dataHome.path)
-            process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
-            process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
-            process.environment = environment(passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)
+            policy.take(choices, of: project, home: dataHome, journal: journal)
+            process.prepare(SandboxProfile.tool, ["-p", SandboxProfile.profile(policy)] + wrapped,
+                           environment: environment(own, passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers))
             if SandboxLog.available { log = SandboxLog(tag: tag) }
         } else {
-            process.executableURL = URL(fileURLWithPath: bash)
-            process.arguments = Array(wrapped.dropFirst())
+            process.prepare(bash, Array(wrapped.dropFirst()), environment: own)
         }
         process.currentDirectoryURL = folder ?? workspace.root
         let pipe = Pipe()
@@ -284,32 +334,39 @@ public enum Shell {
         process.standardInput = input ?? FileHandle.nullDevice
 
         let collected = OutputBuffer(limit: outputLimit)
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableBytes
-            if !data.isEmpty { collected.append(data); onOutput?(data) }
-        }
         let finished = AsyncSignal()
         process.terminationHandler = { _ in finished.fire() }
+        // Its questions about sites go with it.
+        let reaching = network?.commandBegan(), gone: @Sendable () -> Void = { if let reaching { network?.commandEnded(reaching) } }
+        defer { gone() }
         do { try process.run() } catch {
             _ = await log?.finish(failed: false)
             throw MasonError("The command could not start: \(error.localizedDescription)")
         }
         try? input?.close()
+        let reader = OutputReader(pipe) { data in collected.append(data); onOutput?(data) }
         // Every process the command starts is followed, so one that left the group is still ended (§8).
-        let tree = ProcessTree(root: process.processIdentifier)
+        let root = process.processIdentifier, tree = ProcessTree(root: root)
 
-        let stop: @Sendable () -> Void = { try? FileManager.default.removeItem(at: runFile) }
+        let stop: @Sendable () -> Void = {
+            try? FileManager.default.removeItem(at: runFile)
+            // The wrapper ends the command. Should it not be able to, all of it is ended from here: a stop always works.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if !finished.hasFired { tree.killAll(); kill(root, SIGKILL) } }
+        }
+        let began = Date(), waitedBefore = network?.waited ?? 0
         let deadline = Task {
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            // The time a question about a host waits for the user is not the command's (docs/design/review-fixes.md §7).
+            while !Task.isCancelled, case let left = timeout - Date().timeIntervalSince(began) + (network?.waited ?? 0) - waitedBefore, left > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(max(left, 0.05) * 1_000_000_000))
+            }
             if !Task.isCancelled, process.isRunning { collected.markTimedOut(); stop() }
         }
-        await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }
+        await withTaskCancellationHandler { await finished.wait() } onCancel: { stop(); gone() }
+        gone()
         deadline.cancel()
-        stop()
         // Before the rest of the output is read: a leftover process holding the pipe would keep it open.
         tree.killAll()
-        pipe.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest); onOutput?(rest) }
+        await reader.finish(within: 0.5)
         let (text, truncated, timedOut) = collected.snapshot()
         // Only a failed run's refusals are read: they are what the sandbox question is made from.
         let denials = await log?.finish(failed: !Task.isCancelled && (process.terminationStatus != 0 || timedOut)) ?? []
@@ -351,8 +408,8 @@ public enum Shell {
 
     /// A sandboxed command's environment (§5, §7): the user's without secrets, its own temporary folder, and the relay
     /// as every program's proxy.
-    static func environment(passing: [String], scratch: String, network: NetworkRelay?, localServers: Bool) -> [String: String] {
-        var environment = SandboxEnvironment.filtered(ProcessInfo.processInfo.environment, passing: passing)
+    static func environment(_ own: [String: String] = ProcessInfo.processInfo.environment, passing: [String], scratch: String, network: NetworkRelay?, localServers: Bool) -> [String: String] {
+        var environment = SandboxEnvironment.filtered(own, passing: passing)
         environment["TMPDIR"] = scratch
         for (name, value) in network?.environment ?? [:] { environment[name] = value }
         if localServers {
@@ -405,6 +462,7 @@ final class AsyncSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var fired = false
     private var waiter: CheckedContinuation<Void, Never>?
+    var hasFired: Bool { lock.lock(); defer { lock.unlock() }; return fired }
     func fire() {
         lock.lock(); fired = true; let pending = waiter; waiter = nil; lock.unlock()
         pending?.resume()

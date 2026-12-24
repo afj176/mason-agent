@@ -1,10 +1,12 @@
 #include "generation.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstdio>
 
 #include "models.hpp"
+#include "numbers.hpp"
+#include "saved_file.hpp"
 
 namespace mason::generation {
 
@@ -28,16 +30,8 @@ namespace {
 fs::path file(const fs::path& home) { return home / "generation.json"; }
 std::string name(const ModelEndpoint& endpoint) { return endpoint.url + " " + endpoint.model; }
 
-json all(const fs::path& home) {
-    std::error_code failure;
-    if (!fs::exists(file(home), failure)) return json::object();
-    try {
-        const json saved = json::parse(read_file(file(home)), nullptr, false);
-        return saved.is_object() ? saved : json::object();
-    } catch (const std::exception&) {
-        return json::object();
-    }
-}
+constexpr const char* kSettings = "The generation settings";
+json all(const fs::path& home) { return saved_file::read_or_nothing(file(home), saved_file::object); }
 
 const GenerationField* field_named(const std::string& key) {
     for (const GenerationField& field : fields()) {
@@ -47,21 +41,19 @@ const GenerationField* field_named(const std::string& key) {
 }
 
 void save(const std::map<std::string, double>& values, const ModelEndpoint& endpoint, const fs::path& home) {
-    json saved = all(home);
+    json saved = saved_file::to_change(file(home), kSettings, saved_file::object);
     if (values.empty()) saved.erase(name(endpoint));
     else saved[name(endpoint)] = values;
-    fs::create_directories(home);
-    write_file_atomic(file(home), saved.dump(2));
+    saved_file::write(file(home), saved.dump(2), kSettings, saved_file::object);
 }
 
 }  // namespace
 
 std::string shown(double value, const GenerationField& field) {
-    char text[64];
-    if (field.whole) std::snprintf(text, sizeof text, "%lld", static_cast<long long>(value));
-    else std::snprintf(text, sizeof text, "%g", value);
-    return text;
+    return decimal_text(value, field.whole ? 0 : 6);
 }
+
+std::string problem(const fs::path& home) { return saved_file::problem(file(home), kSettings, saved_file::object); }
 
 std::map<std::string, double> values(const ModelEndpoint& endpoint, const fs::path& home) {
     std::map<std::string, double> found;
@@ -99,10 +91,8 @@ Defaults defaults(const ModelEndpoint& endpoint, const std::string& path, const 
     Defaults found;
     std::string file = path;
     try {
-        std::vector<std::string> headers;
-        if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
-        const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", headers, 3, cancel);
-        const json props = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
+        const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", key_headers(endpoint.url, endpoint.key), 3, cancel);
+        const json props = response.status == 200 ? outside_json(response.body) : json();
         found.server = parse_props(props);
         // The path another computer names means nothing here.
         if (file.empty() && !is_remote_url(endpoint.url) && props.is_object() && props.contains("model_path") && props["model_path"].is_string()) file = props["model_path"].get<std::string>();
@@ -137,6 +127,7 @@ std::string command(const std::string& rest, const std::optional<ModelEndpoint>&
     if (!endpoint) throw Error("No model is in use. Generation settings are kept for a model, so start or choose one first.");
     std::map<std::string, double> kept = values(*endpoint, home);
     if (words.empty()) {
+        if (const std::string unread = problem(home); !unread.empty()) throw Error(unread);
         std::vector<std::string> lines = {"Generation settings for " + endpoint->model + " at " + endpoint->url + ":"};
         for (const GenerationField& field : fields()) {
             const auto found = kept.find(field.key);
@@ -160,9 +151,10 @@ std::string command(const std::string& rest, const std::optional<ModelEndpoint>&
         save(kept, *endpoint, home);
         return field->label + " is left to the server's default for " + endpoint->model + ".";
     }
-    char* end = nullptr;
-    const double value = std::strtod(words[1].c_str(), &end);
-    const bool number = end && *end == '\0' && end != words[1].c_str() && std::isfinite(value);
+    double value = 0;
+    const char* const last = words[1].data() + words[1].size();
+    const auto [end, problem] = std::from_chars(words[1].data() + (words[1][0] == '+' ? 1 : 0), last, value);
+    const bool number = problem == std::errc() && end == last && std::isfinite(value);
     if (!number || value < field->low || value > field->high || (field->whole && value != std::round(value))) {
         throw Error(field->label + " is a " + (field->whole ? "whole number" : "number") + " from " + shown(field->low, *field) + " to " + shown(field->high, *field) + ", or off.");
     }

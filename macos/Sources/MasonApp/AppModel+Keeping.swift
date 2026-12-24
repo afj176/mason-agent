@@ -5,14 +5,15 @@ import MasonCore
 // Keep, KeepAll, Undo, UndoPart and UndoRun, the mode for changes, and the for-you-to-try answers.
 
 extension AppModel {
-    /// Runs one keeping operation on the session in view, saves it, and says what happened when there is a conflict.
+    /// Runs one keeping operation on the session in view, saves it, and says what happened when there is a conflict or a
+    /// file went back to a version of yours.
     private func keeping(_ work: (inout Session, SessionStore) throws -> Keeping.Outcome) {
-        guard var current = session, let store, !running else { return }
+        guard var current = editable(), let store, !running else { return }
         do {
             let outcome = try work(&current, store)
             replace(current)
             reviewRevision += 1
-            if !outcome.conflicts.isEmpty { notice = outcome.message }
+            if !outcome.conflicts.isEmpty || !outcome.saved.isEmpty { notice = outcome.message }
             if !outcome.done.isEmpty, outcome.message.hasPrefix("Put") || outcome.message.hasPrefix("Removed") || outcome.message.hasPrefix("Undid") { restoredAt = Date() }
         } catch { notice = describe(error) }
     }
@@ -28,7 +29,7 @@ extension AppModel {
     /// Rewind to here (docs/design/steps-and-rewind.md §4): files, conversation or both go back to before `turn`, and
     /// the request goes back in the box. Refused while a run goes.
     func rewind(to turn: Turn, choice: RewindChoice) {
-        guard var current = session, let store, !running, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        guard var current = editable(), let store, !running, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
         do {
             let result = try Rewind.apply(&current, turn: index, choice: choice, store: store)
             replace(current)
@@ -43,13 +44,14 @@ extension AppModel {
 
     /// The result card's Undo run: everything one request changed goes back.
     func undoRun(_ turn: UUID) {
-        guard var current = session, let store, !running else { return }
+        guard var current = editable(), let store, !running else { return }
         do {
             guard let result = try Agent.undoRun(&current, turn: turn, store: store) else { notice = "Nothing to undo in this run."; return }
             replace(current)
             reviewRevision += 1
             restoredAt = Date()
-            if !result.skipped.isEmpty { notice = Keeping.conflictWords(result.skipped) }
+            let words = [Keeping.savedWords(result.saved), Keeping.conflictWords(result.skipped), NotPutBack.words(result.left)].filter { !$0.isEmpty }
+            if !words.isEmpty { notice = words.joined(separator: " ") }
         } catch { notice = describe(error) }
     }
 
@@ -58,14 +60,14 @@ extension AppModel {
 
     /// Review or keep when a run is done, for the session in view.
     func setChangesMode(_ mode: ChangesMode) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         ChangesMode.apply(mode, to: &current)
         save(current)
         reviewRevision += 1
     }
 
     func setCommitAfterRun(_ on: Bool) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         current.commitAfterRun = on ? true : nil
         save(current)
     }

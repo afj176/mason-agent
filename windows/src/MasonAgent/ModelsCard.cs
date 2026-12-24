@@ -39,6 +39,10 @@ public sealed record ContextTile(int Tokens, double? NeedGiB, string Verdict, bo
     public bool AtLeast { get; init; }
     /// <summary>Judged on the processor, against system memory: no graphics chip can take any of it.</summary>
     public bool Processor { get; init; }
+    /// <summary>It fits, but leaves no room beside it for the prompts llama-server keeps (<see cref="SavedPrompts"/>).</summary>
+    public bool Crowded { get; init; }
+    /// <summary>A larger size fits as well, so this one isn't called the largest.</summary>
+    public bool LargerFits { get; init; }
     public string Need => NeedGiB is { } n ? AtLeast ? ModelsPage.Gb(n).Replace(" ", "+ ") : ModelsPage.Gb(n) : "";
 }
 
@@ -220,16 +224,33 @@ public static class ModelsCard
     /// sit wholly on the graphics card, then <see cref="Settle"/>. A size that is too big says the amount that would go
     /// to system memory (<see cref="Placement.MoveGiB"/>), the same number the card's question uses.</summary>
     /// <param name="systemFreeGiB">The system memory that is free; null when it isn't checked.</param>
-    public static ContextTile[] Tiles(ModelMemoryProfile? profile, ModelMemoryProfile? tuned, GpuSample? room, Func<int, bool?> past, bool gguf = true, FitHistory? history = null, double? systemFreeGiB = null, params int[] also) =>
-        OnProcessor(profile, room, gguf, history) ? Settle(Contexts(profile, also).Select(t => ProcessorTile(profile, room, t, systemFreeGiB)).ToArray())
-        : Settle(Contexts(profile, also).Select(t =>
+    public static ContextTile[] Tiles(ModelMemoryProfile? profile, ModelMemoryProfile? tuned, GpuSample? room, Func<int, bool?> past, bool gguf = true, FitHistory? history = null, double? systemFreeGiB = null, params int[] also)
+    {
+        bool processor = OnProcessor(profile, room, gguf, history); var sizes = Contexts(profile, also);
+        var tiles = Settle(sizes.Select(t =>
         {
+            if (processor) return ProcessorTile(profile, room, t, systemFreeGiB);
             var tile = Tile(tuned, room, t, true, 0, past(t));
             if (tile is not { Good: false, OverGiB: > 0 }) return tile;
             var placed = Place(profile, room, t, FitChoice.SystemMemory, gguf, history, systemFreeGiB);
             return placed.TooBig ? tile with { Verdict = TooBigForComputer }
                 : Shown(placed.MoveGiB) ? tile with { Verdict = "Slower: " + ModelsPage.Gb(Math.Max(.1, placed.MoveGiB)) + " too big" } : tile;
         }).ToArray());
+        // Saved prompts are optional and the model comes first (docs/design/review-fixes.md §21): they make no size too big, but
+        // the one Mason suggests leaves them room when it can. A model wholly on a card with its own memory takes none of theirs.
+        ContextTile[]? roomy = null;
+        if (room is { PromptsGiB: > 0 and var prompts })
+        {
+            if (processor) roomy = Settle(sizes.Select(t => ProcessorTile(profile, room, t, systemFreeGiB - prompts)).ToArray());
+            else if (Chip(room) is { Shared: true, FreeMiB: { } free } chip && (systemFreeGiB ?? room.SystemFreeGiB) is { } whole)
+            {
+                var less = room with { Adapters = [chip with { FreeMiB = Math.Min(free, Math.Max(0, whole - prompts) * 1024 + chip.SetAsideMiB) }] };
+                roomy = Settle(sizes.Select(t => Tile(tuned, less, t, true, 0, past(t))).ToArray());
+            }
+        }
+        int largest = Array.FindLastIndex(tiles, t => t.Good);
+        return tiles.Select((t, i) => t with { Crowded = t.Good && roomy?[i].Good == false, LargerFits = i < largest }).ToArray();
+    }
     /// <summary>Whether the model runs on the processor whatever the size: no graphics chip, or one too small for any of it at
     /// a size enough for coding.</summary>
     public static bool OnProcessor(ModelMemoryProfile? profile, GpuSample? room, bool gguf = true, FitHistory? history = null)
@@ -278,19 +299,26 @@ public static class ModelsCard
         return at.MemoryGiB != null ? true : at.Starts == 0 && at.StartFailures > 0 && ModelLadder.OutOfMemory(at.LastStartError) ? false : null;
     }
 
-    /// <summary>The best fit among a model's sizes (<see cref="ContextSizes.BestFit"/>): a size fits when its tile is good.</summary>
+    /// <summary>The best fit among a model's sizes (<see cref="ContextSizes.BestFit"/>): a size fits when its tile is good. One that
+    /// is enough for coding and leaves room for the prompts llama-server keeps comes before a larger one that doesn't.</summary>
     public static (int Tokens, BestFitKind Kind) Best(IReadOnlyList<ContextTile> tiles, ModelRecord? record = null)
     {
         int floor = ContextSizes.CodingFloor();
-        var good = tiles.Where(t => t.Good).Select(t => t.Tokens).ToHashSet();
-        var best = ContextSizes.BestFit(tiles.Select(t => t.Tokens).ToArray(), good.Contains, t => ContextSizes.Enough(t, record, floor), floor);
+        (int Tokens, BestFitKind Kind) Among(Func<ContextTile, bool> fits)
+        {
+            var good = tiles.Where(fits).Select(t => t.Tokens).ToHashSet();
+            return ContextSizes.BestFit(tiles.Select(t => t.Tokens).ToArray(), good.Contains, t => ContextSizes.Enough(t, record, floor), floor);
+        }
+        if (Among(t => t.Good && !t.Crowded) is { Kind: BestFitKind.Coding } roomy) return roomy;
+        var best = Among(t => t.Good);
         // The coding floor is too big for the computer but a smaller size isn't: that one, for short chats.
         if (best.Kind == BestFitKind.Overflows && tiles.FirstOrDefault(t => t.Tokens == best.Tokens)?.Verdict == TooBigForComputer
             && tiles.LastOrDefault(t => t.Tokens < best.Tokens && t.Verdict != TooBigForComputer) is { } smaller) return (smaller.Tokens, BestFitKind.Overflows);
         return best;
     }
-    /// <summary>What the size Mason picked is called. "Best fit" is said only of a size wholly on the graphics chip.</summary>
-    public static FitLabel LabelOf(ContextTile best) => best.Verdict == TooBigForComputer ? FitLabel.TooBig : best.Processor ? FitLabel.Largest
+    /// <summary>What the size Mason picked is called. "Best fit" is said only of a size wholly on the graphics chip, "largest"
+    /// only when no larger one fits.</summary>
+    public static FitLabel LabelOf(ContextTile best) => best.Verdict == TooBigForComputer ? FitLabel.TooBig : best.Processor ? best.LargerFits ? FitLabel.Suggested : FitLabel.Largest
         : best.Good || best.OverGiB is <= 0 ? FitLabel.Best : FitLabel.Suggested;
     /// <summary>The words over the headline, and the shorter ones on a chip.</summary>
     public static string LabelText(FitLabel label) => label switch { FitLabel.Best => "Best fit for this computer", FitLabel.Suggested => "Suggested for this computer", FitLabel.Largest => "Largest that fits in memory", _ => TooBigForComputer };
@@ -398,6 +426,20 @@ public static class ModelsCard
         catch (ArgumentException) { return 0; }
     }
 
+    /// <summary>What a setup takes of the computer's own memory, to know what is left beside it: all of it on the processor or on a
+    /// chip that shares that memory (past what the BIOS set aside), the layers and tables kept off a card, and what doesn't fit
+    /// on it. Null when Mason can't work it out. <paramref name="room"/> holds the device it goes on.</summary>
+    public static double? SystemShare(ModelMemoryProfile? profile, LaunchPreset setup, GpuSample? room)
+    {
+        var view = View(profile, room, setup);
+        if (profile == null || view.WholeGiB is not { } all) return null;
+        if (!setup.Gpu) return all;
+        if (Chip(room) is not { } chip) return null;
+        // Of a file Mason can't estimate only the weights are known, so the rough estimate from its size counts.
+        if (chip.Shared) return Math.Max(0, (view.AtLeast ? ModelsPage.CatalogNeed((long)profile.WeightBytes, setup.Context) : all) - chip.SetAsideMiB / 1024);
+        return view.SystemGiB + Math.Max(profile.HostWeightBytes, profile.Exact?.HostBytes(setup.Cache ?? new(), false, setup.Context) ?? 0) / ModelsPage.GiB;
+    }
+
     /// <summary>A setup as it sits with the memory there is now: what it needs where it runs, the free graphics memory,
     /// whether both are known, and what goes to system memory.</summary>
     public sealed record SizeView(double? NeedGiB, double FreeGiB, bool Known, double SystemGiB, bool AtLeast)
@@ -420,14 +462,15 @@ public static class ModelsCard
 
     /// <summary>What the terminal prints for a setup before it loads (/models setup, --dry-run): the size and the best fit,
     /// the card's three lines, and, when the size is too big for the card, the two ways it can fit.</summary>
-    public static string[] Plan(string name, LaunchPreset setup, int best, ModelMemoryProfile? profile, GpuSample? room, ModelRecord? record = null, bool gguf = true, FitHistory? history = null, double? systemFreeGiB = null)
+    /// <param name="largest">No size larger than <paramref name="best"/> fits.</param>
+    public static string[] Plan(string name, LaunchPreset setup, int best, ModelMemoryProfile? profile, GpuSample? room, ModelRecord? record = null, bool gguf = true, FitHistory? history = null, double? systemFreeGiB = null, bool largest = true)
     {
         var placed = setup.ByHand ? null : Place(profile, room, setup.Context, setup.Cache is { Kv: not "f16" } ? FitChoice.Pack : FitChoice.SystemMemory, gguf, history, systemFreeGiB, Past(record, history, new(setup.Context, true, new()), setup.Context) == true);
         var view = View(profile, room, setup, history); bool shared = Shared(room); string size = ModelLadder.Label(setup.Context);
         var lines = new List<string>
         {
-            $"{name}  {size} context · " + (placed?.TooBig == true ? "too big for this computer" : setup.Context != best ? (setup.Gpu ? "best fit is " : "largest that fits is ") + ModelLadder.Label(best)
-                : !setup.Gpu ? "largest that fits in memory" : Shown(view.SystemGiB) ? "suggested for this computer" : "best fit for this computer"),
+            $"{name}  {size} context · " + (placed?.TooBig == true ? "too big for this computer" : setup.Context != best ? (setup.Gpu ? "best fit is " : largest ? "largest that fits is " : "suggested size is ") + ModelLadder.Label(best)
+                : !setup.Gpu && largest ? "largest that fits in memory" : !setup.Gpu || Shown(view.SystemGiB) ? "suggested for this computer" : "best fit for this computer"),
             string.Join(" · ", CodingLine(setup.Context, record).Text, PlacementLine(setup, CardName(room), view.SystemGiB, profile?.Blocks ?? 0, view.Known, placed?.TooBig == true, shared, placed?.PackOnly == true, NoGraphics(room)).Text,
                 MemoryLine(setup, view.NeedGiB, setup.Gpu ? TotalGiB(room) : room?.SystemTotalGiB ?? 0, view.FreeGiB, view.AtLeast, shared, InAll(view)).Text)
         };

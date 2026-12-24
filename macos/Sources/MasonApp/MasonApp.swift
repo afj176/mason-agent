@@ -7,6 +7,11 @@ struct MasonAgentApp: App {
     @StateObject private var theme = ThemeStore.shared
     @AppStorage("appearance") private var appearance = AppearanceChoice.system.rawValue
 
+    init() {
+        BrokenPipe.handle()
+        LoginPath.shared.read(anyway: true)
+    }
+
     var body: some Scene {
         WindowGroup("Mason Agent") {
             RootView()
@@ -62,12 +67,12 @@ struct MasonAgentApp: App {
                 Button("Search Mason…") { model.showPalette() }.keyboardShortcut("k")
             }
             CommandMenu("Agent") {
-                Button("Send") { model.sendCurrent() }.keyboardShortcut(.return, modifiers: .command).disabled(model.pane == .chat && model.chatRunning)
+                Button("Send") { model.sendCurrent() }.keyboardShortcut(.return, modifiers: .command).disabled(model.pane == .chat && model.chatRunningHere)
                 // ⇧⌘Return steers a running request, and otherwise runs the request in the background.
                 Button(model.runningHere ? "Steer" : "Run in the Background") { if model.runningHere { model.followUp(steer: true) } else { model.sendBackground() } }
                     .keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(model.pane != .code)
-                // Stopping a request in another session names it, so nobody stops a run they cannot see.
-                Button(model.pane != .chat && model.running && !model.runningHere ? "Stop " + (model.runningTitle ?? "the running request") : "Stop") { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
+                // Stopping a request in another session or chat names it, so nobody stops what they cannot see.
+                Button(model.stopTitle) { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
                 Divider()
                 Picker("Access", selection: Binding(get: { model.session.map(AccessLevel.of) ?? .ask }, set: { model.setLevel($0) })) {
                     ForEach(AccessLevel.allCases, id: \.self) { Text($0.name).tag($0) }
@@ -149,6 +154,8 @@ struct RootView: View {
         } message: {
             Text("Making it one runs git init and commits everything in it once, so the run can work in its own copy. Run in this folder: " + BackgroundTasks.noRepository)
         }
+        .modifier(DeleteDialog())
+        .modifier(TrustDialog())
         // Closing Add tools refreshes the Tools popovers and chips.
         .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
         // With no model to run, say so in a dialog that leads to Models, not in a line that is easy to miss.
@@ -202,6 +209,7 @@ struct GeneralPane: View {
                 }
             }
             Section("New sessions") {
+                if let unread = ChangesDefaults.problem(home: model.dataHome) ?? Preferences.problem { UnreadFile(unread) }
                 Toggle(ChangesMode.switchTitle, isOn: Binding(get: { model.changesDefaults.reviewsWhenDone }, set: { on in
                     var defaults = model.changesDefaults; defaults.reviewsWhenDone = on; model.setChangesDefaults(defaults)
                 }))
@@ -210,13 +218,13 @@ struct GeneralPane: View {
                 }))
                 // No step limit by default (harness-like-codex-claude.md §1): No limit, or a number from 1 to 500.
                 Picker("Step limit", selection: Binding(get: { Agent.savedStepLimit() == nil ? 0 : 1 }, set: { choice in
-                    Agent.saveStepLimit(choice == 0 ? nil : 100); model.objectWillChange.send()
+                    keep { try Agent.saveStepLimit(choice == 0 ? nil : 100) }
                 })) {
                     Text("No limit").tag(0)
                     Text("A number of steps").tag(1)
                 }
                 if let steps = Agent.savedStepLimit() {
-                    Stepper(value: Binding(get: { steps }, set: { Agent.saveStepLimit($0); model.objectWillChange.send() }),
+                    Stepper(value: Binding(get: { steps }, set: { steps in keep { try Agent.saveStepLimit(steps) } }),
                             in: Agent.stepRange, step: 10) {
                         Text("A request pauses after \(steps) steps")
                     }
@@ -225,10 +233,10 @@ struct GeneralPane: View {
                     .font(.callout).foregroundStyle(.secondary)
                 // No time limit by default; time waiting for you never counts (agent-loop.md §8).
                 Toggle("Time limit", isOn: Binding(get: { Agent.savedTimeLimit() != nil }, set: { on in
-                    Agent.saveTimeLimit(minutes: on ? 30 : nil); model.objectWillChange.send()
+                    keep { try Agent.saveTimeLimit(minutes: on ? 30 : nil) }
                 }))
                 if let limit = Agent.savedTimeLimit() {
-                    Stepper(value: Binding(get: { Int(limit / 60) }, set: { Agent.saveTimeLimit(minutes: $0); model.objectWillChange.send() }),
+                    Stepper(value: Binding(get: { Int(limit / 60) }, set: { minutes in keep { try Agent.saveTimeLimit(minutes: minutes) } }),
                             in: Agent.timeRange, step: 5) {
                         Text(Agent.timeLimitWords(limit))
                     }
@@ -250,6 +258,7 @@ struct GeneralPane: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("Updates") {
+                if let unread = UpdateCheck.problem(home: model.dataHome) { UnreadFile(unread) }
                 Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
                 Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
                 Toggle(UpdateCheck.autoInstallTitle, isOn: Binding(get: { model.autoInstallUpdates }, set: { model.setAutoInstallUpdates($0) }))
@@ -267,5 +276,12 @@ struct GeneralPane: View {
             }
         }
         .formStyle(.grouped)
+        .onComingBack { model.objectWillChange.send() }
+    }
+
+    /// Saves a limit, or says why it can't be saved, and shows what is saved now.
+    func keep(_ change: () throws -> Void) {
+        do { try change() } catch { model.notice = model.describe(error) }
+        model.objectWillChange.send()
     }
 }

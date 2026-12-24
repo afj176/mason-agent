@@ -53,8 +53,9 @@ std::string report(const MapResult& result, const std::string& query);
 namespace symbols {
 /// The folder holding python-symbols.py and typescript-symbols.cjs: beside the program as installed, or `MASON_LANGUAGE_TOOLS`.
 fs::path folder();
-/// True when at least one language can be answered here, so the tool is worth offering.
-bool available();
+/// True when at least one language can be answered here, so the tool is worth offering. A Python or Node that came with
+/// `project` is not used.
+bool available(const std::string& project = "");
 /// Definitions, references or diagnostics at a 1-based position, as the helper's JSON.
 std::string query(const Workspace& workspace, const std::string& path, int line, int column, const std::string& mode, const CancelToken& cancel = nullptr);
 /// True for the files Jedi or the TypeScript compiler answer for.

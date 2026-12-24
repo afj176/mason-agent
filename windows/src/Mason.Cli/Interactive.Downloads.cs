@@ -1,5 +1,5 @@
-using System.Text.Json;
 using Mason;
+using Mason.Code;
 
 /// <summary>
 /// Model downloads in the terminal session, with the app's words (models-page.md M4): progress as
@@ -22,12 +22,13 @@ internal sealed partial class Interactive
             Directory.CreateDirectory(Downloads().Folder);
             downloadHub = Hub();
             downloadQueue = new ModelDownloads(host, downloadHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path));
+            if (downloadQueue.Lost is { } lost && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + lost));
             return downloadQueue;
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             downloadHub?.Dispose(); downloadHub = null;
-            if (!quiet) Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files), or close the app and try again."));
+            if (!quiet) Term.Line(Term.Paint(Term.Yellow, e is ModelDownloads.DownloadsElsewhereException ? "  Mason Agent is open and owns the download queue. Pause, resume or cancel downloads there (Models › Files), or close the app and try again." : "  Downloads aren't available: " + e.Message));
             return null;
         }
     }
@@ -49,16 +50,12 @@ internal sealed partial class Interactive
     ModelDownload[] SavedDownloads()
     {
         if (downloadQueue != null) return downloadQueue.Snapshot();
-        try
-        {
-            var path = Path.Combine(host, "model-downloads.json");
-            return File.Exists(path) ? (JsonSerializer.Deserialize<List<ModelDownload>>(File.ReadAllText(path)) ?? []).ToArray() : [];
-        }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return []; }
+        try { return [.. Mason.Code.CodeSavedFile.Read<List<ModelDownload>>(Path.Combine(host, "model-downloads.json"), "The downloads") ?? []]; }
+        catch (IOException) { return []; }
     }
 
     static string DownloadName(ModelDownload j) => (j.Name + " " + QuickSetup.Quant(j.Variant)).Trim();
-    static string DownloadProgress(ModelDownload j) => ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
+    static string DownloadProgress(ModelDownload j) => j is { State: "Downloading", Notice.Length: > 0 } ? j.Notice : ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
 
     /// <summary>The DOWNLOADS lines under /models: every download not yet finished, paused ones included.</summary>
     void DownloadsSection()
@@ -137,12 +134,12 @@ internal sealed partial class Interactive
             {
                 job = queue.Snapshot().First(j => j.Id == id);
                 if (job.State is "Ready in library" or "Cancelled" or "Needs attention" or "Paused") break;
-                if (Term.Interactive && Console.KeyAvailable)
-                {
-                    var key = Console.ReadKey(true).Key;
-                    if (key == ConsoleKey.Escape) stop.Cancel();
-                    else if (key == ConsoleKey.Enter && !pausing) break;
-                }
+                bool leave = false;
+                if (Term.Interactive) foreach (var key in Term.Keys())
+                    if (key.Key == ConsoleKey.Escape) stop.Cancel();
+                    else if (CodeTypedAhead.IsEnter(key) && !pausing) leave = true;
+                    else Typed.Add(key);
+                if (leave) break;
                 if (stop.IsCancellationRequested && !pausing) { pausing = true; queue.Pause(id); }
                 string line = job.State == "Verifying files" ? $"Verifying files · {job.VerifiedFiles} of {job.Files.Length}" : ModelsPage.DownloadChip(DownloadName(job), job.State, job.Percent) + " · " + DownloadProgress(job);
                 Term.Status($"  {line}  ·  Esc pauses · Enter keeps it going in the background");

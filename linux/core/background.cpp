@@ -1,9 +1,14 @@
 #include "background.hpp"
 
 #include "agent.hpp"
+#include "background_command.hpp"
 #include "experiments.hpp"
+#include "git_state.hpp"
 #include "gpu_lock.hpp"
 #include "models.hpp"
+#include "rx.hpp"
+#include "saved_file.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,8 +16,6 @@
 #include <csignal>
 #include <fstream>
 #include <mutex>
-#include <regex>
-#include <set>
 #include <thread>
 
 #include <fcntl.h>
@@ -37,7 +40,7 @@ namespace {
 fs::path folder(const std::string& id, const fs::path& home) { return home / "background-tasks" / id; }
 
 std::string checked(const std::string& id) {
-    if (!std::regex_match(id, std::regex("[a-f0-9]{8,32}"))) throw Error("That is not a task id.");
+    if (!rx::regex_match(id, rx::regex("[a-f0-9]{8,32}"))) throw Error("That is not a task id.");
     return id;
 }
 
@@ -161,7 +164,8 @@ const char* const kBgUsage =
     "/bg                       This project's background runs, numbered, newest first\n"
     "/bg REQUEST               Run a request in the background, in its own copy of the project (a worktree)\n"
     "/bg --here REQUEST        Run it in the project folder itself\n"
-    "/bg allow N · /bg deny N  Answer what run N needs your OK for\n"
+    "/bg allow N               Allow what run N is waiting on; /bg allow 1 2 answers both (deny: /bg deny N)\n"
+    "/bg pick N C              Pick choice C of the question run N asks\n"
     "/bg open N                What run N has done so far, and its session\n"
     "/bg apply N               The files run N changed; /bg apply N all, or /bg apply N 1,3, copies them into the project\n"
     "/bg discard N             Remove run N's worktree and branch (asks first)\n"
@@ -181,10 +185,7 @@ std::string project_of(const std::string& folder, const fs::path& home) {
     return folder;
 }
 
-bool has_repository(const Workspace& workspace) {
-    std::error_code ignored;
-    return fs::exists(fs::path(workspace.root()) / ".git", ignored);
-}
+bool has_repository(const Workspace& workspace) { return git_state::is_repository(workspace.root()); }
 
 void initialise_repository(const Workspace& workspace) {
     if (has_repository(workspace)) return;
@@ -204,11 +205,9 @@ bool runs_here(const Workspace& workspace, const fs::path& home) {
 }
 
 void remember_here(const Workspace& workspace, const fs::path& home) {
-    json saved = read_json(here_file(home)).value_or(json::array());
-    if (!saved.is_array()) saved = json::array();
+    json saved = saved_file::read_or_put_aside(here_file(home), saved_file::list);
     const std::string root = real(workspace.root());
     if (std::none_of(saved.begin(), saved.end(), [&](const json& item) { return item == root; })) saved.push_back(root);
-    fs::create_directories(home);
     write_json(here_file(home), saved);
 }
 
@@ -348,15 +347,24 @@ std::vector<std::pair<BackgroundTask, TaskStatus>> all(const Workspace* workspac
     if (!fs::is_directory(home / "background-tasks", ignored)) return found;
     for (const auto& entry : fs::directory_iterator(home / "background-tasks", ignored)) {
         const std::string id = entry.path().filename().string();
-        const auto one = task(id, home);
-        if (!one || (workspace && one->workspace != root)) continue;
         try {
-            found.emplace_back(*one, status(id, home));
+            const auto one = task(id, home);
+            if (one && (!workspace || one->workspace == root)) found.emplace_back(*one, status(id, home));
         } catch (const std::exception&) {
+            // A record that can't be read is left out, so the others still show.
         }
     }
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first.created_ms != b.first.created_ms ? a.first.created_ms > b.first.created_ms : a.first.id > b.first.id; });
     return found;
+}
+
+bool works_on(const std::string& session, const fs::path& home) {
+    try {
+        const auto runs = all(nullptr, home);
+        return std::any_of(runs.begin(), runs.end(), [&](const auto& run) { return run.second.session == session && run.second.active(); });
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 std::vector<std::string> tail(const std::string& id, size_t lines, const fs::path& home) {
@@ -425,7 +433,14 @@ bool discarded(const std::string& id, const fs::path& home) {
     return fs::exists(folder(checked(id), home) / "discarded", ignored);
 }
 
-std::vector<std::string> apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home) {
+std::string Applied::words() const {
+    std::vector<std::string> said;
+    if (!done.empty()) said.push_back("Applied " + plural(static_cast<int>(done.size()), "file", "files") + " to this project: " + join(done, ", ") + ".");
+    for (const std::string& file : left) said.push_back("Not applied: " + file);
+    return join(said, "\n");
+}
+
+Applied apply(const std::string& id, const std::vector<std::string>& paths, const fs::path& home) {
     const auto found = task(checked(id), home);
     if (!found) throw Error("No task " + id + ".");
     if (!found->isolated()) throw Error("This run worked in the project folder, so its changes are already there.");
@@ -438,15 +453,27 @@ std::vector<std::string> apply(const std::string& id, const std::vector<std::str
         if (std::find(changed.begin(), changed.end(), path) == changed.end()) throw Error("The run did not change " + path + ".");
     }
     std::vector<std::string> done = applied(id, home);
-    std::vector<std::string> now;
-    for (const std::string& path : wanted) {
-        try {
-            for (const ExperimentHunk& hunk : experiments::hunks(experiment, path)) experiments::apply(experiment, path, hunk.id);
-        } catch (const std::exception& error) {
-            if (!now.empty()) write_json(folder(id, home) / "applied.json", done);
-            throw Error("Applied " + std::to_string(now.size()) + (now.size() == 1 ? " file" : " files") + " before " + path + ", which does not fit the project as it is now: " + error.what());
+    // Files that go come first, so a file can take the place of a folder and a folder that of a file.
+    std::map<std::string, std::string> left;
+    for (const bool gone : {true, false}) {
+        for (const std::string& path : wanted) {
+            std::error_code ignored;
+            if (gone == fs::is_regular_file(fs::symlink_status(fs::path(experiment.path) / path, ignored))) continue;
+            try {
+                experiments::apply_file(experiment, path);
+            } catch (const std::exception& error) {
+                const std::string why = error.what();
+                left[path] = starts_with(why, path) ? why : path + " · " + why;
+            }
         }
-        now.push_back(path);
+    }
+    Applied now;
+    for (const std::string& path : wanted) {
+        if (left.count(path)) {
+            now.left.push_back(left[path]);
+            continue;
+        }
+        now.done.push_back(path);
         if (std::find(done.begin(), done.end(), path) == done.end()) done.push_back(path);
     }
     write_json(folder(id, home) / "applied.json", done);
@@ -540,26 +567,26 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
         log("task.started", {{"session", session.id}, {"workspace", spec->run_in}, {"branch", spec->branch}, {"mode", permission_key(spec->permission)}});
         Agent agent(store, turns,
                     [&](const ApprovalRequest& request) {
-                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, utf8_length(request.detail) > 4000 ? utf8_prefix(request.detail, 4000) : request.detail, request.subject, request.choices};
+                        // A command is in the title, which is kept whole.
+                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, visible::part(request.detail, 4000), request.subject, request.choices};
                         change([&](TaskStatus& status) { status.state = kNeedsOk; status.approval = approval; });
                         log("approval.required", {{"id", approval.id}, {"tool", approval.tool}, {"title", approval.title}, {"subject", approval.subject}});
                         bool allowed = false;
-                        while (!cancelling->load()) {
-                            if (const auto answer = read_json(decision_file); answer && answer->is_object()) {
+                        while (!cancelling->load() && !(request.over && request.over())) {
+                            // Only the question an answer was given to takes it (docs/design/review-fixes.md §16).
+                            if (const auto answer = read_json(decision_file); answer && answer->is_object() && answer->value("request", "") == approval.id) {
                                 std::error_code ignored;
                                 fs::remove(decision_file, ignored);
-                                if (answer->value("request", "") == approval.id) {
-                                    allowed = answer->value("decision", "") == "allow";
-                                    // A question with choices takes the chosen one; anything else is its last (no).
-                                    if (!request.choices.empty() && request.chosen) {
-                                        const int last = static_cast<int>(request.choices.size()) - 1;
-                                        int picked = answer->value("choice", -1);
-                                        if (picked < 0 || picked > last || !allowed) picked = last;
-                                        *request.chosen = picked;
-                                        allowed = picked != last;
-                                    }
-                                    break;
+                                allowed = answer->value("decision", "") == "allow";
+                                // A question with choices takes the chosen one; anything else is its last (no).
+                                if (!request.choices.empty() && request.chosen) {
+                                    const int last = static_cast<int>(request.choices.size()) - 1;
+                                    int picked = answer->value("choice", -1);
+                                    if (picked < 0 || picked > last || !allowed) picked = last;
+                                    *request.chosen = picked;
+                                    allowed = picked != last;
                                 }
+                                break;
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(200));
                         }
@@ -589,7 +616,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
             if (spec->isolated()) files = changed_files(*spec);
             else if (!session.turns.empty()) {
                 for (const FileChange& changed : session.turns.back().changes) {
-                    const DiffCounts counts = changed.opaque() ? DiffCounts{} : diff_counts(changed.before, changed.deleted() ? "" : changed.after);
+                    const DiffCounts counts = changed.opaque() ? DiffCounts{} : diff_counts(changed.from(), changed.deleted() ? "" : changed.after);
                     files.push_back({changed.path, counts.added, counts.removed, 0});
                 }
             }
@@ -627,7 +654,7 @@ std::string progress_words(const TaskStatus& status) {
 
 std::string state_line(const BackgroundTask&, const TaskStatus& status) {
     if (status.state == kRunning) return std::string(kRunning) + " · " + progress_words(status);
-    if (status.state == kNeedsOk) return std::string(kNeedsOk) + (status.approval ? " · " + clip(status.approval->title, 80) : "");
+    if (status.state == kNeedsOk) return std::string(kNeedsOk) + (status.approval ? " · " + clip(visible::line(status.approval->title), 80) : "");
     if (status.state == kDone) return std::string(kDone) + " · " + plural(static_cast<int>(status.files.size()), "file changed", "files changed") + " · Mason caught " + std::to_string(status.caught);
     if (status.state == kStopped || status.state == kFailed) return status.state + (status.detail.empty() ? "" : " · " + clip(status.detail, 100));
     return status.state;
@@ -646,28 +673,20 @@ void Watcher::poll(const fs::path& home, const Notify& notify) {
         const bool changed = seen == seen_.end() || seen->second != key;
         seen_[task.id] = key;
         if (!primed_ || !changed || !notify) continue;
-        if (status.state == kNeedsOk && status.approval) notify(task.id, task.title() + " needs your OK", status.approval->title);
+        if (status.state == kNeedsOk && status.approval) notify(task.id, task.title() + " needs your OK", visible::line(status.approval->title));
         else if (status.state == kDone) notify(task.id, task.title() + " is done", done_line(task, status));
     }
     primed_ = true;
 }
 
-std::pair<BackgroundTask, TaskStatus> numbered(const std::string& number, const Workspace& workspace, const fs::path& home) {
-    const std::string text = trim(number);
-    if (text.empty() || text.size() > 4 || text.find_first_not_of("0123456789") != std::string::npos) throw Error("Name the run by its number in /bg's list.");
-    const auto mine = all(&workspace, home);
-    const size_t at = static_cast<size_t>(std::stoi(text));
-    if (at < 1 || at > mine.size()) throw Error("There is no run " + text + " in this project. /bg lists them.");
-    return mine[at - 1];
-}
-
 namespace {
 
 std::string list_line(size_t number, const BackgroundTask& task, const TaskStatus& status, const fs::path& home) {
-    const std::string state = state_line(task, status);
+    // The list says how to answer, so it holds the whole question. state_line is for a panel, which has room for its start.
+    const std::string state = status.state == kNeedsOk && status.approval ? std::string(kNeedsOk) + " · " + visible::line(status.approval->title) : state_line(task, status);
     std::string text = std::to_string(number) + "  " + state + "  ·  " + task.title();
     const std::string n = std::to_string(number);
-    if (status.state == kNeedsOk) text += "\n   /bg allow " + n + " or /bg deny " + n;
+    if (status.state == kNeedsOk) text += "\n   " + how_to_answer(number, status);
     else if (status.state == kDone && task.isolated() && !discarded(task.id, home)) {
         const std::vector<std::string> done = applied(task.id, home);
         text += "\n   " + done_line(task, status) + (done.empty() ? "  ·  /bg apply " + n : "  ·  applied " + plural(static_cast<int>(done.size()), "file", "files"));
@@ -675,10 +694,12 @@ std::string list_line(size_t number, const BackgroundTask& task, const TaskStatu
     return text;
 }
 
+}  // namespace
+
 std::string open_text(const BackgroundTask& task, const TaskStatus& status, const fs::path& home) {
     std::string text = task.title() + "\n" + state_line(task, status);
     text += "\n" + (task.isolated() ? "In worktree " + task.branch + " at " + task.run_in : std::string("In the project folder ") + task.workspace);
-    if (status.approval && !status.approval->detail.empty()) text += "\n" + status.approval->detail;
+    if (status.approval) text += "\n" + status.approval->title + (status.approval->detail.empty() ? "" : "\n" + status.approval->detail);
     for (const std::string& line : tail(task.id, 14, home)) {
         const json object = json::parse(line, nullptr, false);
         if (!object.is_object() || !object.contains("data") || !object["data"].is_object()) continue;
@@ -694,81 +715,81 @@ std::string open_text(const BackgroundTask& task, const TaskStatus& status, cons
     return text;
 }
 
+std::string apply_text(const std::string& n, const BackgroundTask& run, const std::string& choice, const fs::path& home) {
+    if (status(run.id, home).active()) throw Error("Run " + n + " is still going. Apply its changes when it is done.");
+    if (!run.isolated()) return run.title() + " worked in the project folder, so its changes are already there.";
+    if (discarded(run.id, home)) throw Error(run.title() + " was discarded; its changes are gone.");
+    const std::vector<ChangedFile> files = changed_files(run);
+    if (files.empty()) return run.title() + " changed nothing in its worktree.";
+    if (choice.empty()) {
+        std::string text = run.title() + " changed " + plural(static_cast<int>(files.size()), "file", "files") + " in worktree " + run.branch + ":";
+        for (size_t i = 0; i < files.size(); i++) {
+            text += "\n  " + std::to_string(i + 1) + "  " + files[i].path + "  +" + std::to_string(files[i].added) + " −" + std::to_string(files[i].removed) + " · " + plural(files[i].hunks, "hunk", "hunks");
+        }
+        return text + "\n/bg apply " + n + " all copies every file into the project; /bg apply " + n + " 1,3 copies the ones you choose.";
+    }
+    std::vector<std::string> paths;
+    if (to_lower(choice) != "all") {
+        for (const int number : chosen_numbers(choice, files.size())) paths.push_back(files[static_cast<size_t>(number - 1)].path);
+    } else {
+        for (const ChangedFile& file : files) paths.push_back(file.path);
+    }
+    return apply(run.id, paths, home).words();
+}
+
+std::string discard_text(const std::string& n, const BackgroundTask& run, bool sure, const fs::path& home) {
+    if (status(run.id, home).active()) throw Error("Run " + n + " is still going. Stop it first with /bg stop " + n + ".");
+    if (discarded(run.id, home)) return run.title() + " was already discarded.";
+    if (!run.isolated()) {
+        discard(run.id, home);
+        return "Removed " + run.title() + " from the list. It worked in the project folder, so its changes stay.";
+    }
+    if (!sure) return "Discard " + run.title() + "? This removes its worktree " + run.run_in + " and the branch " + run.branch + ", and any changes not applied. /bg discard " + n + " yes does it.";
+    discard(run.id, home);
+    return "Discarded " + run.title() + ": removed its worktree and the branch " + run.branch + ".";
+}
+
+namespace {
+std::string stop_text(const std::string& n, const BackgroundTask& run, const TaskStatus& state, const fs::path& home) {
+    if (!state.active()) return "Run " + n + " is not going; it is " + to_lower(state.state) + ".";
+    cancel(run.id, home);
+    return "Asked " + run.title() + " to stop.";
+}
 }  // namespace
 
 std::string bg_command(const std::string& rest, const Workspace& workspace, const std::optional<ModelEndpoint>& endpoint, Permission permission, const std::string& program, const fs::path& home) {
-    const std::string trimmed = trim(rest);
-    const std::vector<std::string> words = split(trimmed, ' ', false);
-    const std::string verb = words.empty() ? "" : to_lower(words[0]);
-    static const std::set<std::string> verbs = {"allow", "deny", "open", "apply", "discard", "stop"};
-    const bool numbered_verb = verbs.count(verb) && words.size() >= 2 && words[1].find_first_not_of("0123456789") == std::string::npos;
-    if (verb.empty() || (verb == "list" && words.size() == 1)) {
-        const auto mine = all(&workspace, home);
+    const auto mine = all(&workspace, home);
+    const BgCommand asked = read_bg_command(rest, mine.size());
+    if (asked.verb == "list") {
         if (mine.empty()) return "No background runs in this project. /bg REQUEST starts one.";
         std::string text;
         for (size_t i = 0; i < mine.size() && i < 20; i++) text += (i ? "\n" : "") + list_line(i + 1, mine[i].first, mine[i].second, home);
         return text;
     }
-    if (verb == "help" && words.size() == 1) return kBgUsage;
-    if (numbered_verb) {
-        const auto [run, state] = numbered(words[1], workspace, home);
-        const std::string n = words[1];
-        if (verb == "allow" || verb == "deny") {
-            if (state.state != kNeedsOk || !state.approval) throw Error("Run " + n + " is not waiting for your OK.");
-            const int choice = words.size() >= 3 && words[2].find_first_not_of("0123456789") == std::string::npos && words[2].size() < 4 ? std::stoi(words[2]) - 1 : -1;
-            decide(run.id, state.approval->id, verb == "allow", home, choice);
-            return (verb == "allow" ? "Allowed: " : "Denied: ") + state.approval->title;
-        }
-        if (verb == "open") return open_text(run, state, home);
-        if (verb == "stop") {
-            if (!state.active()) return "Run " + n + " is not going; it is " + to_lower(state.state) + ".";
-            cancel(run.id, home);
-            return "Asked " + run.title() + " to stop.";
-        }
-        if (verb == "discard") {
-            if (state.active()) throw Error("Run " + n + " is still going. Stop it first with /bg stop " + n + ".");
-            if (discarded(run.id, home)) return run.title() + " was already discarded.";
-            if (!run.isolated()) {
-                discard(run.id, home);
-                return "Removed " + run.title() + " from the list. It worked in the project folder, so its changes stay.";
-            }
-            if (words.size() < 3 || to_lower(words[2]) != "confirm") {
-                return "Discard " + run.title() + "? This removes its worktree " + run.run_in + " and the branch " + run.branch + ", and any changes not applied. /bg discard " + n + " confirm does it.";
-            }
-            discard(run.id, home);
-            return "Discarded " + run.title() + ": removed its worktree and the branch " + run.branch + ".";
-        }
-        // apply
-        if (state.active()) throw Error("Run " + n + " is still going. Apply its changes when it is done.");
-        if (!run.isolated()) return run.title() + " worked in the project folder, so its changes are already there.";
-        if (discarded(run.id, home)) throw Error(run.title() + " was discarded; its changes are gone.");
-        const std::vector<ChangedFile> files = changed_files(run);
-        if (files.empty()) return run.title() + " changed nothing in its worktree.";
-        if (words.size() < 3) {
-            std::string text = run.title() + " changed " + plural(static_cast<int>(files.size()), "file", "files") + " in worktree " + run.branch + ":";
-            for (size_t i = 0; i < files.size(); i++) {
-                text += "\n  " + std::to_string(i + 1) + "  " + files[i].path + "  +" + std::to_string(files[i].added) + " −" + std::to_string(files[i].removed) + " · " + plural(files[i].hunks, "hunk", "hunks");
-            }
-            return text + "\n/bg apply " + n + " all copies every file into the project; /bg apply " + n + " 1,3 copies the ones you choose.";
-        }
-        std::vector<std::string> paths;
-        const std::string choice = trim(trimmed.substr(trimmed.find(words[1]) + words[1].size()));
-        if (to_lower(choice) != "all") {
-            for (const int number : chosen_numbers(choice, files.size())) paths.push_back(files[static_cast<size_t>(number - 1)].path);
-        } else {
-            for (const ChangedFile& file : files) paths.push_back(file.path);
-        }
-        const std::vector<std::string> done = apply(run.id, paths, home);
-        return "Applied " + plural(static_cast<int>(done.size()), "file", "files") + " to this project: " + join(done, ", ") + ".";
+    if (asked.verb == "help") return kBgUsage;
+    if (asked.verb == "start") {
+        // The terminal and the app ask about a word like this before they start it.
+        if (asked.doubtful) throw Error("There is no /bg " + asked.request + ". Nothing was started. /bg help lists the commands.");
+        return start_command(asked.request, asked.git, workspace, endpoint, permission, program, home);
     }
-    // Anything else is a request to run in the background.
-    std::string request = trimmed;
-    std::string git;
-    if (verb == "--here" || verb == "--init") {
-        git = verb.substr(2);
-        request = trim(trimmed.substr(words[0].size()));
+    if (asked.verb == "allow" || asked.verb == "deny") return answer_runs(mine, asked.numbers, asked.verb == "allow", home);
+    if (asked.verb == "pick") return pick_choice(mine, asked.numbers[0], asked.numbers[1], home);
+    // Several runs are stopped or discarded one by one: one that can't be doesn't hold up the others.
+    std::vector<std::string> said;
+    size_t failed = 0;
+    for (const int number : asked.numbers) {
+        const auto& [run, state] = mine[static_cast<size_t>(number) - 1];
+        const std::string n = std::to_string(number);
+        try {
+            said.push_back(asked.verb == "open" ? open_text(run, state, home) : asked.verb == "apply" ? apply_text(n, run, asked.files, home) : asked.verb == "stop" ? stop_text(n, run, state, home) : discard_text(n, run, asked.sure, home));
+        } catch (const std::exception& error) {
+            if (asked.numbers.size() == 1) throw;
+            said.push_back(error.what());
+            failed++;
+        }
     }
-    return start_command(request, git, workspace, endpoint, permission, program, home);
+    if (failed == said.size()) throw Error(join(said, "\n"));
+    return join(said, "\n");
 }
 
 std::string start_command(const std::string& request, const std::string& git, const Workspace& workspace, const std::optional<ModelEndpoint>& endpoint, Permission permission, const std::string& program, const fs::path& home) {
@@ -834,6 +855,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const s
         const std::string task = parts.empty() ? argument : parts[0];
         const TaskStatus state = status(task, home);
         if (!state.approval) throw Error("Task " + task + " is not waiting for your OK.");
+        if (parts.size() > (state.approval->choices.empty() ? 1u : 2u)) throw Error("Answer one task at a time: /task " + verb + " " + task + ".");
         const int choice = parts.size() >= 2 && parts[1].find_first_not_of("0123456789") == std::string::npos && parts[1].size() < 4 ? std::stoi(parts[1]) - 1 : -1;
         decide(task, state.approval->id, verb == "allow", home, choice);
         return (verb == "allow" ? "Allowed: " : "Denied: ") + state.approval->title;

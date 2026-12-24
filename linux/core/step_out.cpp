@@ -1,10 +1,11 @@
 #include "step_out.hpp"
 
 #include "sandbox.hpp"
+#include "sandbox_worktree.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 
 namespace mason::step_out {
 
@@ -58,11 +59,11 @@ std::string with_hint(const std::string& result) {
 namespace {
 /// The host a failed connection names: a URL's host, or the name after "resolve host" / "getaddrinfo".
 std::string host_in(const std::string& output) {
-    static const std::regex url(R"(https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,}))");
-    static const std::regex named(R"((?:resolve host:?|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|host is known\.? \(?)\s*'?([A-Za-z0-9.-]+\.[A-Za-z]{2,}))", std::regex::icase);
-    std::smatch found;
-    if (std::regex_search(output, found, named)) return found[1].str();
-    if (std::regex_search(output, found, url)) return found[1].str();
+    static const rx::regex url(R"(https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,}))");
+    static const rx::regex named(R"((?:resolve host:?|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|host is known\.? \(?)\s*'?([A-Za-z0-9.-]+\.[A-Za-z]{2,}))", rx::regex::icase);
+    rx::smatch found;
+    if (rx::regex_search(output, found, named)) return found[1].str();
+    if (rx::regex_search(output, found, url)) return found[1].str();
     return "";
 }
 
@@ -72,11 +73,12 @@ bool under(const std::string& path, const std::string& folder) {
     return !base.empty() && (path == base || starts_with(path, base == "/" ? base : base + "/"));
 }
 
+}  // namespace
+
 std::string first_words(const std::string& command) {
     const std::string line = trim(command.substr(0, command.find('\n')));
     return utf8_length(line) > 80 ? utf8_prefix(line, 79) + "…" : line;
 }
-}  // namespace
 
 std::optional<Cause> cause(const std::string& command, const std::string& output, const std::string& workspace, const std::vector<std::string>& refused) {
     const std::string home = home_dir();
@@ -132,6 +134,7 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         return found;
     }
     // A write the read-only system refused outside the project, or bubblewrap refusing to start the program.
+    const std::optional<sandbox::Worktree> worktree = sandbox::worktree_of(workspace);
     for (const std::string& line : split(output, '\n')) {
         const bool read_only = contains_ci(line, "Read-only file system");
         const bool denied = contains_ci(line, "Permission denied");
@@ -142,7 +145,9 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         if (missing_program) continue;
         // §3 a protected project path (git init writing .git/config, a tool making .vscode): its read-only placeholder
         // answers with EROFS, EACCES, EBUSY (a rename onto it) or EEXIST. Only running outside can help.
-        const bool protected_path = std::any_of(sandbox::protected_paths().begin(), sandbox::protected_paths().end(), [&](const std::string& name) { return line.find(name) != std::string::npos; });
+        const bool protected_path = std::any_of(sandbox::protected_paths().begin(), sandbox::protected_paths().end(), [&](const std::string& name) { return line.find(name) != std::string::npos; }) ||
+                                    // or, in a worktree, the project's own Git data, or a file that tells Git where to look
+                                    (worktree && line.find(worktree->shared + "/") != std::string::npos) || sandbox::git_refused(line);
         if (protected_path && (read_only || denied || contains_ci(line, "Device or resource busy") || contains_ci(line, "File exists") || contains_ci(line, "Operation not permitted"))) {
             Cause found;
             found.title = kBlockedTitle;
@@ -153,9 +158,9 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
         std::string refused_here;
         if (!refused) {
             // Only a path outside the project: a project file the program cannot write is the project's own problem.
-            static const std::regex absolute(R"((?:^|[\s'"`(:])(/[^\s'"`):]+))");
+            static const rx::regex absolute(R"((?:^|[\s'"`(:])(/[^\s'"`):]+))");
             bool outside = false;
-            for (std::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end && !outside; ++it) {
+            for (rx::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end && !outside; ++it) {
                 const std::string path = (*it)[1].str();
                 outside = !(path == workspace || starts_with(path, workspace + "/")) && !starts_with(path, "/tmp") && !starts_with(path, "/proc") && !starts_with(path, "/dev");
                 if (outside) refused_here = path;

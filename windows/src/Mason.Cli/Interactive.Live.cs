@@ -44,7 +44,9 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                     if (!Term.Ansi)
                     {
                         if (from == 0 && text.Length > 0) Term.Raw(Environment.NewLine);
-                        if (text.Length > from) { Term.Raw(text[from..]); printed[item.Id] = text.Length; }
+                        // The first half of a line break waits for the second.
+                        int whole = !done && text.EndsWith('\r') ? text.Length - 1 : text.Length;
+                        if (whole > from) { Term.Raw(text[from..whole]); printed[item.Id] = whole; }
                         if (!done) return;
                         Term.Raw(Environment.NewLine); texts.Add(text); closed.Add(item.Id); break;
                     }
@@ -62,6 +64,7 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                 default:
                     if (!done) return;
                     var found = item.Activity is { } id ? activity?.Invoke(id) : null;
+                    if (found != null && Interactive.SayAboutRun(found)) { closed.Add(item.Id); break; }
                     // A command that ran and exited nonzero is a result, "Exit N"; ✗ is for calls that could not run (harness-speed §6).
                     var exit = found == null ? null : NonzeroExit(found);
                     var mark = exit != null ? Term.Paint(Term.Yellow, "•") : item.Failed ? Term.Paint(Term.Red, "✗") : Term.Paint(Term.Green, "✓");

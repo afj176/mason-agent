@@ -11,8 +11,8 @@ public sealed record CodeToolRow(CodeToolRowKind Kind, string Id, string Name, s
     public bool EffectivelyOn => (On || AlwaysOn) && !Locked;
 }
 
-/// <summary>A heading and its rows, in popover order.</summary>
-public sealed record CodeToolGroup(string Title, IReadOnlyList<CodeToolRow> Rows);
+/// <summary>A heading and its rows, in popover order. <see cref="Problem"/> says which file could not be read for it.</summary>
+public sealed record CodeToolGroup(string Title, IReadOnlyList<CodeToolRow> Rows, string? Problem = null);
 
 /// <summary>What /tools asked for. Verb is list, on, off or add; Target is the row (on/off) or the kind to add.</summary>
 public sealed record CodeToolsRequest(string Verb, string? Target, string Argument);
@@ -44,12 +44,12 @@ public static class CodeToolRows
 
     public const string BuiltInTitle = "Built in", SkillsTitle = "Skills", ConnectorsTitle = "Connectors · MCP";
 
-    /// <summary>Every group with its rows for a project and a session's access. Reading a broken file leaves that group empty.</summary>
+    /// <summary>Every group with its rows for a project and a session's access. When a file can't be read, its group says so.</summary>
     public static IReadOnlyList<CodeToolGroup> Groups(string root, string workspace, CodePermission access, CodeNetworkMode internet)
     {
-        HashSet<string> off;
+        HashSet<string> off; string? policy = null, unlisted = null;
         try { off = CodeProjectPolicy.Off(CodeProjectPolicy.Load(root, workspace)?.DisabledTools ?? []); }
-        catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { off = new(StringComparer.Ordinal); }
+        catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { off = new(StringComparer.Ordinal); policy = e.Message; }
         var builtIn = new List<CodeToolRow>();
         foreach (var row in Rows)
         {
@@ -77,25 +77,23 @@ public static class CodeToolRows
             foreach (var skill in CodeSkills.List(root, workspace).Where(s => !s.Hidden))
                 skills.Add(new(CodeToolRowKind.Skill, skill.Name, skill.Name, skill.Path == null ? "Your skill" : "Project skill", skill.Enabled));
         }
-        catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { }
-        return [new(BuiltInTitle, builtIn), new(SkillsTitle, skills), new(ConnectorsTitle, Connectors(root))];
+        catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { unlisted = e.Message; }
+        return [new(BuiltInTitle, builtIn, policy), new(SkillsTitle, skills, unlisted), Connectors(root)];
     }
 
     public static IReadOnlyList<CodeToolGroup> Groups(string root, CodeSession session) =>
         Groups(root, session.Workspace, CodeAccess.EffectivePermission(session), CodeAccess.EffectiveInternet(session));
 
     /// <summary>The MCP rows: one per registered server, from the profile's own list.</summary>
-    public static List<CodeToolRow> Connectors(string root)
+    static CodeToolGroup Connectors(string root)
     {
-        List<McpRegistration> servers;
-        try { servers = CodeMcpRegistry.ReadAll(root); }
-        catch (Exception e) when (e is IOException or System.Text.Json.JsonException or UnauthorizedAccessException) { servers = []; }
-        return servers.Select(s => new CodeToolRow(CodeToolRowKind.Connector, s.Name, s.Name, ConnectorDetail(s), s.Enabled)).ToList();
+        try { return new(ConnectorsTitle, CodeMcpRegistry.ReadAll(root).Select(s => new CodeToolRow(CodeToolRowKind.Connector, s.Name, s.Name, ConnectorDetail(s), s.Enabled)).ToList()); }
+        catch (IOException e) { return new(ConnectorsTitle, [], e.Message); }
     }
 
-    /// <summary>"Local program · 3 tools" or "HTTP on this computer"; the count is left out until tools have been chosen.</summary>
+    /// <summary>"Local program · 3 tools", "HTTP on this computer" or "HTTPS on docs.example.com"; the count is left out until tools have been chosen.</summary>
     public static string ConnectorDetail(McpRegistration server) =>
-        (server.Executable != null ? "Local program" : "HTTP on this computer") + (server.Tools.Length > 0 ? " · " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") : "");
+        (server.Executable != null ? "Local program" : CodeMcp.RemoteHost(server) is { Length: > 0 } host ? "HTTPS on " + host : "HTTP on this computer") + (server.Tools.Length > 0 ? " · " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") : "");
 
     /// <summary>How many rows are effectively on: the chip's count.</summary>
     public static int CountOn(IEnumerable<CodeToolGroup> groups) => groups.Sum(g => g.Rows.Count(r => r.EffectivelyOn));
@@ -182,7 +180,8 @@ public static class CodeToolRows
         foreach (var group in groups)
         {
             lines.Add(group.Title.ToUpperInvariant());
-            if (group.Rows.Count == 0) { lines.Add("  None yet"); continue; }
+            if (group.Problem != null) lines.Add("  " + group.Problem);
+            else if (group.Rows.Count == 0) lines.Add("  None yet");
             foreach (var row in group.Rows)
                 lines.Add("  " + (row.EffectivelyOn ? "●" : "○") + " " + Clip(row.Id, idWidth).PadRight(idWidth) + "  " + Clip(row.Name, nameWidth).PadRight(nameWidth) + "  " +
                           (row.AlwaysOn ? "Always on · " + row.Detail : row.Detail).Trim(' ', '·'));

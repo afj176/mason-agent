@@ -108,11 +108,14 @@ extension Agent {
         if let warning = ComputerTiers.warning(app) { lines.append(warning) }
         let request = ApprovalRequest(tool: "request_app_access", title: ComputerWords.askTitle(app.name), detail: lines.joined(separator: "\n"), subject: app.id, choices: ComputerWords.askChoices)
         let picked = await askChoice(request, session: &session)
+        try Task.checkCancellation()
+        var always = false
         switch picked {
         case 0: ComputerAllow.allow(app.ref, session: session.id)
         case 1:
             ComputerAllow.allow(app.ref, session: session.id)
-            try ComputerUseSettings.update(home: home) { $0.alwaysAllow(app.ref) }
+            // One that can't be saved counts for this session (docs/design/review-fixes.md §26).
+            always = (try? ComputerUseSettings.update(home: home) { $0.alwaysAllow(app.ref) }) != nil
         default:
             return refuse("The user said no to \(app.name). Don't use it unless they ask.", .denied)
         }
@@ -122,7 +125,7 @@ extension Agent {
             computerRun.hidden.remove(at: index)
         }
         if app.pid == 0 { try? await desktop.launch(app) }
-        return (.completed, granted(picked == 1 ? "always" : "for this session"))
+        return (.completed, granted(always ? "always" : "for this session"))
     }
 
     // MARK: app_find and app_act
@@ -189,7 +192,9 @@ extension Agent {
         } else {
             guard control.canPress else { throw MasonError("\(id) does not accept press.") }
         }
+        guard await holdsComputer(session: &session) else { return refuse(ComputerWords.busy) }
         try beginComputerUse(desktop, settings: settings, session: &session)
+        if computerRun.escape.pressed || Task.isCancelled { return refuse(ComputerWords.stopped) }
         show(app.name)
         try desktop.act(id, operation: operation, value: value)
         let named = control.name.isEmpty ? control.role : control.name
@@ -209,10 +214,18 @@ extension Agent {
         computerRun.started = true
         computerRun.session = session.id
         let flag = computerRun.escape
-        computerRun.stopWatch = desktop.watchEscape { flag.press() }
+        // Esc ends the request whatever it is doing: the model thinking, a command, an app's control
+        // (docs/design/review-fixes.md §25).
+        computerRun.stopWatch = desktop.watchEscape { [weak self] in flag.press(); self?.stopTurn() }
         var keep = Set(settings.alwaysAllowed.map(\.id) + ComputerAllow.apps(session.id).map(\.id))
         keep.subtract(settings.denied.map(\.id))
         computerRun.hidden = desktop.hideApps(except: keep)
+    }
+
+    /// Before a request acts on an app: true when the computer is this session's to use.
+    func holdsComputer(session: inout Session) async -> Bool {
+        if computerRun.started, ComputerLock.holds(home: home, session: session.id) { return true }
+        return await takeComputer(session: &session)
     }
 
     /// Waits for, or takes over, the computer from another session. False when it stays with the other session.
@@ -220,7 +233,9 @@ extension Agent {
         if ComputerLock.acquire(home: home, session: session.id) { return true }
         if unattended { return false }
         let request = ApprovalRequest(tool: "computer", title: ComputerWords.busy, detail: "", subject: "computer", choices: ComputerWords.busyChoices)
-        switch await askChoice(request, session: &session) {
+        let picked = await askChoice(request, session: &session)
+        // Only the answer that says so stops the other session, not the plain yes of an approver without named answers.
+        switch picked == 0 && choose == nil ? 1 : picked {
         case 0: return ComputerLock.acquire(home: home, session: session.id, force: true)
         case 1:
             emit(.status("Waiting for the computer"))
@@ -293,11 +308,9 @@ extension Agent {
         let plan = AccessLevel.of(session) == .plan
         // Every action is checked against the schema before any is done (§5).
         let actions = try ComputerActions.parse(arguments, plan: plan)
-        if !computerRun.started || !ComputerLock.holds(home: home, session: session.id) {
-            guard await takeComputer(session: &session) else {
-                computerSteps = [ComputerStep(line: ComputerReport.refused(ComputerWords.busy), ok: false)]
-                return (.failed, ComputerWords.busy)
-            }
+        guard await holdsComputer(session: &session) else {
+            computerSteps = [ComputerStep(line: ComputerReport.refused(ComputerWords.busy), ok: false)]
+            return (.failed, ComputerWords.busy)
         }
         try beginComputerUse(desktop, settings: settings, session: &session)
         if computerRun.fit == nil { computerRun.fit = try currentFit(desktop) }
@@ -392,6 +405,14 @@ extension Agent {
             if tier == .view, !ComputerTiers.allows(.view, action) { throw ComputerRefusal(ComputerWords.viewOnly(app.name), app: app.name) }
             if tier == .click, !ComputerTiers.allows(.click, action) || menu { throw ComputerRefusal(ComputerWords.clickOnly(app.name), app: app.name) }
         }
+        // Keys, text and clicks reach whatever is in front at that moment, and the checks can take a while. So right before
+        // each piece of input: not stopped, still this session's turn, and the same app in front (review-fixes.md §23).
+        let id = session.id
+        func still(_ app: ComputerApp, _ now: ComputerApp?, _ soFar: String = "") throws {
+            if computerRun.escape.pressed || Task.isCancelled { throw ComputerRefusal(ComputerWords.stopped, app: app.name) }
+            guard ComputerLock.holds(home: home, session: id) else { throw ComputerRefusal(ComputerWords.busy, app: app.name) }
+            guard now?.id == app.id else { throw ComputerRefusal(ComputerWords.inFrontInstead(app.name, now?.name) + soFar, app: app.name) }
+        }
         switch action.action {
         case "screenshot":
             let shot = try await desktop.capture(fit, apps: shownApps(settings, session: session), region: nil)
@@ -424,7 +445,9 @@ extension Agent {
             if !ComputerAllow.clipboardAllowed(session.id) {
                 guard !unattended else { throw ComputerRefusal("Nobody is watching this run to allow reading the clipboard.") }
                 let request = ApprovalRequest(tool: "read_clipboard", title: ComputerWords.clipboardTitle, detail: "Mason reads the text on the clipboard once now and, for the rest of this session, whenever it asks to.", subject: "clipboard")
-                guard await waitingForUser({ await approve(request) }) else { throw ComputerRefusal("The user said no to reading the clipboard.") }
+                let said = await waitingForUser { await approve(request) }
+                try Task.checkCancellation()
+                guard said else { throw ComputerRefusal("The user said no to reading the clipboard.") }
                 ComputerAllow.allowClipboard(session.id)
             }
             let text = desktop.readClipboard() ?? ""
@@ -443,14 +466,48 @@ extension Agent {
             guard let app = desktop.frontApp() else { throw ComputerRefusal("No app has the keyboard focus.") }
             try checkApp(app)
             try checkLevel(app)
-            if action.action == "type", desktop.focusIsPassword() { throw ComputerRefusal(ComputerWords.password, app: app.name) }
-            show(app.name)
             let chord = action.action == "type" ? nil : try KeyChord.parse(action.text ?? "")
-            switch action.action {
-            case "type": try await desktop.perform(.type(action.text ?? ""))
-            case "key": try await desktop.perform(.key(chord!, repeatCount: action.repeatCount ?? 1))
-            default: try await desktop.perform(.hold(chord!, seconds: action.duration ?? 0))
+            if chord?.leavesPasswordBox != true, desktop.focusIsPassword() { throw ComputerRefusal(ComputerWords.password, app: app.name) }
+            show(app.name)
+            guard let chord else {
+                let text = (action.text ?? "").replacingOccurrences(of: "\r\n", with: "\n"), all = text.count
+                var typed = 0, nextField = false
+                for piece in ComputerActions.pieces(text) {
+                    let soFar = ComputerWords.stoppedAfter(typed, all, "characters")
+                    if nextField {
+                        // A Tab went to the next field, which can be a password box.
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        if desktop.focusIsPassword() { throw ComputerRefusal(ComputerWords.password + soFar, app: app.name) }
+                    }
+                    try still(app, desktop.frontApp(), soFar)
+                    try await desktop.perform(.type(piece))
+                    typed += piece.count
+                    nextField = piece.last == "\t"
+                }
+                return ActionDone(app: app.name, step: line(app.name, nil))
             }
+            guard action.action == "hold_key" else {
+                let times = max(1, action.repeatCount ?? 1)
+                for pressed in 0..<times {
+                    try still(app, desktop.frontApp(), ComputerWords.stoppedAfter(pressed, times, "presses"))
+                    try await desktop.perform(.key(chord, repeatCount: 1))
+                }
+                return ActionDone(app: app.name, step: line(app.name, nil))
+            }
+            try still(app, desktop.frontApp())
+            try await desktop.perform(.press(chord))
+            do {
+                // Let go as soon as another app is in front.
+                let until = Date().addingTimeInterval(max(0, min(10, action.duration ?? 0)))
+                while case let left = until.timeIntervalSinceNow, left > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(min(left, 0.1) * 1_000_000_000))
+                    try still(app, desktop.frontApp())
+                }
+            } catch {
+                try? await desktop.perform(.release(chord))
+                throw error
+            }
+            try await desktop.perform(.release(chord))
             return ActionDone(app: app.name, step: line(app.name, nil))
         }
 
@@ -469,10 +526,11 @@ extension Agent {
         guard let hit = desktop.app(atX: screen.x, y: screen.y) else { throw ComputerRefusal(ComputerWords.notAllowed("The desktop")) }
         try checkApp(hit.app)
         try checkLevel(hit.app, menu: hit.menu)
-        var end = screen
+        var end = screen, landing: ComputerApp?
         if action.action == "left_click_drag", let to = action.coordinate {
             end = fit.toScreen(to[0], to[1])
-            if let other = desktop.app(atX: end.x, y: end.y)?.app, other.id != hit.app.id { try checkApp(other); try checkLevel(other) }
+            landing = desktop.app(atX: end.x, y: end.y)?.app
+            if let landing, landing.id != hit.app.id { try checkApp(landing); try checkLevel(landing) }
         }
         // The screen must still look the same around the point as in the model's screenshot (§4.4).
         if ComputerAction.patchChecked.contains(action.action) {
@@ -481,6 +539,8 @@ extension Agent {
         }
         show(hit.app.name)
         let modifiers = (action.modifiers ?? "").lowercased().split(separator: "+").compactMap { KeyChord.modifier($0.trimmingCharacters(in: .whitespaces)) }
+        try still(hit.app, desktop.app(atX: screen.x, y: screen.y)?.app)
+        if let landing { try still(landing, desktop.app(atX: end.x, y: end.y)?.app) }
         switch action.action {
         case "left_click": try await desktop.perform(.click(x: screen.x, y: screen.y, button: "left", count: 1, modifiers: modifiers))
         case "right_click": try await desktop.perform(.click(x: screen.x, y: screen.y, button: "right", count: 1, modifiers: modifiers))

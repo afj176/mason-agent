@@ -12,6 +12,8 @@ Windows has no command sandbox since 2026-12-10 (`windows-sandbox-simplify.md`).
 
 Anything else is read-only, and deletes, renames and links inside the writable roots work like they do outside the sandbox.
 
+A background run works in a copy of the project. What you chose for the project holds there too: a folder you allowed can be written (its own copy of it, when the folder lies in the project), and a path hidden in the project is hidden in the copy as well. Such a run can commit in its copy, but it can't delete branches or tags, or run `git gc` or `git config`.
+
 ## 1a. The user's own programs
 
 Commands run the programs installed on the computer, from the user's PATH. Examples are git, dotnet, python with its user-site packages, node, cargo and go. The sandbox restricts what they can write and reach, never which program may start. There is no list of admitted programs and no private copies of runtimes. Anything a toolchain needs from the operating system to build works inside the sandbox: pipes, child processes, file locks and its own caches.
@@ -36,15 +38,21 @@ Mason asks only about a refusal the failure can be tied to. The command must hav
 
 ## 3. What commands may not change, even inside the project
 
-Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. Git commits, branches and fetches into `.git` otherwise work.
+Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git` itself when it is a file, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. On macOS the names are protected in any mix of capitals, because most Mac disks take them for the same. Git commits, branches and fetches into `.git` otherwise work.
+
+On Linux something empty stands in for each of these that doesn't exist while a command runs. Git in the sandbox passes over it, so `git add -A` commits none of it. A missing `.envrc` is the exception: a command can create one there, and direnv runs none that you haven't allowed. A list in Mason's data folder, `stand-ins`, says which of them are Mason's, and every command holds a lock on those it uses. The last command removes them, whichever Mason it belongs to, and also what a killed Mason left. An empty folder of your own stays.
+
+Nothing can be mounted over a link on Linux. Where `.git/config` or `.git/hooks` is one, all of `.git` is read-only for commands, and so is what the link leads to: a commit then asks to run outside the sandbox. Where `.git` itself is a link and a command removes it, Mason puts it back when the command ends; what the command made there gets another name, and the command's output says so.
+
+One way stays open: a command can make a new repository inside the project, put a file monitor in its settings and add it with `git add`. The next `git status` you run yourself in the project then starts that program.
 
 ## 4. What commands may not read
 
-Credential folders and files in the home folder (SSH, cloud, GPG, Docker, Kubernetes, `gh`, netrc, git credentials, package-registry tokens, browser profiles) and Mason's own data folder. The project may add its own paths. Settings has **Block reading outside the project**, which hides the whole home folder except the writable roots.
+Credential folders and files in the home folder (SSH, cloud, GPG, Docker, Kubernetes, `gh`, netrc, git credentials, package-registry tokens, browser profiles) and Mason's own data folder. The project may add its own paths; one that starts with neither `~` nor `/` counts from the project. Settings has **Block reading outside the project**, which hides the whole home folder except the writable roots.
 
 ## 5. Environment
 
-Commands get the user's environment minus secrets: any variable with a name part (split on `_`, any case) of KEY, APIKEY, SECRET, TOKEN, PASSWORD, PASSWD, PASS, CREDENTIAL, CREDENTIALS, AUTH or SESSION, so `GITHUB_TOKEN` and `AWS_SECRET_ACCESS_KEY` go but `GIT_AUTHOR_NAME` and `KEYBOARD` stay, and agent sockets (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`). A project can pass a named variable through, remembered like the other choices.
+Commands get the user's environment minus secrets: any variable with a name part (split on `_`, any case) of KEY, APIKEY, SECRET, TOKEN, PASSWORD, PASSWD, PASS, CREDENTIAL, CREDENTIALS, AUTH or SESSION, so `GITHUB_TOKEN` and `AWS_SECRET_ACCESS_KEY` go but `GIT_AUTHOR_NAME` and `KEYBOARD` stay, and agent sockets (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`). Git settings given as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` go together, since Git fails without the keys. A project can pass a named variable through, remembered like the other choices.
 
 ## 6. Escapes closed
 

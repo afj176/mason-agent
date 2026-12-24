@@ -69,28 +69,34 @@ public struct CardMemory: Equatable {
     public var processor: Bool
     /// What other apps hold of all the memory, for a model the user puts on the processor.
     public var systemOthers: Int64
-    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse], processor: Bool = false, systemOthers: Int64? = nil) {
+    /// What the prompts a model's server keeps may take of all the memory (SavedPrompts). It is free for a model; the size
+    /// Mason suggests leaves it when it can.
+    public var prompts: Int64
+    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse], processor: Bool = false, systemOthers: Int64? = nil, prompts: Int64 = 0) {
         self.ceiling = ceiling; self.physical = physical; self.others = others; self.loaded = loaded
-        self.processor = processor; self.systemOthers = systemOthers ?? others
+        self.processor = processor; self.systemOthers = systemOthers ?? others; self.prompts = prompts
     }
 
     /// Other apps hold what is neither available now nor taken by the models Mason loaded.
-    public static func now(loaded: [LoadedUse], mac: MacMemory = MacMemory.read()) -> CardMemory {
+    public static func now(loaded: [LoadedUse], mac: MacMemory = MacMemory.read(), prompts: Int64? = nil) -> CardMemory {
         let held = loaded.reduce(Int64(0)) { $0 + $1.bytes }
         return CardMemory(ceiling: mac.ceiling, physical: mac.physical, others: max(0, mac.ceiling - mac.free - held), loaded: loaded,
-                          processor: mac.processor, systemOthers: max(0, mac.physical - mac.systemFree - held))
+                          processor: mac.processor, systemOthers: max(0, mac.physical - mac.systemFree - held), prompts: prompts ?? SavedPrompts.room(mac.physical))
     }
 
     /// The same memory as the processor sees it, which Metal's limit doesn't hold back.
-    public var system: CardMemory { CardMemory(ceiling: physical, physical: physical, others: systemOthers, loaded: loaded, processor: true) }
+    public var system: CardMemory { CardMemory(ceiling: physical, physical: physical, others: systemOthers, loaded: loaded, processor: true, prompts: prompts) }
 
     /// What is left for a model when the loaded ones at `paths` stop first.
     public func free(stopping paths: [String]) -> Int64 {
         max(0, ceiling - others - loaded.filter { !paths.contains($0.path) }.reduce(Int64(0)) { $0 + $1.bytes })
     }
     public func reading(stopping paths: [String]) -> MemoryReading {
-        MemoryReading(freeBytes: Double(free(stopping: paths)), totalBytes: Double(physical), label: processor ? MemoryReading.system : MemoryReading.shared,
-                      ceilingBytes: Double(ceiling), processor: processor)
+        // Metal's limit leaves a part of the memory alone, so on a Mac with little else open the prompts have room there.
+        let left = free(stopping: paths), all = system.free(stopping: paths)
+        let roomy = max(0, min(left, all - prompts))
+        return MemoryReading(freeBytes: Double(left), totalBytes: Double(physical), label: processor ? MemoryReading.system : MemoryReading.shared,
+                             ceilingBytes: Double(ceiling), processor: processor, promptBytes: Double(left - roomy))
     }
 }
 
@@ -190,7 +196,7 @@ public struct FitQuestion: Equatable {
 
 /// The size block of the card, worked out once for the view to draw.
 public struct CardSizes: Equatable {
-    /// "Best fit for this Mac", "Largest that fits in memory", "Your choice" or "Too big for this Mac".
+    /// "Best fit for this Mac", "Largest that fits in memory", "Suggested for this Mac", "Your choice" or "Too big for this Mac".
     public var label: String
     /// Nothing makes this size fit: the label is a warning, and the headline says what it needs.
     public var tooBig: Bool
@@ -235,6 +241,7 @@ public struct ModelCard: Equatable {
     public static let loadAnyway = "Load anyway"
     /// The label, the chip and the All sizes row of a size that no packing makes fit.
     public static let tooBigChip = "Too big for this Mac"
+    static let suggested = "Suggested for this Mac"
 
     public var name: String
     public var path: String
@@ -449,7 +456,8 @@ public struct ModelCard: Equatable {
         if over, pack(for: tokens) == nil { return SizeChoice(tokens: tokens, memory: need, line: ModelCard.tooBigChip, tone: .bad, selected: selected) }
         if tokens == best.tokens {
             if over { return SizeChoice(tokens: tokens, memory: need, line: "Suggested", tone: .caution, selected: selected) }
-            return SizeChoice(tokens: tokens, memory: need, line: memory.processor ? "Largest that fits" : "Best fit", tone: .good, selected: selected)
+            let onProcessor = best.largest ? "Largest that fits" : "Suggested"
+            return SizeChoice(tokens: tokens, memory: need, line: memory.processor ? onProcessor : "Best fit", tone: .good, selected: selected)
         }
         if profile.contextDeclared, tokens == profile.maxContext {
             return SizeChoice(tokens: tokens, memory: need, line: "Most this model holds", tone: over ? .caution : .plain, selected: selected)
@@ -504,8 +512,9 @@ public struct ModelCard: Equatable {
     func label(_ best: ContextSizes.Best) -> String {
         if tooBig { return ModelCard.tooBigChip }
         guard setup.context == best.tokens, !setup.byHand || memory.processor else { return "Your choice" }
-        if !best.fits { return "Suggested for this Mac" }
-        return memory.processor ? "Largest that fits in memory" : "Best fit for this Mac"
+        if !best.fits { return ModelCard.suggested }
+        guard memory.processor else { return "Best fit for this Mac" }
+        return best.largest ? "Largest that fits in memory" : ModelCard.suggested
     }
 
     /// The size in view, the chips, every size and the fit question.

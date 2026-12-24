@@ -12,7 +12,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$prefix/bin/mason" "$prefix/bin/mason-agent" "$desktop" \
           "$prefix/share/metainfo/site.masonagent.MasonAgent.metainfo.xml" \
           "$prefix/share/icons/hicolor/512x512/apps/site.masonagent.MasonAgent.png"
-    rm -rf "$prefix/share/mason-agent"
+    rm -rf "$prefix/share/mason-agent" "$prefix/share/doc/mason-agent"
     echo "Mason Agent was removed from $prefix. Your sessions and models in ~/.local/share/MasonAgent were left alone."
     exit 0
 fi
@@ -21,6 +21,9 @@ mkdir -p "$prefix/bin" "$prefix/share/applications" "$prefix/share/metainfo" "$p
 install -m755 "$here/bin/mason" "$here/bin/mason-agent" "$prefix/bin/"
 install -m644 "$here/share/metainfo/site.masonagent.MasonAgent.metainfo.xml" "$prefix/share/metainfo/"
 install -m644 "$here/share/icons/hicolor/512x512/apps/site.masonagent.MasonAgent.png" "$prefix/share/icons/hicolor/512x512/apps/"
+# The licences of Mason and of the parts made by others.
+mkdir -p "$prefix/share/doc/mason-agent"
+install -m644 "$here/LICENSE" "$here/THIRD-PARTY-NOTICES.md" "$prefix/share/doc/mason-agent/"
 # The Python program that serves Transformers weights; mason looks for it beside its own bin folder.
 mkdir -p "$prefix/share/mason-agent/transformers"
 install -m644 "$here/share/mason-agent/transformers/Serve-Transformers.py" "$here/share/mason-agent/transformers/ModelAdapters.json" "$prefix/share/mason-agent/transformers/"

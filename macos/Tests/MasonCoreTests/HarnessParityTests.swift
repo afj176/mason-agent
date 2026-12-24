@@ -287,15 +287,14 @@ final class HarnessParityTests: XCTestCase {
         let first = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(found.calls[0].arguments.utf8)) as? [String: Any])
         XCTAssertEqual(first["path"] as? String, "src/app.py")
         XCTAssertEqual(first["limit"] as? Int, 40)
-        XCTAssertEqual(ToolCallRecovery.repair("```json\n{\"path\": \"a.txt\", \"text\": \"hi"), "{\"path\":\"a.txt\",\"text\":\"hi\"}")
-        XCTAssertEqual(ToolCallRecovery.repair("{\"a\": [1, 2,], }"), "{\"a\":[1,2]}")
-        XCTAssertNil(ToolCallRecovery.repair("not json"))
+        XCTAssertEqual(WrittenJSON.arguments("```json\n{\"path\": \"a.txt\", \"lines\": [1, 2,], }\n```")?.json, "{\"path\": \"a.txt\", \"lines\": [1, 2]}")
+        XCTAssertNil(WrittenJSON.arguments("not json"))
     }
 
     func testAnUnreadableCallGoesBackWithTheReasonAtLeastTwice() async throws {
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
-        let broken = ModelReply(text: "<tool_call>\nplease read the file\n</tool_call>")
+        let broken = ModelReply(text: "<tool_call>\n{read the file}\n</tool_call>")
         let model = ScriptedModel([broken, broken, ModelReply(text: "Sorry, done.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Read a.txt")
         XCTAssertEqual(model.seen.count, 3)
@@ -315,19 +314,20 @@ final class HarnessParityTests: XCTestCase {
         try write("app/web/AGENTS.md", "Web rules.")
         try write("app/web/page.ts", "x")
         let workspace = try Workspace(path: folder.path)
-        let base = try XCTUnwrap(ProjectInstructions.base(workspace, home: home.path))
+        let imports = Imports(project: folder.path, trusted: true, home: home.path)
+        let base = try XCTUnwrap(ProjectInstructions.base(workspace, imports: imports))
         XCTAssertTrue(base.contains("Use tabs."))
         XCTAssertTrue(base.contains("Run make test."))
         XCTAssertTrue(base.contains("Short names."), "@path imports are read")
         XCTAssertTrue(base.contains("My local note."))
         XCTAssertLessThan(base.range(of: "Use tabs.")!.lowerBound, base.range(of: "Run make test.")!.lowerBound, "user first, then the project")
         var included: Set<String> = []
-        let folders = try XCTUnwrap(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, home: home.path))
+        let folders = try XCTUnwrap(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, imports: imports))
         XCTAssertLessThan(folders.range(of: "App folder rules.")!.lowerBound, folders.range(of: "Web rules.")!.lowerBound)
-        XCTAssertNil(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, home: home.path), "given once")
+        XCTAssertNil(ProjectInstructions.folders(toward: "app/web/page.ts", in: workspace, included: &included, imports: imports), "given once")
 
         try write("AGENTS.md", String(repeating: "word ", count: 5000))
-        XCTAssertTrue(try XCTUnwrap(ProjectInstructions.base(workspace, home: home.path)).hasSuffix(ProjectInstructions.clippedNote))
+        XCTAssertTrue(try XCTUnwrap(ProjectInstructions.base(workspace, imports: Imports(project: folder.path, trusted: true, home: home.path))).hasSuffix(ProjectInstructions.clippedNote))
     }
 
     func testTheRunGivesASubfoldersInstructionsWithTheFirstResultThere() async throws {
@@ -462,7 +462,7 @@ final class HarnessParityTests: XCTestCase {
     }
 
     func testRipgrepGivesTheSameResultsWhenInstalled() throws {
-        try XCTSkipIf(Ripgrep.path == nil, "ripgrep is not installed here")
+        try XCTSkipIf(Ripgrep.path() == nil, "ripgrep is not installed here")
         try write("a.txt", "one\ntwo needle\n")
         try write("b.txt", "nothing\n")
         let workspace = try Workspace(path: folder.path)
@@ -601,7 +601,7 @@ final class HarnessParityTests: XCTestCase {
         _ = try await Mcp.request(server, .call(tool: "echo", arguments: ["text": "a"]), home: home)
         let second = try await McpPool.shared.link(server)
         XCTAssertTrue(first === second, "one process for the session")
-        let process = (first as! McpStdio).process
+        let process = first.process
         kill(process.processIdentifier, SIGKILL)
         for _ in 0..<100 where process.isRunning { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertFalse(process.isRunning)
@@ -632,14 +632,13 @@ final class HarnessParityTests: XCTestCase {
         let python = try XCTUnwrap(Self.python, "python3 is needed")
         try write(".mcp.json", #"{"mcpServers": {"web": {"url": "https://mcp.example.com/mcp", "headers": {"X-Key": "k"}}, "local": {"command": "\#(python)", "args": ["s.py"]}, "bad": {"command": "no-such-program-xyz"}}}"#)
         let listed = Mcp.projectServers(folder)
-        XCTAssertEqual(listed.map(\.name), ["bad", "local", "web"])
-        XCTAssertEqual(listed[2].headers, ["X-Key": "k"])
-        XCTAssertEqual(listed[1].arguments, ["s.py"])
-        let done = try Mcp.importServers(Mcp.importable(folder, home: home), home: home)
-        XCTAssertEqual(done.added, ["local", "web"])
-        XCTAssertEqual(done.skipped, ["bad"])
+        XCTAssertEqual(listed.map(\.name), ["local", "web"])
+        XCTAssertEqual(listed[1].headers, ["X-Key": "k"])
+        XCTAssertEqual(listed[0].arguments, ["s.py"])
+        let said = try Mcp.importProject(folder, home: home)
+        XCTAssertTrue(said.contains("Registered local, web from .mcp.json.") && said.contains("Not registered: bad (no-such-program-xyz was not found on this computer)"), said)
         XCTAssertTrue(try Mcp.all(home: home).allSatisfy { $0.tools.isEmpty }, "imported with no tools allowed yet")
-        XCTAssertEqual(Mcp.importable(folder, home: home).map(\.name), ["bad"])
+        XCTAssertEqual(Mcp.importable(folder, home: home).map(\.name), [])
     }
 
     func testOAuthSignInWithPkceStoresATokenForThatServer() async throws {
@@ -687,6 +686,7 @@ final class HarnessParityTests: XCTestCase {
         """#)
         try write(".claude/settings.json", #"{"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "cat > post.json; echo '{\"additionalContext\": \"Checked by the hook.\"}'"}]}]}}"#)
         try write("a.txt", "alpha")
+        Trust.trust(folder.path, home: home)
         let store = try SessionStore(home: home)
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .readOnly)
         let model = ScriptedModel([call("read_file", ["path": "a.txt"]), call("run_shell", ["command": "ls"]), ModelReply(text: "Done."), ModelReply(text: "Tests ran.")])

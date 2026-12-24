@@ -14,12 +14,12 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let chat = model.chat {
-                if chat.messages.count <= 1, !model.chatRunning {
+                if chat.messages.count <= 1, !model.chatRunningHere {
                     empty
                 } else {
                     thread(chat)
                 }
-                if let pending = model.chatApproval { ChatApprovalCard(pending: pending) }
+                if let pending = model.chatQuestion { ChatApprovalCard(pending: pending) }
                 composer
             } else {
                 VStack(spacing: 14) {
@@ -89,7 +89,7 @@ struct ChatView: View {
                             }
                         }
                     }
-                    if model.chatRunning {
+                    if model.chatRunningHere {
                         LiveTurnView(live: model.chatLive)
                     }
                     BottomMarker(pinned: $pinned).id("end")
@@ -99,9 +99,9 @@ struct ChatView: View {
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-            .background { if model.chatRunning { LiveFollower(live: model.chatLive, proxy: proxy, pinned: pinned) } }
+            .background { if model.chatRunningHere { LiveFollower(live: model.chatLive, proxy: proxy, pinned: pinned) } }
             .overlay(alignment: .bottom) {
-                if !pinned, model.chatRunning { JumpToLatest { proxy.scrollTo("end", anchor: .bottom) } }
+                if !pinned, model.chatRunningHere { JumpToLatest { proxy.scrollTo("end", anchor: .bottom) } }
             }
             .onAppear { proxy.scrollTo("end", anchor: .bottom) }
         }
@@ -123,8 +123,9 @@ struct ChatView: View {
     /// The same composer as a session's: the message field, then +, Thinking, a gap and Send.
     var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine() }
+            if model.modelChip.isLoading || model.held.holds(model.chatBox) { HoldLine(chat: true) }
             else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
+            else if let note = model.chat?.contextNote { Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted) }
             composerBox
         }
         .frame(maxWidth: Size.thread)
@@ -176,7 +177,7 @@ struct ChatView: View {
                     ThinkingChip(level: ThinkingLevel(saved: chat.reasoning), chat: true)
                 }
                 Spacer(minLength: 6)
-                if model.chatRunning {
+                if model.chatRunningHere {
                     SquareButton(icon: "stop.fill", help: "Stop (⌘.)") { model.stopChat() }
                 } else {
                     SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.sendChat() }.disabled(nothingToSend || model.composerGate.blocksSend)
@@ -210,11 +211,11 @@ struct ChatPlusButton: View {
             VStack(alignment: .leading, spacing: 10) {
                 Button { open = false; model.attachToChat() } label: { Label("Attach files…", systemImage: "paperclip") }
                     .buttonStyle(ShellButtonStyle(size: 13))
-                    .disabled(model.chatRunning || model.chatAttachments.count >= ChatAttachment.maxPerMessage)
+                    .disabled(model.chatRunningHere || model.chatAttachments.count >= ChatAttachment.maxPerMessage)
                     .help("Attach text files, pictures, PDFs or Word documents to this message (up to 5)")
                 HStack(spacing: 8) {
-                    ChatOptionsButton(chat: chat).disabled(model.chatRunning)
-                    ChatToolsMenu(chat: chat).disabled(model.chatRunning || !model.chatCanCallTools)
+                    ChatOptionsButton(chat: chat).disabled(model.chatRunningHere)
+                    ChatToolsMenu(chat: chat).disabled(model.chatRunningHere || !model.chatCanCallTools)
                 }
                 .buttonStyle(ShellButtonStyle(size: 13))
                 if !model.chatCanCallTools {
@@ -249,7 +250,7 @@ struct ChatStepRow: View {
             Text(step.subject).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
             Text(step.outcome).font(.system(size: 12))
                 .foregroundStyle(step.state == .completed ? Brand.muted : step.state == .denied ? Brand.caution : Brand.critical)
-                .lineLimit(1)
+                .lineLimit(1).help(step.outcome)
             if step.tool == "web_search", step.state == .failed {
                 Button("Search settings") { model.settingsTab = "general"; openSettings() }
                     .buttonStyle(LinkButtonStyle()).font(.system(size: 12)).fixedSize()
@@ -268,10 +269,10 @@ struct ChatApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(pending.request.title, systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
+            Label(Visible.text(pending.request.title), systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
             if !pending.request.detail.isEmpty {
                 ScrollView {
-                    Text(pending.request.detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(Visible.text(pending.request.detail)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 120)
@@ -328,6 +329,9 @@ struct ChatToolsMenu: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                if let note = NetworkSettings.chatNote(home: model.dataHome) {
+                    Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Button("Add tools…") {
                     open = false
                     model.showAddTools()

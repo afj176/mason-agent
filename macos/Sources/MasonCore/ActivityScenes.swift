@@ -116,8 +116,10 @@ public enum ActivityScenes {
 
     public static func normalize(_ path: String) -> String {
         let slashed = path.replacingOccurrences(of: "\\", with: "/")
-        let trimmed = String(slashed.drop { $0 == "." || $0 == "/" })
-        return trimmed.isEmpty ? slashed : trimmed
+        var trimmed = Substring(slashed)
+        // The first dot of a name such as .gitignore belongs to it.
+        while let start = ["/", "./", "../"].first(where: trimmed.hasPrefix) { trimmed = trimmed.dropFirst(start.count) }
+        return trimmed.isEmpty ? slashed : String(trimmed)
     }
 
     /// A call that did not do what it was asked: it failed or was declined.
@@ -197,8 +199,8 @@ public enum ActivityScenes {
         // The patterns are fixed, so a bad one is a programming error caught by the tests.
         try! NSRegularExpression(pattern: pattern, options: options)
     }
-    static let passedCount = regex(#"(\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+)"#, [.caseInsensitive])
-    static let failedCount = regex(#"(\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+)"#, [.caseInsensitive])
+    static let passedCount = regex(#"(?<!\d)(\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+)"#, [.caseInsensitive])
+    static let failedCount = regex(#"(?<!\d)(\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+)"#, [.caseInsensitive])
     static let unittestRan = regex(#"^Ran (\d+) tests? in "#, [.anchorsMatchLines])
     static let unittestFailed = regex(#"^FAILED \(([^)]*)\)"#, [.anchorsMatchLines])
     static let failureLine = regex(#"^(?:[✗✕×✘]|●\s|FAIL\b|FAILED\b|ERROR\b|error(?:\s+[A-Z]+\d+)?:|[\w./\\-]+\(\d+(?:,\d+)?\):\s*error|Error:|AssertionError|Traceback|npm ERR!)"#, [.caseInsensitive])
@@ -211,7 +213,7 @@ public enum ActivityScenes {
         var best: Int?
         for match in pattern.matches(in: text, range: range) {
             for group in 1..<match.numberOfRanges {
-                if let found = Range(match.range(at: group), in: text), let value = Int(text[found]) { best = value; break }
+                if let found = Range(match.range(at: group), in: text), let value = Int(text[found]) { best = Int(bounded: value); break }
             }
         }
         return best
@@ -241,7 +243,7 @@ public enum ActivityScenes {
             if let match = unittestFailed.firstMatch(in: output, range: range), let inner = Range(match.range(at: 1), in: output) {
                 for part in output[inner].split(separator: ",") {
                     let pair = part.trimmingCharacters(in: .whitespaces).split(separator: "=")
-                    if pair.count == 2, pair[0] == "failures" || pair[0] == "errors", let value = Int(pair[1]) { bad += value }
+                    if pair.count == 2, pair[0] == "failures" || pair[0] == "errors", let value = Int(pair[1]) { bad += Int(bounded: value) }
                 }
             }
             passed = ran - bad
@@ -330,19 +332,8 @@ public enum ActivityScenes {
 
     // MARK: Changes and the receipt
 
-    /// Every file the session changed and has not undone, merged across requests: the original before, the latest after.
-    public static func sessionChanges(_ session: Session) -> [FileChange] {
-        var merged: [String: FileChange] = [:], order: [String] = []
-        for turn in session.turns where !turn.undone {
-            for change in turn.changes {
-                if var existing = merged[change.path] {
-                    existing.after = change.after; existing.afterBlob = change.afterBlob; existing.afterMissing = change.afterMissing
-                    merged[change.path] = existing
-                } else { merged[change.path] = change; order.append(change.path) }
-            }
-        }
-        return order.compactMap { merged[$0] }
-    }
+    /// Every file the session changed and has not undone, merged across requests as the list of changed files has them.
+    public static func sessionChanges(_ session: Session) -> [FileChange] { Keeping.merged(session).map(\.change) }
 
     /// The session's change to a path, matched the way the activity named it.
     public static func change(for path: String, in changes: [FileChange]) -> FileChange? {
@@ -367,7 +358,7 @@ public enum ActivityScenes {
         let turn = session.turns.last
         var request = (turn?.request ?? session.title).trimmingCharacters(in: .whitespacesAndNewlines)
         if request.count > 120 { request = String(request.prefix(119)) + "…" }
-        let seconds = calls.count > 1 ? Int(calls[calls.count - 1].at.timeIntervalSince(calls[0].at)) : 0
+        let seconds = calls.count > 1 ? Int(bounded: calls[calls.count - 1].at.timeIntervalSince(calls[0].at)) : 0
         let changed = turn.map { $0.undone ? [] : $0.changes } ?? []
         let files = changed.map { change -> RunReceipt.File in
             let counts = lineCounts(change)

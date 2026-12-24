@@ -7,7 +7,8 @@ import MasonCore
 extension AppModel {
     /// Opens a new session holding the conversation before this request, with the request back in the request box.
     func forkSession(before turn: Turn, restoreFiles: Bool) {
-        guard !running, var current = session, let store, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        // Putting files back changes this session too; without it only its copy is new.
+        guard !running, var current = restoreFiles ? editable() : session, let store, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
         do {
             let made = try SessionTransfer.fork(&current, store: store, turn: index, restoreFiles: restoreFiles)
             replace(current)
@@ -25,7 +26,7 @@ extension AppModel {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = String(session.title.prefix(40)).replacingOccurrences(of: "/", with: "-") + (sanitize ? " (sanitized)" : "") + ".json"
-        panel.message = sanitize ? "The copy leaves out the project's path, likely secrets and the contents of changed files." : "The file holds the whole conversation, including the contents of changed files."
+        panel.message = sanitize ? SanitizedCopy.sanitized : SanitizedCopy.whole
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try SessionTransfer.export(session, sanitize: sanitize).write(to: url, options: .atomic) } catch { notice = "The session could not be saved: \(describe(error))" }
     }

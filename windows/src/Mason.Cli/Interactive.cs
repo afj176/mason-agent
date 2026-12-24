@@ -11,14 +11,14 @@ using Mason.Code;
 /// All console input is read on the calling thread; the engine runs on the thread pool and hands approvals back through a queue.
 /// </summary>
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-internal sealed partial class Interactive
+internal sealed partial class Interactive : IDisposable
 {
     readonly string host;
     /// <summary>Where the current session works: the project, or a background run's worktree once it is continued.</summary>
     CodeWorkspace scope;
     /// <summary>The project this terminal was opened in; background runs and new sessions belong to it.</summary>
     readonly CodeWorkspace projectScope;
-    readonly CodeStore store;
+    CodeStore store;
     readonly Queue<(CodeApproval Request, TaskCompletionSource<bool> Answer)> approvals = new();
     CodeSession session;
     AiEndpointProfile? profile;
@@ -29,9 +29,27 @@ internal sealed partial class Interactive
     int interrupts;
     readonly Stopwatch warned = new();
 
-    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
+    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.Project = scope.Root; }
     /// <summary>Makes another session current; a background run's session works in its worktree.</summary>
-    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
+    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.Project = scope.Root; }
+    /// <summary>Makes a session of the /resume list current. One that another mason saved goes on in the store it is in, which
+    /// only one of them has open at a time (docs/design/review-fixes.md §14).</summary>
+    void Switch(CodeTerminalStores.Listed row)
+    {
+        bool here = row.Root == store.Root; var from = here ? store : CodeTerminalStores.Take(row.Root, host);
+        if (from.Find(row.Row.Id) is not { } found)
+        {
+            var why = from.Unreadable.FirstOrDefault() ?? "That session is gone.";
+            if (!here) from.Dispose();
+            throw new InvalidOperationException(why);
+        }
+        using var last = here ? null : store;
+        store = from; Switch(found);
+    }
+    /// <summary>Closes the store the terminal was in last.</summary>
+    public void Dispose() => store.Dispose();
+    /// <summary>Where the pictures of a run go: in the project, or in Mason's data folder when .mason/out leads out of the project.</summary>
+    string? PicturesFolder() { try { return CodePaths.InMason(scope.Root, "out"); } catch (IOException) { return null; } }
 
     public static string DataHome() => Environment.GetEnvironmentVariable("MASON_DATA_HOME") ??
         (File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.flag")) ? Path.Combine(AppContext.BaseDirectory, "data")
@@ -39,10 +57,11 @@ internal sealed partial class Interactive
 
     public const string Usage = """
         mason [--workspace PATH] [--resume [SESSION]] [--endpoint LOOPBACK --model ID]
-              [--plan | --review | --edits | --auto | --full-access]
+              [--plan | --review | --edits | --auto | --full-access] [--trust]
           Opens the coding agent in the current folder (or --workspace). Without --endpoint and --model it
           uses the connections saved by Mason Agent. New sessions ask before each edit and command (--review).
           --full-access never asks before edits, commands or sites (saved deny rules still apply).
+          The first time in a folder mason asks whether you trust it; --trust answers that beforehand.
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
           Chat with a model, with web, skills and MCP tools. Shares its conversations with Mason Agent's Chat;
           --resume continues the latest one.
@@ -59,12 +78,13 @@ internal sealed partial class Interactive
     {
         if (args is ["--run-due"]) return RunDue();
         Term.Start();
-        var values = new Dictionary<string, string>(StringComparer.Ordinal); var flags = new HashSet<string>(StringComparer.Ordinal);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal); var flags = new HashSet<string>(StringComparer.Ordinal); bool trust = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Unexpected argument: " + args[i]);
             var name = args[i][2..];
             if (name is "auto" or "edits" or "review" or "read-only" or "plan" or "full-access") { flags.Add(name == "plan" ? "read-only" : name); continue; }
+            if (name == "trust") { trust = true; continue; }
             if (name == "resume" && (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))) { values["resume"] = ""; continue; }
             if (name is not ("workspace" or "endpoint" or "model" or "resume") || i + 1 >= args.Length || !values.TryAdd(name, args[++i]))
                 throw new ArgumentException("Unknown or repeated option --" + name + ". Run mason --help.");
@@ -75,35 +95,22 @@ internal sealed partial class Interactive
         var scope = new CodeWorkspace(values.GetValueOrDefault("workspace") ?? Environment.CurrentDirectory);
         string host = Path.GetFullPath(DataHome());
         if (CodePaths.Contains(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
-        using var store = Open(host, scope.Root);
+        CodeTrust.FirstStart(host);
+        if (!Enter(host, scope.Root, trust)) return 0;
         // harness-speed §9: the session index lists them; only the session that is opened is read.
-        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
-        CodeSession session; bool resumed = false;
-        if (values.TryGetValue("resume", out var wanted))
-        {
-            var row = wanted.Length == 0 ? mine.FirstOrDefault(s => s.Talked) : mine.FirstOrDefault(s => s.Id.ToString("N").StartsWith(wanted.Replace("-", ""), StringComparison.OrdinalIgnoreCase));
-            session = (row == null ? null : store.Find(row.Id)) ?? throw new ArgumentException("No saved session to resume in this folder.");
-            resumed = true;
-        }
-        else session = Fresh(store, scope.Root);
+        var resumed = values.TryGetValue("resume", out var wanted) ? CodeTerminalStores.Resume(host, scope.Root, wanted) : null;
+        var store = resumed?.Store ?? Open(host, scope.Root);
+        var session = resumed?.Session ?? Fresh(store, scope.Root);
 
-        var app = new Interactive(host, scope, store, session);
+        using var app = new Interactive(host, scope, store, session);
         if (flags.Count == 1) app.SetPermission(flags.Single() switch { "full-access" => CodePermission.FullAccess, "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
         if (values.TryGetValue("endpoint", out var endpoint)) app.PinEndpoint(endpoint, values["model"]);
-        try { return await app.Loop(resumed); }
+        try { return await app.Loop(resumed != null, resumed?.Note); }
         finally { await app.CloseDownloads(); app.StopAllModels(); CodeLanguageHelper.StopAll(); }
     }
 
     /// <summary>One store per project. A second terminal in the same project gets its own store because a store has a single writer.</summary>
-    static CodeStore Open(string host, string workspace)
-    {
-        string name = CodeProtocol.Hash(Encoding.UTF8.GetBytes(workspace.ToLowerInvariant()))[..16];
-        for (int slot = 1; ; slot++)
-        {
-            try { return new CodeStore(Path.Combine(host, "cli", slot == 1 ? name : name + "." + slot), host, lazy: true); }
-            catch (IOException) when (slot < 8) { }
-        }
-    }
+    static CodeStore Open(string host, string workspace) => CodeTerminalStores.Open(host, workspace);
     /// <summary>Reuses an untouched session instead of leaving an empty one behind on every launch.</summary>
     /// <summary>The project's newest empty session, else a new one. Only sessions with no messages are read to check.</summary>
     static CodeSession Fresh(CodeStore store, string workspace)
@@ -114,21 +121,23 @@ internal sealed partial class Interactive
         return session;
     }
 
-    async Task<int> Loop(bool resumed)
+    /// <param name="note">What to say about the session it starts with: newer ones that are open elsewhere.</param>
+    async Task<int> Loop(bool resumed, string? note = null)
     {
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; if (run is { } active) { try { active.Cancel(); } catch (ObjectDisposedException) { } } else Interlocked.Increment(ref interrupts); };
         if (profile == null) await SelectModel(null, quiet: true);
         Banner(resumed);
-        if (profile == null && !needsModelChoice) await FirstRun();
+        if (note != null) Term.Line("  " + Term.Paint(Term.Dim, note));
+        if (profile == null && !needsModelChoice) { if (Term.Interactive) SayUnread(); await FirstRun(); }
         while (true)
         {
             BackgroundNews();
             var input = await ReadInput();
-            if (input == null) { Term.Line(); return 0; }
+            if (input == null) { Term.Line(); StillRunning(); return 0; }
             if (input.Length == 0) continue;
             try
             {
-                if (input[0] == '/' && await Command(input) is { } handled) { if (!handled) return 0; continue; }
+                if (input[0] == '/' && await Command(input) is { } handled) { if (!handled) { StillRunning(); return 0; } continue; }
                 await Send(input);
             }
             catch (Exception error) when (error is not OutOfMemoryException) { Term.Line(Term.Paint(Term.Red, "✗ " + error.Message)); }
@@ -165,10 +174,11 @@ internal sealed partial class Interactive
         _ = Task.Run(() => { CodeUpdates.Tidy(host, CodeUpdates.CurrentVersion()); return CodeUpdates.Check(host); });
         RuntimeNotice();
     }
-    static void NoModelHelp()
+    void NoModelHelp()
     {
         Term.Line();
         Term.Line(Term.Paint(Term.Yellow, "  No local model is answering."));
+        SayUnread();
         Term.Line("  /models lists the models on this computer and starts one · /models setup finds and downloads one that fits.");
         Term.Line("  /discover shows what is new and fits this computer.");
         Term.Line("  Or start a model in Mason Agent or your own OpenAI-compatible server on localhost, then type /model.");
@@ -191,7 +201,7 @@ internal sealed partial class Interactive
             Term.Line(text.Length == 0 ? ModelStatusLine() ?? "" : "");
             Term.Write(text.Length == 0 ? Term.Paint(Term.Dim, (label ?? AccessLine()) + " ") + Term.Paint(Term.Accent + Term.Bold, "› ") : Term.Paint(Term.Dim, "  … "));
             // Esc Esc on an empty prompt opens /rewind (steps-and-rewind.md §5).
-            var start = text.Length == 0 && label == null && Term.Interactive && Term.Ansi ? await FirstKey() : PromptStart.Typed;
+            var start = text.Length == 0 && !PutBack(text) && label == null && Term.Interactive && Term.Ansi ? await FirstKey() : PromptStart.Typed;
             if (start == PromptStart.Rewind) { Term.Line(); return "/rewind"; }
             var line = start == PromptStart.Interrupt ? null : Console.ReadLine();
             if (line == null)
@@ -215,32 +225,22 @@ internal sealed partial class Interactive
         }
     }
     static void DrainKeys() { if (Console.IsInputRedirected) return; while (Console.KeyAvailable) Console.ReadKey(true); }
-    /// <summary>Waits for one of the given keys. Returns '\0' when cancelled or when there is no terminal to ask.</summary>
-    static char Choose(string keys, CancellationToken cancellation)
-    {
-        if (!Term.Interactive) return '\0';
-        DrainKeys();
-        while (!cancellation.IsCancellationRequested)
-        {
-            if (!Console.KeyAvailable) { Thread.Sleep(30); continue; }
-            var pressed = Console.ReadKey(true);
-            char value = pressed.Key == ConsoleKey.Escape ? '\x1b' : char.ToLowerInvariant(pressed.KeyChar);
-            if (keys.Contains(value)) return value;
-        }
-        return '\0';
-    }
 
     // ---- models ------------------------------------------------------------------------------------------------
 
     sealed record Candidate(AiEndpointProfile Profile, bool Alive);
     static readonly HttpClient Probe = new(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(2) };
 
+    static List<AiEndpointProfile> Saved(string host) =>
+        (CodeSavedFile.Read<List<AiEndpointProfile>>(Path.Combine(host, "ai-connections.json"), "The saved connections") ?? []).Where(p => p.ForChat && p.Model.Length > 0 && p.Endpoint.Length > 0).ToList();
+    /// <summary>docs/design/review-fixes.md §26: why there are no saved connections although some may be saved.</summary>
+    string? savedUnread;
+    void SayUnread() { if (savedUnread != null) Term.Line(Term.Paint(Term.Yellow, "  " + savedUnread)); }
     List<AiEndpointProfile> Saved()
     {
-        var path = Path.Combine(host, "ai-connections.json");
-        if (!File.Exists(path)) return [];
-        try { return (JsonSerializer.Deserialize<List<AiEndpointProfile>>(File.ReadAllText(path)) ?? []).Where(p => p.ForChat && p.Model.Length > 0 && p.Endpoint.Length > 0).ToList(); }
-        catch (Exception e) when (e is JsonException or IOException) { return []; }
+        savedUnread = null;
+        try { return Saved(host); }
+        catch (IOException e) { savedUnread = e.Message; return []; }
     }
     static string Secret(AiEndpointProfile saved)
     {
@@ -324,7 +324,7 @@ internal sealed partial class Interactive
         }
         if (pick == null)
         {
-            if (!quiet) { if (wanted is { Length: > 0 }) Term.Line(Term.Paint(Term.Yellow, "  No saved connection matches \"" + wanted + "\".")); else NoModelHelp(); }
+            if (!quiet) { if (wanted is { Length: > 0 }) Term.Line(Term.Paint(Term.Yellow, "  " + (savedUnread ?? "No saved connection matches \"" + wanted + "\"."))); else NoModelHelp(); }
             return false;
         }
         if (!pick.Alive && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + pick.Profile.DisplayName + " is not answering yet; it will be used once its server is running."));
@@ -352,6 +352,7 @@ internal sealed partial class Interactive
             string history = record is { Jobs.Coding.Runs: > 0 } r ? $"completed {r.Jobs.Coding.Completed} of {r.Jobs.Coding.Runs} runs" : "no runs yet";
             Term.Line(Term.Paint(Term.Dim, "        " + (chips.Length > 0 ? string.Join(" · ", chips) : ModelDeclaration.NotDeclared) + " · " + history));
         }
+        SayUnread();
         Term.Line(Term.Paint(Term.Dim, "  Choose with /model NUMBER or /model NAME. /models lists the files on this computer."));
     }
 
@@ -365,6 +366,7 @@ internal sealed partial class Interactive
         // design-tools.md §4.7: what was done to this session in Mason Agent (comments, knob keeps, Build it) is here too.
         TakeFromApp();
         if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
+        if (!Enter(host, session.Workspace)) return;
         // asks.md §5: a bare number answers the open question or access request with that answer.
         if (CodeAsks.Pick(session.Ask, input) is { } picked)
         {
@@ -390,11 +392,13 @@ internal sealed partial class Interactive
             token.Register(() => answer.TrySetCanceled(token));
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
-        }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = Path.Combine(scope.Root, ".mason", "out"), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
-        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var typed = new StringBuilder(); var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
+        }, () => { }, error => failure = error) { ModelName = NameOf(profile!), ComputerShots = PicturesFolder(), OfferImages = Term.Interactive ? (_, token) => OfferImages(token) : null };
+        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
         Term.Cursor(false);
+        // What the run before said is printed already; this one's words begin with its own live turn.
+        session.Live = null;
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
         // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
         var work = custom != null ? Task.Run(() => custom(engine)) : resume && CodeEngine.CanContinue(session) ? Task.Run(() => engine.Continue(session, cancellation.Token)) : Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: (session.ReviewComments.Count > 0 || session.DesignComments.Count > 0) && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
@@ -422,29 +426,30 @@ internal sealed partial class Interactive
                     continue;
                 }
                 // run-fixes.md §2: a line typed during the run is sent at Enter (the model reads it at its next step) and
-                // printed at once; Esc clears what is typed, or stops the run when nothing is.
-                while (Term.Interactive && Console.KeyAvailable)
+                // printed at once; Esc clears what is typed, or stops the run when nothing is. A pasted text is one message.
+                var keys = Term.Interactive ? Term.Keys() : [];
+                for (int at = 0; at < keys.Count; at++)
                 {
-                    var key = Console.ReadKey(true);
-                    if (key.Key == ConsoleKey.Escape) { if (typed.Length > 0) typed.Clear(); else if (!stopping) cancellation.Cancel(); continue; }
-                    if (key.Key == ConsoleKey.Enter)
+                    var key = keys[at];
+                    if (key.Key == ConsoleKey.Escape) { if (!Typed.Empty) Typed.Clear(); else if (!stopping) cancellation.Cancel(); continue; }
+                    if (CodeTypedAhead.IsEnter(key) && at == keys.Count - 1 && !MoreFollows())
                     {
-                        var line = typed.ToString().Trim(); typed.Clear();
+                        var line = Typed.Message;
+                        if (line.Length == 0) Typed.Clear();
                         if (line.Length == 0 || stopping) continue;
                         Pump(printer, ref shown); Term.Status("");
-                        try { engine.SendWhileRunning(session, line, steer: true); Term.Line("  " + Term.Paint(Term.Accent + Term.Bold, CodeSteer.CliLine(line)) + " " + Term.Paint(Term.Dim, CodeSteer.CliNote)); }
+                        try { engine.SendWhileRunning(session, line, steer: true); Typed.Clear(); Term.Line("  " + Term.Paint(Term.Accent + Term.Bold, CodeSteer.CliLine(line)) + " " + Term.Paint(Term.Dim, CodeSteer.CliNote)); }
                         catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException) { Term.Line(Term.Paint(Term.Yellow, "  " + error.Message)); }
                         continue;
                     }
-                    if (key.Key == ConsoleKey.Backspace) { if (typed.Length > 0) typed.Length--; continue; }
-                    if (!char.IsControl(key.KeyChar) && typed.Length < 16000) typed.Append(key.KeyChar);
+                    Typed.Add(key);
                 }
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Pump(printer, ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 Pump(printer, ref shown);
                 if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
                 var live = session.Live?.Snapshot();
                 // computer-use.md §4.5 (board D): while Mason uses an app the status line says so.
-                if (typed.Length > 0) Term.Status("  " + Term.Paint(Term.Accent + Term.Bold, "›") + " " + (typed.Length > Math.Max(20, Term.Width - 24) ? "…" + typed.ToString()[^(Math.Max(20, Term.Width - 24) - 1)..] : typed.ToString()) + Term.Paint(Term.Dim, "  · Enter sends"));
+                if (!Typed.Empty) Term.Status(TypedLine("Enter sends"));
                 else if (CodeComputer.Current(session.Id) is { } usingApp) Term.Status("  " + Term.Paint(Term.Accent, CodeComputerText.StatusLine(usingApp)));
                 else Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
                 await Task.Delay(33);
@@ -452,9 +457,19 @@ internal sealed partial class Interactive
         }
         finally { run = null; Term.Status(""); Term.Cursor(true); lock (approvals) approvals.Clear(); lock (imageAsks) imageAsks.Clear(); }
         try { await work; } catch (OperationCanceledException) { } catch (Exception error) { failure ??= error; }
+        // docs/design/review-fixes.md §18: a message that could not be sent goes back to the prompt. One that is too long stays above.
+        if (failure != null && work.IsFaulted && custom == null && !resume && session.Turns.Count == turns)
+        {
+            Term.Line("  " + Term.Paint(Term.Red, "✗ Not sent"));
+            foreach (var line in Wrap(failure.Message, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line));
+            if (Term.Interactive && input.Length <= CodeEngine.MessageLimit) Typed.Return(input);
+            return;
+        }
         Pump(printer, ref shown, final: true);
         ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
         Outcome(first, turns, clock.Elapsed, failure, printer);
+        // The answer to an open question is typed at the prompt.
+        if (session.Ask != null) ComesIntoView(below: true);
         OfferSuggestedNote();
     }
 
@@ -485,7 +500,7 @@ internal sealed partial class Interactive
     static string Label(CodeActivity activity) => activity.Tool.Replace('_', ' ');
     static string Subject(CodeActivity activity)
     {
-        var text = CodeActivityText.Command(activity).ReplaceLineEndings(" ");
+        var text = CodeVisible.Text(CodeActivityText.Command(activity)).ReplaceLineEndings(" ");
         return text == Label(activity) ? "" : text;
     }
 
@@ -502,7 +517,7 @@ internal sealed partial class Interactive
         if (CodeComputer.IsTool(activity.Tool) && ShowComputer(activity)) return;
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
-        var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+        var lines = CodeVisible.Text(CodeActivityText.Result(activity)).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
         int limit = activity.State == "Failed" ? 10 : 6;
         var output = new List<string>();
         if (lines.Length > limit) output.Add(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
@@ -544,12 +559,13 @@ internal sealed partial class Interactive
     }
     static void Show(CodeSession owner, CodeActivity activity)
     {
+        if (SayAboutRun(activity)) return;
         if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
-        var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+        var lines = CodeVisible.Text(CodeActivityText.Result(activity)).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
         int limit = activity.State == "Failed" ? 10 : 6;
         if (lines.Length > limit) Term.Line(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
         foreach (var line in lines.TakeLast(limit)) Term.Line(Term.Paint(Term.Dim, "    │ " + Term.Clip(line, Term.Width - 8)));
@@ -584,11 +600,11 @@ internal sealed partial class Interactive
                 string counts = "";
                 try
                 {
-                    var rows = CodeProtocol.Diff(edit.Before, scope.Read(edit.Path).Content).ToList();
+                    var rows = CodeProtocol.Diff(edit.Before, edit.AfterHash.Length == 0 ? "" : scope.Read(edit.Path).Content).ToList();
                     counts = Term.Paint(Term.Green, "+" + rows.Count(r => r.Kind == '+')) + " " + Term.Paint(Term.Red, "−" + rows.Count(r => r.Kind == '-'));
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { counts = Term.Paint(Term.Dim, "removed or unreadable"); }
-                Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : "M")} {edit.Path}  {counts}");
+                Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : edit.AfterHash.Length == 0 ? "D" : "M")} {edit.Path}  {counts}");
             }
         }
         // design-tools.md §5: each frame the run drew, with its picture saved, since a terminal can't show it.
@@ -614,7 +630,8 @@ internal sealed partial class Interactive
                 "Completed" => Term.Paint(Term.Green, "✓ Completed"), "Stopped" => Term.Paint(Term.Yellow, "■ Stopped"),
                 "Failed" => Term.Paint(Term.Red, "✗ Failed"), var other => Term.Paint(Term.Yellow, "● " + other)
             };
-        var activities = session.Activities.Skip(firstActivity).ToArray();
+        // What Mason did or said by itself is not a tool call.
+        var activities = session.Activities.Skip(firstActivity).Where(a => CodeLiveLabels.IsTool(a.Tool)).ToArray();
         var facts = new List<string>();
         if (activities.Length > 0) facts.Add(CodeProtocol.ActivitySummary(activities));
         if (ending?.KeptText is { } kept) facts.Add(kept);
@@ -631,7 +648,7 @@ internal sealed partial class Interactive
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
         else if (detail.Length > 0) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
-        if (CodeContinue.Offered(session)) Explain(CodeContinue.Hint);
+        if (CodeContinue.HintFor(session) is { } goesOn) Explain(goesOn);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
         ShowAsk(session.Ask);
     }
@@ -674,14 +691,7 @@ internal sealed partial class Interactive
         if (request.Tool == CodeComputer.AccessTool && choices.Length == 3) return AskApp(request, choices, cancellation);
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, choices.Length >= 2 && CodeApprovalChoices.Title(request) is { } title ? title : "Review " + tool));
-        foreach (var line in request.Description.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
-        var detail = request.Detail.ReplaceLineEndings("\n").Split('\n');
-        foreach (var line in detail.Take(40))
-        {
-            string style = line.StartsWith('+') ? Term.Green : line.StartsWith('-') ? Term.Red : Term.Dim;
-            Term.Line(bar + Term.Paint(style, Term.Clip(line, Term.Width - 6)));
-        }
-        if (detail.Length > 40) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - 40} more lines"));
+        ShowRequest(request);
         if (request.Jpeg != null) Term.Line(bar + Term.Paint(Term.Dim, "A screenshot is attached to this request; it can be viewed in the desktop app."));
         if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return choices.Length >= 2 ? CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length) : false; }
         // A question with named choices: the same choices as the app, numbered; Esc keeps the last.
@@ -694,15 +704,15 @@ internal sealed partial class Interactive
             Term.Line(picked == '\0' ? "cancelled" : choices[index]);
             return CodeApprovalChoices.Choose(request, index, choices.Length);
         }
-        // access.md board C: a command offers once, all commands this session, always, no.
+        // access.md board C: a command offers once, all commands this session, always, no. Always only when a rule could answer.
         if (CodeSessionAllows.IsCommand(request))
         {
             while (true)
             {
                 Term.Line("  " + Term.Paint(Term.Accent, "1") + " Yes   " + Term.Paint(Term.Accent, "2") + " Yes, all commands this session   " +
-                          Term.Paint(Term.Accent, "3") + " Always allow \"" + CodeApprovalRules.Suggest(request.Tool, request.RuleSubject) + "\" in this project   " + Term.Paint(Term.Accent, "4") + " No");
+                          (request.Offer is { } offer ? Term.Paint(Term.Accent, "3") + " Always allow \"" + offer + "\" in this project   " : "") + Term.Paint(Term.Accent, "4") + " No");
                 Term.Write("  › ");
-                char pick = Choose("1234yan\x1b", cancellation);
+                char pick = Choose(request.Offer != null ? "1234yan\x1b" : "124yn\x1b", cancellation);
                 if (pick is '\0') { Term.Line("cancelled"); return false; }
                 if (pick is '4' or 'n' or '\x1b') { Term.Line(Term.Paint(Term.Yellow, "declined")); return false; }
                 if (pick is '1' or 'y') { Term.Line(Term.Paint(Term.Green, "allowed once")); return true; }
@@ -714,19 +724,13 @@ internal sealed partial class Interactive
                     return true;
                 }
                 Term.Line("always");
-                string prefix = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject);
-                Term.Write($"  Allow {tool} when it starts with [{Term.Paint(Term.Cyan, prefix)}] (Enter keeps it, a single - cancels): ");
-                string? typed = Console.ReadLine();
-                if (typed?.Trim() == "-") continue;
-                string subject = string.IsNullOrWhiteSpace(typed) ? prefix : typed.Trim();
-                try { CodeApprovalRules.Add(host, scope.Root, new(request.Tool, subject, true, DateTimeOffset.UtcNow)); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + tool + " · " + subject)); return true; }
-                catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); }
+                if (SaveRule(request)) return true;
             }
         }
         while (true)
         {
-            Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} always for this project…   {Term.Paint(Term.Accent, "n")} decline  › ");
-            char choice = Choose("yan\x1b", cancellation);
+            Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {(request.Offer != null ? Term.Paint(Term.Accent, "a") + " always for this project…   " : "")}{Term.Paint(Term.Accent, "n")} decline  › ");
+            char choice = Choose(request.Offer != null ? "yan\x1b" : "yn\x1b", cancellation);
             if (choice is '\0') { Term.Line("cancelled"); return false; }
             if (choice is 'n' or '\x1b') { Term.Line(Term.Paint(Term.Yellow, "declined")); return false; }
             if (choice == 'y') { Term.Line(Term.Paint(Term.Green, "allowed once")); return true; }
@@ -734,21 +738,10 @@ internal sealed partial class Interactive
             // A host is kept exactly, never as a prefix: one list per project for commands and the web tools.
             if (request.Tool == "network")
             {
-                try { CodeNetworkSettings.Allow(host, scope.Root, request.RuleSubject); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + request.RuleSubject + " in this project") + Term.Paint(Term.Dim, "  ·  /network lists them")); return true; }
+                try { CodeNetworkSettings.Allow(host, CodeApprovalRules.Home(session), request.RuleSubject); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + request.RuleSubject + " in this project") + Term.Paint(Term.Dim, "  ·  /network lists them")); return true; }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); continue; }
             }
-            string suggested = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject);
-            Term.Write($"  Allow {tool} when it starts with [{Term.Paint(Term.Cyan, suggested)}] (Enter keeps it, a single - cancels): ");
-            var typed = Console.ReadLine()?.Trim();
-            if (typed is null or "-") continue;
-            try
-            {
-                var rule = new CodeApprovalRule(request.Tool, typed.Length == 0 ? suggested : typed, true, DateTimeOffset.UtcNow);
-                CodeApprovalRules.Add(host, scope.Root, rule);
-                Term.Line(Term.Paint(Term.Green, "  Saved: " + rule.Label) + Term.Paint(Term.Dim, "  ·  /rules lists and revokes"));
-                return true;
-            }
-            catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); }
+            if (SaveRule(request)) return true;
         }
     }
 
@@ -772,7 +765,9 @@ internal sealed partial class Interactive
                 {
                     var previous = session;
                     Switch(Fresh(store, projectScope.Root));
-                    session.Permission = previous.Permission; session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
+                    // Full access belongs to the session it was given (docs/design/access.md).
+                    session.Permission = CodeAccess.IsFull(previous) ? CodePermission.ReviewEdits : previous.Permission;
+                    session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
                     store.Save(session);
                 }
                 Term.Line(Term.Paint(Term.Dim, "  New session · " + ModeName()));
@@ -850,6 +845,7 @@ internal sealed partial class Interactive
             case "/compact":
                 if (verb == "auto") { AutoCompact(argument); return true; }
                 if (!await EnsureModel()) return true;
+                int had = session.Activities.Count;
                 using (var stop = new CancellationTokenSource())
                 {
                     run = stop;
@@ -862,12 +858,15 @@ internal sealed partial class Interactive
                     }
                     finally { run = null; Term.Status(""); }
                 }
-                Term.Line(Term.Paint(Term.Dim, "  " + (session.Detail.Length > 0 ? session.Detail : "Compacted.")));
+                var compacted = session.Activities.Skip(had).Where(a => a.State == "Completed").ToArray();
+                foreach (var made in compacted) Show(session, made);
+                // Without one the session says why.
+                if (compacted.Length == 0) Term.Line(Term.Paint(Term.Dim, "  " + session.Detail));
                 return true;
             case "/queue": return null;
-            // The same request, resumed with a fresh step budget (harness-speed §8), through the normal send path.
+            // The same request, from where it stopped (harness-speed §8), through the normal send path.
             case CodeContinue.Command:
-                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  Nothing is paused at the step limit.")); return true; }
+                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  There is no paused request to continue.")); return true; }
                 await Send(CodeContinue.Request, resume: true);
                 return true;
             // How many steps a request takes before it pauses, shared with Settings › General in the app. harness-like-codex-claude.md
@@ -941,7 +940,7 @@ internal sealed partial class Interactive
         foreach (var family in ThemeFamilies.All)
         {
             bool current = family == Term.Theme;
-            string swatch = Term.Styled ? $"\x1b[38;2;{(family.Dark.Accent >> 16) & 0xFF};{(family.Dark.Accent >> 8) & 0xFF};{family.Dark.Accent & 0xFF}m■{Term.Reset} \x1b[38;2;{(family.Light.Accent >> 16) & 0xFF};{(family.Light.Accent >> 8) & 0xFF};{family.Light.Accent & 0xFF}m■{Term.Reset}" : "";
+            string swatch = Term.Styled ? $"{Term.Mark}[38;2;{(family.Dark.Accent >> 16) & 0xFF};{(family.Dark.Accent >> 8) & 0xFF};{family.Dark.Accent & 0xFF}m■{Term.Reset} {Term.Mark}[38;2;{(family.Light.Accent >> 16) & 0xFF};{(family.Light.Accent >> 8) & 0xFF};{family.Light.Accent & 0xFF}m■{Term.Reset}" : "";
             Term.Line($"  {(current ? Term.Paint(Term.Accent + Term.Bold, "›") : " ")} {swatch} {family.Slug.PadRight(12)}{(current ? Term.Paint(Term.Dim, "current") : "")}");
         }
         Term.Line(Term.Paint(Term.Dim, "  /theme NAME chooses one. It is shared with Mason Agent's Appearance setting."));
@@ -983,16 +982,15 @@ internal sealed partial class Interactive
             ("/changes commit on|off", "Also commit after each run"),
             ("/timelimit [MINUTES|off]", "Pause a request after this long (no limit by default; waiting for you never counts)"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
-            ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
+            ("/undo FILE [part N]", "Put one file back as you last had it, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/rewind [N] [files|conversation]", "Go back to before one of your messages (Esc Esc on an empty prompt)"),
             ("/compact", "Summarize a long conversation to free context"),
-            ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/languages [all|install NAME]", "The language server that checks each language's edits; install one"),
             ("/agent [name|none]", "Use a custom agent from .mason/agents"),
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
             ("/queue", "Resume input queued before a stop"),
-            ("/continue", "Resume a request paused at the step limit with a fresh step budget"),
+            ("/continue", "Continue the last request from where it stopped"),
             ("/steps [N|off]", "Pause each request after N steps (1 to 500); off, the default, means no limit"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),
@@ -1000,7 +998,7 @@ internal sealed partial class Interactive
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
         ];
-        rows = [.. rows[..^2], .. HarnessHelp, .. WebSearchHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
+        rows = [.. rows[..^2], .. RulesHelp, .. HarnessHelp, .. WebSearchHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
         Term.Line();
         foreach (var (command, text) in rows) Term.Line($"  {Term.Paint(Term.Accent, command.PadRight(36))} {Term.Paint(Term.Dim, text)}");
         Term.Line();
@@ -1012,21 +1010,22 @@ internal sealed partial class Interactive
         // Background runs of this project are listed too, and can be continued once they have ended.
         SyncBackground();
         // Listed from the session index; only the one picked is read in full (harness-speed §9).
-        var mine = store.Summaries.Where(s => s.ListedUnder.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
+        var listed = CodeTerminalStores.List(store, host, projectScope.Root, session.Id, out var unreadable); var mine = listed.Select(l => l.Row).ToArray();
         if (rest.Length == 0)
         {
             Term.Line();
-            for (int i = 0; i < mine.Count; i++)
+            for (int i = 0; i < mine.Length; i++)
             {
                 bool current = mine[i].Id == session.Id;
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(current ? Term.Paint(Term.Bold, Term.Clip(mine[i].Title, 60)) : Term.Clip(mine[i].Title, 60))}" +
-                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : "")));
+                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : listed[i].Open ? "  ·  open in another mason" : "")));
             }
             Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER."));
+            foreach (var line in unreadable) Term.Line(Term.Paint(Term.Yellow, "  " + line));
             return;
         }
-        if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use a number from the /resume list.");
-        Switch(store.Find(mine[number - 1].Id) ?? throw new InvalidOperationException("That session is gone."));
+        if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Length) throw new ArgumentException("Use a number from the /resume list.");
+        Switch(listed[number - 1]);
         Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName() + (session.Workspace != projectScope.Root ? "  ·  works in " + session.Workspace : "")));
         if (BackgroundLive(session)) Term.Line(Term.Paint(Term.Dim, "  It is still running in the background; send messages once it is done. /bg open watches it."));
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)
@@ -1124,7 +1123,7 @@ internal sealed partial class Interactive
             var plan = CodeRewind.PreviewUndo(store, session, turn);
             if (plan.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  That request changed no files.")); }
             foreach (var change in plan.Take(30))
-                Term.Line("    " + (change.Conflict ? Term.Paint(Term.Yellow, "! " + change.Path + "  changed since; will be left alone") : (change.To == null ? Term.Paint(Term.Red, "- ") : change.From == null ? Term.Paint(Term.Green, "+ ") : Term.Paint(Term.Accent, "~ ")) + change.Path));
+                Term.Line("    " + (change.Lost || change.Conflict ? Term.Paint(Term.Yellow, "! " + change.Path + (change.Lost ? "  " + SnapshotRestore.VersionGone : "  changed since") + "; will be left alone") : (change.To == null ? Term.Paint(Term.Red, "- ") : change.From == null ? Term.Paint(Term.Green, "+ ") : Term.Paint(Term.Accent, "~ ")) + change.Path));
             if (plan.Length > 30) Term.Line(Term.Paint(Term.Dim, $"    … and {plan.Length - 30} more"));
             if (Term.Interactive)
             {
@@ -1135,22 +1134,9 @@ internal sealed partial class Interactive
         }
         var result = undo ? CodeRewind.Undo(store, session, turn.Id) : CodeRewind.Redo(store, session, turn.Id);
         Term.Line(Term.Paint(Term.Green, $"  ✓ {result.Restored} restored, {result.Created} created, {result.Deleted} deleted") +
-            (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : ""));
-    }
-
-    void Rules(string rest)
-    {
-        var rules = CodeApprovalRules.Load(host, scope.Root).ToList();
-        if (rest.StartsWith("revoke", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!int.TryParse(rest[6..].Trim(), out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");
-            CodeApprovalRules.Remove(host, scope.Root, rules[number - 1]);
-            Term.Line(Term.Paint(Term.Dim, "  Revoked: " + rules[number - 1].Label)); return;
-        }
-        if (rules.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
-        Term.Line();
-        for (int i = 0; i < rules.Count; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(rules[i].Allow ? Term.Paint(Term.Green, "allow") : Term.Paint(Term.Red, "deny "))}  {rules[i].Tool.Replace('_', ' ')}  {Term.Paint(Term.Cyan, rules[i].Subject.Length == 0 ? "(any)" : rules[i].Subject)}");
-        Term.Line(Term.Paint(Term.Dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
+            (result.Conflicts.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  left alone: {string.Join(", ", result.Conflicts.Take(8))}") : "") +
+            (result.NotPutBack.Length > 0 ? Term.Paint(Term.Yellow, $"  ·  could not be put back: {result.NotPutBackWords}") : ""));
+        if (result.Saved.Length > 0) Term.Line("  " + result.SavedWords);
     }
 
     void Agent(string rest)

@@ -172,10 +172,12 @@ public enum FileMentions {
     /// The most characters of one referenced file the model is sent.
     public static let referenceCharacters = 60_000
 
+    static let referencedHeader = "Files the user referenced, as they are now:"
+
     /// The referenced files with their contents, for the request's user message; nil when there are none.
     public static func context(_ session: Session, workspace: Workspace) -> String? {
         guard let references = session.references, !references.isEmpty else { return nil }
-        var parts = ["Files the user referenced, as they are now:"]
+        var parts = [referencedHeader]
         for path in references {
             // A picture goes beside the request as an image, or as a note (harness-parity §13), not as text.
             if Documents.isImage(path) { parts.append("--- \(path)\n[an image: sent with the request]"); continue }
@@ -203,7 +205,7 @@ public enum FileMentions {
         // path:12 or path:12:5
         let pieces = token.split(separator: ":", omittingEmptySubsequences: false)
         if pieces.count >= 2, pieces.count <= 3, pieces.dropFirst().allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
-            token = String(pieces[0]); line = Int(pieces[1]) ?? 1
+            token = String(pieces[0]); line = Int(pieces[1]).map { Int(bounded: $0) } ?? 1
         }
         guard !token.isEmpty, !token.contains("://") else { return nil }
         // Exact names only: replies are drawn often, and a set lookup keeps that cheap.
@@ -226,7 +228,7 @@ public enum FileMentions {
         guard var path = raw.removingPercentEncoding else { return nil }
         var line = 1
         if let hash = path.range(of: "#L", options: .backwards), let number = Int(path[hash.upperBound...]), number > 0 {
-            line = number; path = String(path[..<hash.lowerBound])
+            line = Int(bounded: number); path = String(path[..<hash.lowerBound])
         }
         guard !path.isEmpty else { return nil }
         return (path, line)
@@ -252,13 +254,14 @@ public enum FileMentions {
                 }
                 out.append(c); i += 1; continue
             }
-            if !c.isWhitespace, previousIsBoundary(i) {
+            if !c.isWhitespace, c != "(", previousIsBoundary(i) {
                 var end = i
-                while end < chars.count, !chars[end].isWhitespace { end += 1 }
-                let word = chars[i..<end]
+                // A word with one of these in it names no file, so the rest of it isn't read.
+                while end < chars.count, !chars[end].isWhitespace, !"`[](<>*".contains(chars[end]) { end += 1 }
+                let word = chars[i..<end], whole = end == chars.count || chars[end].isWhitespace
                 var core = word
                 while let last = core.last, ".,;:!?'\")".contains(last) { core = core.dropLast() }
-                if !core.isEmpty, !core.contains(where: { "`[]()<>*".contains($0) }) {
+                if whole, !core.isEmpty, !core.contains(")") {
                     let trailing = String(word[(word.startIndex + core.count)...])
                     let named = String(core)
                     if named.contains("/") || named.contains("."), let found = target(named, known: known) {

@@ -38,7 +38,8 @@ extern const char* const kUsage;
 
 /// owner/name from a GitHub remote address.
 std::string repository(const std::string& remote);
-/// Everything the checkout has that the target branch does not, a hunk at a time, and the commit they were read against.
+/// Everything the project's checkout has that the target branch does not, a hunk at a time, and the commit they were read
+/// against. When the project is a folder inside the checkout, only what is in that folder.
 DeliveryReview review(const Workspace& workspace, const std::string& base);
 /// Builds the commit for the chosen hunks on top of `pinned`, the revision the user reviewed against.
 DeliveryDraft draft(const Workspace& workspace, const std::string& base, const std::string& pinned, const std::string& title, const std::set<std::string>& selected, const fs::path& home);

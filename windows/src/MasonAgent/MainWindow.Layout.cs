@@ -11,6 +11,7 @@ public sealed partial class MainWindow
     Action<int>? selectResources;
     Action? refreshAiConnectionList; Action<Guid>? selectManagedAiConnection;
     string currentRoute = "Home";
+    long pageShown; // since when that page is on screen, as Environment.TickCount64
     Func<bool>? modelScanBusy;
     Action? modelScanCancel;
     static Border SurfaceCard(FrameworkElement child) => new() { Child = child, Style = Token("MasonCard") };

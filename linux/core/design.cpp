@@ -3,17 +3,21 @@
 #include "browser.hpp"
 #include "computer.hpp"
 #include "design_board.hpp"
+#include "numbers.hpp"
+#include "programs.hpp"
+#include "rx.hpp"
+#include "saved_file.hpp"
 #include "transfer.hpp"
 #include "web.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <poll.h>
-#include <regex>
 #include <set>
 #include <sys/inotify.h>
 #include <sys/wait.h>
@@ -35,14 +39,10 @@ std::string plural(size_t n, const char* one, const char* many) { return std::to
 
 /// A number in CSS text, or nothing.
 std::optional<double> number_in(const std::string& text) {
-    static const std::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)");
-    std::smatch match;
-    if (!std::regex_search(text, match, pattern)) return std::nullopt;
-    try {
-        return std::stod(match[1].str());
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    static const rx::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)");
+    rx::smatch match;
+    if (!rx::regex_search(text, match, pattern)) return std::nullopt;
+    return decimal_number(match[1].str());
 }
 
 std::string without_comments(const std::string& css) {
@@ -97,11 +97,11 @@ std::string data_address(const Workspace& workspace, const std::string& path) {
 }
 
 /// Replaces every match of `pattern` in `text` with what `replace` makes of it.
-std::string replace_matches(const std::string& text, const std::regex& pattern, const std::function<std::string(const std::smatch&)>& replace) {
+std::string replace_matches(const std::string& text, const rx::regex& pattern, const std::function<std::string(const rx::smatch&)>& replace) {
     std::string out;
     auto begin = text.cbegin();
-    std::smatch match;
-    while (std::regex_search(begin, text.cend(), match, pattern)) {
+    rx::smatch match;
+    while (rx::regex_search(begin, text.cend(), match, pattern)) {
         out.append(begin, match[0].first);
         out += replace(match);
         begin = match[0].second;
@@ -111,9 +111,9 @@ std::string replace_matches(const std::string& text, const std::regex& pattern, 
 }
 
 std::string inline_urls(const Workspace& workspace, const std::string& folder, const std::string& css) {
-    static const std::regex url("url\\(\\s*([\"']?)([^\"')]+)\\1\\s*\\)", std::regex::icase);
-    return replace_matches(css, url, [&](const std::smatch& match) {
-        const std::string reference = match[2].str();
+    static const rx::regex url("url\\(\\s*(?:\"([^\"')]+)\"|'([^\"')]+)'|([^\"')]+))\\s*\\)", rx::regex::icase);
+    return replace_matches(css, url, [&](const rx::smatch& match) {
+        const std::string reference = match[1].str() + match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         const std::string path = resolve_reference(folder, reference);
         const std::string data = path.empty() ? "" : data_address(workspace, path);
@@ -122,9 +122,9 @@ std::string inline_urls(const Workspace& workspace, const std::string& folder, c
 }
 
 std::string attribute(const std::string& tag, const std::string& name) {
-    const std::regex pattern("\\b" + name + "\\s*=\\s*([\"'])(.*?)\\1", std::regex::icase);
-    std::smatch match;
-    if (std::regex_search(tag, match, pattern)) return match[2].str();
+    const rx::regex pattern("\\b" + name + "\\s*=\\s*(?:\"(.*?)\"|'(.*?)')", rx::regex::icase);
+    rx::smatch match;
+    if (rx::regex_search(tag, match, pattern)) return match[1].str() + match[2].str();
     return "";
 }
 
@@ -167,23 +167,23 @@ const std::vector<Preset>& presets() {
 }
 
 std::optional<std::pair<int, int>> parse_size(const std::string& text) {
-    static const std::regex pattern("^\\s*([0-9]{1,5})\\s*(?:x|X|×|\\*)\\s*([0-9]{1,5})\\s*$");
-    std::smatch match;
-    if (!std::regex_match(text, match, pattern)) return std::nullopt;
+    static const rx::regex pattern("^\\s*([0-9]{1,5})\\s*(?:x|X|×|\\*)\\s*([0-9]{1,5})\\s*$");
+    rx::smatch match;
+    if (!rx::regex_match(text, match, pattern)) return std::nullopt;
     const int width = std::stoi(match[1].str()), height = std::stoi(match[2].str());
     if (width < 1 || height < 1) return std::nullopt;
     return std::make_pair(width, height);
 }
 
 std::pair<int, int> frame_size(const std::string& text, bool svg, bool slide) {
-    static const std::regex meta("<meta\\b[^>]*name\\s*=\\s*[\"']mason:frame[\"'][^>]*>", std::regex::icase);
-    std::smatch match;
-    if (std::regex_search(text, match, meta)) {
+    static const rx::regex meta("<meta\\b[^>]*name\\s*=\\s*[\"']mason:frame[\"'][^>]*>", rx::regex::icase);
+    rx::smatch match;
+    if (rx::regex_search(text, match, meta)) {
         if (const auto size = parse_size(attribute(match[0].str(), "content"))) return *size;
     }
     if (svg) {
-        static const std::regex tag("<svg\\b[^>]*>", std::regex::icase);
-        if (std::regex_search(text, match, tag)) {
+        static const rx::regex tag("<svg\\b[^>]*>", rx::regex::icase);
+        if (rx::regex_search(text, match, tag)) {
             const std::string opening = match[0].str();
             const std::vector<std::string> box = split(replace_all(attribute(opening, "viewBox"), ",", " "), ' ', false);
             if (box.size() == 4) {
@@ -214,22 +214,22 @@ std::string declared_kind(const std::string& text) {
 
 std::string token_kind(const std::string& raw) {
     const std::string value = to_lower(trim(raw));
-    static const std::regex hex("^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$");
-    static const std::regex color("^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\\(");
-    static const std::regex length("^-?[0-9]*\\.?[0-9]+(px|rem|em|%|vw|vh|vmin|vmax|pt|ch|ex)$");
-    static const std::regex plain("^-?[0-9]*\\.?[0-9]+$");
-    if (std::regex_match(value, hex) || std::regex_search(value, color)) return "color";
-    if (std::regex_match(value, length)) return "length";
-    if (std::regex_match(value, plain)) return "number";
+    static const rx::regex hex("^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$");
+    static const rx::regex color("^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\\(");
+    static const rx::regex length("^-?[0-9]*\\.?[0-9]+(px|rem|em|%|vw|vh|vmin|vmax|pt|ch|ex)$");
+    static const rx::regex plain("^-?[0-9]*\\.?[0-9]+$");
+    if (rx::regex_match(value, hex) || rx::regex_search(value, color)) return "color";
+    if (rx::regex_match(value, length)) return "length";
+    if (rx::regex_match(value, plain)) return "number";
     return "other";
 }
 
 std::vector<Token> tokens_of(const std::string& css) {
-    static const std::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+)");
+    static const rx::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+)");
     std::vector<Token> found;
     std::set<std::string> seen;
     const std::string text = without_comments(css);
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), declaration); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), declaration); it != rx::sregex_iterator(); ++it) {
         const std::string name = (*it)[1].str(), value = trim((*it)[2].str());
         if (!seen.insert(name).second) continue;
         found.push_back({name, value, token_kind(value)});
@@ -238,10 +238,10 @@ std::vector<Token> tokens_of(const std::string& css) {
 }
 
 std::vector<Knob> frame_knobs(const std::string& text) {
-    static const std::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+);\\s*/\\*\\s*knob:\\s*([^,*]+?)\\s*(?:,\\s*(-?[0-9]*\\.?[0-9]+)\\s*(?:–|—|-|to)\\s*(-?[0-9]*\\.?[0-9]+)[a-z%]*\\s*)?\\*/");
+    static const rx::regex declaration("(--[A-Za-z0-9_-]+)\\s*:\\s*([^;}]+);\\s*/\\*\\s*knob:\\s*([^,*]+?)\\s*(?:,\\s*(-?[0-9]*\\.?[0-9]+)\\s*(?:–|—|-|to)\\s*(-?[0-9]*\\.?[0-9]+)[a-z%]*\\s*)?\\*/");
     std::vector<Knob> found;
     std::set<std::string> seen;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), declaration); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), declaration); it != rx::sregex_iterator(); ++it) {
         const std::string variable = (*it)[1].str();
         if (!seen.insert(variable).second) continue;
         Knob knob;
@@ -251,8 +251,8 @@ std::vector<Knob> frame_knobs(const std::string& text) {
         knob.kind = token_kind(knob.value);
         knob.source = "frame";
         if ((*it)[4].matched && (*it)[5].matched) {
-            knob.min = std::stod((*it)[4].str());
-            knob.max = std::stod((*it)[5].str());
+            knob.min = decimal_number((*it)[4].str()).value_or(0);
+            knob.max = decimal_number((*it)[5].str()).value_or(0);
         } else if (const auto value = number_in(knob.value); value && knob.kind != "color") {
             knob.min = 0;
             knob.max = std::max(*value * 2, *value + 48);
@@ -262,15 +262,25 @@ std::vector<Knob> frame_knobs(const std::string& text) {
     return found;
 }
 
+std::optional<std::pair<double, std::string>> knob_number(const std::string& value) {
+    static const rx::regex pattern("^\\s*(-?[0-9]*\\.?[0-9]+)([a-z%]*)\\s*$");
+    rx::smatch match;
+    if (!rx::regex_match(value, match, pattern)) return std::nullopt;
+    const auto number = decimal_number(match[1].str());
+    return number ? std::optional(std::pair(*number, match[2].str())) : std::nullopt;
+}
+
+std::string knob_text(double number, const std::string& unit) { return decimal_text(number, 3) + unit; }
+
 std::string system_name(const std::string& design_md, const std::string& folder_name) {
     for (const std::string& line : split(design_md, '\n')) {
         const std::string trimmed = trim(line);
         if (!starts_with(trimmed, "# ")) continue;
         std::string name = trim(trimmed.substr(2));
-        static const std::regex repeated("\\s*(?:-|–|—|:|·)?\\s*design system\\s*$", std::regex::icase);
-        name = trim(std::regex_replace(name, repeated, ""));
-        static const std::regex leading("^design system\\s*(?:-|–|—|:|·)?\\s*", std::regex::icase);
-        name = trim(std::regex_replace(name, leading, ""));
+        static const rx::regex repeated("\\s*(?:-|–|—|:|·)?\\s*design system\\s*$", rx::regex::icase);
+        name = trim(rx::regex_replace(name, repeated, ""));
+        static const rx::regex leading("^design system\\s*(?:-|–|—|:|·)?\\s*", rx::regex::icase);
+        name = trim(rx::regex_replace(name, leading, ""));
         if (!name.empty()) return name;
         break;
     }
@@ -320,7 +330,7 @@ Snapshot read(const std::string& project, const std::string& chosen) {
         if (is_frame_path(relative, snapshot.folder)) paths.push_back(relative);
     }
     std::sort(paths.begin(), paths.end());
-    static const std::regex variant("^(.*)\\.v([0-9]+)\\.(html?|svg)$", std::regex::icase);
+    static const rx::regex variant("^(.*)\\.v([0-9]+)\\.(html?|svg)$", rx::regex::icase);
     for (const std::string& path : paths) {
         Frame frame;
         frame.path = path;
@@ -342,8 +352,8 @@ Snapshot read(const std::string& project, const std::string& chosen) {
         }
         std::tie(frame.width, frame.height) = frame_size(text, svg, frame.kind == "slide");
         if (!svg) frame.declared = declared_kind(text);
-        std::smatch match;
-        if (std::regex_match(path, match, variant)) frame.variant_of = match[1].str() + "." + match[3].str();
+        rx::smatch match;
+        if (rx::regex_match(path, match, variant)) frame.variant_of = match[1].str() + "." + match[3].str();
         snapshot.frames.push_back(frame);
     }
     // Design systems: the folder's own DESIGN.md / tokens.css, and any folder under it with a DESIGN.md.
@@ -408,27 +418,25 @@ Snapshot read(const std::string& project, const std::string& chosen) {
     return snapshot;
 }
 
+namespace {
+constexpr const char* kChosen = "The saved design systems";
+/// The folder chosen for each project.
+std::map<std::string, std::string> systems_from(const json& given) {
+    const json saved = saved_file::object(given);
+    return saved.contains("systems") ? saved["systems"].get<std::map<std::string, std::string>>() : std::map<std::string, std::string>();
+}
+}  // namespace
+
 std::string chosen_system(const fs::path& home, const std::string& project) {
-    try {
-        const json saved = json::parse(read_file(home / "design.json"), nullptr, false);
-        if (saved.is_object() && saved.contains("systems") && saved["systems"].is_object()) return saved["systems"].value(normal_project(project), "");
-    } catch (const std::exception&) {
-    }
-    return "";
+    const std::map<std::string, std::string> systems = saved_file::read_or_nothing(home / "design.json", systems_from);
+    const auto found = systems.find(normal_project(project));
+    return found == systems.end() ? "" : found->second;
 }
 
 void choose_system(const fs::path& home, const std::string& project, const std::string& folder) {
-    json saved = json::object();
-    try {
-        saved = json::parse(read_file(home / "design.json"), nullptr, false);
-        if (!saved.is_object()) saved = json::object();
-    } catch (const std::exception&) {
-    }
-    if (!saved.contains("systems") || !saved["systems"].is_object()) saved["systems"] = json::object();
-    saved["systems"][normal_project(project)] = folder;
-    std::error_code failure;
-    fs::create_directories(home, failure);
-    write_file_atomic(home / "design.json", saved.dump(2));
+    std::map<std::string, std::string> systems = saved_file::to_change(home / "design.json", kChosen, systems_from);
+    systems[normal_project(project)] = folder;
+    saved_file::write(home / "design.json", json{{"systems", systems}}.dump(2), kChosen, systems_from);
 }
 
 // ---- the state ----------------------------------------------------------------------------------------------------
@@ -743,8 +751,8 @@ void announce_looked(const std::string& project, const View& view, const std::st
 std::optional<std::pair<std::string, std::string>> partial_write(const std::string& arguments) {
     // The string value of `key`, decoded as far as it has arrived.
     const auto value = [&](const std::string& key, bool* ended) -> std::optional<std::string> {
-        static const std::regex start_of("\"(path|content)\"\\s*:\\s*\"");
-        for (auto it = std::sregex_iterator(arguments.begin(), arguments.end(), start_of); it != std::sregex_iterator(); ++it) {
+        static const rx::regex start_of("\"(path|content)\"\\s*:\\s*\"");
+        for (auto it = rx::sregex_iterator(arguments.begin(), arguments.end(), start_of); it != rx::sregex_iterator(); ++it) {
             if ((*it)[1].str() != key) continue;
             std::string out;
             size_t at = static_cast<size_t>(it->position(0) + it->length(0));
@@ -764,7 +772,8 @@ std::optional<std::pair<std::string, std::string>> partial_write(const std::stri
                 const char next = arguments[at + 1];
                 if (next == 'u') {
                     if (at + 6 > arguments.size()) break;
-                    const unsigned code = static_cast<unsigned>(std::stoul(arguments.substr(at + 2, 4), nullptr, 16));
+                    unsigned code = 0xFFFD;  // four characters that are no code stand for one that can't be read
+                    std::from_chars(arguments.data() + at + 2, arguments.data() + at + 6, code, 16);
                     if (code < 0x80) out += static_cast<char>(code);
                     else if (code < 0x800) {
                         out += static_cast<char>(0xC0 | (code >> 6));
@@ -863,22 +872,22 @@ std::string safe_svg(const std::string& text) {
     std::string out = text;
     // Whole elements that run code or embed HTML go, with what they hold; an unfinished one goes to the end.
     for (const char* tag : {"script", "foreignObject"}) {
-        const std::regex whole("<" + std::string(tag) + "\\b[\\s\\S]*?(</" + std::string(tag) + "\\s*>|$)", std::regex::icase);
-        out = std::regex_replace(out, whole, "");
-        const std::regex lone("<" + std::string(tag) + "\\b[^>]*/>", std::regex::icase);
-        out = std::regex_replace(out, lone, "");
+        const rx::regex whole("<" + std::string(tag) + "\\b[\\s\\S]*?(</" + std::string(tag) + "\\s*>|$)", rx::regex::icase);
+        out = rx::regex_replace(out, whole, "");
+        const rx::regex lone("<" + std::string(tag) + "\\b[^>]*/>", rx::regex::icase);
+        out = rx::regex_replace(out, lone, "");
     }
-    static const std::regex handler("\\s+on[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)", std::regex::icase);
-    out = std::regex_replace(out, handler, "");
-    static const std::regex script_link("\\s+(xlink:)?href\\s*=\\s*(\"\\s*javascript:[^\"]*\"|'\\s*javascript:[^']*')", std::regex::icase);
-    out = std::regex_replace(out, script_link, "");
+    static const rx::regex handler("\\s+on[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)", rx::regex::icase);
+    out = rx::regex_replace(out, handler, "");
+    static const rx::regex script_link("\\s+(xlink:)?href\\s*=\\s*(\"\\s*javascript:[^\"]*\"|'\\s*javascript:[^']*')", rx::regex::icase);
+    out = rx::regex_replace(out, script_link, "");
     // A part-written picture: cut at its last whole tag, then close what is still open.
     const size_t last = out.rfind('>');
     out = last == std::string::npos ? "" : out.substr(0, last + 1);
     std::vector<std::string> open;
-    static const std::regex tag("<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*)>");
-    for (auto it = std::sregex_iterator(out.begin(), out.end(), tag); it != std::sregex_iterator(); ++it) {
-        const std::smatch& match = *it;
+    static const rx::regex tag("<(/?)([A-Za-z][A-Za-z0-9:_-]*)([^>]*)>");
+    for (auto it = rx::sregex_iterator(out.begin(), out.end(), tag); it != rx::sregex_iterator(); ++it) {
+        const rx::smatch& match = *it;
         const std::string name = match[2].str(), rest = match[3].str();
         if (match[1].str() == "/") {
             const auto found = std::find(open.rbegin(), open.rend(), name);
@@ -920,10 +929,10 @@ std::vector<ReplyBlock> reply_blocks(const std::string& answer) {
 
 std::string reply_page_path(const Workspace& workspace, const std::string& html, int reply) {
     const std::string folder = folder_of(workspace.root());
-    static const std::regex title("<title[^>]*>([\\s\\S]*?)</title>", std::regex::icase);
-    std::smatch match;
+    static const rx::regex title("<title[^>]*>([\\s\\S]*?)</title>", rx::regex::icase);
+    rx::smatch match;
     std::string slug;
-    if (std::regex_search(html, match, title)) {
+    if (rx::regex_search(html, match, title)) {
         for (const char c : to_lower(trim(match[1].str()))) {
             if (std::isalnum(static_cast<unsigned char>(c))) slug += c;
             else if (!slug.empty() && slug.back() != '-') slug += '-';
@@ -947,9 +956,9 @@ std::string save_reply_page(const Workspace& workspace, Session& session, const 
 
 std::vector<std::string> save_reply_pictures(const Workspace& workspace, const std::string& answer, int reply) {
     std::vector<std::string> lines;
-    const fs::path out = fs::path(workspace.root()) / ".mason" / "out";
     for (const ReplyBlock& block : reply_blocks(answer)) {
         if (block.language != "svg" || !block.closed) continue;
+        const fs::path out = workspace.resolve(".mason/out");
         std::error_code failure;
         fs::create_directories(out, failure);
         const std::string name = free_name(out, "reply-" + std::to_string(std::max(1, reply)), ".svg");
@@ -960,27 +969,20 @@ std::vector<std::string> save_reply_pictures(const Workspace& workspace, const s
 }
 
 void record(Session& session, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool deleted, const std::string& action) {
-    if (session.turns.empty()) {
-        // A session with no request yet: the change gets a turn of its own, named by what the user did.
-        Turn turn;
-        turn.request = action.empty() ? "Changed " + path : action;
-        turn.first_activity = session.activities.size();
-        session.turns.push_back(std::move(turn));
-    }
-    Turn& turn = session.turns.back();
-    auto existing = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == path; });
-    if (existing != turn.changes.end()) {
-        existing->after = deleted ? "" : after;
-        existing->after_missing = deleted;
-        existing->after_blob.clear();
-        return;
-    }
     FileChange change;
     change.path = path;
     change.before = before;
     change.after = deleted ? "" : after;
     change.after_missing = deleted;
-    turn.changes.push_back(change);
+    change.yours = !action.empty();
+    if (!session.turns.empty()) return add_change(session, std::move(change));
+    // A session with no request yet: the change gets a turn of its own, named by what the user did.
+    Turn turn;
+    turn.request = action.empty() ? "Changed " + path : action;
+    turn.first_activity = session.activities.size();
+    turn.first_message = static_cast<std::ptrdiff_t>(session.messages.size());
+    turn.add(std::move(change));
+    session.turns.push_back(std::move(turn));
 }
 
 namespace {
@@ -1037,9 +1039,9 @@ TextEdit edit_text(const Workspace& workspace, Session& session, const std::stri
 }
 
 std::string with_variable(const std::string& text, const std::string& variable, const std::string& value) {
-    const std::regex declaration("(" + std::regex_replace(variable, std::regex("[-]"), "\\-") + "\\s*:\\s*)([^;}]+)");
-    std::smatch match;
-    if (!std::regex_search(text, match, declaration)) return text;
+    const rx::regex declaration("(" + rx::regex_replace(variable, rx::regex("[-]"), "\\-") + "\\s*:\\s*)([^;}]+)");
+    rx::smatch match;
+    if (!rx::regex_search(text, match, declaration)) return text;
     std::string out = text;
     const size_t at = static_cast<size_t>(match.position(2));
     // Keep the whitespace that ended the old value (a declaration may end with "}" on the next line).
@@ -1050,28 +1052,48 @@ std::string with_variable(const std::string& text, const std::string& variable, 
     return out;
 }
 
-std::string keep_knob(const Workspace& workspace, Session& session, const std::string& file, const std::string& variable, const std::string& value) {
-    const std::string before = workspace.read(file);
-    const std::string after = with_variable(before, variable, value);
-    if (after == before) {
-        if (before.find(variable) == std::string::npos) throw Error(file + " does not declare " + variable + ".");
-        return file;
+std::vector<std::string> keep_knobs(const Workspace& workspace, Session& session, const std::map<std::string, std::map<std::string, std::string>>& values) {
+    // Every file is worked out before the first is written: all of them change, or none.
+    struct Change {
+        std::string path, before, after;
+        std::vector<std::string> variables, names, notes;
+    };
+    std::vector<Change> changes;
+    for (const auto& [file, knobs] : values) {
+        const std::string before = workspace.read(file);
+        Change change{file, before, before, {}, {}, {}};
+        for (const auto& [variable, value] : knobs) {
+            const std::string after = with_variable(change.after, variable, value);
+            if (after == change.after) {
+                if (after.find(variable) == std::string::npos) throw Error(file + " does not declare " + variable + ".");
+                continue;
+            }
+            change.after = after;
+            change.variables.push_back(variable);
+            change.names.push_back(variable.substr(std::min<size_t>(2, variable.size())));
+            change.notes.push_back("Set " + variable + " to " + trim(value) + " in " + file);
+        }
+        if (change.after != before) changes.push_back(std::move(change));
     }
-    workspace.write(file, after);
-    record(session, file, before, after, false, "Set " + variable + " in " + file);
-    note_change(session, "Set " + variable + " to " + trim(value) + " in " + file);
-    if (is_frame_path(file, folder_of(workspace.root()))) save_version(workspace.root(), file, after, "you", "Knobs: " + variable.substr(std::min<size_t>(2, variable.size())));
-    announce(workspace.root(), {file});
-    return file;
+    std::vector<std::string> paths;
+    for (const Change& change : changes) {
+        workspace.write(change.path, change.after);
+        record(session, change.path, change.before, change.after, false, "Set " + join(change.variables, ", ") + " in " + change.path);
+        for (const std::string& note : change.notes) note_change(session, note);
+        if (is_frame_path(change.path, folder_of(workspace.root()))) save_version(workspace.root(), change.path, change.after, "you", "Knobs: " + join(change.names, ", "));
+        paths.push_back(change.path);
+    }
+    if (!paths.empty()) announce(workspace.root(), paths);
+    return paths;
 }
 
 std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string& original) {
     std::vector<std::pair<int, std::string>> found;
-    static const std::regex numbered("\\.v([0-9]+)\\.");
+    static const rx::regex numbered("\\.v([0-9]+)\\.");
     for (const Frame& frame : snapshot.frames) {
         if (frame.variant_of != original) continue;
-        std::smatch match;
-        const int number = std::regex_search(frame.path, match, numbered) ? std::stoi(match[1].str()) : 0;
+        rx::smatch match;
+        const int number = rx::regex_search(frame.path, match, numbered) ? whole_number(match[1].str()).value_or(0) : 0;
         found.emplace_back(number, frame.path);
     }
     std::sort(found.begin(), found.end());
@@ -1103,18 +1125,17 @@ std::vector<std::string> keep_variant(const Workspace& workspace, Session& sessi
     std::vector<std::string> variants = variants_of(snapshot, original);
     if (std::find(variants.begin(), variants.end(), chosen) == variants.end()) throw Error(chosen + " is not a variant of " + original + ".");
     std::vector<std::string> changed;
+    // Every file is read before the first is written: all of them change, or none.
     const std::optional<std::string> before = workspace.exists(original) ? std::optional<std::string>(workspace.read(original)) : std::nullopt;
     const std::string kept = workspace.read(chosen);
+    std::vector<std::pair<std::string, std::string>> others;
+    for (const std::string& other : variants) {
+        if (other != chosen) others.emplace_back(other, workspace.read(other));
+    }
     const std::string action = "Kept " + chosen + " as " + original;
     // design-live.md §5: Keep this one saves what it replaces, and each variant, as versions of the original.
     if (before) save_version(workspace.root(), original, *before, "mason", "Before " + frame_name(chosen) + " was kept");
-    for (const std::string& other : variants) {
-        if (other == chosen) continue;
-        try {
-            save_version(workspace.root(), original, workspace.read(other), "mason", "Variant " + frame_name(other));
-        } catch (const std::exception&) {
-        }
-    }
+    for (const auto& [other, text] : others) save_version(workspace.root(), original, text, "mason", "Variant " + frame_name(other));
     save_version(workspace.root(), original, kept, "you", "Kept " + frame_name(chosen));
     workspace.write(original, kept);
     record(session, original, before, kept, false, action);
@@ -1123,9 +1144,7 @@ std::vector<std::string> keep_variant(const Workspace& workspace, Session& sessi
     record(session, chosen, kept, "", true, action);
     changed.push_back(chosen);
     const std::string folder = snapshot.folder;
-    for (const std::string& other : variants) {
-        if (other == chosen) continue;
-        const std::string text = workspace.read(other);
+    for (const auto& [other, text] : others) {
         std::string moved = folder + "/old/" + other.substr(folder.size() + 1);
         for (int number = 2; workspace.exists(moved) && number < 100; number++) {
             const size_t dot = moved.rfind('.');
@@ -1160,15 +1179,15 @@ bool about_design(const std::string& request) {
     // A request that starts with "Design", as Start a design writes it, is design work (docs/design/run-fixes.md §6).
     if (starts_with(to_lower(trim(request)), "design ")) return true;
     if (text.find("design/") != std::string::npos || text.find("design system") != std::string::npos || text.find("view_design") != std::string::npos) return true;
-    static const std::regex asked("\\b(design|redesign|mock ?up|mockup|prototype|draw|sketch|wireframe)\\w*\\b[^.?!\\n]*\\b(page|screen|slide|deck|logo|icon|landing|homepage|frame|mockup|layout|ui|banner|poster)s?\\b");
-    return std::regex_search(text, asked);
+    static const rx::regex asked("\\b(design|redesign|mock ?up|mockup|prototype|draw|sketch|wireframe)\\w*\\b[^.?!\\n]*\\b(page|screen|slide|deck|logo|icon|landing|homepage|frame|mockup|layout|ui|banner|poster)s?\\b");
+    return rx::regex_search(text, asked);
 }
 
 bool about_design_system(const std::string& request) {
     const std::string text = to_lower(request);
     if (text.find("design system") == std::string::npos) return false;
-    static const std::regex make("\\b(make|create|build|write|extract|generate|set up|define)\\b");
-    return std::regex_search(text, make);
+    static const rx::regex make("\\b(make|create|build|write|extract|generate|set up|define)\\b");
+    return rx::regex_search(text, make);
 }
 
 // ---- cards -----------------------------------------------------------------------------------------------------
@@ -1176,7 +1195,7 @@ bool about_design_system(const std::string& request) {
 std::optional<FramesCard> frames_card(const Turn& turn, const Snapshot& snapshot) {
     FramesCard card;
     for (const Frame& frame : snapshot.frames) {
-        const bool written = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == frame.path && !change.deleted(); });
+        const bool written = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == frame.path && !change.deleted() && !change.yours; });
         if (!written) continue;
         card.rows.emplace_back(frame.name(), frame.size());
         card.paths.push_back(frame.path);
@@ -1190,10 +1209,13 @@ std::optional<FramesCard> frames_card(const Turn& turn, const Snapshot& snapshot
 std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot, const std::string& project) {
     if (!snapshot.system || turn.undone) return std::nullopt;
     const System& system = *snapshot.system;
-    const bool made = std::any_of(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) {
-        return !change.deleted() && (change.path == system.doc_path() || change.path == system.tokens_path());
-    });
-    if (!made) return std::nullopt;
+    // One of the two files is enough when the run wrote it. In the Design tab a review writes both, while a value that the
+    // user keeps there changes tokens.css alone.
+    int made = 0;
+    for (const FileChange* change : turn.listed()) {
+        if (!change->deleted() && (change->path == system.doc_path() || change->path == system.tokens_path())) made += change->yours ? 1 : 2;
+    }
+    if (made < 2) return std::nullopt;
     SystemCard card;
     card.headline = "Made the " + system.name + " design system";
     card.line = system.doc_path() + " · " + system.tokens_path();
@@ -1222,13 +1244,10 @@ std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot
     }
     for (const Token& token : snapshot.tokens) {
         if (!contains_ci(token.name, "radius")) continue;
-        static const std::regex number("\\d*\\.?\\d+");
-        std::smatch found;
-        if (std::regex_search(token.value, found, number)) {
-            try {
-                card.radius = std::stod(found.str()) * (token.value.find("rem") != std::string::npos ? 16 : 1);
-            } catch (const std::exception&) {
-            }
+        static const rx::regex number("\\d*\\.?\\d+");
+        rx::smatch found;
+        if (rx::regex_search(token.value, found, number)) {
+            if (const auto value = decimal_number(found.str())) card.radius = *value * (token.value.find("rem") != std::string::npos ? 16 : 1);
         }
         break;
     }
@@ -1285,17 +1304,17 @@ std::vector<std::string> network_references(const std::string& text) {
         if (starts_with(address, "//")) address = "https:" + address;
         const std::string low = to_lower(address);
         if (!(starts_with(low, "http://") || starts_with(low, "https://"))) return;
-        static const std::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)");
-        if (std::regex_search(low, local)) return;
+        static const rx::regex local("^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)");
+        if (rx::regex_search(low, local)) return;
         if (std::find(found.begin(), found.end(), address) == found.end()) found.push_back(address);
     };
-    static const std::regex sources("\\b(?:src|poster|srcset|data)\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", std::regex::icase);
-    static const std::regex links("<link\\b[^>]*\\bhref\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", std::regex::icase);
-    static const std::regex urls("url\\(\\s*[\"']?\\s*((?:https?:)?//[^\"')\\s]+)", std::regex::icase);
-    static const std::regex imports("@import\\s+[\"']((?:https?:)?//[^\"']+)", std::regex::icase);
-    static const std::regex fetches("\\b(?:fetch|import|open)\\s*\\(\\s*(?:\"GET\"\\s*,\\s*|'GET'\\s*,\\s*)?[\"'`]((?:https?:)?//[^\"'`]+)", std::regex::icase);
-    for (const std::regex* pattern : {&sources, &links, &urls, &imports, &fetches}) {
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), *pattern); it != std::sregex_iterator(); ++it) add((*it)[1].str());
+    static const rx::regex sources("\\b(?:src|poster|srcset|data)\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", rx::regex::icase);
+    static const rx::regex links("<link\\b[^>]*\\bhref\\s*=\\s*[\"']\\s*((?:https?:)?//[^\"'\\s]+)", rx::regex::icase);
+    static const rx::regex urls("url\\(\\s*[\"']?\\s*((?:https?:)?//[^\"')\\s]+)", rx::regex::icase);
+    static const rx::regex imports("@import\\s+[\"']((?:https?:)?//[^\"']+)", rx::regex::icase);
+    static const rx::regex fetches("\\b(?:fetch|import|open)\\s*\\(\\s*(?:\"GET\"\\s*,\\s*|'GET'\\s*,\\s*)?[\"'`]((?:https?:)?//[^\"'`]+)", rx::regex::icase);
+    for (const rx::regex* pattern : {&sources, &links, &urls, &imports, &fetches}) {
+        for (auto it = rx::sregex_iterator(text.begin(), text.end(), *pattern); it != rx::sregex_iterator(); ++it) add((*it)[1].str());
     }
     return found;
 }
@@ -1345,8 +1364,8 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
     std::string html = workspace.read(path);
     const std::string folder = fs::path(path).parent_path().generic_string();
     // Stylesheets: their text, with what they point at put inline.
-    static const std::regex link("<link\\b[^>]*>", std::regex::icase);
-    html = replace_matches(html, link, [&](const std::smatch& match) {
+    static const rx::regex link("<link\\b[^>]*>", rx::regex::icase);
+    html = replace_matches(html, link, [&](const rx::smatch& match) {
         const std::string tag = match[0].str();
         if (!contains_ci(attribute(tag, "rel"), "stylesheet")) {
             const std::string href = attribute(tag, "href");
@@ -1368,9 +1387,9 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
         return "<style>\n" + inline_urls(workspace, fs::path(sheet).parent_path().generic_string(), *css) + "\n</style>";
     });
     // Scripts: their text.
-    static const std::regex script("<script\\b([^>]*)\\bsrc\\s*=\\s*([\"'])(.*?)\\2([^>]*)>\\s*</script>", std::regex::icase);
-    html = replace_matches(html, script, [&](const std::smatch& match) {
-        const std::string reference = match[3].str();
+    static const rx::regex script("<script\\b([^>]*)\\bsrc\\s*=\\s*(?:\"(.*?)\"|'(.*?)')([^>]*)>\\s*</script>", rx::regex::icase);
+    html = replace_matches(html, script, [&](const rx::smatch& match) {
+        const std::string reference = match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         std::optional<std::string> code;
         try {
@@ -1381,12 +1400,13 @@ std::string standalone_html(const Workspace& workspace, const std::string& path)
         return "<script" + match[1].str() + match[4].str() + ">\n" + replace_all(*code, "</script", "<\\/script") + "\n</script>";
     });
     // Pictures, video and audio sources.
-    static const std::regex source("\\b(src|poster)\\s*=\\s*([\"'])(.*?)\\2", std::regex::icase);
-    html = replace_matches(html, source, [&](const std::smatch& match) {
-        const std::string reference = match[3].str();
+    static const rx::regex source("\\b(src|poster)\\s*=\\s*(?:\"(.*?)\"|'(.*?)')", rx::regex::icase);
+    html = replace_matches(html, source, [&](const rx::smatch& match) {
+        const std::string reference = match[2].str() + match[3].str();
         if (external(reference)) return match[0].str();
         const std::string data = data_address(workspace, resolve_reference(folder, reference));
-        return data.empty() ? match[0].str() : match[1].str() + "=" + match[2].str() + data + match[2].str();
+        const std::string quote = match[2].matched ? "\"" : "'";
+        return data.empty() ? match[0].str() : match[1].str() + "=" + quote + data + quote;
     });
     // url() in style blocks and attributes.
     return inline_urls(workspace, folder, html);
@@ -1536,19 +1556,12 @@ std::vector<std::string> open_arguments(const std::string& session_file, const s
 }
 
 std::string app_program() {
-    std::vector<std::string> candidates;
     // MASON_AGENT names the one program to use, when it is set.
     if (const char* named = std::getenv("MASON_AGENT"); named && *named) return access(named, X_OK) == 0 ? std::string(named) : std::string();
     std::error_code failure;
     const fs::path self = fs::read_symlink("/proc/self/exe", failure);
-    if (!failure) candidates.push_back((self.parent_path() / "mason-agent").string());
-    if (const char* path = std::getenv("PATH")) {
-        for (const std::string& folder : split(path, ':', false)) candidates.push_back(folder + "/mason-agent");
-    }
-    for (const std::string& candidate : candidates) {
-        if (access(candidate.c_str(), X_OK) == 0 && !fs::is_directory(candidate, failure)) return candidate;
-    }
-    return "";
+    if (const fs::path beside = self.parent_path() / "mason-agent"; !failure && access(beside.c_str(), X_OK) == 0 && !fs::is_directory(beside, failure)) return beside.string();
+    return programs::find("mason-agent");
 }
 
 std::string hand_off(SessionStore& store, Session& session, const std::string& frame_name) {
@@ -1558,7 +1571,9 @@ std::string hand_off(SessionStore& store, Session& session, const std::string& f
     const std::string program = app_program();
     if (program.empty()) throw Error("Mason Agent was not found beside mason or on PATH. Install it with mason, or set MASON_AGENT to its program.");
     store.save(session);
-    SessionStore::flush();
+    // The app opens the session when it works in it, and this terminal takes it back for its next request
+    // (docs/design/review-fixes.md §14).
+    store.leave();
     const fs::path folder = store.home() / "hand-off";
     std::error_code failure;
     fs::create_directories(folder, failure);

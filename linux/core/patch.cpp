@@ -1,4 +1,8 @@
 #include "patch.hpp"
+#include "workspace.hpp"
+
+#include <algorithm>
+#include <optional>
 
 namespace mason::patch {
 
@@ -37,7 +41,6 @@ std::string squeeze(const std::string& line, int level) {
 
 /// Where `wanted` starts in `lines` at or after `from`, comparing at a level of leniency; npos when nowhere.
 size_t find_block(const std::vector<std::string>& lines, const std::vector<std::string>& wanted, size_t from, int level, bool at_end) {
-    if (wanted.empty()) return at_end ? lines.size() : from;
     if (wanted.size() > lines.size()) return std::string::npos;
     const size_t last = lines.size() - wanted.size();
     if (at_end) {
@@ -105,16 +108,13 @@ std::vector<FileOp> parse(const std::string& text) {
                     const std::string anchor = trim(body.substr(2));
                     if (!anchor.empty()) hunk.anchors.push_back(anchor);
                 } else if (body.empty()) {
-                    // A blank line in a hunk is an unchanged blank line.
-                    hunk.before.push_back("");
-                    hunk.after.push_back("");
+                    hunk.keep("");  // a blank line in a hunk is an unchanged blank line
                 } else if (body[0] == ' ') {
-                    hunk.before.push_back(body.substr(1));
-                    hunk.after.push_back(body.substr(1));
+                    hunk.keep(body.substr(1));
                 } else if (body[0] == '-') {
                     hunk.before.push_back(body.substr(1));
                 } else if (body[0] == '+') {
-                    hunk.after.push_back(body.substr(1));
+                    hunk.add(body.substr(1));
                 } else {
                     throw Error("Line " + std::to_string(i + 1) + " of the patch: a hunk line starts with a space, - or +.");
                 }
@@ -134,36 +134,61 @@ std::vector<FileOp> parse(const std::string& text) {
 }
 
 std::string apply(const std::string& original, const std::vector<Hunk>& hunks, const std::string& path) {
-    const bool crlf = original.find("\r\n") != std::string::npos;
     const bool final_newline = original.empty() || original.back() == '\n';
-    std::vector<std::string> lines = text_lines(original);
+    FileLines file = file_lines(original);
+    const std::string usual = file.usual();
+    std::vector<std::string>&lines = file.lines, &ends = file.ends;
     size_t cursor = 0;
     int number = 0;
     for (const Hunk& hunk : hunks) {
         number++;
         size_t from = cursor;
         // The @@ lines narrow where to look: each is found in turn.
+        std::optional<std::string> unknown;
         for (const std::string& anchor : hunk.anchors) {
             size_t found = std::string::npos;
             for (int level = 0; level < 3 && found == std::string::npos; level++) found = find_block(lines, {anchor}, from, level, false);
             if (found != std::string::npos) from = found + 1;
+            else if (!unknown) unknown = anchor;
         }
         size_t at = std::string::npos;
-        for (int level = 0; level < 3 && at == std::string::npos; level++) at = find_block(lines, hunk.before, from, level, hunk.at_end);
-        // A hunk may come before the previous one's place.
-        for (int level = 0; level < 3 && at == std::string::npos; level++) at = find_block(lines, hunk.before, 0, level, hunk.at_end);
+        int loose = 0;
+        if (hunk.before.empty()) {
+            if (hunk.at_end || hunk.anchors.empty()) at = lines.size();
+            else if (!unknown) at = from;
+        } else {
+            // A hunk may come before the previous one's place.
+            for (const size_t start : {from, size_t{0}}) {
+                for (int level = 0; level < 3 && at == std::string::npos; level++) {
+                    at = find_block(lines, hunk.before, start, level, hunk.at_end);
+                    loose = level;
+                }
+            }
+        }
         if (at == std::string::npos) {
             std::string shown;
+            if (hunk.before.empty()) shown = "\n  @@ " + *unknown;
             for (size_t j = 0; j < hunk.before.size() && j < 6; j++) shown += "\n  " + hunk.before[j];
             throw Error("Hunk " + std::to_string(number) + " of " + path + " does not match the file. Its lines were:" + shown + "\nRead the file and make the patch against its current text.");
         }
-        lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(at), lines.begin() + static_cast<std::ptrdiff_t>(at + hunk.before.size()));
-        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at), hunk.after.begin(), hunk.after.end());
-        cursor = at + hunk.after.size();
+        // A line the hunk keeps is the file's own; only when it was found by its text alone does it take the hunk's
+        // indentation.
+        std::vector<std::string> text, endings;
+        for (size_t j = 0; j < hunk.after.size(); j++) {
+            const bool own = hunk.kept[j] != Hunk::kAdded;
+            text.push_back(own && loose < 2 ? lines[at + hunk.kept[j]] : hunk.after[j]);
+            endings.push_back(own ? ends[at + hunk.kept[j]] : usual);
+        }
+        const auto replace = [&](std::vector<std::string>& in, const std::vector<std::string>& with) {
+            const auto start = in.erase(in.begin() + static_cast<std::ptrdiff_t>(at), in.begin() + static_cast<std::ptrdiff_t>(at + hunk.before.size()));
+            in.insert(start, with.begin(), with.end());
+        };
+        replace(lines, text);
+        replace(ends, endings);
+        cursor = at + text.size();
     }
-    const std::string end = crlf ? "\r\n" : "\n";
     std::string out;
-    for (size_t j = 0; j < lines.size(); j++) out += lines[j] + (j + 1 < lines.size() || final_newline ? end : "");
+    for (size_t j = 0; j < lines.size(); j++) out += lines[j] + (j + 1 == lines.size() && !final_newline ? "" : ends[j].empty() ? usual : ends[j]);
     return out;
 }
 

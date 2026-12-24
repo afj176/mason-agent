@@ -154,6 +154,12 @@ struct ThreadView: View {
                             .font(.system(size: Size.ui))
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Brand.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else if !model.runningHere, !session.finishedNote.isEmpty {
+                        // One that finished says what became of its commit.
+                        Label(session.finishedNote, systemImage: "info.circle")
+                            .font(.system(size: Size.ui))
+                            .foregroundStyle(Brand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     BottomMarker(pinned: $pinned).id("end")
                 }
@@ -244,6 +250,9 @@ struct ThreadTurn: View {
                     } else if !activities.isEmpty || !(turn.notes ?? []).isEmpty || (turn.thought ?? 0) > 0 {
                         WorkFold(turn: turn, activities: activities, live: false)
                     }
+                    // While the run goes, its own view shows this line.
+                    if !live, turn.leftOut == true { Text(Trust.leftOut).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true) }
+                    if !live, let unread = turn.rulesUnread { Text(unread).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true) }
                     // The thinking stays in the conversation, folded, above the reply it led to (run-fixes.md §1).
                     if !live, let thought = turn.reasoning, !thought.isEmpty {
                         ThoughtView(text: thought, seconds: turn.thought)
@@ -672,11 +681,12 @@ struct ThreadComposer: View {
 
     /// While the model loads, a message sent waits and goes when it is ready. A model the running request waits for is
     /// said on its card instead.
-    var holding: Bool { model.modelChip.isLoading && model.imageAsk == nil || (model.heldMessage.map { !$0.chat } ?? false) }
+    var holding: Bool { model.modelChip.isLoading && model.imageQuestion == nil || model.held.holds(model.box) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
+            if let words = model.elsewhere { ElsewhereLine(words: words) }
+            else if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
             if asking, let ask = session.ask {
                 AskPanel(session: session, ask: ask).id(model.askKey(session))
             } else {
@@ -740,7 +750,7 @@ struct ThreadComposer: View {
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
             if !session.designState.marks.isEmpty { DesignMarksChip(marks: session.designState.marks) }
-            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
+            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.elsewhere != nil || model.composerGate.blocksSend) }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
@@ -812,7 +822,7 @@ struct ThreadComposer: View {
                 Text(LiveStrip.contextCount(session) == "none yet" ? "" : LiveStrip.contextCount(session))
                     .font(.system(size: 11)).foregroundStyle(Brand.muted).monospacedDigit()
                     .help("Context used of the model's window")
-                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
+                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.elsewhere != nil || model.composerGate.blocksSend) }
             }
             .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
         }
@@ -823,17 +833,15 @@ struct ThreadComposer: View {
 /// model loads (board 5, D). Cancel puts a held message back in the box and stops the load, as on Windows.
 struct HoldLine: View {
     @EnvironmentObject var model: AppModel
+    var chat = false
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(ModelChipState.holdLine).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
+            Text(model.holdLine(chat: chat)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
             Spacer(minLength: 6)
-            Button("Cancel") {
-                model.cancelHeldMessage()
-                if model.modelChip.isLoading { model.cancelModelWork() }
-            }
+            Button("Cancel") { model.cancelHold(chat: chat) }
             .buttonStyle(ShellButtonStyle())
-            .help("Keep the message in the box and stop loading the model")
+            .help(model.modelChip.isLoading ? "Keep the message in the box and stop loading the model" : "Keep the message in the box")
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -857,6 +865,25 @@ struct GateLine: View {
                     .disabled(model.modelBusy != nil)
             }
             Button(ComposerGate.openModels) { model.pane = .models }
+                .buttonStyle(ShellButtonStyle())
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
+    }
+}
+
+/// Why the session in view can only be read, with New session: another mason has it open, or its background run is
+/// still going (docs/design/review-fixes.md §14). Send is disabled meanwhile.
+struct ElsewhereLine: View {
+    @EnvironmentObject var model: AppModel
+    let words: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(words).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 6)
+            Button("New session") { model.newSession() }
                 .buttonStyle(ShellButtonStyle())
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -985,10 +1012,10 @@ struct ProjectChip: View {
     var body: some View {
         Menu {
             ForEach(model.projects, id: \.self) { project in
-                Button(URL(fileURLWithPath: project).lastPathComponent) { model.newSession(in: project) }
+                Button(URL(fileURLWithPath: project).lastPathComponent) { model.pickProject(project) }
             }
             Divider()
-            Button("Add Project…") { model.openFolder() }
+            Button("Add Project…") { model.pickProject(nil) }
         } label: {
             Label(URL(fileURLWithPath: session.listedProject).lastPathComponent, systemImage: "folder")
                 .font(.system(size: 12))

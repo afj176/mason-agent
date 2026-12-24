@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     {
         Navigate("Settings");
         refreshComputerSection?.Invoke();
-        DispatcherQueue.TryEnqueue(() => computerSection?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion }));
+        ScrollSettingsTo(computerSection);
     }
 
     // ── The app's own icon ───────────────────────────────────────────────────────────────────────────────────
@@ -157,8 +157,9 @@ public sealed partial class MainWindow
         }
         void Render()
         {
-            var saved = CodeComputerSettings.Load(root);
             box.Children.Clear();
+            if (CodeComputerSettings.Problem(root) is { } problem) { box.Children.Add(UnreadSettings(problem)); return; }
+            var saved = CodeComputerSettings.Load(root);
             box.Children.Add(SwitchRow(CodeComputerText.Switch, CodeComputerText.SwitchDetail, saved.Enabled, true, on => Save(() => CodeComputerSettings.SetEnabled(root, on))));
             box.Children.Add(Line());
             box.Children.Add(AppList(CodeComputerText.AlwaysAllowedHeading, null, saved.AlwaysAllowed));
@@ -259,7 +260,8 @@ public sealed partial class MainWindow
             {
                 presenter.SetBorderAndTitleBar(true, false); presenter.IsAlwaysOnTop = true; presenter.IsResizable = false; presenter.IsMaximizable = false; presenter.IsMinimizable = false;
             }
-            window.IsShownInSwitchers = false;
+            // Windows refuses this while Explorer isn't running; there is no taskbar to keep it out of then.
+            try { window.IsShownInSwitchers = false; } catch (Exception e) when (e is NotImplementedException or COMException) { }
             var handle = WinRT.Interop.WindowNative.GetWindowHandle(computerStrip);
             int round = 2; DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
             // The strip stays out of Mason's own screenshots (board C).
@@ -277,7 +279,7 @@ public sealed partial class MainWindow
 
     void WatchComputerUse()
     {
-        CodeComputer.Using += (owner, app) => DispatcherQueue.TryEnqueue(() =>
+        CodeComputer.Using += (owner, app) => DispatcherQueue.Later(() =>
         {
             try { ShowComputerStrip(owner, app); }
             catch (Exception e) when (e is COMException or InvalidOperationException) { status.Text = e.Message; }

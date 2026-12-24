@@ -20,7 +20,12 @@ public enum ApplyPatch {
         public var anchors: [String] = []
         public var old: [String] = []
         public var new: [String] = []
+        /// For each line of `new`: which line of `old` it is, or nil for an added one.
+        var kept: [Int?] = []
         public var atEnd = false
+
+        mutating func keep(_ line: String) { kept.append(old.count); old.append(line); new.append(line) }
+        mutating func add(_ line: String) { kept.append(nil); new.append(line) }
     }
 
     public struct FileOp: Equatable {
@@ -84,10 +89,10 @@ public enum ApplyPatch {
                         continue
                     }
                     if hunk == nil { hunk = Hunk() }
-                    if body.hasPrefix("+") { hunk!.new.append(String(body.dropFirst())) }
+                    if body.hasPrefix("+") { hunk!.add(String(body.dropFirst())) }
                     else if body.hasPrefix("-") { hunk!.old.append(String(body.dropFirst())) }
-                    else if body.hasPrefix(" ") { hunk!.old.append(String(body.dropFirst())); hunk!.new.append(String(body.dropFirst())) }
-                    else if body.isEmpty { hunk!.old.append(""); hunk!.new.append("") }
+                    else if body.hasPrefix(" ") { hunk!.keep(String(body.dropFirst())) }
+                    else if body.isEmpty { hunk!.keep("") }
                     else { throw Invalid(description: "In \(path), each hunk line starts with a space, - or +: \(body.prefix(80))") }
                     index += 1
                 }
@@ -105,51 +110,64 @@ public enum ApplyPatch {
     }
 
     /// The file's text after the hunks, in order. Each hunk's old lines are found after the previous hunk: exactly,
-    /// then ignoring trailing whitespace, then ignoring surrounding whitespace.
+    /// then ignoring trailing whitespace, then ignoring surrounding whitespace. Every line keeps its own line ending, and an
+    /// added one takes the one that most of the file has (docs/design/review-fixes.md §24).
     public static func apply(_ op: FileOp, to text: String) throws -> String {
-        let endsWithNewline = text.hasSuffix("\n")
-        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        if endsWithNewline { lines.removeLast() }
+        let file = Diff.split(text), usual = Diff.usual(file.ends), unfinished = file.ends.last == ""
+        var lines = file.lines.map(String.init), ends = file.ends
         var cursor = 0
         for hunk in op.hunks {
             for anchor in hunk.anchors {
                 guard let found = find([anchor], in: lines, from: cursor, atEnd: false) else {
                     throw Invalid(description: "In \(op.path), the @@ line was not found: \(anchor.prefix(120))")
                 }
-                cursor = found + 1
+                cursor = found.at + 1
             }
-            var old = hunk.old, new = hunk.new
+            var old = hunk.old, new = hunk.new, kept = hunk.kept
             // A trailing empty context line from the patch's own last newline is not part of the file.
-            while old.last == "", new.last == "", !old.isEmpty { old.removeLast(); new.removeLast() }
+            while old.last == "", new.last == "", !old.isEmpty { old.removeLast(); new.removeLast(); kept.removeLast() }
             if old.isEmpty {
                 // Pure addition: after the anchor, or at the end.
-                let at = hunk.anchors.isEmpty ? lines.count : cursor
-                lines.insert(contentsOf: new, at: at)
+                let at = hunk.anchors.isEmpty || hunk.atEnd ? lines.count : cursor
+                lines.insert(contentsOf: new, at: at); ends.insert(contentsOf: new.map { _ in usual }, at: at)
                 cursor = at + new.count
                 continue
             }
-            guard let at = find(old, in: lines, from: cursor, atEnd: hunk.atEnd) ?? find(old, in: lines, from: 0, atEnd: hunk.atEnd) else {
+            guard let (at, loose) = find(old, in: lines, from: cursor, atEnd: hunk.atEnd) ?? find(old, in: lines, from: 0, atEnd: hunk.atEnd) else {
                 throw Invalid(description: "In \(op.path), these lines were not found:\n" + old.prefix(12).joined(separator: "\n") + "\nRead the file again and copy the context exactly.")
             }
-            lines.replaceSubrange(at..<(at + old.count), with: new)
+            // A kept line is the file's own. Only when it was found by its text alone does it take the patch's indentation.
+            var text: [String] = [], endings: [String] = []
+            for (line, from) in zip(new, kept) {
+                guard let from, from < old.count else { text.append(line); endings.append(usual); continue }
+                text.append(loose ? line : lines[at + from]); endings.append(ends[at + from])
+            }
+            let place = at..<(at + old.count)
+            lines.replaceSubrange(place, with: text); ends.replaceSubrange(place, with: endings)
             cursor = at + new.count
         }
-        return lines.joined(separator: "\n") + (endsWithNewline || text.isEmpty ? "\n" : "")
+        var whole = ""
+        for (index, line) in lines.enumerated() {
+            whole += line
+            if index < lines.count - 1 || !unfinished { whole += ends[index].isEmpty ? usual : ends[index] }
+        }
+        return whole
     }
 
-    static func find(_ wanted: [String], in lines: [String], from start: Int, atEnd: Bool) -> Int? {
+    /// Where these lines are, and whether they were found only by ignoring the whitespace around them.
+    static func find(_ wanted: [String], in lines: [String], from start: Int, atEnd: Bool) -> (at: Int, loose: Bool)? {
         guard !wanted.isEmpty, wanted.count <= lines.count else { return nil }
         let normalizers: [(String) -> String] = [{ $0 }, { $0.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression) }, { $0.trimmingCharacters(in: .whitespaces) }]
-        for normal in normalizers {
-            let target = wanted.map(normal)
+        for (level, normal) in normalizers.enumerated() {
+            let target = wanted.map(normal), loose = level == 2
             if atEnd {
                 let at = lines.count - wanted.count
-                if at >= start, lines[at...].map(normal) == target { return at }
+                if at >= start, lines[at...].map(normal) == target { return (at, loose) }
                 continue
             }
             guard start <= lines.count - wanted.count else { continue }
             for at in start...(lines.count - wanted.count) where normal(lines[at]) == target[0] {
-                if lines[at..<(at + wanted.count)].map(normal) == target { return at }
+                if lines[at..<(at + wanted.count)].map(normal) == target { return (at, loose) }
             }
         }
         return nil

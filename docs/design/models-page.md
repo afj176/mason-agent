@@ -38,8 +38,8 @@ One column, 880 wide, centred. A single card, top to bottom:
    The bear on the right follows the state (choosing, loading, running).
 3. **The size in view**, on the left, with the buttons on the right. A small label, a large headline and three lines:
    - Label: "Best fit for this computer" while the best fit is chosen, "Your choice" for any other size, "Suggested for
-     this computer" when nothing fits wholly on the graphics, "Largest that fits in memory" on the processor, and "Too
-     big for this computer" in red.
+     this computer" when nothing fits wholly on the graphics, or on the processor when a larger size would fit too,
+     "Largest that fits in memory" on the processor when none does, and "Too big for this computer" in red.
    - Headline: "64K context".
    - Coding: "Enough for coding sessions", or "Small for coding. Short chats only."
    - Placement: "All on your RTX 5090 Laptop, full speed", "1.3 GB in system memory, slower replies" or
@@ -117,7 +117,9 @@ order and words. The tabs, the panels, the two pages and the terminal read one s
 1. Folder icon, **Files**, "3 models · 53.8 GB", and **Add folder** on the right. While the first look runs with nothing found yet
    the line is "Looking for models…"; with none it is "No models yet".
 2. The first unfinished download, when there is one: name, "9.6 of 18.4 GB · 3 min left" (no speed) and its bar. One that stopped
-   shows its reason in amber with **Retry**, a paused one **Resume**. Others are counted: "and 2 more".
+   shows its reason in amber with **Retry**, a paused one **Resume**. While Mason waits to try again by itself the line says
+   why and how long: "Connection lost. Trying again in 8 seconds.", "Hugging Face asked Mason to wait. Trying again in 5
+   minutes." ([review-fixes.md](review-fixes.md), section 21). Others are counted: "and 2 more".
 3. A disk notice, only when it is true. *Left* is the free space of the download folder's disk minus the bytes still to come.
    - Left is below zero: "Not enough room on C: for this download" / "It needs 3.2 GB more."
    - Left is less than the middle size of the runnable models here (of an even number, the smaller of the two): "3.1 GB left on C:" /

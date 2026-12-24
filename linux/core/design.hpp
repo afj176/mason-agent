@@ -86,6 +86,10 @@ std::vector<Token> tokens_of(const std::string& css);
 std::string token_kind(const std::string& value);
 /// A frame's own knobs: `--name: value; /* knob: Label, min–max */`.
 std::vector<Knob> frame_knobs(const std::string& text);
+/// The number and the unit of a knob's value: "1240px" is 1240 and "px". Nothing when the value isn't one number.
+std::optional<std::pair<double, std::string>> knob_number(const std::string& value);
+/// The value a slider gives, as a page and a file read it: "1240px", "0.85".
+std::string knob_text(double number, const std::string& unit);
 /// DESIGN.md's display name: its first "# " heading without "design system", else `folder_name`.
 std::string system_name(const std::string& design_md, const std::string& folder_name);
 /// The design folder of a project: design/, else designs/ (a doop export), else design/ (not there yet).
@@ -228,8 +232,9 @@ struct TextEdit {
 /// Writes a text change in a frame back to its file when the old text appears exactly once; otherwise nothing is
 /// written and the note says so. A write is recorded in the session's latest request, so Changes and Undo cover it.
 TextEdit edit_text(const Workspace& workspace, Session& session, const std::string& frame, const std::string& before, const std::string& after);
-/// Writes a knob's value into its file (the frame, or tokens.css). Returns the file written.
-std::string keep_knob(const Workspace& workspace, Session& session, const std::string& file, const std::string& variable, const std::string& value);
+/// Keep on the knobs: writes the new values (by file, then by variable) into the frame and tokens.css. All of them, or none
+/// when a file can't be read or no longer has the variable. Returns the files that changed.
+std::vector<std::string> keep_knobs(const Workspace& workspace, Session& session, const std::map<std::string, std::map<std::string, std::string>>& values);
 /// The text with one variable's value replaced (the first declaration), or the text as it was when it has none.
 std::string with_variable(const std::string& text, const std::string& variable, const std::string& value);
 /// Keep this one: the chosen variant's text replaces the original, and the other variants move to design/old/.
@@ -241,8 +246,10 @@ std::vector<std::string> variants_of(const Snapshot& snapshot, const std::string
 std::vector<std::string> next_variants(const Workspace& workspace, const std::string& original, int count);
 /// The task one variant helper gets.
 std::string variant_task(const std::string& original, const std::string& file, const std::string& direction);
-/// Records a host change to a file in the session's latest request, merged per file like the model's writes, so
-/// Changes, Undo run and rewind cover it. A session with no request gets a turn of its own named by `action`.
+/// Records a host change to a file with the session's latest request, merged per file like the model's writes. `action` is
+/// what the user did: the Changes list covers it, but it is the user's, so Undo run and rewind leave the file as it is
+/// (Turn::design). A session with no request gets a turn of its own, named by it. It is empty for a change Mason made
+/// itself, which is the request's.
 void record(Session& session, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool deleted = false,
             const std::string& action = "");
 /// What the model reads, once, with the next request after the user changed the design files in the tab.
@@ -310,7 +317,8 @@ struct SystemCard {
     double radius = 6;       ///< the corner radius the tokens give, in pixels
     std::string action = "Open";
 };
-/// The card of a run that made (or changed) the design system; nothing when it did not write DESIGN.md or tokens.css.
+/// The card of a run that made (or changed) the design system, or of a review that the user finished in the Design tab after
+/// it; nothing when neither wrote DESIGN.md or tokens.css.
 std::optional<SystemCard> system_card(const Turn& turn, const Snapshot& snapshot, const std::string& project);
 
 // ---- rendering and export -------------------------------------------------------------------------------------

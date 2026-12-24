@@ -31,11 +31,11 @@ struct UpdateCard: View {
                 }
             }
             .modifier(UpdateCardFrame())
-        case .ready:
-            card(AppUpdate.readyTitle, body: AppUpdate.readyBody) {
+        case .ready(let version):
+            card(AppUpdate.readyTitle, body: model.waitingUpdate.whenQuitting ? AppUpdate.quittingBody(version) : AppUpdate.readyBody) {
                 accentButton(model.runWorking || model.restartPending ? AppUpdate.restartAfterRun : AppUpdate.restartNow) { model.restartForUpdate() }
                     .disabled(model.restartPending)
-                quietButton(AppUpdate.whenIQuit) { model.installUpdateWhenQuitting() }
+                if !model.waitingUpdate.whenQuitting { quietButton(AppUpdate.whenIQuit) { model.installUpdateWhenQuitting() } }
                 Spacer(minLength: 0)
             }
         case .failed(_, let reason):

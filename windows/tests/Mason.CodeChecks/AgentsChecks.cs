@@ -185,6 +185,18 @@ internal static class AgentsChecks
             check(CodeBackground.Sync(app, tasks).Count == 0, "a settled run is not copied again; from then on it is an ordinary session");
         }
 
+        // Two terminals in the project: each has a copy of the run's session in its store.
+        using (var one = CodeTerminalStores.Open(home, project)) using (var two = CodeTerminalStores.Open(home, project))
+        {
+            var listedUnder = new CodeWorkspace(project).Root; CodeBackground.Sync(one, tasks, project); var there = CodeBackground.Sync(two, tasks, project).Single();
+            string[] Listed() => CodeTerminalStores.List(one, home, listedUnder, Guid.Empty, out _).Select(l => l.Row.Id + (l.Root == one.Root ? " here" : " there")).ToArray();
+            check(Listed().SequenceEqual([there.Id + " here"]), "/resume lists a run once: " + string.Join(" ", Listed()));
+            there.Turns.Add(new() { Text = "Go on" }); there.State = "Blocked"; there.Updated = DateTimeOffset.UtcNow; two.Save(there);
+            check(Listed().SequenceEqual([there.Id + " there"]), "a run that went on in the other terminal is listed as it is there: " + string.Join(" ", Listed()));
+            var mark = Path.Combine(home, "background-tasks", id.ToString("N"), "session-deleted"); two.Delete(there.Id); one.Delete(there.Id);
+            check(File.Exists(mark) && Listed().Length == 0, "deleted, it is gone from the list"); File.Delete(mark);
+        }
+
         // The CLI's /resume: only this project's runs join its store, and a finished one can be continued in its worktree.
         using (var cli = new CodeStore(Path.Combine(area, "cli"), home))
         {
@@ -192,6 +204,15 @@ internal static class AgentsChecks
             var continued = CodeBackground.Sync(cli, tasks, project).SingleOrDefault();
             check(continued is { BackgroundSettled: true } && continued.Workspace == place.Workspace && CodeStore.Home(continued) == new CodeWorkspace(project).Root,
                 "/resume lists a finished background run under its project, ready to continue in its worktree");
+            var own = cli.New(project); own.Turns.Add(new() { Text = "Tidy the page" }); cli.Save(own);
+            check(cli.Numbered(project, own.Id).Select(r => r.Id).ToHashSet().SetEquals([own.Id, continued!.Id]) && cli.Numbered(project, own.Id).Select(r => r.Updated).SequenceEqual(cli.Numbered(project, own.Id).Select(r => r.Updated).OrderDescending()) && cli.Numbered(plain, own.Id).Count == 0,
+                "the numbers in /sessions count this project's background runs, newest first, and no other project's");
+            check(cli.Delete(continued.Id) && CodeBackground.Sync(cli, tasks, project).Count == 0 && cli.Numbered(project, own.Id).Select(r => r.Id).SequenceEqual([own.Id]) && tasks.Everything().Contains(id),
+                "a background session that is deleted stays deleted, and its run stays in /bg");
+        }
+        using (var later = new CodeStore(Path.Combine(area, "cli"), home))
+        {
+            check(CodeBackground.Sync(later, tasks, project).Count == 0 && later.Summaries.Count == 1, "also in the next mason");
         }
         check(new CodeTab { Kind = "run", Target = Guid.NewGuid().ToString(), DisplayTitle = "Background: Add a footer" }.Title == "Background: Add a footer" && new CodeTab { Kind = "tasks" }.Title == "Background",
             "a background run opens read-only in a tab named after it, beside a run in progress");

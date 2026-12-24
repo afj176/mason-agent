@@ -2,11 +2,9 @@
 #include "window.hpp"
 
 #include "browser.hpp"
+#include "loopback_gate.hpp"
 
 #include <cmath>
-#include <cstring>
-
-#include <unistd.h>
 #include <cstdio>
 #include <thread>
 
@@ -15,56 +13,6 @@
 #endif
 
 namespace mason::app {
-
-namespace {
-
-/// True for an address on this computer, which is all the Website panel shows.
-bool loopback(const std::string& address) {
-    for (const char* prefix : {"http://127.0.0.1:", "http://127.0.0.1/", "http://localhost:", "http://localhost/", "http://[::1]:", "http://[::1]/"}) {
-        if (address.rfind(prefix, 0) == 0) return true;
-    }
-    return address == "http://127.0.0.1" || address == "http://localhost" || address == "about:blank";
-}
-
-#ifdef MASON_HAVE_WEBKIT
-/// A navigation to anywhere but this computer is refused: the panel is for the project, not for the web.
-gboolean decide(WebKitWebView*, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer) {
-    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) return FALSE;
-    WebKitNavigationAction* action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
-    const char* uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
-    if (uri && loopback(uri) && type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) return FALSE;
-    webkit_policy_decision_ignore(decision);
-    return TRUE;
-}
-
-}  // namespace
-
-/// A web view for the project's pages: it navigates only on this computer, and a page's own requests to other
-/// hosts are blocked too. `beside`: a view whose web process this one shares, or nullptr for a process of its own.
-GtkWidget* project_web_view(WebKitUserContentManager* manager, GtkWidget* beside = nullptr) {
-    GtkWidget* view = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", manager, "related-view", beside, nullptr));
-    g_signal_connect(view, "decide-policy", G_CALLBACK(decide), nullptr);
-    const fs::path folder = fs::temp_directory_path() / ("mason-web-filters-" + std::to_string(getuid()));
-    WebKitUserContentFilterStore* filters = webkit_user_content_filter_store_new(folder.c_str());
-    GBytes* rules = g_bytes_new_static(preview::kLoopbackOnly, std::strlen(preview::kLoopbackOnly));
-    g_object_ref(manager);
-    webkit_user_content_filter_store_save(filters, "mason-loopback-only", rules, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
-        WebKitUserContentManager* content = WEBKIT_USER_CONTENT_MANAGER(data);
-        if (WebKitUserContentFilter* filter = webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), result, nullptr)) {
-            webkit_user_content_manager_add_filter(content, filter);
-            webkit_user_content_filter_unref(filter);
-        }
-        g_object_unref(content);
-        g_object_unref(source);
-    }, manager);
-    g_bytes_unref(rules);
-    return view;
-}
-
-namespace {
-#endif
-
-}  // namespace
 
 void MainWindow::refresh_files() {
     const Session* session = controller_.session();
@@ -153,7 +101,7 @@ void MainWindow::refresh_files() {
     auto shown_page = std::make_shared<GtkWidget*>(nullptr);
     icon("view-refresh-symbolic", "Reload")->signal_clicked().connect([this, shown_page] {
 #ifdef MASON_HAVE_WEBKIT
-        if (*shown_page) { webkit_web_view_reload(WEBKIT_WEB_VIEW(*shown_page)); return; }
+        if (*shown_page) { reload_page(*shown_page); return; }
 #endif
         changes_shown_.clear();
         Glib::signal_idle().connect_once([this] { refresh_changes(); });
@@ -195,7 +143,7 @@ void MainWindow::refresh_files() {
         auto* frame = Gtk::make_managed<Gtk::Frame>();
         gtk_frame_set_child(frame->gobj(), view);
         changes_.append(*frame);
-        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), address.c_str());
+        show_address(view, address);
 #else
         // Built without a web view: the page opens in the user's own browser.
         changes_.append(*dim_label("This build has no built-in web view, so the page opened in your browser."));
@@ -354,7 +302,7 @@ void MainWindow::open_address(const std::string& given) {
     web_verify_.set_sensitive(false);
     web_add_.set_sensitive(false);
     if (text.rfind("http://", 0) == 0 || text.rfind("https://", 0) == 0) {
-        if (!loopback(text)) { web_note_.set_text("The Website panel shows this project's pages and servers on this computer (127.0.0.1 or localhost), not the web."); return; }
+        if (!preview::loopback(text)) { web_note_.set_text("The Website panel shows this project's pages and servers on this computer (127.0.0.1 or localhost), not the web."); return; }
         address = text;
     } else {
         try {
@@ -371,7 +319,7 @@ void MainWindow::open_address(const std::string& given) {
     }
     web_note_.set_text("Showing " + (web_page_.empty() ? address : web_page_) + ".");
 #ifdef MASON_HAVE_WEBKIT
-    if (web_view_) webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view_), address.c_str());
+    if (web_view_) show_address(web_view_, address);
 #else
     // Built without a web view: the page opens in the user's own browser.
     Gtk::UriLauncher::create(address)->launch(*Glib::wrap(GTK_WINDOW(window_), true), [](const Glib::RefPtr<Gio::AsyncResult>&) {});
@@ -467,40 +415,10 @@ void MainWindow::build_website() {
     web_port_.set_width_chars(6);
     web_server_.set_label("Start");
     web_server_.signal_clicked().connect([this] {
-        const Session* session = controller_.session();
-        if (!session) return;
-        if (dev_server_) {
-            dev_server_.reset();
-            web_server_.set_label("Start");
-            web_note_.set_text("Stopped the development server.");
-            return;
-        }
-        const std::string workflow = trim(web_workflow_.get_text()), digits = trim(web_port_.get_text());
-        if (workflow.empty() || digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) {
-            web_note_.set_text("Name the workflow that starts the server, and the port it listens on.");
-            return;
-        }
-        const int port = std::stoi(digits);
-        const std::string folder = session->workspace;
-        web_server_.set_sensitive(false);
-        web_note_.set_text("Starting " + workflow + " with your account, and waiting for port " + digits + "…");
-        std::thread([this, folder, workflow, port] {
-            std::shared_ptr<preview::DevServer> started;
-            std::string problem;
-            try {
-                started = std::make_shared<preview::DevServer>(Workspace(folder), workflow, port);
-            } catch (const std::exception& error) {
-                problem = error.what();
-            }
-            Glib::signal_idle().connect_once([this, started, problem] {
-                web_server_.set_sensitive(true);
-                if (!started) { web_note_.set_text(problem); return; }
-                dev_server_ = started;
-                web_server_.set_label("Stop");
-                web_address_.set_text(started->address());
-                open_address(started->address());
-            });
-        }).detach();
+        if (!dev_server_) { start_server(); return; }
+        dev_server_.reset();
+        web_server_.set_label("Start");
+        web_note_.set_text("Stopped the development server.");
     });
     server_row->append(web_workflow_);
     server_row->append(web_port_);
@@ -564,6 +482,7 @@ void MainWindow::refresh_website() {
         pages_.reset();
         dev_server_.reset();
         web_server_.set_label("Start");
+        close_web_question();
         pages_root_ = session->workspace;
         web_page_.clear();
         picked_.reset();

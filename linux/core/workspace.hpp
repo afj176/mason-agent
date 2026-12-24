@@ -30,15 +30,23 @@ class Workspace {
 public:
     static constexpr size_t kMaxFileBytes = 2 * 1024 * 1024;
 
-    explicit Workspace(const std::string& path);
+    /// `project` is the project this folder is a copy of, when it is one.
+    explicit Workspace(const std::string& path, const std::string& project = "");
     const std::string& root() const { return root_; }
+    /// The project whose choices hold here (its tools, skills and sandbox): this folder, or the one it is a copy of.
+    const std::string& project() const { return project_.empty() ? root_ : project_; }
 
     static bool forbidden(const std::string& name);
+    /// Whether a project-relative path has such a name anywhere in it.
+    static bool forbidden_path(const std::string& path);
     /// The paths small models use for the project itself, written as Mason reads them: "/", "/workspace", "./" and
     /// the project's absolute folder are ".", and "/workspace/<rest>" or "<absolute folder>/<rest>" are "<rest>".
     /// Any other path comes back unchanged; `corrected`, when given, says whether it was one of these.
     std::string relative_form(const std::string& path, bool* corrected = nullptr) const;
     fs::path resolve(const std::string& relative) const;
+    /// The one name a file has in Mason's lists, the same as Git's: no "./", no doubled slashes, and not by way of a link
+    /// to a folder. Throws for a path `resolve` refuses.
+    std::string name_of(const std::string& path) const;
     std::string read(const std::string& relative) const;
     bool exists(const std::string& relative) const;
     void write(const std::string& relative, const std::string& content) const;
@@ -46,8 +54,13 @@ public:
     /// A file's bytes, or nothing when it does not exist. Used to compare and restore files of any kind.
     std::optional<std::string> data(const std::string& relative) const;
     void write_data(const std::string& relative, const std::string& bytes) const;
-    /// Project-relative file paths in a stable order, skipping excluded folders and links.
-    FileListing files(const std::string& under = ".", size_t limit = 2000) const;
+    /// Whether a file can be run by its owner; and letting everyone run it who may read it.
+    static bool can_run(const fs::path& file);
+    static void let_run(const fs::path& file);
+    /// Project-relative file paths in a stable order, skipping excluded folders and links. `left_out` is told what the
+    /// walk passed by, as long as it goes on: what the ignore rules hide, links and what is no file or can't be read. A
+    /// folder ends in "/".
+    FileListing files(const std::string& under = ".", size_t limit = 2000, const std::function<void(const std::string&)>& left_out = nullptr) const;
     /// Case-insensitive text search over the project's UTF-8 files.
     /// `under` is a folder (everything under it) or one file; `glob` keeps the files whose name (or, with a "/", path
     /// under `under`) matches it.
@@ -70,11 +83,10 @@ public:
     std::vector<GrepLine> grep(const Grep& query, size_t* matched_lines = nullptr) const;
     /// Whether search uses ripgrep when `rg` is on PATH; tests switch it off to compare.
     static inline bool use_ripgrep = true;
-    static bool ripgrep_available();
 
 private:
-    std::map<std::string, std::set<int>> ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const;
-    std::string root_;
+    std::map<std::string, std::set<int>> ripgrep_matches(const std::string& program, const Grep& query, const std::vector<std::string>& paths) const;
+    std::string root_, project_;
     /// The folder as it was given, when that differs from the real one (a link to it).
     std::string given_;
 };
@@ -84,6 +96,14 @@ struct DiffLine {
     std::string text;
     int number;  // line number in the new text for same/added lines, in the old text for removed lines
 };
+
+/// A file's lines, and how each ends: "\r\n", "\n", or "" for a last line without an ending.
+struct FileLines {
+    std::vector<std::string> lines, ends;
+    /// The ending most of them have.
+    std::string usual() const;
+};
+FileLines file_lines(const std::string& text);
 
 /// Line diff of two texts. `before` is null for a file that did not exist.
 std::vector<DiffLine> diff_lines(const std::optional<std::string>& before, const std::string& after);

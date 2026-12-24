@@ -11,7 +11,8 @@ public partial class App : Application
     // Kept alive for the full process lifetime; Setup checks this before replacing files.
     readonly System.Threading.Mutex installerMutex=new(false,@"Local\MasonAgent.Desktop.App");
     Window? window;
-    public App() { ShellIdentity.Initialize(); if (Environment.GetCommandLineArgs().Contains("--integration-ui") && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MASON_DATA_HOME"))) Environment.SetEnvironmentVariable("MASON_DATA_HOME", Path.Combine(AppContext.BaseDirectory, "ui-qa-data")); InitializeComponent(); UnhandledException += (_, e) => { Directory.CreateDirectory(Store.Root); File.WriteAllText(Path.Combine(Store.Root, "crash.txt"), e.Exception.ToString()); }; }
+    public App() { ShellIdentity.Initialize(); if (Environment.GetCommandLineArgs().Contains("--integration-ui") && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MASON_DATA_HOME"))) Environment.SetEnvironmentVariable("MASON_DATA_HOME", Path.Combine(AppContext.BaseDirectory, "ui-qa-data")); InitializeComponent(); UnhandledException += (_, e) => Crashed(e.Exception); }
+    internal static void Crashed(Exception error) => Mason.Code.CodeCrashLog.Add(Store.Root, error, Mason.Code.CodeUpdates.CurrentVersion());
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         try
@@ -29,7 +30,7 @@ public partial class App : Application
                 Environment.Exit(0);
                 return;
             }
-            instance.Activated += (_, activated) => window?.DispatcherQueue.TryEnqueue(() =>
+            instance.Activated += (_, activated) => window?.DispatcherQueue.Later(() =>
             {
                 if (window == null) return;
                 // `mason /design open` reaches a running app here (design-tools.md §9.4).
@@ -42,9 +43,11 @@ public partial class App : Application
             ThemePalette.Install(Mason.Code.ThemeFamilies.Saved(Store.Root));
             Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ms-appx:///Styles/Mason.xaml") });
             var main = new MainWindow(); window = main; main.Activate();
-            if (Mason.Code.CodeDesignHandoff.Parse(Environment.GetCommandLineArgs()).SessionFile != null) main.DispatcherQueue.TryEnqueue(() => main.OpenDesignHandoff(Environment.GetCommandLineArgs()));
+            // The last to hear of it: the window is gone and everything is saved, so nothing that is left may keep the program alive.
+            main.Closed += (_, _) => new System.Threading.Thread(() => { System.Threading.Thread.Sleep(5000); System.Diagnostics.Process.GetCurrentProcess().Kill(); }) { IsBackground = true }.Start();
+            if (Mason.Code.CodeDesignHandoff.Parse(Environment.GetCommandLineArgs()).SessionFile != null) main.DispatcherQueue.Later(() => main.OpenDesignHandoff(Environment.GetCommandLineArgs()));
             if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 } capture) main.DispatcherQueue.TryEnqueue(async () => await main.CaptureForReview(capture)); else if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO") is "chat" or "code") main.DispatcherQueue.TryEnqueue(async () => await main.LiveDemo(Environment.GetEnvironmentVariable("MASON_LIVE_DEMO")!)); }
-        catch (Exception error) { Directory.CreateDirectory(Store.Root); File.WriteAllText(Path.Combine(Store.Root, "crash.txt"), error.ToString()); throw; }
+        catch (Exception error) { Crashed(error); throw; }
     }
     static string? LaunchArguments(AppActivationArguments activated) =>
         activated.Kind == ExtendedActivationKind.Launch && activated.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch ? launch.Arguments : null;

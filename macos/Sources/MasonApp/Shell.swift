@@ -228,6 +228,20 @@ struct SidebarGroupLabel: View {
     }
 }
 
+/// Names the files left out of the list above it because they can't be read (docs/design/review-fixes.md §25).
+struct UnreadableFiles: View {
+    let words: String
+    let folder: URL?
+
+    var body: some View {
+        Text(words)
+            .font(.system(size: 12)).foregroundStyle(Brand.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .help(folder?.path ?? "")
+    }
+}
+
 /// The sidebar: New session, Search, Models; a group per project with its sessions, newest first; Chats; then the
 /// update card, Add project and Settings. Folded, it is a 52 point rail of icons.
 struct ShellSidebar: View {
@@ -279,16 +293,22 @@ struct ShellSidebar: View {
                         SidebarGroupLabel(title: name, help: project) { model.newSession(in: project) }
                         ForEach(model.sessions(in: project)) { session in SessionRow(session: session, project: project) }
                     }
+                    if let words = model.unreadableSessions { UnreadableFiles(words: words, folder: model.store?.folder) }
                     if !model.chats.isEmpty {
                         SidebarGroupLabel(title: "Chats", help: "Ask sessions with no project") { model.newChat() }
                         ForEach(model.chats) { chat in
-                            SidebarRow(title: chat.title, selected: model.pane == .chat && model.chatSelection == chat.id) {
+                            SidebarRow(title: chat.title, selected: model.pane == .chat && model.chatSelection == chat.id, action: {
                                 model.chatSelection = chat.id
                                 model.pane = .chat
+                            }) {
+                                // The chat being answered, and the one that asks: only there is it shown.
+                                if model.chatApproval?.chat == chat.id { AsksPill() }
+                                else if model.chatRunning, model.runningChat == chat.id { Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running") }
                             }
-                            .contextMenu { Button("Delete Chat", role: .destructive) { model.deleteChat(chat) } }
+                            .contextMenu { Button("Delete Chat…", role: .destructive) { model.askToDelete(chat) } }
                         }
                     }
+                    if let words = model.unreadableChats { UnreadableFiles(words: words, folder: model.chatsFolder) }
                     if model.sessions.isEmpty {
                         Text("Add a project folder to start a session.")
                             .font(.system(size: 12)).foregroundStyle(Brand.muted)
@@ -331,7 +351,7 @@ struct ShellSidebar: View {
     }
 }
 
-/// A session in the sidebar: its title, a spinner while it runs, a `Needs you` pill while it waits on an ask, and a dot
+/// A session in the sidebar: its title, a dot while it runs, a `Needs you` pill while it waits for the user, and a dot
 /// when it has something to review.
 struct SessionRow: View {
     @EnvironmentObject var model: AppModel
@@ -344,12 +364,13 @@ struct SessionRow: View {
             model.selection = session.id
             model.pane = .code
         }) {
-            if model.running && model.runningSession == session.id || session.state == "Running" && model.backgroundRun(of: session)?.status.active == true {
+            if model.needsYou(session) {
+                // Waiting for the user: its question is shown and answered only there (docs/design/asks.md §4,
+                // review-fixes.md §5).
+                AsksPill()
+            } else if model.running && model.runningSession == session.id || session.state == "Running" && model.backgroundRun(of: session)?.status.active == true {
                 // One dot for a running session; the run's one spinner is under its live turn (docs/design/live-runs.md).
                 Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running")
-            } else if session.ask != nil {
-                // Waiting on a question or an access ask: a `Needs you` pill instead of the review dot (docs/design/asks.md §4).
-                AsksPill()
             } else if Keeping.needsReview(session) {
                 Circle().fill(Brand.accent).frame(width: 6, height: 6).accessibilityLabel("Something to review")
             } else if let style = session.ending?.style, style.tone == .danger {
@@ -364,7 +385,7 @@ struct SessionRow: View {
             Button("Export a Sanitized Copy…") { model.exportSession(session, sanitize: true) }
             Button("Import a Session Into This Project…") { model.importSession(into: project) }
             Divider()
-            Button("Delete Session", role: .destructive) { model.delete(session) }
+            Button("Delete Session…", role: .destructive) { model.askToDelete(session) }
         }
     }
 }
@@ -380,7 +401,6 @@ struct SessionHeader: View {
     var compact = false
     @State private var renaming = false
     @State private var newTitle = ""
-    @State private var confirmDelete = false
     @State private var forking = false
     @State private var worktreeName = ""
 
@@ -440,9 +460,6 @@ struct SessionHeader: View {
         } message: {
             Text("Fork the current checkout, including pending file edits, and continue in a sibling worktree.")
         }
-        .confirmationDialog("Delete \(session.title)?", isPresented: $confirmDelete) {
-            Button("Delete Session", role: .destructive) { model.delete(session) }
-        } message: { Text("The session's conversation is removed. Files in the project stay as they are.") }
     }
 
     /// Everything else a session can do, so nothing from the earlier window is out of reach.
@@ -457,7 +474,7 @@ struct SessionHeader: View {
                 .help("Opens every step with its full output, as it happens. Off: one line each.")
             Divider()
             Button("Session Settings…") { openSettings() }
-            Button("Delete Session…", role: .destructive) { confirmDelete = true }
+            Button("Delete Session…", role: .destructive) { model.askToDelete(session) }
             // Under More, only what Codex and Claude Code also offer for a session (follow-codex-claude): background
             // tasks, commit and pull request, the model, undo, fork and export. Mason's other tools stay reachable from
             // their panels and slash commands.
@@ -493,7 +510,7 @@ extension AppModel {
     /// Renames a session; an empty title is ignored.
     func rename(_ session: Session, to title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var current = sessions.first(where: { $0.id == session.id }) else { return }
+        guard !trimmed.isEmpty, claim(session.id), var current = sessions.first(where: { $0.id == session.id }) else { return }
         current.title = String(trimmed.prefix(120))
         save(current)
     }

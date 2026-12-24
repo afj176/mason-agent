@@ -100,11 +100,11 @@ public sealed partial class MainWindow
                 {
                     var chart = RichCharts.Parse(content);
                     var table = new RichTable([chart.X.Length > 0 ? "" : "Name", .. chart.Series.Select(s => s.Name)], chart.X.Select((x, i) => (string[])[x, .. chart.Series.Select(s => i < s.Values.Length ? s.Values[i].ToString("0.##", CultureInfo.InvariantCulture) : "")]).ToArray());
-                    FrameworkElement drawn = ChartCanvas(chart, 260, chart.Kind is "line" or "area" ? chart.Kind : "bar");
+                    FrameworkElement drawn = ChartCanvas(chart, 260, chart.Kind is "line" or "area" ? chart.Kind : "bar", Undrawn);
                     var subtitle = new TextBlock { Text = string.Join(" · ", new[] { chart.X.Length > 1 ? chart.X[0] + "–" + chart.X[^1] : "", chart.Unit == "$" ? "US dollars" : chart.Unit == "%" ? "percent" : "" }.Where(s => s.Length > 0)), FontSize = 12, Style = Token("MasonBodySecondary"), Margin = new Thickness(0, 0, 0, 10) };
                     void Show(int at)
                     {
-                        drawn = at == 2 ? TableView(table, int.MaxValue) : ChartCanvas(chart, 260, at == 0 ? "bar" : "line");
+                        drawn = at == 2 ? Rows(table) : ChartCanvas(chart, 260, at == 0 ? "bar" : "line", Undrawn);
                         host.Content = Pad(Stack(subtitle, drawn));
                     }
                     int first = chart.Kind is "line" or "area" ? 1 : 0;
@@ -128,7 +128,7 @@ public sealed partial class MainWindow
                             string Word(string[] r) => sortedBy < r.Length ? r[sortedBy] : "";
                             rows = numeric ? (descending ? rows.OrderByDescending(Number) : rows.OrderBy(Number)).ToArray() : (descending ? rows.OrderByDescending(Word, StringComparer.CurrentCultureIgnoreCase) : rows.OrderBy(Word, StringComparer.CurrentCultureIgnoreCase)).ToArray();
                         }
-                        host.Content = Pad(TableView(table with { Rows = rows }, int.MaxValue, column => { descending = sortedBy == column && !descending; sortedBy = column; Draw(); }, sortedBy, descending));
+                        host.Content = Pad(Rows(table with { Rows = rows }, column => { descending = sortedBy == column && !descending; sortedBy = column; Draw(); }, sortedBy, descending));
                     }
                     Right(Quiet("Copy", () => ChatCopy(table.Markdown())));
                     Right(Quiet("Copy as CSV", () => ChatCopy(table.Csv())));
@@ -138,12 +138,8 @@ public sealed partial class MainWindow
                 case "diagram":
                 {
                     FrameworkElement view;
-                    try { view = DiagramView(Mermaid.Layout(Mermaid.Parse(content))); }
-                    catch (Exception e) when (e is NotSupportedException or FormatException)
-                    {
-                        host.Content = Pad(Stack(CodeBody(content, "mermaid"), new TextBlock { Text = e is NotSupportedException ? Mermaid.Unsupported : "Couldn't draw this diagram: " + e.Message, FontSize = 12, Style = Token("MasonCaptionTertiary") }));
-                        break;
-                    }
+                    try { view = DiagramView(Mermaid.Layout(Mermaid.Parse(content)), Undrawn); }
+                    catch (NotSupportedException) { host.Content = Pad(Stack(CodeBody(content, "mermaid"), BlockNote(Mermaid.Unsupported))); break; }
                     var source = CodeBody(content, "mermaid");
                     Right(Segments(["Diagram", "Source"], 0, at => host.Content = Pad(at == 0 ? view : source)).View);
                     Right(Quiet("Copy image", () => _ = CopyImage(view)));
@@ -163,10 +159,15 @@ public sealed partial class MainWindow
                     break;
             }
         }
-        catch (Exception e) when (e is FormatException or ArgumentException or InvalidOperationException)
+        catch (Exception) { Undrawn(); }
+        // A very long table shows its first rows; Copy has them all.
+        FrameworkElement Rows(RichTable all, Action<int>? sort = null, int sortedBy = -1, bool descending = false)
         {
-            host.Content = Pad(Stack(CodeBody(content, kind), new TextBlock { Text = "Couldn't show this: " + e.Message, FontSize = 12, Style = Token("MasonCaptionTertiary") }));
+            int shown = RichLimits.Rows(all, int.MaxValue, RichLimits.PreviewCells);
+            var view = TableView(all, shown, sort, sortedBy, descending, Undrawn);
+            return shown == all.Rows.Length ? view : Stack(view, new TextBlock { Text = $"Showing {shown} of {all.Rows.Length}", FontSize = 12, Style = Token("MasonBodySecondary"), Margin = new Thickness(12, 8, 12, 0) });
         }
+        void Undrawn() => host.Content = Pad(UndrawnBody(content, kind switch { "chart" => "json", "diagram" => "mermaid", "table" => "markdown", _ => kind }));
         var grid = new Grid();
         grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
@@ -179,13 +180,16 @@ public sealed partial class MainWindow
     {
         var view = new WebView2 { HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch, MinHeight = 240 };
         AutomationProperties.SetName(view, "Page from the reply");
+        var problem = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodySecondary"), Margin = new Thickness(16), Visibility = Visibility.Collapsed };
+        var place = new Grid { Children = { view, problem } };
         bool started = false;
-        view.Loaded += async (_, _) =>
+        place.Loaded += async (_, _) =>
         {
             if (started || token.IsCancellationRequested) return; started = true;
+            view.Visibility = Visibility.Visible; problem.Visibility = Visibility.Collapsed;
             try
             {
-                var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, System.IO.Path.Combine(Store.Root, "reply-webview"), null);
+                var env = await LocalBrowser("reply-webview");
                 if (token.IsCancellationRequested) return;
                 await view.EnsureCoreWebView2Async(env);
                 var core = view.CoreWebView2; if (core == null || token.IsCancellationRequested) return;
@@ -199,10 +203,16 @@ public sealed partial class MainWindow
                 core.FrameNavigationStarting += (_, a) => a.Cancel = true;
                 core.NavigateToString(ChatContent.IsolatedHtml(html, root.ActualTheme == ElementTheme.Dark, scripts: true));
             }
-            catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException or ArgumentException) { }
+            catch (Exception) when (token.IsCancellationRequested) { }
+            // The next time it is shown it tries again, so nothing else has to be restarted.
+            catch (Exception e)
+            {
+                started = false; view.Visibility = Visibility.Collapsed; problem.Visibility = Visibility.Visible;
+                problem.Text = e.HResult == unchecked((int)0x80070002) ? "Install or repair the Microsoft Edge WebView2 Runtime, then open this page again." : "This page could not be shown. Source shows what is in it.";
+            }
         };
-        view.Unloaded += (_, _) => { if (token.IsCancellationRequested) view.Close(); };
-        return view;
+        place.Unloaded += (_, _) => { if (token.IsCancellationRequested) view.Close(); };
+        return place;
     }
 
     /// <summary>The Preview picker: "FROM THIS CONVERSATION", then "THE PROJECT", each row a title and its kind.</summary>

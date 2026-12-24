@@ -28,6 +28,20 @@ public sealed partial class MainWindow
         return (gate, gate == CodeModelGate.Stopped ? FileOf(profile) : null);
     }
 
+    /// <summary>The line above a message box while its message waits for the model (updates-models.md board 5): the sentence,
+    /// then Cancel, which gives the message back and stops the load.</summary>
+    Border HoldLine(Action giveBack)
+    {
+        var text = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var cancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
+        cancel.Click += (_, _) => { giveBack(); CancelModelLoad(); };
+        AutomationProperties.SetName(cancel, "Cancel the waiting message");
+        var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        var box = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        box.Child = Columns("auto * auto", 8, ring, text, cancel);
+        return box;
+    }
+
     /// <summary>The line above a message box while nothing can answer: "No model is running." with Load and Open Models,
     /// or "Choose a model to start." with Open Models. <c>Show</c> hides it when the gate allows sending.</summary>
     (Border Box, Action<CodeModelGate, LocalModel?> Show) ModelGateLine()
@@ -101,6 +115,9 @@ public sealed partial class MainWindow
     public bool ModelReady => modelLoad == null;
     /// <summary>Raised on the UI thread when <see cref="ModelReady"/> changes.</summary>
     public event Action? ModelReadyChanged;
+    /// <summary>Whether the last load ended with a model that answers. When it did not, the messages held for it go back to
+    /// their boxes (docs/design/review-fixes.md §18).</summary>
+    bool modelLoaded;
     /// <summary>The composer's Cancel while a model loads: stops the load at once.</summary>
     public void CancelModelLoad() { modelServing.CancelStarting(); modelLoad?.Cancel(); }
 
@@ -138,9 +155,9 @@ public sealed partial class MainWindow
             else OpenTitleList();
         };
         root.ActualThemeChanged += (_, _) => { titleModelShown = ""; UpdateTitleModel(); };
-        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(UpdateTitleModel);
+        modelServing.StateChanged += () => DispatcherQueue.Later(UpdateTitleModel);
         ModelsChanged += UpdateTitleModel;
-        titleModelTimer.Tick += (_, _) => UpdateTitleModel();
+        titleModelTimer.Tick += (_, _) => WindowWork.Run(UpdateTitleModel);
         titleModelTimer.Start();
         Closed += (_, _) => titleModelTimer.Stop();
         foreach (var (name, state, text) in new[] { ("chip-loading", ChipState.Loading, "Loading Qwen3-Coder-30B · 62%"), ("chip-warming", ChipState.WarmingUp, "Warming up Qwen3-Coder-30B"), ("chip-ready", ChipState.Ready, "Qwen3-Coder-30B · local"), ("chip-failed", ChipState.Failed, "Couldn't load Qwen3-Coder-30B") })
@@ -258,7 +275,8 @@ public sealed partial class MainWindow
                 next.Children.Add(ModelRow(m, 42, 7, false, used, () => { menu.Hide(); if (!used) _ = PickModel(m); }));
             }
             if (files.Length == 0) next.Children.Add(Padded(Wrapped(modelScan != null ? "Looking for models…" : "No models on this PC yet. Open Models to get one.", 13), 12, 8));
-            var connected = SavedConnections().Where(p => p.ForChat && p.Model.Length > 0).ToArray();
+            var connected = SavedConnections(out var unread).Where(p => p.ForChat && p.Model.Length > 0).ToArray();
+            if (unread != null) next.Children.Add(Padded(Wrapped(unread, 13, Ink.Warn), 12, 8));
             if (connected.Length > 0) next.Children.Add(Padded(Txt("Connected", 12, Ink.Muted, strong: true), 12, 6));
             foreach (var p in connected)
             {

@@ -6,7 +6,7 @@ using static Mason.Code.CodeComputerInput;
 /// <summary>docs/design/computer-use.md: the four tools, input packing and coordinate maths, the patch check, tiers,
 /// refusals, stored settings, the lock, Esc and the ask at every access level. The engine runs against a stand-in
 /// host, so nothing here moves the mouse or presses a key on this computer; the few Windows reads at the end only read.</summary>
-static class ComputerUseChecks
+static partial class ComputerUseChecks
 {
     static CodeAction Tool(string name, object args) => new("", name, JsonSerializer.SerializeToElement(args));
     static CodeAction Done(string message) => new(message, null, default);
@@ -64,6 +64,8 @@ static class ComputerUseChecks
         public bool PasswordFocus, Refuse;
         public (int X, int Y, int W, int H)? Changed;
         public Action? OnSend;
+        /// <summary>Called while Mason asks which control has the focus or is under a point, and when it looks at the screen.</summary>
+        public Action? OnLook, OnCapture;
         public Action? Escape;
         public int Hid, Restored, Launched;
         public readonly List<Segment> Sent = [];
@@ -72,6 +74,7 @@ static class ComputerUseChecks
         public int DefaultDisplay() => 1;
         public CodeComputerCapture Capture(CodeComputerDisplay display, Func<CodeComputerTarget, bool> shown)
         {
+            OnCapture?.Invoke();
             var pixels = new byte[display.Width * display.Height * 4];
             for (int i = 0; i < pixels.Length; i += 4) { pixels[i] = 200; pixels[i + 1] = 120; pixels[i + 2] = 40; pixels[i + 3] = 255; }
             if (Changed is { } c)
@@ -84,8 +87,8 @@ static class ComputerUseChecks
         public CodeComputerTarget? Installed(string name) => name.Equals("Calculator", StringComparison.OrdinalIgnoreCase) ? Calculator : null;
         public CodeComputerTarget Describe(CodeComputerApp app) => RunningApps().FirstOrDefault(a => a.Id == app.Id) ?? new(app.Id, app.Name, 0, 0, CodeComputerTier.Full);
         public Task<CodeComputerTarget?> Launch(CodeComputerTarget installed, CancellationToken ct) { Launched++; return Task.FromResult<CodeComputerTarget?>(installed with { ProcessId = 107, Window = 1007 }); }
-        public Task<CodeComputerElement?> ElementAt(int x, int y, CancellationToken ct) => Task.FromResult<CodeComputerElement?>(new("Rectangle", "Button", false));
-        public Task<CodeComputerElement?> FocusedElement(CancellationToken ct) => Task.FromResult<CodeComputerElement?>(new(PasswordFocus ? "Password" : "File name", "Edit", PasswordFocus));
+        public Task<CodeComputerElement?> ElementAt(int x, int y, CancellationToken ct) { OnLook?.Invoke(); return Task.FromResult<CodeComputerElement?>(new("Rectangle", "Button", false)); }
+        public Task<CodeComputerElement?> FocusedElement(CancellationToken ct) { OnLook?.Invoke(); return Task.FromResult<CodeComputerElement?>(new(PasswordFocus ? "Password" : "File name", "Edit", PasswordFocus)); }
         public Task<IReadOnlyList<CodeComputerControl>> Find(CodeComputerTarget app, string? query, CancellationToken ct) => Task.FromResult<IReadOnlyList<CodeComputerControl>>(
         [
             new("1", "Button", "Save", null, true, false, 960, 600),
@@ -386,11 +389,11 @@ static class ComputerUseChecks
         check(escSteps[2].Words.Contains(CodeComputerText.Stopped) && escSteps[3].State == CodeComputerStep.NotRun && escModel.Calls == 1,
             "Esc stops the run: the action is marked stopped, the rest is not run, and the model is not asked again");
 
-        // Another session holds the computer: ask Wait or Stop it and continue.
+        // Another session holds the computer: ask Stop it and continue or Wait.
         CodeComputerLock.TryTake(data, Guid.NewGuid());
-        asks.Clear(); answer = r => r.Title == CodeComputerText.BusyTitle ? 1 : 0;
+        asks.Clear(); answer = _ => 0;
         var (busy, _) = await Go(CodePermission.Auto, Tool("computer", Actions(new { action = "screenshot" })));
-        check(asks.Any(a => a.Title == CodeComputerText.BusyTitle && a.Choices.SequenceEqual([CodeComputerText.Wait, CodeComputerText.TakeOver])) && Result(busy)!.Steps[0].State == CodeComputerStep.Done,
+        check(asks.Any(a => a.Title == CodeComputerText.BusyTitle && a.Choices.SequenceEqual([CodeComputerText.TakeOver, CodeComputerText.Wait])) && Result(busy)!.Steps[0].State == CodeComputerStep.Done,
             "when another session uses the computer Mason asks, and Stop it and continue takes over");
         answer = _ => 0;
 

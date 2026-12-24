@@ -80,13 +80,15 @@ void close_dialog(GtkWidget* dialog) {
 }  // namespace
 
 void MainWindow::set_full_steps(bool on) {
-    full_steps_ = on;
-    Preferences preferences = Preferences::load();
-    preferences.full_step_details = on;
     try {
-        preferences.save();
-    } catch (const std::exception&) {
+        Preferences preferences = Preferences::to_change();
+        preferences.full_step_details = on;
+        preferences.save(true);
+    } catch (const std::exception& error) {
+        controller_.notice.emit(error.what());
+        return;
     }
+    full_steps_ = on;
     if (!on) steps_open_.clear();
     refresh_transcript();
 }
@@ -368,7 +370,7 @@ std::vector<keep::File> MainWindow::shown_changes() {
     if (filter == keep::Filter::WholeSession) return controller_.changed_files();
     if (filter == keep::Filter::ThisRun) {
         for (auto turn = session->turns.rbegin(); turn != session->turns.rend(); ++turn) {
-            if (!turn->changes.empty() && !turn->undone) return controller_.changed_files(turn->id);
+            if (!turn->listed().empty()) return controller_.changed_files(turn->id);
         }
         return {};
     }

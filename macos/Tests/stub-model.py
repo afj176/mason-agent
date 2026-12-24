@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import re
+import socket
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -179,4 +180,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # HTTPServer looks up the name of its address, which takes half a minute on some Macs.
+    socket.getfqdn = lambda *name: "localhost"
     HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()

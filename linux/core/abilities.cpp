@@ -4,12 +4,14 @@
 #include "computer.hpp"
 #include "model_memory.hpp"
 #include "gpu_lock.hpp"
+#include "downloads.hpp"
+#include "rx.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cctype>
 #include <mutex>
-#include <regex>
 #include <set>
 
 #include <fcntl.h>
@@ -222,9 +224,9 @@ void apply_template(DeclaredAbilities& declared, const std::string& chat_templat
 TemplateReading read_template(const std::string& chat_template) {
     TemplateReading found;
     if (chat_template.empty()) return found;
-    static const std::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
+    static const rx::regex thinking(R"(enable_thinking|reasoning_effort|\bthinking\b|<think>|reasoning_content|\[THINK\])");
     found.tools = template_writes_tools(chat_template);
-    found.reasoning = std::regex_search(chat_template, thinking);
+    found.reasoning = rx::regex_search(chat_template, thinking);
     return found;
 }
 
@@ -334,16 +336,15 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
     } catch (const std::exception&) {
         return declared;
     }
-    std::vector<std::string> headers;
-    if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+    const std::vector<std::string> headers = key_headers(base, endpoint.key);
     try {
         const HttpResponse props = http_get(base + "props", headers, 3);
-        const json object = props.status == 200 ? json::parse(props.body, nullptr, false) : json();
+        const json object = props.status == 200 ? outside_json(props.body) : json();
         if (object.is_object() && (object.contains("modalities") || object.contains("chat_template_caps") || object.contains("default_generation_settings"))) {
             json models;
             try {
                 const HttpResponse listed = http_get(base + "v1/models", headers, 3);
-                if (listed.status == 200) models = json::parse(listed.body, nullptr, false);
+                if (listed.status == 200) models = outside_json(listed.body);
             } catch (const std::exception&) {
             }
             declared = parse_llama(object, models);
@@ -355,14 +356,14 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
             std::vector<std::string> sent = headers;
             sent.push_back("Content-Type: application/json");
             const HttpResponse shown = http_send("POST", base + "api/show", sent, json{{"model", endpoint.model}}.dump(), 3, 4 * 1024 * 1024);
-            if (shown.status == 200) declared = parse_ollama(json::parse(shown.body, nullptr, false));
+            if (shown.status == 200) declared = parse_ollama(outside_json(shown.body));
         } catch (const std::exception&) {
         }
     }
     if (declared.source.empty()) {
         try {
             const HttpResponse listed = http_get(base + "api/v0/models", headers, 3);
-            if (listed.status == 200) declared = parse_lmstudio(json::parse(listed.body, nullptr, false), endpoint.model);
+            if (listed.status == 200) declared = parse_lmstudio(outside_json(listed.body), endpoint.model);
         } catch (const std::exception&) {
         }
     }
@@ -395,12 +396,7 @@ std::optional<DeclaredAbilities> remembered(const std::string& key, const fs::pa
 void remember(const std::string& key, const DeclaredAbilities& declared, const fs::path& home) {
     std::lock_guard<std::mutex> guard(declared_lock());
     const FileLock lock(home / "model-declared.lock");
-    json saved = json::object();
-    try {
-        saved = json::parse(read_file(declared_file(home)), nullptr, false);
-        if (!saved.is_object()) saved = json::object();
-    } catch (const std::exception&) {
-    }
+    json saved = saved_file::read_or_put_aside(declared_file(home), saved_file::object);
     saved[key] = declared_json(declared);
     write_file_atomic(declared_file(home), saved.dump(1));
 }
@@ -408,13 +404,8 @@ void remember(const std::string& key, const DeclaredAbilities& declared, const f
 void save_download(const fs::path& home, const fs::path& file, const HubRepository& repository) {
     const FileLock lock(home / "model-downloads.lock");
     const fs::path path = home / "model-downloads.json";
-    json saved = json::object();
-    try {
-        saved = json::parse(read_file(path), nullptr, false);
-    } catch (const std::exception&) {
-    }
-    if (!saved.is_object()) saved = json::object();
-    if (!saved.contains("downloads") || !saved["downloads"].is_object()) saved["downloads"] = json::object();
+    json saved = saved_file::read_or_put_aside(path, downloads::list_from);
+    if (!saved.contains("downloads")) saved["downloads"] = json::object();
     saved["version"] = 1;
     saved["downloads"][key_of_file(file.string())] = {{"repository", repository.id}, {"file", file.filename().string()}, {"path", file.string()},
                                                       {"revision", repository.revision}, {"pipelineTag", repository.pipeline_tag}, {"tags", repository.tags}, {"at", now_iso()}};
@@ -577,7 +568,7 @@ std::string folder_templates(const fs::path& folder) {
     };
     std::string all = read("chat_template.jinja", 1024 * 1024);
     for (const char* name : {"chat_template.json", "tokenizer_config.json"}) {
-        const json object = json::parse(read(name, 64 * 1024 * 1024), nullptr, false);
+        const json object = outside_json(read(name, 64 * 1024 * 1024));
         if (!object.is_object() || !object.contains("chat_template")) continue;
         const json& given = object["chat_template"];
         if (given.is_string()) all += "\n" + given.get<std::string>();
@@ -748,12 +739,7 @@ void register_server(const ModelEndpoint& endpoint, const std::string& path) {
     try {
         const fs::path home = data_home();
         const FileLock lock(home / "model-servers.lock");
-        json saved = json::object();
-        try {
-            saved = json::parse(read_file(home / "model-servers.json"), nullptr, false);
-        } catch (const std::exception&) {
-        }
-        if (!saved.is_object()) saved = json::object();
+        json saved = saved_file::read_or_put_aside(home / "model-servers.json", saved_file::object);
         saved[id] = key_of_file(path);
         while (saved.size() > 64) saved.erase(saved.begin());  // aliases are random; old ones are of no use
         write_file_atomic(home / "model-servers.json", saved.dump(1));
@@ -885,14 +871,10 @@ ModelRecord from_json(const json& value) {
 }
 
 namespace {
-std::map<std::string, ModelRecord> parse_file(const fs::path& path) {
+std::map<std::string, ModelRecord> records_from(const json& given) {
     std::map<std::string, ModelRecord> found;
-    try {
-        const json saved = json::parse(read_file(path), nullptr, false);
-        if (!saved.is_object() || !saved.contains("models") || !saved["models"].is_object()) return found;
-        for (const auto& [key, value] : saved["models"].items()) found[key] = from_json(value);
-    } catch (const std::exception&) {
-    }
+    const json saved = saved_file::object(given), models = saved_file::object(saved.value("models", json()));
+    for (const auto& [key, value] : models.items()) found[key] = from_json(value);
     return found;
 }
 std::mutex& records_lock() {
@@ -901,7 +883,7 @@ std::mutex& records_lock() {
 }
 }  // namespace
 
-std::map<std::string, ModelRecord> load(const fs::path& home) { return parse_file(home / kFile); }
+std::map<std::string, ModelRecord> load(const fs::path& home) { return saved_file::read_or_nothing(home / kFile, records_from); }
 
 std::optional<ModelRecord> find(const std::string& key, const fs::path& home) {
     const std::map<std::string, ModelRecord> all = load(home);
@@ -950,7 +932,7 @@ void update(const fs::path& home, const std::string& key, const std::function<vo
     std::lock_guard<std::mutex> guard(records_lock());
     const FileLock lock(home / "model-records.lock");
     // Read again under the lock: another Mason may have recorded a run since this one last looked.
-    std::map<std::string, ModelRecord> all = parse_file(home / kFile);
+    std::map<std::string, ModelRecord> all = saved_file::read_or_put_aside(home / kFile, records_from);
     change(all[key]);
     all[key].updated = now_iso();
     json models = json::object();

@@ -12,7 +12,8 @@ extension AppModel {
         switch name {
         case "/network":
             // In a session the choice is the session's; without one it is the computer's.
-            guard var current = session else { return (try NetworkSettings.command(rest, home: home), nil) }
+            guard session != nil else { return (try NetworkSettings.command(rest, home: home), nil) }
+            guard let id = selection, opens(id), var current = session else { throw MasonError(SessionLock.readingWords) }
             let said = try NetworkSettings.sessionCommand(rest, session: &current, home: home)
             save(current)
             return (said, nil)
@@ -20,10 +21,10 @@ extension AppModel {
         case "/generation":
             let defaults: Generation.Defaults = rest.isEmpty ? await generationDefaults() : Generation.Defaults()
             return (try Generation.command(rest, endpoint: endpoint, defaults: defaults, home: home), nil)
-        case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace(path: $0.workspace) }, home: home), nil)
+        case "/languages": return (try await LanguageServers.command(rest, workspace: session.flatMap { try? Workspace($0) }, home: home), nil)
         default: break
         }
-        guard let session, let workspace = try? Workspace(path: session.workspace) else { throw MasonError("Open a project first.") }
+        guard let session, let workspace = try? Workspace(session) else { throw MasonError("Open a project first.") }
         switch name {
         case "/policy": return (try Policies.command(rest, workspace: workspace, home: home), nil)
         case "/sandbox": return (try SandboxSettings.command(rest, workspace: session.listedProject, home: home), nil)
@@ -43,11 +44,12 @@ extension AppModel {
 
     /// Runs a command from a control. A problem is always shown; what the command says is shown when `show` is set.
     func runControl(_ name: String, _ rest: String, show: Bool = false, then: @escaping () -> Void = {}) {
+        let box = self.box
         Task {
             do {
                 let said = try await commandText(name, rest)
                 if show { notice = said.text }
-                if let request = said.request { draft = request }
+                if let request = said.request, let box { drafts.putBack(request, in: box) }
             } catch {
                 notice = describe(error)
             }
@@ -84,6 +86,10 @@ struct ProjectPane: View {
     @State private var policy: ProjectPolicy?
     @State private var experiments: [Experiment] = []
     @State private var draft: DeliveryDraft?
+    /// Why the policy, the experiments or the draft can't be read.
+    @State private var unread: String?
+    @State private var unreadExperiments: String?
+    @State private var unreadDraft: String?
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
 
@@ -93,19 +99,20 @@ struct ProjectPane: View {
                 Text("Open a project to see its policy, experiments, pull request and background runs.").foregroundStyle(.secondary)
             } else {
                 Section {
+                    if let unread { UnreadFile(unread) }
                     Toggle("Run the project's hooks", isOn: Binding(get: { policy?.hooks ?? false }, set: { run("/policy", $0 ? "hooks on" : "hooks off") }))
                     LabeledContent("Tools switched off", value: (policy?.disabledTools.isEmpty ?? true) ? "None" : (policy?.disabledTools ?? []).joined(separator: ", "))
                     LabeledContent("Workflows that may run", value: policy?.workflows.map { $0.isEmpty ? "None" : $0.joined(separator: ", ") } ?? "Any")
                     CommandField(prompt: "test lint  (or: any)", label: "Set") { run("/policy", "workflows " + $0) }
-                    if policy != nil { Button("Remove Policy") { run("/policy", "clear") } }
+                    if policy != nil || unread != nil { Button("Remove Policy") { run("/policy", "clear") } }
                 } header: {
                     Text("Project policy")
                 } footer: {
-                    Text("Limits for this project, kept outside it so nothing in the project can change them. Switch tools on or off under Tools, and skills under Agents. With hooks on, in Auto, workflows marked afterEdit run after each edit and ones marked beforeVerify must pass before a request may finish.")
+                    Text("Limits for this project, kept outside it so nothing in the project can change them. Switch tools on or off under Tools, and skills under Agents. With hooks on, at Auto and Full access, workflows marked afterEdit run after each edit and ones marked beforeVerify must pass before a request may finish. Below those, Mason asks before it runs one marked beforeVerify.")
                 }
 
                 Section {
-                    if experiments.isEmpty { Text("No experiments").foregroundStyle(.secondary) }
+                    if let unreadExperiments { UnreadFile(unreadExperiments) } else if experiments.isEmpty { Text("No experiments").foregroundStyle(.secondary) }
                     ForEach(experiments, id: \.name) { experiment in
                         HStack {
                             VStack(alignment: .leading) {
@@ -139,7 +146,7 @@ struct ProjectPane: View {
                                 Button("Send to Mason") { run("/deliver", "feedback send", show: true) }
                             }
                         }
-                    } else {
+                    } else if let unreadDraft { UnreadFile(unreadDraft) } else {
                         Text("No draft").foregroundStyle(.secondary)
                     }
                     CommandField(prompt: "Branch to review against, such as main", label: "Review") { run("/deliver", "review " + $0, show: true) }
@@ -155,13 +162,17 @@ struct ProjectPane: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack(perform: load)
     }
 
     func load() {
-        guard let session = model.session, let workspace = try? Workspace(path: session.workspace) else { return }
-        policy = Policies.load(home: home, workspace: session.workspace, includeExpired: true)
+        guard let session = model.session, let workspace = try? Workspace(session) else { return }
+        policy = Policies.load(home: home, workspace: workspace.project, includeExpired: true)
+        unread = Policies.problem(home: home, workspace: workspace.project)
         experiments = Experiments.list(workspace, home: home)
+        unreadExperiments = Experiments.problem(home: home)
         draft = Delivery.current(workspace, home: home)
+        unreadDraft = Delivery.problem(home: home)
     }
 
     func run(_ name: String, _ rest: String, show: Bool = false) { model.runControl(name, rest, show: show, then: load) }
@@ -216,6 +227,8 @@ struct LanguagesPane: View {
     @EnvironmentObject var model: AppModel
     @State private var everything = false
     @State private var rows: [LanguageRow] = []
+    /// Why the user's own list of servers can't be read.
+    @State private var unread: String?
     @State private var installing: String?
 
     struct LanguageRow: Identifiable {
@@ -226,11 +239,12 @@ struct LanguagesPane: View {
     }
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Form {
             Section {
+                if let unread { UnreadFile(unread) }
                 if workspace != nil { Toggle("Show every language, not only this project's", isOn: $everything) }
                 if rows.isEmpty { Text("No file in this project is in a language Mason knows a server for").foregroundStyle(.secondary) }
                 ForEach(rows) { row in
@@ -252,6 +266,7 @@ struct LanguagesPane: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack { if LanguageServers.problem(home: home) != unread { load() } }
         .onChange(of: everything) { _, _ in load() }
     }
 
@@ -261,10 +276,11 @@ struct LanguagesPane: View {
         if !everything, let workspace { listed = LanguageServers.present(in: workspace) }
         var made: [LanguageRow] = []
         for language in listed {
-            let said = LanguageServers.described(language, home: home)
+            let said = LanguageServers.described(language, home: home, in: workspace)
             made.append(LanguageRow(id: language.key, name: language.name, text: said.text, canInstall: said.canInstall))
         }
         rows = made
+        unread = LanguageServers.problem(home: home)
     }
 
     func install(_ row: LanguageRow) {
@@ -280,6 +296,8 @@ struct LanguagesPane: View {
 struct GenerationSection: View {
     @EnvironmentObject var model: AppModel
     @State private var values: [String: Double] = [:]
+    /// Why the saved settings can't be read.
+    @State private var unread: String?
     @State private var defaults = Generation.Defaults()
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
@@ -289,6 +307,7 @@ struct GenerationSection: View {
             if model.endpoint == nil {
                 Text("Start or choose a model first").foregroundStyle(.secondary)
             } else {
+                if let unread { UnreadFile(unread) }
                 ForEach(Generation.fields, id: \.key) { field in
                     LabeledContent(field.label, value: used(field))
                     CommandField(prompt: range(field), label: "Set") { run(field.key + " " + $0) }
@@ -301,6 +320,7 @@ struct GenerationSection: View {
             Text("Kept for " + (model.endpoint.map { "\($0.model) at \($0.url)" } ?? "the model in use") + ", and sent whenever it works as the coding agent. A setting you leave alone is the server's. Top K, Min P and repeat penalty are llama.cpp's. Chats have their own options.")
         }
         .onAppear(perform: load)
+        .onComingBack(perform: load)
         .task(id: model.endpoint) {
             defaults = Generation.Defaults()
             defaults = await model.generationDefaults()
@@ -317,7 +337,10 @@ struct GenerationSection: View {
         field.key == "seed" ? "A whole number, or off" : "\(Generation.shown(field.low, field)) to \(Generation.shown(field.high, field)), or off"
     }
 
-    func load() { values = model.endpoint.map { Generation.values(for: $0, home: home) } ?? [:] }
+    func load() {
+        values = model.endpoint.map { Generation.values(for: $0, home: home) } ?? [:]
+        unread = Generation.problem(home: home)
+    }
     func run(_ rest: String) { model.runControl("/generation", rest, then: load) }
 }
 

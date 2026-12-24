@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 #include <set>
 #include <sstream>
 
 #include "engine_devices.hpp"
 #include "model_sizes.hpp"
+#include "rx.hpp"
 
 namespace mason::models_view {
 
@@ -72,8 +72,8 @@ std::pair<std::string, int> parse_cpuinfo(const std::string& text) {
     for (const char* noise : {"(R)", "(TM)", "(tm)"}) name = replace_all(name, noise, "");
     const size_t at = name.find(" @ ");
     if (at != std::string::npos) name = name.substr(0, at);
-    name = std::regex_replace(name, std::regex(R"(^\s*(Intel|AMD)\s+)"), "");
-    name = std::regex_replace(name, std::regex(R"(\s+(\d+-Core\s+)?(CPU|Processor)\s*$)", std::regex::icase), "");
+    name = rx::regex_replace(name, rx::regex(R"(^\s*(Intel|AMD)\s+)"), "");
+    name = rx::regex_replace(name, rx::regex(R"(\s+(\d+-Core\s+)?(CPU|Processor)\s*$)", rx::regex::icase), "");
     // Folds the spaces the removals left.
     std::string folded;
     for (char c : trim(name)) {
@@ -173,24 +173,24 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
 std::string quant_of(const HubBuild& build) {
     // The last quantisation-shaped part of the file name, so names the short list doesn't know (UD-Q8_K_XL, MXFP4,
     // Q4_1 …) keep their whole name; else the short list's.
-    static const std::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
+    static const rx::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", rx::regex::icase);
     const std::string stem = fs::path(build.file).stem().string();
     std::string found;
-    for (auto it = std::sregex_iterator(stem.begin(), stem.end(), shaped); it != std::sregex_iterator(); ++it) found = it->str();
+    for (auto it = rx::sregex_iterator(stem.begin(), stem.end(), shaped); it != rx::sregex_iterator(); ++it) found = it->str();
     std::transform(found.begin(), found.end(), found.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return found.empty() ? build.quant() : found;
 }
 
 bool split_part(const HubBuild& build) {
-    static const std::regex part(R"(-\d{5}-of-\d{5}\.gguf$)", std::regex::icase);
-    return std::regex_search(build.file, part);
+    static const rx::regex part(R"(-\d{5}-of-\d{5}\.gguf$)", rx::regex::icase);
+    return rx::regex_search(build.file, part);
 }
 
 bool draft_head(const HubBuild& build) {
     const std::string name = to_lower(fs::path(build.file).filename().string());
     const std::string folder = to_lower(fs::path(build.file).parent_path().string());
-    static const std::regex helper(R"((?:^|[-_.])(?:dspark|draft|eagle3?|dflash)(?:$|[-_.]))");
-    return starts_with(name, "mtp-") || starts_with(name, "eagle") || starts_with(name, "draft") || name.find("-draft") != std::string::npos || folder == "mtp" || std::regex_search(name, helper);
+    static const rx::regex helper(R"((?:^|[-_.])(?:dspark|draft|eagle3?|dflash)(?:$|[-_.]))");
+    return starts_with(name, "mtp-") || starts_with(name, "eagle") || starts_with(name, "draft") || name.find("-draft") != std::string::npos || folder == "mtp" || rx::regex_search(name, helper);
 }
 
 bool too_coarse(const HubBuild& build) {
@@ -282,11 +282,11 @@ std::optional<Found> found_on_hub(const HubRepository& repository, double usable
 }
 
 static bool chat_model(const std::string& id, const DeclaredAbilities& declared) {
-    static const std::regex other("embed|rerank|ocr|^bge-|^mtp-|^eagle|draft", std::regex::icase);
+    static const rx::regex other("embed|rerank|ocr|^bge-|^mtp-|^eagle|draft", rx::regex::icase);
     const auto& task = declared.pipeline_tag;
     if ((!task.empty() && task != "text-generation" && task != "image-text-to-text" && task != "any-to-any") ||
         (declared.context_train > 0 && declared.context_train < 4096) || !abilities::card_specialty(declared).empty() ||
-        std::regex_search(fs::path(id).filename().string(), other)) return false;
+        rx::regex_search(fs::path(id).filename().string(), other)) return false;
     return declared.chats || std::find(declared.card_tags.begin(), declared.card_tags.end(), "conversational") != declared.card_tags.end();
 }
 
@@ -333,8 +333,8 @@ std::vector<Candidate> find_candidates(const std::function<void(const std::strin
         if (!result.is_gguf() || result.gated) continue;
         const auto declared = abilities::parse_hub(result.entry);
         if (!chat_model(result.id, declared)) continue;
-        static const std::regex alias(R"(^([^_]+)_(?=\1)|[-_]gguf$)");
-        auto key = std::regex_replace(to_lower(fs::path(result.id).filename().string()), alias, "");
+        static const rx::regex alias(R"(^([^_]+)_(?=\1)|[-_]gguf$)");
+        auto key = rx::regex_replace(to_lower(fs::path(result.id).filename().string()), alias, "");
         if (!names.insert(key).second) continue;
         const auto count = declared.parameters;
         if ((count > 0 && count <= 1000000000 && tiny++ < 8) ||

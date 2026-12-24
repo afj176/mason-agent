@@ -274,7 +274,7 @@ struct DesignPanel: View {
                 if design.state.systems.count > 1 {
                     Divider()
                     ForEach(design.state.systems, id: \.folder) { system in
-                        Button((design.state.system?.folder == system.folder ? "✓ " : "") + system.name) { design.choose(system.folder) }
+                        Button((design.state.system?.folder == system.folder ? "✓ " : "") + system.name) { model.chooseDesignSystem(system.folder) }
                     }
                 }
             } label: {
@@ -1213,6 +1213,8 @@ final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegat
     var markColor = "" { didSet { if markColor != oldValue { run(DesignFrameScript.accent(markColor)) } } }
     private let interactive: Bool
     private let playing: Bool
+    /// A frame may load only from this computer (design-tools.md §6).
+    private let gate: LoopbackGate
     var onHeight: ((Int) -> Void)?
     /// Look's values on this page, applied again after each load (design-canvas.md §6).
     var look: [DesignLook.Value] = []
@@ -1227,15 +1229,11 @@ final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegat
         self.interactive = interactive
         self.playing = playing
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        gate = LoopbackGate(configuration)
         configuration.userContentController.addUserScript(WKUserScript(source: playing ? DesignPlay.script : DesignFrameScript.source, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController.addUserScript(WKUserScript(source: DesignLookScript.bars + (playing ? "" : DesignLookScript.source), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         super.init(frame: .zero, configuration: configuration)
         configuration.userContentController.add(WeakHandler(self), name: "mason")
-        // A frame may load only from this computer (design-tools.md §6).
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
-            if let rules { self?.configuration.userContentController.add(rules) }
-        }
         navigationDelegate = self
     }
 
@@ -1270,7 +1268,7 @@ final class FrameWebView: WKWebView, WKScriptMessageHandler, WKNavigationDelegat
     private var hasPage = false
 
     private func redraw(_ load: @escaping () -> Void) {
-        guard hasPage else { load(); return }
+        guard hasPage else { gate.load(load); return }
         evaluateJavaScript(DesignFrameScript.readScroll) { [weak self] value, _ in
             if let point = value as? [NSNumber] { self?.keptScroll = point.map(\.doubleValue) }
             load()
@@ -1410,7 +1408,7 @@ struct DesignKnobsColumn: View {
     }
 
     static func format(_ number: Double) -> String {
-        number.rounded() == number || abs(number) >= 10 ? String(Int(number.rounded())) : String(format: "%.2f", number)
+        number.rounded() == number || abs(number) >= 10 ? String(Int(bounded: number.rounded())) : String(format: "%.2f", number)
     }
 }
 

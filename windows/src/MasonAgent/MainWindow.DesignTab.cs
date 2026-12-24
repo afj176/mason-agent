@@ -48,6 +48,8 @@ public sealed partial class MainWindow
         public required FrameworkElement AdjustBar { get; init; }
         /// <summary>§2: Compare for a frame (the page the run named, or null for the matching one).</summary>
         public required Action<string, string?> Compare { get; init; }
+        /// <summary>A comment on an element is open.</summary>
+        public required Func<bool> Commenting { get; init; }
         /// <summary>§4: the review list of the proposed design system, when there is one.</summary>
         public required Action OpenReview { get; init; }
         /// <summary>§5, §7, §8 for review captures: open History, choose a draw tool, open Play.</summary>
@@ -81,6 +83,8 @@ public sealed partial class MainWindow
     sealed record DesignHost(Func<CodeSession?> Current, CodeStore Store, Action<string> Say, Action Changed, Action<string> SendRequest,
         Action<string> AskVariants, Action<CodeSession, string> Note, Func<bool> Busy)
     {
+        /// <summary>Asks in the conversation, as for a command the model runs (Compare's server).</summary>
+        public Func<CodeSession, CodeApproval, CancellationToken, Task<bool>> Ask { get; init; } = (_, _, _) => Task.FromResult(false);
         /// <summary>run-fixes.md §6: Start a design sets the request box to "Design " with the cursor after it.</summary>
         public Action StartDesign { get; init; } = () => { };
         /// <summary>design-canvas.md §7: adds a line to the message box, for the user to send.</summary>
@@ -245,7 +249,7 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(play, Words.Play);
 
         DesignPanel panel = null!;
-        CodeSession? shown = null;
+        CodeSession? shown = null; CancellationTokenSource? compareAsk = null;
         bool flow = false;
         string? source = null;
         string canvasView = "size", mode = "", drawTool = "pen";
@@ -373,7 +377,7 @@ public sealed partial class MainWindow
             var version = shownVersion == null ? null : versions.FirstOrDefault(v => v.File == shownVersion);
             versionHost.Content = version == null ? null : VersionBar(version, versionNow,
                 () => { versionNow = !versionNow; SendHistory(); },
-                name => { try { DesignVersions.Name(shown.Workspace, focus.Path, version.File, name); } catch (IOException e) { host.Say(e.Message); } SendHistory(); },
+                name => { try { DesignVersions.Name(shown.Workspace, focus.Path, version.File, name); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } SendHistory(); },
                 () => Restore(focus.Path, version));
         }
         void SendPins()
@@ -481,15 +485,13 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, file);
+                int kept = CodeDesign.KeepLook(host.Store, s, file, values);
                 // The pages keep the values they show until they are read again with the file's own.
                 Post(new { look = new Dictionary<string, string>(), kept = 1 });
                 lookBar.Reset();
-                int kept = CodeDesign.KeepLook(s.Workspace, file, values);
                 host.Note(s, DesignLook.Note(values, file));
-                CodeDesign.Record(host.Store, s, file, before, ReadDesignFile(s.Workspace, file), DesignLook.Kept(kept, Path.GetFileName(file)));
-                host.Say(DesignLook.Kept(kept, Path.GetFileName(file)));
                 OpenLook(false); host.Changed();
+                host.Say(DesignLook.Kept(kept, Path.GetFileName(file)));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
         }
@@ -532,17 +534,10 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                foreach (var path in use.Paths)
-                {
-                    if (ReadDesignFile(s.Workspace, path) is not { } before) continue;
-                    var after = DesignMatch.UseTitle(before, use.Token);
-                    if (after == before) continue;
-                    CodeDesign.WriteFrame(s.Workspace, path, after);
-                    CodeDesign.Record(host.Store, s, path, before, after, "Matched the title size");
-                }
+                CodeDesign.Change(host.Store, s, use.Paths, (_, text) => DesignMatch.UseTitle(text, use.Token), _ => "Matched the title size");
                 host.Note(s, DesignMatch.Matched(use.Px, use.Paths.Count) + " " + string.Join(", ", use.Paths) + " now use " + use.Token + ".");
-                host.Say(DesignMatch.Matched(use.Px, use.Paths.Count));
                 matchFlyout.Hide(); host.Changed();
+                host.Say(DesignMatch.Matched(use.Px, use.Paths.Count));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or InvalidDataException) { host.Say(e.Message); }
         }
@@ -627,22 +622,13 @@ public sealed partial class MainWindow
         knobKeep.Click += (_, _) =>
         {
             if (host.Current() is not { } s || pendingKnobs.Count == 0) return;
-            try { CodeDesign.EnsureIdle(s); } catch (InvalidOperationException e) { host.Say(e.Message); return; }
-            var kept = new List<string>();
-            foreach (var (knob, value) in pendingKnobs.Values.ToArray())
-            {
-                try
-                {
-                    var before = ReadDesignFile(s.Workspace, knob.File);
-                    var file = CodeDesign.KeepKnob(s.Workspace, knob, value);
-                    CodeDesign.NoteForModel(s, CodeDesign.Words.KnobKept(knob.Variable, value, file));
-                    CodeDesign.Record(host.Store, s, file, before, ReadDesignFile(s.Workspace, file), "Kept " + knob.Label + " in " + file);
-                    kept.Add(knob.Label);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); }
-            }
+            // Unless every file they are in can be read, none is written, and they stay as they are set.
+            string? missed;
+            try { CodeDesign.EnsureIdle(s); missed = CodeDesign.KeepKnobs(host.Store, s, pendingKnobs.Values.ToArray()); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { host.Say(e.Message); return; }
             pendingKnobs.Clear(); Post(new { reset = 1 });
             host.Changed(); RenderKnobs();
+            if (missed != null) host.Say(missed);
         };
 
         // ── comment and edit text ────────────────────────────────────────────────────────────────────────────
@@ -689,16 +675,12 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, frame) ?? "";
                 var relative = Path.GetRelativePath(Path.GetDirectoryName(frame.Replace('/', Path.DirectorySeparatorChar)) ?? "", target.Replace('/', Path.DirectorySeparatorChar)).Replace('\\', '/');
-                var after = DesignAdjust.LinkTo(before, element.Tag, element.Index, relative);
-                if (after == before) return;
-                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), after);
-                CodeDesign.Record(host.Store, s, frame, before, after, "Linked " + element.Selector + " to " + Path.GetFileName(target));
+                if (CodeDesign.Change(host.Store, s, [frame], (_, text) => DesignAdjust.LinkTo(text, element.Tag, element.Index, relative), _ => "Linked " + element.Selector + " to " + Path.GetFileName(target)).Length == 0) return;
                 host.Note(s, Words.Linked(frame, DesignAdjust.Element(new(frame, element.Selector, element.Text, element.Tag, element.Index, "", "", "")), target));
                 host.Changed();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or InvalidDataException) { host.Say(e.Message); }
         }
         // The bar above the message box (board I).
         adjustBar = BuildAdjustBar(
@@ -713,19 +695,13 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                foreach (var group in live.Adjustments().GroupBy(a => a.Frame, StringComparer.OrdinalIgnoreCase))
-                {
-                    var before = ReadDesignFile(s.Workspace, group.Key) ?? "";
-                    var after = DesignAdjust.ApplyMyself(before, group.ToArray());
-                    if (after == before) continue;
-                    File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(group.Key), after);
-                    CodeDesign.Record(host.Store, s, group.Key, before, after, Words.Applied(group.Key, group.Count()));
-                    host.Note(s, Words.Applied(group.Key, group.Count()) + ": " + string.Join("; ", group.Select(a => DesignAdjust.Element(a) + " " + a.Property + " " + a.Old + " → " + a.New)));
-                }
+                var pages = live.Adjustments().GroupBy(a => CodeDesign.Normalize(a.Frame), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
+                foreach (var page in CodeDesign.Change(host.Store, s, pages.Keys, (page, text) => DesignAdjust.ApplyMyself(text, pages[page]), page => Words.Applied(page, pages[page].Length)))
+                    host.Note(s, Words.Applied(page, pages[page].Length) + ": " + string.Join("; ", pages[page].Select(a => DesignAdjust.Element(a) + " " + a.Property + " " + a.Old + " → " + a.New)));
                 live.ClearAdjustments(); CodeDesign.RaiseLive(s.Workspace);
                 host.Changed();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or InvalidDataException) { host.Say(e.Message); }
         }
         async Task SendAdjustments()
         {
@@ -754,10 +730,7 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var before = ReadDesignFile(s.Workspace, frame);
-                var text = DesignVersions.Read(s.Workspace, frame, version.File);
-                File.WriteAllText(new CodeWorkspace(s.Workspace).Resolve(frame), text);
-                CodeDesign.Record(host.Store, s, frame, before, text, Words.Restored(frame, version));
+                CodeDesign.Restore(host.Store, s, frame, version);
                 host.Note(s, Words.Restored(frame, version));
                 shownVersion = null; versionNow = false;
                 host.Changed(); Reload([frame]); SendHistory();
@@ -774,6 +747,7 @@ public sealed partial class MainWindow
         }
         void CloseCompare()
         {
+            compareAsk?.Cancel();
             compareView.View.Visibility = Visibility.Collapsed;
             if (Live() is { } live) live.Compare = null;
             Overlays();
@@ -781,13 +755,28 @@ public sealed partial class MainWindow
         async Task OpenCompare(string frame, string? page)
         {
             if (shown == null) return;
-            var s = shown;
+            var s = shown; if (!await TrustFolder(s.Workspace) || shown != s) return;
             compareView.View.Visibility = Visibility.Visible; Overlays();
             if (CodeDesign.Live(s.Id).Compare is { } ready && ready.Frame.Equals(CodeDesign.Normalize(frame), StringComparison.OrdinalIgnoreCase)) { compareView.Show(ready); return; }
-            compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page is { Length: > 0 } ? "/" + page.TrimStart('/') : "/"), Words.Comparing);
+            void Say(string words) { if (shown == s) compareView.Message(Words.CompareHeader(Path.GetFileName(frame), page is { Length: > 0 } ? "/" + page.TrimStart('/') : "/"), words); }
+            // docs/design/review-fixes.md §4: the project's server starts when the user lets it, like any command.
+            async Task<bool> MayStart(CodeApproval request)
+            {
+                bool yes = false;
+                await OnUiAsync(async () =>
+                {
+                    if (shown != s || compareView.View.Visibility != Visibility.Visible) return;
+                    using var closed = compareAsk = new CancellationTokenSource();
+                    Say(Words.CompareAsks);
+                    try { yes = await host.Ask(s, request, closed.Token); } catch (OperationCanceledException) { } finally { compareAsk = null; }
+                    Say(Words.Comparing);
+                });
+                return yes;
+            }
+            Say(Words.Comparing);
             try
             {
-                var result = await Task.Run(() => CodeDesignRender.Compare(s.Workspace, frame, page, CancellationToken.None));
+                var result = await Task.Run(() => CodeDesignRender.Compare(Store.Root, s, frame, page, (request, _) => MayStart(request), CancellationToken.None));
                 CodeDesign.Live(s.Id).Compare = result;
                 if (shown == s && compareView.View.Visibility == Visibility.Visible) compareView.Show(result);
             }
@@ -796,7 +785,8 @@ public sealed partial class MainWindow
         }
         void FixDifferences(DesignCompareResult result)
         {
-            if (host.Current() is not { } s || host.Busy()) return;
+            if (host.Busy()) { host.Say(Words.WaitForRun); return; }
+            if (host.Current() is not { } s) return;
             try
             {
                 var (framePic, builtPic) = CodeDesignRender.SaveCompare(s.Workspace, result);
@@ -812,19 +802,15 @@ public sealed partial class MainWindow
             var s = shown;
             reviewHost.Content = DesignReviewView(proposal,
                 back: () => { reviewOpen = false; RenderReview(); },
-                changed: p => { try { p.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
-                keepAll: () => { foreach (var i in proposal.Items) i.Kept = true; try { proposal.Save(s.Workspace); } catch (IOException e) { host.Say(e.Message); } },
+                changed: p => { try { p.Save(s.Workspace); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } },
+                keepAll: () => { foreach (var i in proposal.Items) i.Kept = true; try { proposal.Save(s.Workspace); } catch (Exception e) when (CodeSavedFile.Failed(e)) { host.Say(e.Message); } },
                 done: () =>
                 {
                     if (host.Current() is not { } owner) return;
                     try
                     {
                         CodeDesign.EnsureIdle(owner);
-                        var folder = CodeDesign.FolderOf(owner.Workspace) ?? CodeDesign.Folder;
-                        var files = new[] { folder + "/DESIGN.md", folder + "/tokens.css" };
-                        var before = files.ToDictionary(f => f, f => ReadDesignFile(owner.Workspace, f));
-                        var written = proposal.Finish(owner.Workspace);
-                        foreach (var f in written) CodeDesign.Record(host.Store, owner, f, before.GetValueOrDefault(f), ReadDesignFile(owner.Workspace, f), "Kept " + proposal.Items.Count(i => i.Kept) + " design-system items");
+                        var written = proposal.Finish(host.Store, owner);
                         host.Note(owner, Words.ReviewCount(proposal.Items.Count, proposal.Items.Count(i => i.Kept)) + " · wrote " + string.Join(", ", written));
                         reviewOpen = false; host.Changed(); RenderReview();
                     }
@@ -832,34 +818,36 @@ public sealed partial class MainWindow
                 });
             Overlays();
         }
-        void AddComment(CodeSession s, CodeDesignComment item)
+        bool AddComment(CodeSession s, CodeDesignComment item)
         {
             s.DesignComments.Add(item);
-            try { host.Store.Save(s); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { s.DesignComments.Remove(item); host.Say(e.Message); return; }
-            panel.Reload(null); host.Changed();
+            try { host.Store.Save(s); } catch (Exception e) when (CodeSavedFile.Failed(e)) { s.DesignComments.Remove(item); host.Say(e.Message); return false; }
+            panel.Reload(null); host.Changed(); return true;
         }
+        // A click beside a comment closes it. Its words are there again when the same element is chosen (docs/design/review-fixes.md §25).
+        var unfinished = new Dictionary<(Guid Session, string Frame, string Selector), string>(); Flyout? commenting = null;
         (FrameworkElement, FlyoutBase)? Popover(string frame, string selector, string text, string description, double x, double y, double cx, double cy)
         {
             if (host.Current() is not { } s) return null;
             var note = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 64, MaxHeight = 140, MaxLength = 2000, Width = 280 };
             AutomationProperties.SetName(note, Words.CommentOn(description));
             var cancel = new Button { Content = Words.Cancel, Style = Token("MasonToolButton"), Height = 28 };
-            var add = new Button { Content = Words.Add, Style = Token("MasonPrimaryButton"), Height = 28, IsEnabled = false };
+            var about = (s.Id, frame, selector); note.Text = unfinished.GetValueOrDefault(about, ""); bool done = false;
+            var add = new Button { Content = Words.Add, Style = Token("MasonPrimaryButton"), Height = 28, IsEnabled = note.Text.Trim().Length > 0 };
             note.TextChanged += (_, _) => add.IsEnabled = note.Text.Trim().Length > 0;
             var buttons = Row(cancel, add); buttons.HorizontalAlignment = HorizontalAlignment.Right;
             var content = new StackPanel { Spacing = 10 };
             content.Children.Add(new TextBlock { Text = Words.CommentOn(description), Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap, MaxWidth = 280 });
             content.Children.Add(note); content.Children.Add(buttons);
             var flyout = new Flyout { Content = content, Placement = FlyoutPlacementMode.Bottom };
-            cancel.Click += (_, _) => flyout.Hide();
-            void Add() { if (note.Text.Trim().Length == 0) return; flyout.Hide(); AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, note.Text.Trim())); }
+            void Close() { done = true; flyout.Hide(); }
+            cancel.Click += (_, _) => Close();
+            void Add() { if (note.Text.Trim().Length > 0 && AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, Typed(note).Trim()))) Close(); }
             add.Click += (_, _) => Add();
-            note.KeyDown += (_, e) =>
-            {
-                bool ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-                if (e.Key == VirtualKey.Enter && ctrl) { e.Handled = true; Add(); }
-            };
-            flyout.Opened += (_, _) => note.Focus(FocusState.Programmatic);
+            OnEnter(note, (control, _) => { if (!control) return null; Add(); return Task.CompletedTask; });
+            flyout.Opened += (_, _) => { note.Focus(FocusState.Programmatic); note.SelectionStart = note.Text.Length; };
+            commenting = flyout;
+            flyout.Closed += (_, _) => { if (commenting == flyout) commenting = null; if (done || note.Text.Trim().Length == 0) unfinished.Remove(about); else unfinished[about] = note.Text; };
             flyout.ShowAt(canvas, new FlyoutShowOptions { Position = new Windows.Foundation.Point(Math.Max(0, cx), Math.Max(0, cy + 6)), Placement = FlyoutPlacementMode.Bottom });
             return (content, flyout);
         }
@@ -869,19 +857,16 @@ public sealed partial class MainWindow
             try { CodeDesign.EnsureIdle(s); } catch (InvalidOperationException e) { host.Say(e.Message); Reload([frame]); return; }
             try
             {
-                var before = ReadDesignFile(s.Workspace, frame);
-                if (CodeDesign.EditText(s.Workspace, frame, old, now))
+                if (CodeDesign.EditText(host.Store, s, frame, old, now))
                 {
-                    CodeDesign.Record(host.Store, s, frame, before, ReadDesignFile(s.Workspace, frame), "Changed text in " + frame);
                     host.Note(s, Words.TextChanged(Path.GetFileName(frame), old, now));
                     host.Changed();
                     return;
                 }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { host.Say(e.Message); Reload([frame]); return; }
             // More than once (or nowhere): the change becomes a comment chip instead.
-            host.Say(Words.Ambiguous(old));
-            AddComment(s, new(Guid.NewGuid(), frame, selector, old, description, x, y, $"Change \"{old}\" to \"{now}\""));
+            if (AddComment(s, new(Guid.NewGuid(), frame, selector, old, description, x, y, $"Change \"{old}\" to \"{now}\""))) host.Say(Words.Ambiguous(old));
             Reload([frame]);
         }
 
@@ -973,7 +958,7 @@ public sealed partial class MainWindow
         showInFolder.Click += (_, _) =>
         {
             if (showInFolder.Tag is not string file) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + file + "\"") { UseShellExecute = true }); }
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CodePrograms.Explorer, "/select,\"" + file + "\"") { UseShellExecute = true }); }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { host.Say(e.Message); }
         };
         exportFlyout.Opening += (_, _) => { exportOpen = true; saved = null; RenderExport(); RenderHint(); };
@@ -982,7 +967,8 @@ public sealed partial class MainWindow
         build.Click += (_, _) =>
         {
             var frame = FocusedFrame() ?? panel.State?.Frames.FirstOrDefault(f => f.VariantOf == null);
-            if (frame == null || host.Busy()) return;
+            if (frame == null) return;
+            if (host.Busy()) { host.Say(Words.WaitForRun); return; }
             host.SendRequest(CodeDesign.BuildRequest(frame.Path));
         };
 
@@ -1032,7 +1018,7 @@ public sealed partial class MainWindow
                     // design-canvas.md §5: draw every page that lacks this size, or the one whose empty slot was clicked.
                     if (Has("drawMissing"))
                     {
-                        if (host.Busy()) return;
+                        if (host.Busy()) { host.Say(Words.WaitForRun); return; }
                         var cards = Cards(); var size = S("drawMissing"); var lacking = CodeDesignBoard.Missing(cards, size);
                         if (Has("page")) lacking = lacking.Where(c => c.Page == S("page")).ToArray();
                         if (lacking.Count > 0) host.SendRequest(CodeDesignBoard.DrawRequest(cards, size, lacking));
@@ -1101,15 +1087,8 @@ public sealed partial class MainWindow
             try
             {
                 CodeDesign.EnsureIdle(s);
-                var folder = CodeDesign.FolderOf(s.Workspace) ?? CodeDesign.Folder;
-                var original = CodeDesign.Describe(chosen, folder, "").VariantOf;
-                if (original == null) return;
-                // Every file Keep this one can touch, before: so Changes and Undo cover it.
-                var family = (panel.State?.Frames ?? []).Where(f => f.Path.Equals(original, StringComparison.OrdinalIgnoreCase) || (f.VariantOf?.Equals(original, StringComparison.OrdinalIgnoreCase) ?? false)).Select(f => f.Path).Append(original).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                var before = family.ToDictionary(p => p, p => ReadDesignFile(s.Workspace, p), StringComparer.OrdinalIgnoreCase);
-                var changed = CodeDesign.KeepVariant(s.Workspace, chosen);
-                CodeDesign.NoteForModel(s, CodeDesign.Words.VariantKept(CodeDesign.Normalize(chosen), original));
-                foreach (var path in changed) CodeDesign.Record(host.Store, s, path, before.GetValueOrDefault(path), ReadDesignFile(s.Workspace, path), "Kept " + Path.GetFileName(chosen) + " as " + Path.GetFileName(original));
+                if (CodeDesign.Describe(chosen, CodeDesign.FolderOf(s.Workspace) ?? CodeDesign.Folder, "").VariantOf == null) return;
+                var original = CodeDesign.KeepVariant(host.Store, s, chosen);
                 CodeDesign.Live(s.Id).ClearVariants(original);
                 Focus(original);
                 host.Changed();
@@ -1159,7 +1138,7 @@ public sealed partial class MainWindow
         {
             bool other = !ReferenceEquals(shown, next) || shown?.Workspace != next?.Workspace, project = shown?.Workspace != next?.Workspace;
             shown = next;
-            if (other) { if (lookOpen) OpenLook(false); if (project) { parts.Clear(); Post(new { project = 1 }); } findings = []; look = null; lookKey = null; flow = false; source = null; canvasView = "size"; Post(new { cardSize = (object?)null }); origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
+            if (other) { compareAsk?.Cancel(); if (lookOpen) OpenLook(false); if (project) { parts.Clear(); Post(new { project = 1 }); } findings = []; look = null; lookKey = null; flow = false; source = null; canvasView = "size"; Post(new { cardSize = (object?)null }); origins.Clear(); drawingShown.Clear(); pendingKnobs.Clear(); framesKey = null; mode = ""; saved = null; selected.Clear(); historyOpen = false; shownVersion = null; reviewOpen = false; compareView.View.Visibility = Visibility.Collapsed; if (playing) { playing = false; Post(new { play = (object?)null }); } Overlays(); }
             Reload(null);
             if (other) { framesKey = null; SendFrames(fit: true); }
         }
@@ -1185,7 +1164,7 @@ public sealed partial class MainWindow
             Reload = Reload, Focus = Focus, Show = Show, Theme = SendTheme, Focused = Focused,
             OpenKnobs = open => { knobsOpen = open; Look(knobsToggle, open); RenderKnobs(); },
             Mode = next => { mode = next; if (next != "select") selected.Clear(); SendMode(); if (next == "draw") Post(new { tool = drawTool }); RenderRows(); RenderKnobs(); RenderProps(); },
-            Compare = (frame, page) => _ = OpenCompare(frame, page),
+            Compare = (frame, page) => _ = OpenCompare(frame, page), Commenting = () => commenting != null,
             OpenReview = () => { reviewOpen = panel.State?.Proposal != null; RenderReview(); },
             History = open => { historyOpen = open; shownVersion = null; versionNow = false; if (open && Focused() is { } f && shown != null) shownVersion = DesignVersions.List(shown.Workspace, f).Skip(1).FirstOrDefault()?.File; SendHistory(); RenderRows(); },
             Flow = enabled => SetView(enabled), Arrange = kind => { canvasView = kind; SetView(false); }, PlayFrom = PlayFrom,
@@ -1210,12 +1189,6 @@ public sealed partial class MainWindow
         };
         RenderRows();
         return panel;
-    }
-
-    static string? ReadDesignFile(string workspace, string relative)
-    {
-        try { var full = new CodeWorkspace(workspace).Resolve(CodeDesign.Normalize(relative)); return File.Exists(full) ? File.ReadAllText(full) : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>#rgb, #rrggbb, #rrggbbaa or rgb()/rgba() as a colour; anything else (oklch, a var) has no well.</summary>
@@ -1354,8 +1327,9 @@ public sealed partial class MainWindow
 
     /// <summary>The variants ask on the message box (§9.3): "How many variants of {frame}?" with 2, 3, 4 and a
     /// Direction (optional) field, in the same panel as other asks. 2–4 picks, Enter sends, Esc closes.</summary>
-    static FrameworkElement VariantsAskPanel(string frame, Action<int, string> choose, Action close)
+    static FrameworkElement VariantsAskPanel(string frame, bool keyboard, Action<int, string> choose, Action close)
     {
+        long since = Environment.TickCount64; bool Seen() => Environment.TickCount64 - since >= CodeSessionQuestions.GlanceMilliseconds;
         var root = new StackPanel { Spacing = 0 };
         var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 8, 6) };
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -1399,7 +1373,7 @@ public sealed partial class MainWindow
             var button = new Button { Content = surface, Height = 40, Padding = new Thickness(0), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
             AutomationProperties.SetName(button, count + " variants");
             int index = i;
-            button.Click += (_, _) => choose(count, direction.Text.Trim());
+            button.Click += (_, _) => { if (Seen()) choose(count, direction.Text.Trim()); };
             button.PointerEntered += (_, _) => Highlight(index);
             button.GotFocus += (_, _) => Highlight(index);
             rows.Add((button, surface, number, arrow));
@@ -1414,15 +1388,15 @@ public sealed partial class MainWindow
         root.KeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Escape) { close(); e.Handled = true; return; }
-            if (e.Key == VirtualKey.Enter) { choose(highlighted + 2, direction.Text.Trim()); e.Handled = true; return; }
+            if (e.Key == VirtualKey.Enter) { if (Seen()) choose(highlighted + 2, direction.Text.Trim()); e.Handled = true; return; }
             if (direction.FocusState != FocusState.Unfocused) return;
             if (e.Key is VirtualKey.Down or VirtualKey.Up) { Highlight((highlighted + (e.Key == VirtualKey.Down ? 1 : 2)) % 3); rows[highlighted].Button.Focus(FocusState.Keyboard); e.Handled = true; return; }
             int n = e.Key >= VirtualKey.Number1 && e.Key <= VirtualKey.Number3 ? e.Key - VirtualKey.Number1 + 1 : e.Key >= VirtualKey.NumberPad1 && e.Key <= VirtualKey.NumberPad3 ? e.Key - VirtualKey.NumberPad1 + 1 : 0;
-            if (n >= 1) { choose(n + 1, direction.Text.Trim()); e.Handled = true; }
+            if (n >= 1) { if (Seen()) choose(n + 1, direction.Text.Trim()); e.Handled = true; }
         };
         Highlight(0);
         var surfaceAll = Fluent.Float(new Border { Child = root, Style = Token("MasonComposer"), BorderBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"] }, 8);
-        surfaceAll.Loaded += (_, _) => rows[0].Button.Focus(FocusState.Programmatic);
+        surfaceAll.Loaded += (_, _) => { since = Environment.TickCount64; if (keyboard) rows[0].Button.Focus(FocusState.Programmatic); };
         AutomationProperties.SetName(surfaceAll, Words.HowMany(Path.GetFileName(frame)));
         return surfaceAll;
     }

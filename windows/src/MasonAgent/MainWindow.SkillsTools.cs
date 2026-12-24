@@ -16,9 +16,9 @@ public sealed partial class MainWindow
     static void OpenWithDefault(string path)
     {
         try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
-        catch (System.ComponentModel.Win32Exception) { Process.Start(new ProcessStartInfo("notepad.exe", "\"" + path + "\"") { UseShellExecute = true }); }
+        catch (System.ComponentModel.Win32Exception) { Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + path + "\"") { UseShellExecute = true }); }
     }
-    static void ShowInFolder(string path) => Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
+    static void ShowInFolder(string path) => Process.Start(new ProcessStartInfo(CodePrograms.Explorer, "/select,\"" + path + "\"") { UseShellExecute = true });
 
     /// <summary>The Skills section: a card per skill and a New skill… button.</summary>
     (FrameworkElement Actions, StackPanel List) SkillsSection(CodeWorkspace scope, Action<string> say, Action<Exception> fail)
@@ -43,7 +43,7 @@ public sealed partial class MainWindow
                         var text = file != null ? await File.ReadAllTextAsync(file) : skill.Body;
                         var note = CodeNote(text); note.IsTextSelectionEnabled = true; note.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas");
                         var content = CodeScroll(Stack(Muted(file ?? skill.Source, 12), note)); content.MaxHeight = 480;
-                        await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = skill.Name, Content = content, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close }.ShowAsync();
+                        await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = skill.Name, Content = content, CloseButtonText = "Close", DefaultButton = ContentDialogButton.Close });
                     }
                     catch (Exception e) { fail(e); }
                 });
@@ -61,14 +61,13 @@ public sealed partial class MainWindow
             var name = new TextBox { Header = "Name", PlaceholderText = "release-notes", MaxLength = 48 };
             var description = new TextBox { Header = "Description", PlaceholderText = "Write release notes from the merged pull requests" };
             var content = Stack(Muted("Saved as .mason/skills/NAME/SKILL.md in the project, so it travels with the repository. The agent sees the name and description, and reads the rest when the work calls for it.", 14), name, description);
-            if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "New skill", Content = content, PrimaryButtonText = "Create", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
-            try
+            string? file = null;
+            await Form("New skill", content, "Create", () =>
             {
-                var file = CodeSkills.Create(scope.Root, name.Text.Trim(), description.Text.Trim());
+                file = CodeSkills.Create(scope.Root, name.Text.Trim(), description.Text.Trim());
                 Render(); say("Created " + Path.GetRelativePath(scope.Root, file) + ".");
-                OpenWithDefault(file);
-            }
-            catch (Exception e) { fail(e); }
+            });
+            if (file != null) try { OpenWithDefault(file); } catch (Exception e) { fail(e); }
         }
         Render();
         return (Row(IconButton("\uE710", "New skill…", async (_, _) => await Create(), true), Button("Refresh", (_, _) => Render())), host);
@@ -111,7 +110,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>The Internet block: the computer's setting, the hosts always allowed for this project and for Chat.</summary>
-    StackPanel InternetSection(CodeWorkspace scope, Action<string> say, Action<Exception> fail)
+    StackPanel InternetSection(string project, Action<string> say, Action<Exception> fail)
     {
         var host = new StackPanel { Spacing = 4 };
         void Render()
@@ -126,10 +125,13 @@ public sealed partial class MainWindow
                 try { CodeNetworkSettings.SetComputer(Store.Root, mode); say(CodeNetworkSettings.Describe(mode)); }
                 catch (Exception e) { fail(e); Render(); }
             };
-            host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
-            foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, scope.Root))
-                host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(scope.Root),
-                    SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, scope.Root, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));
+            if (CodeNetworkSettings.ComputerProblem(Store.Root) is { } damaged) host.Children.Add(SettingsCard("\uE774", damaged + " It counts as off.", Store.Root));
+            else host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
+            if (CodeApprovalRules.Read(Store.Root, project).Problem is { } unreadable) host.Children.Add(SettingsCard("\uE7BA", unreadable, CodeApprovalRules.Folder(Store.Root)));
+            foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, project))
+                host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(project),
+                    SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, project, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));
+            if (CodeNetworkSettings.ChatHostsProblem(Store.Root) is { } unread) host.Children.Add(SettingsCard("\uE8BD", unread, Store.Root));
             foreach (var allowed in CodeNetworkSettings.ChatHosts(Store.Root))
                 host.Children.Add(SettingsCard("\uE8BD", allowed, "Always allowed in Chat",
                     SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.SetChatHost(Store.Root, allowed, false); Render(); say(allowed + " will ask again in Chat."); } catch (Exception e) { fail(e); } }, "\uE74D")));
@@ -147,7 +149,7 @@ public sealed partial class MainWindow
         var row = Row(mark, label); row.Spacing = 6;
         AutomationProperties.SetName(row, (step.Failed ? "Step failed: " : "Step: ") + step.Label);
         // search-providers.md §4: a failed search says why and links to where it is changed.
-        if (searchSettings != null && step.Tool == "web_search" && step.Failed && step.Outcome.Contains(CodeWebSearchSettings.Place, StringComparison.Ordinal))
+        if (searchSettings != null && step.Tool == "web_search" && step.Failed && CodeWebSearchSettings.FixedInSettings(step.Outcome))
         {
             var link = new HyperlinkButton { Content = "Search settings", FontSize = 12, Padding = new Thickness(0), MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
             link.Click += (_, _) => searchSettings();
@@ -160,17 +162,22 @@ public sealed partial class MainWindow
     Task<ChatApprovalAnswer> ChatApproval(Panel host, ChatApprovalRequest request, CancellationToken cancellation)
     {
         var answer = new TaskCompletionSource<ChatApprovalAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
-        FrameworkElement card = null!;
-        void Answer(ChatApprovalAnswer value) { host.Children.Remove(card); answer.TrySetResult(value); }
+        FrameworkElement card = null!; long shown = Environment.TickCount64;
+        void Answer(ChatApprovalAnswer value)
+        {
+            // As with a session's questions: a double click that answered one never answers the next, which nobody has read yet.
+            if (Environment.TickCount64 - Math.Max(shown, pageShown) < CodeSessionQuestions.GlanceMilliseconds) return;
+            host.Children.Remove(card); answer.TrySetResult(value);
+        }
         var once = IconButton("\uE73E", "Once", (_, _) => Answer(ChatApprovalAnswer.Once), true);
         var always = IconButton("\uE8FB", request.Kind == "host" ? "Always in Chat" : "Always", (_, _) => Answer(ChatApprovalAnswer.Always));
         var no = IconButton("\uE711", "No", (_, _) => Answer(ChatApprovalAnswer.No));
         AutomationProperties.SetName(once, "Allow once: " + request.Title); AutomationProperties.SetName(always, "Always allow: " + request.Title); AutomationProperties.SetName(no, "Decline: " + request.Title);
-        var detail = CodeNote(request.Detail); detail.TextWrapping = TextWrapping.Wrap;
-        var heading = Row(MascotImage(PoseApproval, 40, "waiting for your decision"), new TextBlock { Text = request.Title, Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+        var detail = CodeNote(CodeVisible.Text(request.Detail)); detail.TextWrapping = TextWrapping.Wrap;
+        var heading = Row(MascotImage(PoseApproval, 40, "waiting for your decision"), new TextBlock { Text = CodeVisible.Text(request.Title), Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
         card = ChatSurface(Stack(heading, detail, Row(once, always, no)), new Thickness(14, 12, 14, 12));
         host.Children.Add(card); FadeIn(card);
-        cancellation.Register(() => DispatcherQueue.TryEnqueue(() => { host.Children.Remove(card); answer.TrySetCanceled(cancellation); }));
+        cancellation.Register(() => DispatcherQueue.Later(() => { host.Children.Remove(card); answer.TrySetCanceled(cancellation); }));
         return answer.Task;
     }
 }

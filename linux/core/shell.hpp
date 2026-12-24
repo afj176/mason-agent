@@ -1,5 +1,6 @@
 // Running shell commands for the agent, optionally inside a sandbox.
 #pragma once
+#include <chrono>
 #include "workspace.hpp"
 
 namespace mason {
@@ -41,7 +42,8 @@ private:
 /// The shell commands run in: bash, else sh.
 std::string path();
 /// Path of bubblewrap (bwrap), which provides the Auto sandbox, or empty when it is missing or cannot create a sandbox here.
-std::string sandbox_tool();
+/// Not one that came with `project`.
+std::string sandbox_tool(const std::string& project = "");
 bool sandbox_available();
 /// The bubblewrap arguments for Auto (docs/design/sandbox.md, built by sandbox::arguments): the whole system read-only,
 /// the project, the cache root, a private /tmp and the project's writable folders writable, protected project paths
@@ -53,10 +55,11 @@ std::vector<std::string> sandbox_arguments(const std::string& workspace, const s
 /// Runs one shell command in the project folder and returns its combined output. The command gets no terminal input.
 /// It runs in its own session, so a deadline or a stop ends it together with every program it started.
 /// `on_output` receives the command's output as it arrives, for a caller that wants to show it before the command ends.
-/// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
+/// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network. What
+/// the relay still asks the user about when the command has ended is taken back.
 /// `input_fd`, when given, becomes the command's standard input and is closed here in every case; without it the command reads nothing.
 CommandResult run(const std::string& command, const Workspace& workspace, bool sandboxed, double timeout_seconds = 120, const CancelToken& cancel = nullptr,
-                  const std::function<void(const char*, size_t)>& on_output = nullptr, int input_fd = -1, const NetworkRelay* network = nullptr);
+                  const std::function<void(const char*, size_t)>& on_output = nullptr, int input_fd = -1, NetworkRelay* network = nullptr);
 
 /// One argument as the shell reads it literally: nothing inside is expanded or interpreted.
 std::string quote(const std::string& argument);
@@ -82,6 +85,9 @@ void trim_log(const char* path, char* buffer, const LogCap& limits);
 void prune_server_logs(const fs::path& folder, size_t keep = 10);
 bool is_running(int pid);
 void stop_owned(int pid);
+/// Waits until a program that was stopped has ended and given its memory back: it and its watcher hold a lock on its log
+/// for as long as they run. Not longer than `until`.
+void wait_for_end(const fs::path& log, std::chrono::steady_clock::time_point until, const CancelToken& cancel = nullptr);
 
 }  // namespace shell
 }  // namespace mason

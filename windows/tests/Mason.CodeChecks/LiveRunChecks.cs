@@ -157,6 +157,11 @@ internal static class LiveRunChecks
         check(items.Any(i => i.Kind == CodeLiveKind.Thinking && i.Text == "weighing") && items.Any(i => i.Kind == CodeLiveKind.Text && i.Text == "Answer"), "<think>…</think> becomes the thinking row, split across chunks");
         live.Finish();
         check(live.Snapshot().First(i => i.Kind == CodeLiveKind.Thinking).Caption.StartsWith("Thought for 1s", StringComparison.Ordinal), "a short thought says \"Thought for 1s\", never 0s");
+        foreach (var (tool, failed) in new[] { ("ask_user", false), ("request_access", false), ("read_file", true) })
+        {
+            var asked = new CodeLiveTurn(); asked.ToolCallStarted(tool); asked.Finish(); var row = asked.Snapshot().Single(i => i.Kind == CodeLiveKind.Tool);
+            check(row.Done && row.Failed == failed, failed ? "a step the run ended inside of did not finish" : "a run that ends with a question did what it was asked: " + row.Label);
+        }
         check(CodeLiveLabels.For("create_file", "index.html", null, 412) == "Writing index.html · 412 lines" && CodeLiveLabels.For("read_file", "app.js", null, 0) == "Reading app.js" && CodeLiveLabels.For("run_command", null, "npm test", 0) == "Running npm test", "tool rows say what they do: Writing index.html · 412 lines, Reading app.js, Running npm test");
     }
 

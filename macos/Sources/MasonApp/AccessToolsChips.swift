@@ -9,7 +9,7 @@ extension AppModel {
 
     /// Sets the session's Internet choice, stored where /network stores it.
     func setInternet(_ mode: String) {
-        guard var current = session, !running else { return }
+        guard var current = editable(), !running else { return }
         Access.setInternet(mode, session: &current, home: dataHome)
         save(current)
     }
@@ -330,7 +330,7 @@ struct ToolsChip: View {
     }
 
     func load() {
-        guard let workspace = try? Workspace(path: session.workspace) else { rows = []; return }
+        guard let workspace = try? Workspace(session) else { rows = []; return }
         rows = ToolRows.rows(model.session ?? session, workspace: workspace, home: model.dataHome)
     }
 }
@@ -341,12 +341,14 @@ struct ToolsPopover: View {
     let close: () -> Void
     let changed: () -> Void
     @State private var rows: [ToolRows.Row] = []
+    /// Why a section can't show what is saved.
+    @State private var problems: [ToolRows.Kind: String] = [:]
     @State private var filter = ""
     /// Set when browser or desktop tools were just switched on, to say whether the model can look at what they show.
     @State private var adviseImages = false
 
     var current: Session { model.session ?? fallback }
-    var workspace: Workspace? { try? Workspace(path: current.workspace) }
+    var workspace: Workspace? { try? Workspace(current) }
     var shown: [ToolRows.Row] {
         let wanted = filter.trimmingCharacters(in: .whitespaces).lowercased()
         return wanted.isEmpty ? rows : rows.filter { $0.name.lowercased().contains(wanted) || $0.id.lowercased().contains(wanted) }
@@ -371,7 +373,7 @@ struct ToolsPopover: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                             let members = shown.filter { $0.kind == section.kind }
-                            if members.isEmpty {
+                            if let problem = problems[section.kind] { UnreadFile(problem).font(.system(size: 11)) } else if members.isEmpty {
                                 Text(ToolRows.empty).font(.system(size: Size.ui)).foregroundStyle(.secondary)
                             }
                             ForEach(members) { row in rowView(row) }
@@ -425,8 +427,9 @@ struct ToolsPopover: View {
     }
 
     func load() {
-        guard let workspace else { rows = []; return }
+        guard let workspace else { rows = []; problems = [:]; return }
         rows = ToolRows.rows(current, workspace: workspace, home: model.dataHome)
+        problems = ToolRows.problems(workspace, home: model.dataHome)
     }
 
     func set(_ row: ToolRows.Row, _ on: Bool) {
@@ -544,7 +547,7 @@ struct AddSkillSection: View {
     @EnvironmentObject var model: AppModel
     @State private var creating = false
 
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -614,19 +617,21 @@ struct AddConnectorSection: View {
     @State private var name = ""
     @State private var local = true
     @State private var address = ""
+    @State private var environment = ""
     @State private var offered: [McpTool] = []
     @State private var chosen: Set<String> = []
     @State private var asking = false
     @State private var added: String?
 
-    var server: McpServer {
-        let words = address.split(separator: " ").map(String.init)
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if local { return McpServer(name: trimmed, tools: offered.map(\.name).filter { chosen.contains($0) }, executable: words.first ?? "", arguments: Array(words.dropFirst())) }
-        return McpServer(name: trimmed, endpoint: address.trimmingCharacters(in: .whitespaces), tools: offered.map(\.name).filter { chosen.contains($0) })
+    /// The server as the form describes it now.
+    func described() throws -> McpServer {
+        let words = McpEnvironment.words(address), trimmed = name.trimmingCharacters(in: .whitespaces), tools = offered.map(\.name).filter { chosen.contains($0) }
+        guard local else { return McpServer(name: trimmed, endpoint: address.trimmingCharacters(in: .whitespaces), tools: tools) }
+        guard let program = words.first else { throw MasonError("Give the program, then its arguments.") }
+        return McpServer(name: trimmed, tools: tools, executable: try McpEnvironment.require(program), arguments: Array(words.dropFirst()), env: try McpEnvironment.parse(environment))
     }
     var addressLabel: String { local ? "Program and arguments" : "Address" }
-    var addressPrompt: String { local ? "/full/path/to/program --flag" : "http://127.0.0.1:PORT/mcp" }
+    var addressPrompt: String { local ? "npx -y docs-mcp, or /full/path/to/program --flag" : "https://HOST/mcp or http://127.0.0.1:PORT/mcp" }
     var ready: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && !address.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
@@ -638,10 +643,18 @@ struct AddConnectorSection: View {
                 TextField("Name", text: $name)
                 Picker("How it runs", selection: $local) {
                     Text("Local program").tag(true)
-                    Text("HTTP on this computer").tag(false)
+                    Text("HTTP or HTTPS").tag(false)
                 }
                 .pickerStyle(.segmented)
                 TextField(addressLabel, text: $address, prompt: Text(addressPrompt))
+                if local {
+                    // docs/design/review-fixes.md §20: what the program finds in its environment.
+                    LabeledContent("Environment (one per line, NAME=value)") {
+                        TextEditor(text: $environment).font(.system(.callout, design: .monospaced)).frame(minHeight: 44, maxHeight: 88)
+                            .accessibilityLabel("Environment (one per line, NAME=value)")
+                    }
+                    Text("Values are kept in Mason's data folder on this computer. ${NAME} is read from your environment when the server starts.").font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Button(asking ? "Asking…" : "Find its tools") { find() }.disabled(!ready || asking)
                     if asking { ProgressView().controlSize(.small) }
@@ -675,11 +688,12 @@ struct AddConnectorSection: View {
         .formStyle(.grouped)
         .onChange(of: address) { _, _ in offered = []; chosen = [] }
         .onChange(of: local) { _, _ in offered = []; chosen = [] }
+        .onChange(of: environment) { _, _ in offered = []; chosen = [] }
     }
 
     func find() {
-        let candidate = server
-        do { try Mcp.validate(candidate) } catch { model.notice = model.describe(error); return }
+        let candidate: McpServer
+        do { candidate = try described(); try Mcp.validate(candidate) } catch { model.notice = model.describe(error); return }
         asking = true
         Task {
             do {
@@ -692,15 +706,15 @@ struct AddConnectorSection: View {
     }
 
     func add() {
-        let made = server
         do {
+            let made = try described()
             try Mcp.validate(made)
-            var all = try Mcp.all(home: model.dataHome)
+            var all = try Mcp.toChange(home: model.dataHome)
             guard !all.contains(where: { $0.name.lowercased() == made.name.lowercased() }) else { throw MasonError("A connector named \(made.name) is already added.") }
             all.append(made)
             try Mcp.save(all, home: model.dataHome)
             added = made.name
-            name = ""; address = ""; offered = []; chosen = []
+            name = ""; address = ""; environment = ""; offered = []; chosen = []
             model.toolsRevision += 1
         } catch { model.notice = model.describe(error) }
     }
@@ -759,15 +773,18 @@ struct AddLanguageSection: View {
     @EnvironmentObject var model: AppModel
     @State private var project: [AddTools.LanguageRow] = []
     @State private var all: [AddTools.LanguageRow] = []
+    /// Why the user's own list of servers can't be read.
+    @State private var unread: String?
     @State private var filter = ""
     @State private var installing: String?
 
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Form {
             Section {
                 AddToolsIntro(id: "languages")
+                if let unread { UnreadFile(unread) }
             }
             Section {
                 if project.isEmpty { Text("None yet").foregroundStyle(.secondary) }
@@ -787,6 +804,7 @@ struct AddLanguageSection: View {
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
+        .onComingBack { if LanguageServers.problem(home: model.dataHome) != unread { load() } }
     }
 
     @ViewBuilder
@@ -811,6 +829,7 @@ struct AddLanguageSection: View {
         let lists = AddTools.languages(workspace: workspace, home: model.dataHome)
         project = lists.project
         all = lists.all
+        unread = LanguageServers.problem(home: model.dataHome)
     }
 
     func install(_ row: AddTools.LanguageRow) {

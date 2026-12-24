@@ -11,7 +11,7 @@ $compiler=Join-Path $config 'node_modules/typescript'
 $ts=New-Item -ItemType Directory -Path (Join-Path $target 'typescript') -Force
 Copy-Item -LiteralPath (Join-Path $compiler 'lib/typescript.js') -Destination $ts.FullName -Force
 Get-ChildItem (Join-Path $compiler 'lib') -Filter '*.d.ts'|Where-Object Name -like 'lib.*'|Copy-Item -Destination $ts.FullName -Force
-Copy-Item -LiteralPath (Join-Path $compiler 'LICENSE.txt') -Destination $ts.FullName -Force
+Copy-Item -LiteralPath (Join-Path $compiler 'LICENSE.txt'),(Join-Path $compiler 'ThirdPartyNoticeText.txt') -Destination $ts.FullName -Force
 $wheels=Join-Path $repo '.cache/language-wheels'
 & python -m pip download --only-binary=:all: --require-hashes --no-deps --dest $wheels -r (Join-Path $config 'requirements.txt')
 if($LASTEXITCODE){throw 'Python dependency verification failed.'}

@@ -40,8 +40,7 @@ public sealed partial class MainWindow
     /// by <see cref="CodeDesignCanvas.Serve"/>), no new windows, downloads, permissions or external schemes.</summary>
     static async Task<Microsoft.Web.WebView2.Core.CoreWebView2> StartDesignView(WebView2 web, Func<string?> workspace)
     {
-        string folder = Path.Combine(Store.Root, "code-webview", CodeDesignCanvas.Domain);
-        var env = await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateWithOptionsAsync(null, folder, null);
+        var env = await LocalBrowser("code-webview", CodeDesignCanvas.Domain);
         await web.EnsureCoreWebView2Async(env);
         var core = web.CoreWebView2 ?? throw new InvalidOperationException("The WebView2 runtime did not initialize.");
         core.Settings.AreHostObjectsAllowed = false;
@@ -93,7 +92,7 @@ public sealed partial class MainWindow
             if (partial != null) { Post(new { drawing = new Dictionary<string, string> { [frame] = "" }, writing = new Dictionary<string, string> { [frame] = Words.WritingStyles(Words.LinesOf(partial)) } }); Post(new { patch = frame, html = frame.EndsWith(".svg", StringComparison.OrdinalIgnoreCase) ? CodeDesign.PartialSvg(partial) ?? "" : CodeDesign.PartialHtml(partial) }); }
             else { Post(new { drawing = new Dictionary<string, string>() }); if (reload || !finished) { finished = true; Post(new { reload = new[] { frame } }); } }
         }
-        Action<string, IReadOnlyList<string>> changed = (workspace, paths) => DispatcherQueue.TryEnqueue(() =>
+        Action<string, IReadOnlyList<string>> changed = (workspace, paths) => DispatcherQueue.Later(() =>
         {
             if (current() is not { } s || !string.Equals(Path.GetFullPath(s.Workspace), workspace, StringComparison.OrdinalIgnoreCase)) return;
             if (paths.Any(p => CodeDesign.Normalize(p).Equals(frame, StringComparison.OrdinalIgnoreCase))) Send(false);
@@ -112,7 +111,8 @@ public sealed partial class MainWindow
                 core.Navigate(CodeDesignCanvas.CanvasUrl + "?thumb=1");
                 CodeDesign.Changed += changed;
             }
-            catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException or ArgumentException) { }
+            // Without its picture the row still names the frame; the Design tab says what is missing.
+            catch (Exception) { host.Visibility = Visibility.Collapsed; }
         };
         web.Unloaded += (_, _) => { CodeDesign.Changed -= changed; liveThumbs.Remove(web); };
         web.Loaded += (_, _) => { if (!liveThumbs.Contains(web)) liveThumbs.Add(web); };

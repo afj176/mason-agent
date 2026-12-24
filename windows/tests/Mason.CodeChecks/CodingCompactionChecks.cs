@@ -6,14 +6,14 @@ static class CodingCompactionChecks
     public static async Task Run(string root, string workspace, Action<bool, string> check)
     {
         var system = new CodeMessage("system", CodeProtocol.Instructions + "\nRepository instructions: Preserve compatibility." + string.Concat(Enumerable.Repeat(" Keep public names and file formats stable.", 20))); // long enough that the first checkpoint does not fit
-        CodeSession Seed()
+        CodeSession Seed(string tool = "read_file")
         {
             var session = new CodeSession { Workspace = workspace };
             session.Messages.Add(new("user", JsonSerializer.Serialize(new { request = "Preserve invoice_key ZX-9042, dry-run bytes, and Unicode cafÃ© ðŸ˜€.", references = Array.Empty<object>() })));
             for (int i = 0; i < 12; i++)
             {
-                session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "Inspect source.", tool = new { name = "read_file", arguments = new { path = "module" + i + ".py" } } })));
-                session.Messages.Add(new("user", JsonSerializer.Serialize(new { tool_result = "read_file", activity_id = Guid.NewGuid(), state = "Completed", result = new string('x', 4200) })));
+                session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "Inspect source.", tool = new { name = tool, arguments = new { path = "module" + i + ".py" } } })));
+                session.Messages.Add(new("user", JsonSerializer.Serialize(new { tool_result = tool, activity_id = Guid.NewGuid(), state = "Completed", result = new string('x', 4200) })));
             }
             session.Activities.Add(new() { Tool = "run_command", State = "Failed", Arguments = "{\"executable\":\"python.exe\",\"arguments\":[\"-m\",\"unittest\"]}", Result = "{\"ExitCode\":1,\"Output\":\"FAIL duplicate invoice ZX-9042\"}" });
             session.Changes.Add(new() { Path = "invoice.py", After = "new content", AfterHash = new string('a', 64) });
@@ -31,7 +31,10 @@ static class CodingCompactionChecks
             check(ledger.GetProperty("recent_command_receipts")[0].GetProperty("state").GetString() == "Failed" && ledger.GetProperty("session_changes")[0].GetProperty("last_written_sha256").GetString() == new string('a', 64), "checkpoint carries actual command state and written hashes without fabricating success");
         }
         check(prepared[0] == system && prepared.Skip(2).SequenceEqual(session.Messages.Skip(session.Checkpoints[0].ThroughMessages)), "current protocol and repository instructions plus recent action/result pairs remain verbatim");
-        check(session.Checkpoints[0].Batches > 1 && session.Messages[session.Checkpoints[0].ThroughMessages - 1].Role != "assistant", "oversized original observations are summarized in measured batches without splitting an action/receipt boundary");
+        check(session.Checkpoints[0].Batches == 1 && model.Summaries == 1 && session.Messages[session.Checkpoints[0].ThroughMessages - 1].Role != "assistant", "what has to go is summarized in one request when it fits one, without splitting an action/receipt boundary");
+        // The output of a command is in what the summary is written from, the text of a file is not.
+        var noisy = Seed("run_command"); await CodeContext.Prepare(noisy, system, new ContextFixture(), () => { }, _ => { }, default);
+        check(noisy.Checkpoints[0].Batches > 1 && noisy.Messages[noisy.Checkpoints[0].ThroughMessages - 1].Role != "assistant", "oversized original observations are summarized in measured batches without splitting an action/receipt boundary");
         using (var store = new CodeStore(Path.Combine(root, "compaction-state"))) store.Save(session);
         using (var reopened = new CodeStore(Path.Combine(root, "compaction-state")))
             check(CodeContext.Active(reopened.Sessions.Single())?.Id == session.Checkpoints[0].Id && JsonSerializer.Serialize(reopened.Sessions[0].Messages) == original, "verified coding checkpoint and full journal survive restart");

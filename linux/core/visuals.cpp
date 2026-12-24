@@ -4,10 +4,11 @@
 #include <cctype>
 #include <cmath>
 #include <map>
-#include <regex>
 #include <set>
 
 #include "live.hpp"
+#include "numbers.hpp"
+#include "rx.hpp"
 
 namespace mason::visuals {
 
@@ -17,17 +18,24 @@ constexpr double kPi = 3.14159265358979323846;
 
 std::string clip(const std::string& text, size_t limit) { return utf8_length(text) > limit ? utf8_prefix(text, limit - 1) + "…" : text; }
 
-std::string number_text(double value, int decimals) {
-    char buffer[64];
-    std::snprintf(buffer, sizeof buffer, "%.*f", decimals, value);
-    std::string text = buffer;
-    if (text.find('.') != std::string::npos) {
-        while (!text.empty() && text.back() == '0') text.pop_back();
-        if (!text.empty() && text.back() == '.') text.pop_back();
-    }
-    if (text == "-0") text = "0";
-    return text;
-}
+/// A chart draws numbers up to this, above and below zero, and nothing that isn't finite (docs/design/review-fixes.md §10).
+constexpr double kLargestNumber = 1e15;
+/// The most points in a line or bars in a row.
+constexpr size_t kMostPoints = 400;
+/// The largest drawing. In a reply it is painted in one piece, on a sharp screen at twice its size, and graphics cards take
+/// about 16,000 pixels each way. A wide one is scaled down there, so its width counts only in a copied picture.
+constexpr double kTallest = 8000, kWidest = 16000;
+/// The most boxes and arrows one diagram is laid out with ("A & B --> C & D" makes four arrows of one short line), and the
+/// longest source that is read for it.
+constexpr size_t kMostBoxes = 1000, kMostArrows = 4000, kLongestDiagram = 200'000;
+/// A word in a drawing (a label, a title, a message) is cut here; most places cut it shorter.
+constexpr size_t kLongestWords = 200;
+/// A stretch without a space up to this long wraps at words: an address, a path or a key.
+constexpr size_t kLongestStretch = 1000;
+
+bool can_draw(double value) { return std::isfinite(value) && std::fabs(value) <= kLargestNumber; }
+
+std::string number_text(double value, int decimals) { return decimal_text(value, decimals); }
 
 /// Thousands separators for a whole number: 19836 → "19,836".
 std::string grouped(double value) {
@@ -178,17 +186,19 @@ std::string svg(const Drawing& drawing, const Palette& palette) {
 
 std::optional<Chart> parse_chart(const std::string& source, std::string& problem) {
     problem.clear();
-    const json value = json::parse(source, nullptr, false);
+    const json value = outside_json(source);
     if (value.is_discarded()) { problem = "it isn't valid JSON"; return std::nullopt; }
     if (!value.is_object()) { problem = "it should be one JSON object"; return std::nullopt; }
     Chart chart;
-    chart.kind = to_lower(trim(value.value("kind", value.value("type", std::string("bar")))));
-    if (chart.kind == "bars") chart.kind = "bar";
+    const auto word = [&](const char* key) { return value.contains(key) && value[key].is_string() ? to_lower(trim(value[key].get<std::string>())) : std::string(); };
+    chart.kind = word("kind");
+    if (chart.kind.empty()) chart.kind = word("type");
+    if (chart.kind.empty() || chart.kind == "bars") chart.kind = "bar";
     if (chart.kind == "pie") chart.kind = "donut";
     static const std::set<std::string> kinds = {"bar", "line", "area", "donut", "number"};
     if (!kinds.count(chart.kind)) { problem = "“" + chart.kind + "” isn't a kind Mason draws (bar, line, area, donut or number)"; return std::nullopt; }
     const auto text_of = [](const json& item) -> std::string {
-        if (item.is_string()) return item.get<std::string>();
+        if (item.is_string()) return clip(item.get<std::string>(), kLongestWords);
         if (item.is_number()) return number_text(item.get<double>(), 6);
         return "";
     };
@@ -199,17 +209,17 @@ std::optional<Chart> parse_chart(const std::string& source, std::string& problem
         if (!value["x"].is_array()) { problem = "“x” should be a list of labels"; return std::nullopt; }
         for (const json& item : value["x"]) chart.x.push_back(text_of(item));
     }
+    const auto read_value = [&](const json& item, Series& series) {
+        std::optional<double> number;
+        if (item.is_number()) number = item.get<double>();
+        else if (item.is_string()) number = tables::number(item.get<std::string>());
+        if (number && can_draw(*number)) { series.values.push_back(*number); return true; }
+        problem = "a value in “" + (series.name.empty() ? std::string("the series") : series.name) + (number ? "” is too large to draw" : "” isn't a number");
+        return false;
+    };
     const auto read_values = [&](const json& list, Series& series) {
         if (!list.is_array()) { problem = "the values of “" + (series.name.empty() ? std::string("the series") : series.name) + "” should be a list of numbers"; return false; }
-        for (const json& item : list) {
-            if (item.is_number()) { series.values.push_back(item.get<double>()); continue; }
-            if (item.is_string()) {
-                if (const auto number = tables::number(item.get<std::string>())) { series.values.push_back(*number); continue; }
-            }
-            problem = "a value in “" + (series.name.empty() ? std::string("the series") : series.name) + "” isn't a number";
-            return false;
-        }
-        return true;
+        return std::all_of(list.begin(), list.end(), [&](const json& item) { return read_value(item, series); });
     };
     if (value.contains("series")) {
         if (!value["series"].is_array()) { problem = "“series” should be a list"; return std::nullopt; }
@@ -231,10 +241,10 @@ std::optional<Chart> parse_chart(const std::string& source, std::string& problem
         chart.series.push_back(std::move(series));
     } else if (value.contains("value")) {
         Series series;
-        if (!read_values(json::array({value["value"]}), series)) return std::nullopt;
+        if (!read_value(value["value"], series)) return std::nullopt;
         chart.series.push_back(std::move(series));
     }
-    if (chart.series.empty() || std::all_of(chart.series.begin(), chart.series.end(), [](const Series& series) { return series.values.empty(); })) {
+    if (chart.series.empty() || (chart.kind == "number" && chart.series[0].values.empty()) || std::all_of(chart.series.begin(), chart.series.end(), [](const Series& series) { return series.values.empty(); })) {
         problem = "it has no numbers to draw";
         return std::nullopt;
     }
@@ -250,10 +260,14 @@ std::optional<Chart> parse_chart(const std::string& source, std::string& problem
                 return std::nullopt;
             }
         }
-        if (chart.x.size() > 400) { problem = "it has more than 400 points"; return std::nullopt; }
+        if (chart.x.size() > kMostPoints) { problem = "it has more than " + std::to_string(kMostPoints) + " points"; return std::nullopt; }
     }
     if (chart.kind == "donut" && std::any_of(chart.series[0].values.begin(), chart.series[0].values.end(), [](double v) { return v < 0; })) {
         problem = "a donut can't show negative values";
+        return std::nullopt;
+    }
+    if (chart.kind == "donut" && std::none_of(chart.series[0].values.begin(), chart.series[0].values.end(), [](double v) { return v > 0; })) {
+        problem = "a donut needs a value above zero";
         return std::nullopt;
     }
     return chart;
@@ -291,6 +305,8 @@ std::vector<double> ticks(double low, double high, int wanted) {
     const double magnitude = std::pow(10.0, std::floor(std::log10(raw)));
     const double norm = raw / magnitude;
     const double step = (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude;
+    // Numbers this close to zero have no steps between them.
+    if (!(step > 0) || !std::isfinite(step)) return {low, high};
     std::vector<double> found;
     const double first = std::floor(low / step + 1e-9) * step;
     for (double value = first; value <= high + step * 0.999 && found.size() < 20; value += step) {
@@ -313,9 +329,8 @@ Drawing draw_chart(const Chart& chart, double width, double height) {
         big.bold = true;
         drawing.shapes.push_back(big);
         std::string caption = !chart.x.empty() ? chart.x.back() : series.name;
-        if (series.values.size() >= 2 && series.values[series.values.size() - 2] != 0) {
-            const double before = series.values[series.values.size() - 2];
-            const double change = (value - before) / std::fabs(before) * 100;
+        const double before = series.values.size() >= 2 ? series.values[series.values.size() - 2] : 0;
+        if (const double change = (value - before) / std::fabs(before) * 100; before != 0 && can_draw(change)) {
             caption += (caption.empty() ? "" : " · ") + std::string(change >= 0 ? "+" : "") + number_text(change, 1) + "% from " +
                        (chart.x.size() >= 2 ? chart.x[chart.x.size() - 2] : std::string("before"));
         }
@@ -403,6 +418,8 @@ Drawing draw_chart(const Chart& chart, double width, double height) {
         for (size_t g = 0; g < groups; g++) {
             const double middle = left + group_width * (static_cast<double>(g) + 0.5);
             for (size_t s = 0; s < chart.series.size(); s++) {
+                // A number's chart drawn as bars or a line may have more labels than values.
+                if (g >= chart.series[s].values.size()) continue;
                 const double value = chart.series[s].values[g];
                 const double x = middle - bar_width * bars / 2 + bar_width * static_cast<double>(s);
                 const double y = y_of(value);
@@ -412,7 +429,7 @@ Drawing draw_chart(const Chart& chart, double width, double height) {
     } else {
         for (size_t s = 0; s < chart.series.size(); s++) {
             std::vector<std::pair<double, double>> points;
-            for (size_t g = 0; g < groups; g++) points.push_back({left + group_width * (static_cast<double>(g) + 0.5), y_of(chart.series[s].values[g])});
+            for (size_t g = 0; g < std::min(groups, chart.series[s].values.size()); g++) points.push_back({left + group_width * (static_cast<double>(g) + 0.5), y_of(chart.series[s].values[g])});
             if (chart.kind == "area" && !points.empty()) {
                 Shape area;
                 area.type = Shape::Type::Polygon;
@@ -461,10 +478,10 @@ Drawing draw_chart(const Chart& chart, double width, double height) {
 
 bool looks_like_dates(const std::vector<std::string>& labels) {
     if (labels.size() < 2) return false;
-    static const std::regex date(
+    static const rx::regex date(
         R"(^\s*((jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(\s+'?\d{2,4})?|(mon|tue|wed|thu|fri|sat|sun)[a-z]*|\d{4}-\d{1,2}(-\d{1,2})?|\d{1,2}/\d{1,2}(/\d{2,4})?|q[1-4]\s*('?\d{2,4})?|(19|20)\d{2}(\s*q[1-4])?|(week|wk|day|month)\s*\d+|h[12]\s*\d{0,4})\s*$)",
-        std::regex::icase);
-    return std::all_of(labels.begin(), labels.end(), [](const std::string& label) { return std::regex_match(label, date); });
+        rx::regex::icase);
+    return std::all_of(labels.begin(), labels.end(), [](const std::string& label) { return rx::regex_match(label, date); });
 }
 
 std::optional<Chart> chart_from_table(const TableData& table) {
@@ -472,7 +489,7 @@ std::optional<Chart> chart_from_table(const TableData& table) {
     for (size_t column = 1; column < table.headers.size(); column++) {
         if (numeric_column(table, column)) columns.push_back(column);
     }
-    if (columns.empty() || table.rows.empty()) return std::nullopt;
+    if (columns.empty() || table.rows.empty() || table.rows.size() > kMostPoints) return std::nullopt;
     Chart chart;
     for (const auto& row : table.rows) chart.x.push_back(row.empty() ? "" : row[0]);
     const bool dates = looks_like_dates(chart.x);
@@ -484,6 +501,7 @@ std::optional<Chart> chart_from_table(const TableData& table) {
         Series series;
         series.name = table.headers[column];
         for (const auto& row : table.rows) series.values.push_back(tables::number(row[column]).value_or(0));
+        if (!std::all_of(series.values.begin(), series.values.end(), can_draw)) return std::nullopt;
         names.push_back(series.name);
         chart.series.push_back(std::move(series));
     }
@@ -505,6 +523,7 @@ std::optional<Chart> chart_from_table(const TableData& table) {
 // ---- diagrams ----
 
 const char* const kNotDrawn = "This kind of diagram isn't drawn yet";
+const char* const kUndrawn = "This block could not be drawn.";
 
 namespace {
 
@@ -538,6 +557,8 @@ std::vector<std::string> statements(const std::string& line) {
     return found;
 }
 
+constexpr const char* kTooLarge = "The diagram is too large";
+
 struct FlowParser {
     Diagram& diagram;
     std::map<std::string, size_t> index;
@@ -545,8 +566,9 @@ struct FlowParser {
     void node(const std::string& id, const std::string& label, const std::string& shape) {
         auto found = index.find(id);
         if (found == index.end()) {
+            if (diagram.nodes.size() == kMostBoxes) diagram.problem = kTooLarge;
             index[id] = diagram.nodes.size();
-            diagram.nodes.push_back({id, label.empty() ? id : label, shape.empty() ? "box" : shape});
+            diagram.nodes.push_back({id, clip(label.empty() ? id : label, kLongestWords), shape.empty() ? "box" : shape});
             return;
         }
         Node& existing = diagram.nodes[found->second];
@@ -577,7 +599,7 @@ struct FlowParser {
             if (text.compare(at, open.size(), open) != 0) continue;
             const size_t end = text.find(close, at + open.size());
             if (end == std::string::npos) continue;
-            label = unquote(text.substr(at + open.size(), end - at - open.size()));
+            label = clip(unquote(text.substr(at + open.size(), end - at - open.size())), kLongestWords);
             shape = kind;
             at = end + close.size();
             break;
@@ -595,7 +617,7 @@ struct FlowParser {
         std::string id;
         if (!read_node(text, at, id)) return false;
         ids.push_back(id);
-        while (true) {
+        while (diagram.problem.empty()) {
             size_t look = at;
             while (look < text.size() && std::isspace(static_cast<unsigned char>(text[look]))) look++;
             if (look < text.size() && text[look] == '&') {
@@ -607,25 +629,26 @@ struct FlowParser {
             }
             return true;
         }
+        return false;
     }
 
     bool read_link(const std::string& text, size_t& at, Edge& edge) {
-        static const std::regex worded(R"(^\s*(--|==|-\.)\s+([^>|]+?)\s+(-{2,}>|={2,}>|\.-+>|-{3,}|={3,}|\.-+))");
-        static const std::regex plain(R"(^\s*<?(-{2,}>|-{3,}|={2,}>|={3,}|-\.+->|-\.+-|--o|--x|~~~)\s*(\|([^|]*)\|)?)");
-        std::smatch match;
+        static const rx::regex worded(R"(^\s*(--|==|-\.)\s+([^>|]+?)\s+(-{2,}>|={2,}>|\.-+>|-{3,}|={3,}|\.-+))");
+        static const rx::regex plain(R"(^\s*<?(-{2,}>|-{3,}|={2,}>|={3,}|-\.+->|-\.+-|--o|--x|~~~)\s*(\|([^|]*)\|)?)");
+        rx::smatch match;
         const std::string rest = text.substr(at);
-        if (std::regex_search(rest, match, worded)) {
+        if (rx::regex_search(rest, match, worded, rx::regex_constants::match_continuous)) {
             const std::string arrow = match[3].str();
-            edge.label = unquote(match[2].str());
+            edge.label = clip(unquote(match[2].str()), kLongestWords);
             edge.arrow = arrow.back() == '>';
             edge.dashed = match[1].str() == "-." || arrow.find('.') != std::string::npos;
             edge.thick = arrow.find('=') != std::string::npos;
             at += static_cast<size_t>(match.length(0));
             return true;
         }
-        if (std::regex_search(rest, match, plain)) {
+        if (rx::regex_search(rest, match, plain, rx::regex_constants::match_continuous)) {
             const std::string arrow = match[1].str();
-            edge.label = match[3].matched ? unquote(match[3].str()) : "";
+            edge.label = match[3].matched ? clip(unquote(match[3].str()), kLongestWords) : "";
             edge.arrow = arrow.back() == '>';
             edge.dashed = arrow.find('.') != std::string::npos;
             edge.thick = arrow.find('=') != std::string::npos;
@@ -649,6 +672,8 @@ struct FlowParser {
             if (!read_link(text, at, link)) break;
             std::vector<std::string> to;
             if (!read_group(text, at, to)) break;
+            if (diagram.edges.size() + from.size() * to.size() > kMostArrows) diagram.problem = kTooLarge;
+            if (!diagram.problem.empty()) return;
             for (const std::string& a : from) {
                 for (const std::string& b : to) {
                     Edge edge = link;
@@ -666,6 +691,7 @@ struct FlowParser {
 
 Diagram parse_mermaid(const std::string& source) {
     Diagram diagram;
+    if (source.size() > kLongestDiagram) { diagram.problem = kTooLarge; return diagram; }
     std::vector<std::string> lines;
     for (std::string line : split(replace_all(source, "\r\n", "\n"), '\n')) {
         const size_t comment = line.find("%%");
@@ -677,7 +703,7 @@ Diagram parse_mermaid(const std::string& source) {
         const auto close = std::find(lines.begin() + 1, lines.end(), "---");
         if (close != lines.end()) lines.erase(lines.begin(), close + 1);
     }
-    if (lines.empty()) { diagram.problem = kNotDrawn; return diagram; }
+    if (lines.empty()) { diagram.problem = "The diagram is empty"; return diagram; }
     std::vector<std::string> first = statements(lines.front());
     const std::string header = first.empty() ? "" : first.front();
     const std::vector<std::string> words = split(header, ' ', false);
@@ -697,7 +723,9 @@ Diagram parse_mermaid(const std::string& source) {
         if (diagram.direction == "TB") diagram.direction = "TD";
         if (diagram.direction != "LR" && diagram.direction != "RL" && diagram.direction != "TD" && diagram.direction != "BT") diagram.direction = "TD";
         FlowParser parser{diagram, {}};
-        for (const std::string& line : body) parser.statement(line);
+        for (const std::string& line : body) {
+            if (diagram.problem.empty()) parser.statement(line);
+        }
         if (diagram.nodes.empty()) diagram.problem = "The diagram has no boxes";
         return diagram;
     }
@@ -714,19 +742,19 @@ Diagram parse_mermaid(const std::string& source) {
                 diagram.nodes[found->second].label = label;
             }
         };
-        static const std::regex declared(R"(^(participant|actor)\s+(.+?)(\s+as\s+(.+))?$)", std::regex::icase);
-        static const std::regex message(R"(^([^:]+?)\s*(-{1,2}>>|-{1,2}>|-{1,2}\)|-{1,2}x)\s*[+-]?\s*([^:]+?)\s*:\s*(.*)$)");
+        static const rx::regex declared(R"(^(participant|actor)\s+(.+?)(\s+as\s+(.+))?$)", rx::regex::icase);
+        static const rx::regex message(R"(^([^:]+?)\s*(-{1,2}>>|-{1,2}>|-{1,2}\)|-{1,2}x)\s*[+-]?\s*([^:]+?)\s*:\s*(.*)$)");
         for (const std::string& line : body) {
-            std::smatch match;
-            if (std::regex_match(line, match, declared)) {
+            rx::smatch match;
+            if (rx::regex_match(line, match, declared)) {
                 participant(unquote(match[2].str()), match[4].matched ? unquote(match[4].str()) : "");
                 continue;
             }
-            if (std::regex_match(line, match, message)) {
+            if (rx::regex_match(line, match, message)) {
                 Message item;
                 item.from = trim(match[1].str());
                 item.to = trim(match[3].str());
-                item.text = unquote(match[4].str());
+                item.text = clip(unquote(match[4].str()), kLongestWords);
                 const std::string arrow = match[2].str();
                 item.dashed = starts_with(arrow, "--");
                 item.arrow = arrow.find('>') != std::string::npos || arrow.find(')') != std::string::npos || arrow.find('x') != std::string::npos;
@@ -746,7 +774,7 @@ Drawing draw_diagram(const Diagram& diagram) {
     Drawing drawing;
     if (diagram.kind == "sequence") {
         double box = 96;
-        for (const Node& node : diagram.nodes) box = std::max(box, text_width(node.label, 12, true) + 28);
+        for (const Node& node : diagram.nodes) box = std::max(box, text_width(clip(node.label, 36), 12, true) + 28);
         double spacing = box + 40;
         for (const Message& message : diagram.messages) spacing = std::max(spacing, text_width(message.text, 11, false) + 40);
         spacing = std::min(spacing, 320.0);
@@ -785,41 +813,50 @@ Drawing draw_diagram(const Diagram& diagram) {
     const size_t count = diagram.nodes.size();
     std::map<std::string, size_t> index;
     for (size_t i = 0; i < count; i++) index[diagram.nodes[i].id] = i;
-    // Back edges (those that close a loop) are found by a walk in reading order; the rest set each box's rank.
+    std::vector<std::pair<size_t, size_t>> ends;  // the boxes of each arrow
+    for (const Edge& edge : diagram.edges) ends.push_back({index[edge.from], index[edge.to]});
+    // Back edges (those that close a loop) are found by a walk in reading order; the rest set each box's rank. The walk
+    // keeps its own list of where it is: a chain of boxes can be as long as the reply.
     std::vector<std::vector<size_t>> out(count);
-    for (size_t e = 0; e < diagram.edges.size(); e++) out[index[diagram.edges[e].from]].push_back(e);
-    std::vector<bool> back(diagram.edges.size(), false);
+    for (size_t e = 0; e < ends.size(); e++) out[ends[e].first].push_back(e);
+    std::vector<bool> back(ends.size(), false);
     std::vector<int> state(count, 0);
-    std::function<void(size_t)> walk = [&](size_t v) {
-        state[v] = 1;
-        for (size_t e : out[v]) {
-            const size_t w = index[diagram.edges[e].to];
-            if (state[w] == 1) back[e] = true;
-            else if (state[w] == 0) walk(w);
-        }
-        state[v] = 2;
-    };
+    std::vector<size_t> left;  // boxes in the order the walk left them: each after every box it leads to
     for (size_t v = 0; v < count; v++) {
-        if (state[v] == 0) walk(v);
+        if (state[v] != 0) continue;
+        std::vector<std::pair<size_t, size_t>> trail = {{v, 0}};  // a box and the next of its arrows
+        state[v] = 1;
+        while (!trail.empty()) {
+            const size_t box = trail.back().first;
+            if (trail.back().second == out[box].size()) {
+                state[box] = 2;
+                left.push_back(box);
+                trail.pop_back();
+                continue;
+            }
+            const size_t e = out[box][trail.back().second++], w = ends[e].second;
+            if (state[w] == 1) back[e] = true;
+            else if (state[w] == 0) {
+                state[w] = 1;
+                trail.push_back({w, 0});
+            }
+        }
     }
     std::vector<int> rank(count, 0);
-    for (size_t pass = 0; pass < count; pass++) {
-        bool moved = false;
-        for (size_t e = 0; e < diagram.edges.size(); e++) {
-            if (back[e]) continue;
-            const size_t a = index[diagram.edges[e].from], b = index[diagram.edges[e].to];
-            if (a != b && rank[b] < rank[a] + 1) { rank[b] = rank[a] + 1; moved = true; }
+    for (auto box = left.rbegin(); box != left.rend(); ++box) {
+        for (size_t e : out[*box]) {
+            if (!back[e]) rank[ends[e].second] = std::max(rank[ends[e].second], rank[*box] + 1);
         }
-        if (!moved) break;
     }
     const int ranks = *std::max_element(rank.begin(), rank.end()) + 1;
     std::vector<double> width(count), height(count);
     for (size_t i = 0; i < count; i++) {
         const Node& node = diagram.nodes[i];
-        width[i] = std::max(96.0, text_width(node.label, 12, true) + 32);
+        const double words = text_width(clip(node.label, 40), 12, true);
+        width[i] = std::max(96.0, words + 32);
         height[i] = node.shape == "diamond" ? 52 : 40;
         if (node.shape == "diamond") width[i] += 24;
-        if (node.shape == "circle") width[i] = height[i] = std::max(56.0, text_width(node.label, 12, true) + 24);
+        if (node.shape == "circle") width[i] = height[i] = std::max(56.0, words + 24);
     }
     const bool across = diagram.direction == "LR" || diagram.direction == "RL";
     std::vector<std::vector<size_t>> layers(static_cast<size_t>(ranks));
@@ -828,7 +865,7 @@ Drawing draw_diagram(const Diagram& diagram) {
     std::vector<double> gap(static_cast<size_t>(ranks), across ? 96 : 56);
     for (size_t e = 0; e < diagram.edges.size(); e++) {
         if (back[e] || diagram.edges[e].label.empty()) continue;
-        const size_t a = index[diagram.edges[e].from];
+        const size_t a = ends[e].first;
         // A bent edge's label sits on its last half, so the gap holds it twice over.
         const double need = across ? 2 * (text_width(diagram.edges[e].label, 11, false) + 14) : 56;
         gap[static_cast<size_t>(rank[a])] = std::max(gap[static_cast<size_t>(rank[a])], need);
@@ -875,7 +912,7 @@ Drawing draw_diagram(const Diagram& diagram) {
     std::vector<std::string> said;
     for (size_t e = 0; e < diagram.edges.size(); e++) {
         const Edge& edge = diagram.edges[e];
-        const size_t a = index[edge.from], b = index[edge.to];
+        const auto [a, b] = ends[e];
         const double ax = x[a] + width[a] / 2, ay = y[a] + height[a] / 2, bx = x[b] + width[b] / 2, by = y[b] + height[b] / 2;
         std::vector<std::pair<double, double>> points;
         Shape label;
@@ -939,13 +976,78 @@ Drawing draw_diagram(const Diagram& diagram) {
     return drawing;
 }
 
+// ---- whether a block can be drawn ----
+
+bool paintable(const Drawing& drawing) {
+    const auto near = [](double value) { return std::isfinite(value) && std::fabs(value) < 1e6; };
+    if (drawing.shapes.empty() || !(drawing.width > 0 && drawing.width <= kWidest && drawing.height > 0 && drawing.height <= kTallest)) return false;
+    return std::all_of(drawing.shapes.begin(), drawing.shapes.end(), [&](const Shape& shape) {
+        return near(shape.x) && near(shape.y) && near(shape.w) && near(shape.h) && near(shape.radius) && near(shape.start) && near(shape.end) &&
+               std::all_of(shape.points.begin(), shape.points.end(), [&](const auto& point) { return near(point.first) && near(point.second); });
+    });
+}
+
+std::optional<Chart> drawable_chart(const std::string& source) {
+    std::string problem;
+    std::optional<Chart> chart = parse_chart(source, problem);
+    if (chart && !paintable(draw_chart(*chart, 720, 170))) chart.reset();
+    return chart;
+}
+
+std::optional<Drawing> drawable_diagram(const std::string& source) {
+    const Diagram diagram = parse_mermaid(source);
+    if (diagram.kind.empty() || !diagram.problem.empty()) return std::nullopt;
+    Drawing drawing = draw_diagram(diagram);
+    if (!paintable(drawing)) return std::nullopt;
+    return drawing;
+}
+
+std::optional<TableData> readable_table(const std::string& block) {
+    std::vector<TableData> found = tables::find(block);
+    // Lines left over are rows that don't fit the header, except past the most rows a table is read with.
+    if (found.size() != 1 || (found.front().rows.size() < tables::kMostRows && !trim(tables::prose(block)).empty())) return std::nullopt;
+    return std::move(found.front());
+}
+
+bool meant_as_table(const std::string& block) {
+    const std::vector<std::string> lines = split(block, '\n');
+    return std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+        const std::string text = trim(line);
+        return starts_with(text, "|") && text.find('-') != std::string::npos && text.find_first_not_of("|-: ") == std::string::npos;
+    });
+}
+
+const char* undrawn_note(const std::string& language, const std::string& source) { return language == "mermaid" && parse_mermaid(source).problem == kNotDrawn ? kNotDrawn : kUndrawn; }
+
+// ---- long lines ----
+
+bool unbroken(const std::string& text) {
+    size_t stretch = 0;
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        // A space or a new line; or the first byte of a character from U+3000 on: Chinese, Japanese and Korean, where a
+        // line can break after most characters.
+        if (byte <= ' ' || byte >= 0xE3) stretch = 0;
+        else if ((byte & 0xC0) != 0x80 && ++stretch > kLongestStretch) return true;
+    }
+    return false;
+}
+
 // ---- code ----
 
 namespace {
 
-const std::regex& path_token() {
-    static const std::regex pattern(R"((?:^|[\s`'"(])((?:\.{0,2}/)?(?:[\w.@-]+/)*[\w.@-]*\.[A-Za-z0-9]{1,8})(?::(\d+)(?:[-–](\d+))?)?(?=$|[\s`'"),:;]))");
+const rx::regex& path_token() {
+    static const rx::regex pattern(R"((?:^|[\s`'"(])((?:\.{0,2}/)?(?:[\w.@-]+/)*[\w.@-]*\.[A-Za-z0-9]{1,8})(?::(\d+)(?:[-–](\d+))?)?(?=$|[\s`'"),:;]))");
     return pattern;
+}
+
+/// The first and last line two groups of a match name. A number too long to be one, such as the time in a log's name,
+/// leaves the file without lines.
+void lines_of(const rx::smatch& match, size_t group, CodeInfo& info) {
+    info.first = match[group].matched ? whole_number(match[group].str()).value_or(0) : 0;
+    info.last = match[group + 1].matched ? whole_number(match[group + 1].str()).value_or(info.first) : info.first;
+    if (info.first == 0) info.last = 0;
 }
 
 std::string language_of_path(const std::string& path) {
@@ -979,12 +1081,12 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
     rest = trim(rest);
     const auto take_path = [&](const std::string& token) {
         std::string value = token;
-        std::smatch match;
-        static const std::regex lines(R"(^(.*?)(?::|#L)(\d+)(?:[-–]L?(\d+))?$)");
-        if (std::regex_match(value, match, lines)) {
+        rx::smatch match;
+        static const rx::regex lines(R"(^(.*?)(?::|#L)(\d+)(?:[-–]L?(\d+))?$)");
+        if (rx::regex_match(value, match, lines)) {
+            // The match points into `value`, so its lines are read before that changes.
+            lines_of(match, 2, info);
             value = match[1].str();
-            info.first = std::stoi(match[2].str());
-            info.last = match[3].matched ? std::stoi(match[3].str()) : info.first;
         }
         info.path = value;
     };
@@ -1000,7 +1102,7 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
             continue;
         }
         if (token.front() == '{') continue;
-        const bool looks_path = token.find('/') != std::string::npos || std::regex_search(token, std::regex(R"(\.[A-Za-z0-9]{1,8}(:\d+(-\d+)?)?$)"));
+        const bool looks_path = token.find('/') != std::string::npos || rx::regex_search(token, rx::regex(R"(\.[A-Za-z0-9]{1,8}(:\d+(-\d+)?)?$)"));
         if (info.language.empty() && !looks_path) info.language = to_lower(token);
         else if (info.path.empty() && looks_path) take_path(token);
     }
@@ -1008,19 +1110,13 @@ CodeInfo code_info(const std::string& fence, const std::string& line_before) {
         // "In `src/checkout.js` (lines 18–22):" on the line before the fence.
         const std::string line = trim(line_before);
         if (!line.empty() && line.back() == ':') {
-            std::smatch match;
-            if (std::regex_search(line, match, path_token())) {
+            rx::smatch match;
+            if (rx::regex_search(line, match, path_token())) {
                 info.path = match[1].str();
-                if (match[2].matched) {
-                    info.first = std::stoi(match[2].str());
-                    info.last = match[3].matched ? std::stoi(match[3].str()) : info.first;
-                }
-                static const std::regex lines(R"(\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)", std::regex::icase);
-                std::smatch range;
-                if (info.first == 0 && std::regex_search(line, range, lines)) {
-                    info.first = std::stoi(range[1].str());
-                    info.last = range[2].matched ? std::stoi(range[2].str()) : info.first;
-                }
+                lines_of(match, 2, info);
+                static const rx::regex lines(R"(\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)", rx::regex::icase);
+                rx::smatch range;
+                if (info.first == 0 && rx::regex_search(line, range, lines)) lines_of(range, 1, info);
             }
         }
     }
@@ -1159,19 +1255,19 @@ std::vector<std::vector<Piece>> highlight(const std::string& code, const std::st
 // ---- pictures and files ----
 
 namespace {
-const std::regex& image_pattern() {
-    static const std::regex pattern(R"(!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\))");
+const rx::regex& image_pattern() {
+    static const rx::regex pattern(R"(!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\))");
     return pattern;
 }
 }  // namespace
 
 std::vector<Picture> pictures(const std::string& text) {
     std::vector<Picture> found;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), image_pattern()); it != std::sregex_iterator(); ++it) found.push_back({trim((*it)[1].str()), trim((*it)[2].str())});
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), image_pattern()); it != rx::sregex_iterator(); ++it) found.push_back({trim((*it)[1].str()), trim((*it)[2].str())});
     return found;
 }
 
-std::string without_pictures(const std::string& text) { return trim(std::regex_replace(text, image_pattern(), "")); }
+std::string without_pictures(const std::string& text) { return trim(rx::regex_replace(text, image_pattern(), "")); }
 
 std::string file_badge(const std::string& path) {
     const size_t dot = path.find_last_of('.');
@@ -1189,9 +1285,9 @@ std::string more_in_changes(size_t files) {
 }
 
 std::vector<std::string> named_files(const std::string& text) {
-    static const std::regex pattern(R"((^|[\s`(\["'])((?:[\w.@-]+/)*[\w@-][\w.@-]*\.(?:html?|pdf|png|jpe?g|gif|webp|svg|csv))(?=$|[\s`)\]"',:;!?]|\.(?:\s|$)))", std::regex::icase);
+    static const rx::regex pattern(R"((^|[\s`(\["'])((?:[\w.@-]+/)*[\w@-][\w.@-]*\.(?:html?|pdf|png|jpe?g|gif|webp|svg|csv))(?=$|[\s`)\]"',:;!?]|\.(?:\s|$)))", rx::regex::icase);
     std::vector<std::string> found;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it) {
+    for (auto it = rx::sregex_iterator(text.begin(), text.end(), pattern); it != rx::sregex_iterator(); ++it) {
         const std::string path = (*it)[2].str();
         const size_t at = static_cast<size_t>(it->position(2));
         if (at >= 3 && text.compare(at - 3, 3, "://") == 0) continue;
@@ -1217,6 +1313,8 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
         else out.push_back(span);
         plain.clear();
     };
+    // Once no closing mark was found, a later opening one has none either: a long line is not searched again for each.
+    bool star_closes = true, line_closes = true, link_closes = true;
     size_t at = 0;
     while (at < text.size()) {
         const char c = text[at];
@@ -1250,7 +1348,8 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
             }
         }
         if (c == '*' || c == '_') {
-            const bool opens = at + 1 < text.size() && text[at + 1] != ' ' && text[at + 1] != c && (c == '*' || at == 0 || !word_char(text[at - 1]));
+            bool& closes_again = c == '*' ? star_closes : line_closes;
+            const bool opens = closes_again && at + 1 < text.size() && text[at + 1] != ' ' && text[at + 1] != c && (c == '*' || at == 0 || !word_char(text[at - 1]));
             if (opens) {
                 size_t end = at + 1;
                 while ((end = text.find(c, end)) != std::string::npos) {
@@ -1258,6 +1357,7 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
                     if (closes) break;
                     end += text.compare(end, 2, std::string(2, c)) == 0 ? 2 : 1;
                 }
+                closes_again = end != std::string::npos;
                 if (end != std::string::npos && end > at + 1) {
                     flush();
                     Span inner = style;
@@ -1268,10 +1368,11 @@ void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
                 }
             }
         }
-        if (c == '[' && style.link.empty()) {
+        if (c == '[' && style.link.empty() && link_closes) {
             const size_t close = text.find("](", at + 1);
             const size_t end = close == std::string::npos ? std::string::npos : text.find(')', close + 2);
-            if (close != std::string::npos && end != std::string::npos && text.find('[', at + 1) > close) {
+            link_closes = end != std::string::npos;
+            if (end != std::string::npos && text.find('[', at + 1) > close) {
                 const std::string address = trim(text.substr(close + 2, end - close - 2));
                 if (!address.empty() && address.find(' ') == std::string::npos) {
                     flush();
@@ -1406,7 +1507,7 @@ std::vector<std::pair<size_t, size_t>> wrap_ranges(const std::string& text, size
 
 }  // namespace
 
-std::vector<std::string> table_lines(const TableData& table, bool rules, int width, bool styled) {
+std::vector<std::string> table_lines(const TableData& table, bool rules, int width, bool styled, const std::string& escape) {
     const size_t columns = table.headers.size();
     if (columns == 0) return {};
     std::vector<PlainCell> heads;
@@ -1460,12 +1561,12 @@ std::vector<std::string> table_lines(const TableData& table, bool rules, int wid
             for (size_t i = start; i < end; i++) {
                 const bool want = styled && (head || cell.bold[i]);
                 if (want != on) {
-                    shown += want ? "\x1b[1m" : "\x1b[22m";
+                    shown += escape + (want ? "[1m" : "[22m");
                     on = want;
                 }
                 shown += cell.text[i];
             }
-            if (on) shown += "\x1b[22m";
+            if (on) shown += escape + "[22m";
             const size_t length = utf8_length(cell.text.substr(start, end - start));
             const std::string space(widths[c] > length ? widths[c] - length : 0, ' ');
             out.push_back(numbers[c] ? space + shown : shown + space);
@@ -1537,22 +1638,19 @@ std::vector<Visual> visuals(const std::string& reply) {
             const std::string language = fence_language(block.text);
             const std::string body = fence_body(block.text);
             if (language == "chart") {
-                std::string problem;
-                const std::optional<Chart> chart = parse_chart(body, problem);
+                const std::optional<Chart> chart = drawable_chart(body);
                 if (chart) found.push_back({"chart", chart->title.empty() ? "Chart" : chart->title, body, charts});
                 charts++;
             } else if (language == "mermaid") {
-                const Diagram diagram = parse_mermaid(body);
-                if (!diagram.kind.empty()) found.push_back({"diagram", "Diagram", body, diagrams});
+                if (drawable_diagram(body)) found.push_back({"diagram", "Diagram", body, diagrams});
                 diagrams++;
             }
             continue;
         }
         if (block.kind == "table") {
-            const std::vector<TableData> found_tables = tables::find(block.text);
-            if (!found_tables.empty()) {
-                const size_t rows = found_tables.front().rows.size();
-                found.push_back({"table", "Table · " + std::to_string(rows) + (rows == 1 ? " row" : " rows"), table_markdown(found_tables.front()), tables_seen});
+            if (const std::optional<TableData> table = readable_table(block.text)) {
+                const size_t rows = table->rows.size();
+                found.push_back({"table", "Table · " + std::to_string(rows) + (rows == 1 ? " row" : " rows"), table_markdown(*table), tables_seen});
             }
             tables_seen++;
             continue;
@@ -1589,6 +1687,9 @@ std::string save_svg(const Drawing& drawing, const std::string& title, const fs:
     if (drawing.shapes.empty()) { problem = "there was nothing to draw"; return ""; }
     try {
         std::error_code failure;
+        // A link that came with the project must not lead it elsewhere.
+        const std::string inside = (fs::weakly_canonical(root) / "").string();
+        if (!starts_with(fs::weakly_canonical(folder).string(), inside)) { problem = "its folder is a link that leads out of the project"; return ""; }
         fs::create_directories(folder, failure);
         const std::string content = svg(drawing);
         const std::string base = slug(title);

@@ -1,47 +1,122 @@
 import SwiftUI
 import MasonCore
 
-/// Saved approvals for the current project.
+/// The saved rules of the current project (docs/design/review-fixes.md §1): a row to add one, then the list.
 struct ApprovalsPane: View {
     @EnvironmentObject var model: AppModel
     @State private var rules: [ApprovalRules.Rule] = []
-
-    var workspace: String? { model.session?.workspace }
+    /// What the list says when its file can't be read.
+    @State private var unread: String?
+    @State private var refuses = false
+    @State private var edits = false
+    @State private var text = ""
+    /// What is wrong with the rule in the row.
+    @State private var problem: String?
 
     var body: some View {
         Form {
             Section {
-                if workspace == nil {
+                if model.session == nil {
                     Text("Open a project to see the rules saved for it.").foregroundStyle(.secondary)
-                } else if rules.isEmpty {
-                    Text("No saved rules. Choose Always Allow… on an approval to save one for this project.").foregroundStyle(.secondary)
+                } else {
+                    addRow
+                    if let unread {
+                        UnreadRules(problem: unread, folder: ApprovalRules.folder(DataHome.url))
+                    } else if rules.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("No saved rules")
+                            Text("Add one here, or choose Always allow… on a question to stop being asked for that command, folder or MCP tool in this project.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
+                ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
                     LabeledContent {
-                        Button("Revoke") { revoke(index) }
+                        Button("Revoke") { revoke(rule) }
                     } label: {
                         Text((rule.deny == true ? "Deny " : "Allow ") + rule.tool.replacingOccurrences(of: "_", with: " "))
-                        Text("when it starts with  \(rule.prefix)").font(.system(.caption, design: .monospaced))
+                        Text(rule.covers).font(.system(.caption, design: .monospaced))
                     }
                 }
             } header: {
-                Text("Saved approvals")
+                Text("Saved rules")
             } footer: {
-                Text("Things Mason may do in this project without asking. Rules only skip the question; they never widen the sandbox.")
+                Text("What Mason may do in this project without asking, and what it never does. Rules never widen the sandbox.")
             }
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
-        .onChange(of: model.selection) { _, _ in load() }
+        .onChange(of: model.selection) { _, _ in problem = nil; load() }
+        .onComingBack(perform: load)
     }
 
-    func load() { rules = workspace.map { ApprovalRules(workspace: $0).rules } ?? [] }
-    func revoke(_ index: Int) {
-        guard let workspace else { return }
-        var current = ApprovalRules(workspace: workspace)
-        guard index < current.rules.count else { return }
-        do { try current.remove(at: index) } catch { model.notice = model.describe(error) }
+    /// One row: what the rule does, what it is for, its text and Add rule. What is wrong with it shows under them.
+    var addRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker("What the rule does", selection: $refuses) {
+                    Text("Always allow").tag(false)
+                    Text("Always deny").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Picker("What the rule is for", selection: $edits) {
+                    Text("Commands").tag(false)
+                    Text("Edits").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                TextField(edits ? "A file or a folder in the project" : "The start of a command", text: $text, prompt: Text(edits ? "secrets/" : "git push"))
+                    .textFieldStyle(.roundedBorder).labelsHidden().autocorrectionDisabled()
+                    .font(.system(size: Size.ui, design: .monospaced))
+                    .onSubmit(add)
+                Button("Add rule", action: add)
+            }
+            if let problem {
+                Text(problem).font(.callout).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: text) { _, now in if !now.isEmpty { problem = nil } }
+        .onChange(of: edits) { _, _ in problem = nil }
+    }
+
+    func load() {
+        let saved = model.session.map { ApprovalRules(workspace: $0.listedProject) }
+        rules = saved?.rules ?? []
+        unread = saved?.problem
+    }
+
+    func add() {
+        guard let session = model.session else { return }
+        do {
+            let rule = try ApprovalRules.make(tool: edits ? EditRules.tool : "run_command", allow: !refuses, typed: text, project: session.workspace)
+            var saved = ApprovalRules(workspace: session.listedProject)
+            try saved.add(rule)
+            text = ""; problem = nil
+        } catch { problem = model.describe(error) }
         load()
+    }
+
+    func revoke(_ rule: ApprovalRules.Rule) {
+        guard let session = model.session else { return }
+        // `mason` changes the same list, so the rule is looked up again.
+        var saved = ApprovalRules(workspace: session.listedProject)
+        do {
+            try saved.mayChange()
+            if let index = saved.rules.firstIndex(of: rule) { try saved.remove(at: index) }
+        } catch { model.notice = model.describe(error) }
+        load()
+    }
+}
+
+/// Where something is listed while its file can't be read: what is wrong, and the folder it is in.
+struct UnreadRules: View {
+    let problem: String
+    let folder: URL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            UnreadFile(problem)
+            Text(SandboxPaths.shown(folder.path)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
     }
 }
 
@@ -100,12 +175,20 @@ struct ToolsPane: View {
     @State private var off: Set<String> = []
     @State private var internet = "ask"
     @State private var projectHosts: [String] = []
+    /// What the list of sites says when the project's saved rules can't be read.
+    @State private var unread: String?
     @State private var chatHosts: [String] = []
+    /// Why the project's policy, the internet settings, the sites Chat may read or the sandbox's choices can't be read.
+    @State private var unreadPolicy: String?
+    @State private var unreadInternet: String?
+    @State private var unreadProjects: String?
+    @State private var unreadSites: String?
+    @State private var unreadSandbox: String?
     @State private var sandbox = ProjectSandbox()
     @State private var blockHomeReads = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
     /// The project the sandbox choices belong to: a worktree session's project, not the worktree.
     var project: String? { model.session?.listedProject }
 
@@ -114,6 +197,7 @@ struct ToolsPane: View {
             if workspace == nil {
                 Text("Open a project to switch its tools on or off.").foregroundStyle(.secondary)
             }
+            if let unreadPolicy { UnreadFile(unreadPolicy) }
             ForEach(ToolCatalogue.groups, id: \.self) { group in
                 Section {
                     ForEach(ToolCatalogue.entries.filter { $0.group == group }, id: \.name) { tool in
@@ -129,13 +213,20 @@ struct ToolsPane: View {
             }
             McpSection()
             Section {
-                Picker("Internet", selection: Binding(get: { internet }, set: { setInternet($0) })) {
-                    ForEach(Array(NetworkSettings.modes.enumerated()), id: \.offset) { index, mode in
-                        Text(NetworkSettings.modeLabels[index]).tag(mode)
+                if let unreadInternet {
+                    UnreadRules(problem: unreadInternet + " It counts as off.", folder: home)
+                } else {
+                    Picker("Internet", selection: Binding(get: { internet }, set: { setInternet($0) })) {
+                        ForEach(Array(NetworkSettings.modes.enumerated()), id: \.offset) { index, mode in
+                            Text(NetworkSettings.modeLabels[index]).tag(mode)
+                        }
                     }
+                    Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
-                if projectHosts.isEmpty && chatHosts.isEmpty {
+                if let unreadProjects { UnreadRules(problem: unreadProjects, folder: home) }
+                if let unread {
+                    UnreadRules(problem: unread, folder: ApprovalRules.folder(home))
+                } else if projectHosts.isEmpty && chatHosts.isEmpty && unreadSites == nil {
                     Text("No host is always allowed.").foregroundStyle(.secondary)
                 }
                 ForEach(projectHosts, id: \.self) { host in
@@ -146,6 +237,7 @@ struct ToolsPane: View {
                         Text("Always allowed in this project")
                     }
                 }
+                if let unreadSites { UnreadFile(unreadSites) }
                 ForEach(chatHosts, id: \.self) { host in
                     LabeledContent {
                         Button("Remove") { forget(host, chat: true) }
@@ -160,6 +252,7 @@ struct ToolsPane: View {
                 Text(NetworkSettings.note + " The setting for this computer; a session can choose its own with /network.")
             }
             Section {
+                if let unreadSandbox { UnreadFile(unreadSandbox) }
                 Toggle(isOn: Binding(get: { sandbox.localServers }, set: { on in changeSandbox { $0.localServers = on } })) {
                     Text("Local servers")
                     Text("Commands may listen on this computer, and other commands and the browser may reach them")
@@ -169,7 +262,7 @@ struct ToolsPane: View {
                     Text("Block reading outside the project")
                     Text("Commands see only the project, the folders they may write and the system")
                 }
-                if project != nil && sandbox.writable.isEmpty && sandbox.unreadable.isEmpty && sandbox.environment.isEmpty {
+                if project != nil && unreadSandbox == nil && sandbox.writable.isEmpty && sandbox.unreadable.isEmpty && sandbox.environment.isEmpty {
                     Text("No other folders are writable.").foregroundStyle(.secondary)
                 }
                 ForEach(sandbox.writable, id: \.self) { folder in
@@ -205,6 +298,7 @@ struct ToolsPane: View {
         .formStyle(.grouped)
         .onAppear(perform: load)
         .onChange(of: model.selection) { _, _ in load() }
+        .onComingBack(perform: load)
     }
 
     func title(_ group: String) -> String {
@@ -233,10 +327,16 @@ struct ToolsPane: View {
     func load() {
         off = workspace.map { ToolCatalogue.disabled($0, home: home) } ?? []
         internet = NetworkSettings.mode(home: home)
-        projectHosts = model.session.map { NetworkSettings.alwaysAllowed(home: home, workspace: $0.workspace).sorted() } ?? []
+        projectHosts = model.session.map { NetworkSettings.alwaysAllowed(home: home, workspace: $0.listedProject).sorted() } ?? []
+        unread = model.session.flatMap { ApprovalRules(home: home, workspace: $0.listedProject).problem }
         chatHosts = NetworkSettings.chatHosts(home: home)
         sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
+        unreadPolicy = workspace.flatMap { Policies.problem(home: home, workspace: $0.project) }
+        unreadInternet = NetworkSettings.computerProblem(home: home)
+        unreadProjects = NetworkSettings.projectsProblem(home: home)
+        unreadSites = NetworkSettings.chatHostsProblem(home: home)
+        unreadSandbox = SandboxSettings.problem(home: home)
     }
 
     func changeSandbox(_ change: (inout ProjectSandbox) -> Void) {
@@ -272,7 +372,7 @@ struct ToolsPane: View {
     func forget(_ host: String, chat: Bool) {
         do {
             if chat { try NetworkSettings.removeChatHost(host, home: home) }
-            else if let session = model.session { try NetworkSettings.forget(host, home: home, workspace: session.workspace) }
+            else if let session = model.session { try NetworkSettings.forget(host, home: home, workspace: session.listedProject) }
         } catch { model.notice = model.describe(error) }
         load()
     }
@@ -282,13 +382,15 @@ struct ToolsPane: View {
 struct SkillsSection: View {
     @EnvironmentObject var model: AppModel
     @State private var skills: [SkillEntry] = []
+    /// Why the project's policy can't be read, which says what is switched off.
+    @State private var unread: String?
     @State private var viewing = false
     @State private var viewTitle = ""
     @State private var viewText = ""
     @State private var creating = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
-    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    var workspace: Workspace? { model.session.flatMap { try? Workspace($0) } }
 
     var body: some View {
         Section {
@@ -297,6 +399,7 @@ struct SkillsSection: View {
             } else if skills.isEmpty {
                 Text("No skills yet. A skill is .mason/skills/NAME/SKILL.md in the project.").foregroundStyle(.secondary)
             }
+            if let unread { UnreadFile(unread) }
             ForEach(Array(skills.enumerated()), id: \.offset) { _, skill in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -328,6 +431,7 @@ struct SkillsSection: View {
             Text("Instructions for particular kinds of work, as .mason/skills/NAME/SKILL.md (also .claude/skills and .agents/skills) and from bundles. Mason reads the one that fits before doing that work. A switch applies to this project.")
         }
         .onAppear(perform: load)
+        .onComingBack(perform: load)
         .onChange(of: model.selection) { _, _ in load() }
         .sheet(isPresented: $viewing) {
             VStack(alignment: .leading, spacing: 10) {
@@ -345,7 +449,10 @@ struct SkillsSection: View {
         }
     }
 
-    func load() { skills = workspace.map { Skills.all($0, home: home) } ?? [] }
+    func load() {
+        skills = workspace.map { Skills.all($0, home: home) } ?? []
+        unread = workspace.flatMap { Policies.problem(home: home, workspace: $0.project) }
+    }
 
     func show(_ skill: SkillEntry) {
         viewTitle = skill.file.path
@@ -364,6 +471,8 @@ struct SkillsSection: View {
 struct McpSection: View {
     @EnvironmentObject var model: AppModel
     @State private var servers: [McpServer] = []
+    /// Why the list can't be read.
+    @State private var unread: String?
     @State private var offered: [String: [McpTool]] = [:]
     @State private var asking: String?
     @State private var newName = ""
@@ -383,7 +492,7 @@ struct McpSection: View {
                         Button("Import") { importProject() }
                     }
                 }
-                if servers.isEmpty { Text("No MCP servers.").foregroundStyle(.secondary) }
+                if let unread { UnreadFile(unread) } else if servers.isEmpty { Text("No MCP servers.").foregroundStyle(.secondary) }
                 ForEach(servers, id: \.name) { server in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -391,6 +500,7 @@ struct McpSection: View {
                                 Text(server.name).fontWeight(.medium)
                                 Text(server.transport).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                 Text(server.tools.isEmpty ? "No tools allowed yet" : "May call: " + server.tools.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+                                if let names = McpEnvironment.names(server) { Text("Environment: " + names).font(.caption).foregroundStyle(.secondary) }
                             }
                             Spacer()
                             if server.executable == nil {
@@ -423,7 +533,7 @@ struct McpSection: View {
                 }
                 HStack {
                     TextField("Name", text: $newName).frame(width: 110)
-                    TextField("https://HOST/mcp, http://127.0.0.1:PORT/mcp, or the full path of a program and its arguments", text: $newAddress)
+                    TextField("https://HOST/mcp, http://127.0.0.1:PORT/mcp, or [--env NAME=VALUE] PROGRAM and its arguments", text: $newAddress)
                     Button("Add") { add() }.disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newAddress.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             } header: {
@@ -432,19 +542,20 @@ struct McpSection: View {
                 Text("Servers whose tools Mason may call. Every call shows its arguments and asks first, and a server on another computer asks before Mason first talks to it. Registered for all projects, in Mason's data folder.")
             }
             .onAppear(perform: load)
+            .onComingBack(perform: load)
             .onChange(of: model.selection) { _, _ in load() }
     }
 
     func load() {
-        do { servers = try Mcp.all(home: DataHome.url) } catch { model.notice = model.describe(error) }
+        servers = (try? Mcp.all(home: DataHome.url)) ?? []
+        unread = Mcp.problem(home: DataHome.url)
         importable = project.map { Mcp.importable($0, home: DataHome.url) } ?? []
     }
 
     /// Registers the project's .mcp.json servers, with no tools allowed yet.
     func importProject() {
         do {
-            let done = try Mcp.importServers(importable, home: DataHome.url)
-            if !done.skipped.isEmpty { model.notice = "Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", ") }
+            if let project { model.notice = try Mcp.importProject(project, home: DataHome.url) }
         } catch { model.notice = model.describe(error) }
         load()
     }
@@ -463,7 +574,7 @@ struct McpSection: View {
     /// Applies a change to the saved registrations and shows the result.
     func change(_ edit: (inout [McpServer]) -> Void) {
         do {
-            var all = try Mcp.all(home: DataHome.url)
+            var all = try Mcp.toChange(home: DataHome.url)
             edit(&all)
             try Mcp.save(all, home: DataHome.url)
         } catch { model.notice = model.describe(error) }
@@ -471,13 +582,10 @@ struct McpSection: View {
     }
 
     func add() {
-        let words = newAddress.split(separator: " ").map(String.init)
-        guard let first = words.first else { return }
-        let name = newName.trimmingCharacters(in: .whitespaces)
-        let server = first.hasPrefix("/") ? McpServer(name: name, executable: first, arguments: Array(words.dropFirst())) : McpServer(name: name, endpoint: first)
         do {
+            let server = try McpEnvironment.typed([newName.trimmingCharacters(in: .whitespaces)] + McpEnvironment.words(newAddress))
             try Mcp.validate(server)
-            var all = try Mcp.all(home: DataHome.url)
+            var all = try Mcp.toChange(home: DataHome.url)
             all.append(server)
             try Mcp.save(all, home: DataHome.url)
             newName = ""; newAddress = ""
@@ -500,19 +608,25 @@ struct McpSection: View {
 struct SchedulesPane: View {
     @EnvironmentObject var model: AppModel
     @State private var schedules: [Schedule] = []
+    /// Those whose project folder is gone.
+    @State private var gone: Set<UUID> = []
+    /// What to show when the list can't be read.
+    @State private var unreadable: String?
     @State private var newSchedule = ""
 
     var body: some View {
         Form {
             Section {
-                if schedules.isEmpty { Text("No schedules. Add one below; it will work in the current project with the model that is running now.").foregroundStyle(.secondary) }
+                if let unreadable { Text(unreadable).foregroundStyle(.secondary).help(DataHome.url.path) }
+                else if schedules.isEmpty { Text("No schedules. Add one below; it will work in the current project with the model that is running now.").foregroundStyle(.secondary) }
                 ForEach(schedules) { schedule in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(schedule.name).fontWeight(.medium)
                             Text("\(schedule.summary)  ·  \(schedule.auto ? "Auto" : "Plan")  ·  \(URL(fileURLWithPath: schedule.workspace).lastPathComponent)").font(.caption).foregroundStyle(.secondary)
                             Text(schedule.prompt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            if !schedule.lastOutcome.isEmpty { Text("Last run: \(schedule.lastOutcome)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                            if gone.contains(schedule.id) { Text(Schedules.folderGone + ": " + schedule.workspace).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                            else if !schedule.lastOutcome.isEmpty { Text("Last run: \(schedule.lastOutcome)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         }
                         Spacer()
                         Button("Run Now") { model.scheduleCommand("run " + schedule.name) }
@@ -535,7 +649,11 @@ struct SchedulesPane: View {
         .onAppear(perform: load)
     }
 
-    func load() { schedules = Schedules.load(home: DataHome.url) }
+    func load() {
+        do { schedules = try Schedules.read(home: DataHome.url); unreadable = nil }
+        catch { schedules = []; unreadable = model.describe(error) }
+        gone = Set(schedules.filter { !Schedules.folderThere($0) }.map(\.id))
+    }
 
     /// Runs a /schedule command quietly; problems are shown, successes show in the list.
     func run(_ arguments: String) {
@@ -550,5 +668,22 @@ struct SchedulesPane: View {
         let before = schedules.count
         run("add " + text)
         if schedules.count > before { newSchedule = "" }
+    }
+}
+
+/// Why a file Mason saved can't be read, where its content would be (docs/design/review-fixes.md §26).
+struct UnreadFile: View {
+    let words: String
+    init(_ words: String) { self.words = words }
+
+    var body: some View {
+        Text(words).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+}
+
+extension View {
+    /// Reads again when the user comes back to Mason: the file may have been put right in another program.
+    func onComingBack(perform read: @escaping () -> Void) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in read() }
     }
 }

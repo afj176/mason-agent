@@ -12,16 +12,14 @@ public sealed partial class MainWindow
 {
     readonly DispatcherTimer backgroundTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     CodeBackground.Watcher? backgroundWatcher;
+    /// <summary>How many background runs work now, in any project. An update waits for them.</summary>
+    int backgroundAtWork;
     /// <summary>The run the Background panel should open on (set by a notification), or null.</summary>
     Guid? backgroundFocus;
     /// <summary>Opens the Background panel on one run; assigned by the code workspace.</summary>
     Action<Guid>? openBackgroundRun;
-    /// <summary>Opens a background run's thread read-only in a viewer tab, beside a foreground run that keeps going.</summary>
-    Action<CodeSession>? openRunBeside;
     /// <summary>Opens the Background list for the current project (from Project settings, like macOS and Linux).</summary>
     Action? openBackgroundList;
-    /// <summary>Whether a foreground run is going, so switching sessions would interrupt nothing but is not allowed.</summary>
-    bool ForegroundBusy => codeOperation != null;
 
     /// <summary>A background run's own thread, read-only, in a tab of the current session: your requests, the replies
     /// and the Worked cards with their steps. It follows the run live.</summary>
@@ -55,7 +53,7 @@ public sealed partial class MainWindow
         entry.Refresh = Render;
         Render();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) => entry.Refresh?.Invoke();
+        timer.Tick += (_, _) => WindowWork.Run(() => entry.Refresh?.Invoke());
         host.Loaded += (_, _) => timer.Start(); host.Unloaded += (_, _) => timer.Stop();
         timer.Start();
         entry.ReleaseBrowser += () => timer.Stop();
@@ -65,7 +63,7 @@ public sealed partial class MainWindow
     /// running one that serves the same file; Mason never starts or stops a model for it.</summary>
     TaskModelOptions BackgroundModels(CodeSession session, Guid mainId)
     {
-        var choices = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? [];
+        var choices = ModelChoices().Choices;
         TaskModelConnection Binding(Guid selectedId)
         {
             var profile = choices.SingleOrDefault(p => p.Id == selectedId) ?? throw new InvalidOperationException("A selected model connection was removed.");
@@ -77,6 +75,9 @@ public sealed partial class MainWindow
         }
         return new TaskModelOptions(Binding(mainId), CodeThinking.ForCode(session));
     }
+
+    /// <summary>What a notification about a session carries: a click on it opens that session.</summary>
+    static string NotifiedSession(CodeSession session) => "session=" + session.Id.ToString("N");
 
     /// <summary>B3 and B5: every second, copies background runs into the session list and tells the user when one is done or
     /// needs an OK. <paramref name="synced"/> gets the sessions that changed.</summary>
@@ -97,19 +98,28 @@ public sealed partial class MainWindow
         });
         Notifications.Invoked += argument =>
         {
-            if (!argument.StartsWith("background=", StringComparison.Ordinal) || !Guid.TryParseExact(argument["background=".Length..], "N", out var id)) return;
-            DispatcherQueue.TryEnqueue(() => { Activate(); openBackgroundRun?.Invoke(id); });
+            int at = argument.IndexOf('=');
+            if (at < 0 || argument[..at] is not ("background" or "session") || !Guid.TryParseExact(argument[(at + 1)..], "N", out var id)) return;
+            bool background = argument.StartsWith("background", StringComparison.Ordinal);
+            DispatcherQueue.Later(() =>
+            {
+                Activate();
+                if (background) { openBackgroundRun?.Invoke(id); return; }
+                try { if (store.Find(id) is { } about) openCodeSession?.Invoke(about); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            });
         };
         // The folder is looked at off the UI thread each second; while a run is active or after a task's status file
         // changed, the journals are read off the UI thread too, and only copying them into the sessions happens here.
         bool checking = false; string? seen = null;
-        backgroundTimer.Tick += async (_, _) =>
+        backgroundTimer.Tick += async (_, _) => await WindowWork.Run(async () =>
         {
             if (checking) return;
             checking = true;
             try
             {
                 var (stamp, active) = await Task.Run(() => BackgroundStamp(Store.Root));
+                backgroundAtWork = active ? await Task.Run(() => CodeBackground.AtWork(tasks)) : 0;
                 if (!active && stamp == seen) return;
                 seen = stamp;
                 var updates = await Task.Run(() => CodeBackground.ReadUpdates(store, tasks));
@@ -119,7 +129,7 @@ public sealed partial class MainWindow
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
             finally { checking = false; }
-        };
+        });
         backgroundTimer.Start();
         Closed += (_, _) => backgroundTimer.Stop();
     }
@@ -157,7 +167,7 @@ public sealed partial class MainWindow
         var list = new StackPanel { Spacing = 10 };
         var message = CodeNote("");
         Guid? open = backgroundFocus; backgroundFocus = null;
-        string signature = "";
+        string signature = ""; bool discarding = false;
         // The Done card's file list is read once per opened run; the checkboxes keep their state across refreshes.
         var cards = new Dictionary<Guid, (StackPanel Body, Dictionary<string, CheckBox> Picks)>();
 
@@ -189,21 +199,14 @@ public sealed partial class MainWindow
             var name = Text(spec.Name, 14); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; name.TextTrimming = TextTrimming.CharacterEllipsis; name.MaxLines = 1;
             var head = Toolbar(name, Pill(state, PillTone(state)));
             var line = Muted(CodeBackground.Line(status) + (spec.Branch != null ? " · in worktree " + spec.Branch : spec.Warning != null ? " · " + spec.Warning : ""), 12);
-            line.TextWrapping = TextWrapping.Wrap; line.MaxLines = 3;
+            line.TextWrapping = TextWrapping.Wrap; line.MaxLines = 3; line.TextTrimming = TextTrimming.CharacterEllipsis;
             var body = new StackPanel { Spacing = 8 };
             body.Children.Add(head); body.Children.Add(line);
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             void OpenRun()
             {
                 var mine = status.Session is { } mirror ? codeStore?.Find(mirror) : null;
-                if (mine == null) { message.Text = "The run's session is still being added to the list. Try again in a moment."; return; }
-                // A foreground run cannot be left mid-way, so the background run opens read-only in a tab beside it.
-                if (ForegroundBusy)
-                {
-                    if (openRunBeside == null) { message.Text = "Mason is running a request in this window. Open the run when it has finished."; return; }
-                    openRunBeside(mine); message.Text = "Opened read-only in a tab, because a request is running here. Switch to it fully when that request has finished.";
-                    return;
-                }
+                if (mine == null) { message.Text = tasks.IsSessionDeleted(id) ? CodeBackground.SessionDeleted : "The run's session is still being added to the list. Try again in a moment."; return; }
                 openCodeSession?.Invoke(mine);
             }
             if (state == CodeBackground.NeedsOk && status.Decision is { } pending)
@@ -277,8 +280,8 @@ public sealed partial class MainWindow
             };
             var discard = Button("Discard", async (_, _) =>
             {
-                if (dialogOpen) return;
-                dialogOpen = true;
+                if (discarding) return;
+                discarding = true;
                 try
                 {
                     var confirm = new ContentDialog
@@ -287,7 +290,7 @@ public sealed partial class MainWindow
                         Content = CodeNote(spec.Branch != null ? "Removes the worktree " + spec.Workspace + " and the branch " + spec.Branch + ". Changes you did not apply are lost." : "Removes it from this list. Its edits stay in your project folder."),
                         PrimaryButtonText = "Discard", CloseButtonText = "Keep it", DefaultButton = ContentDialogButton.Close
                     };
-                    if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+                    if (await ShowDialog(confirm) != ContentDialogResult.Primary) return;
                     await CodeBackground.Discard(tasks, id, entry.Cancellation.Token);
                     if (status.Session is { } mirror && codeStore?.Find(mirror) is { } mirrored && mirrored.State is not ("Running" or "Awaiting review") && spec.Branch != null)
                         try { codeStore.Delete(mirrored.Id); } catch (Exception e) when (e is IOException or InvalidOperationException) { }
@@ -295,7 +298,7 @@ public sealed partial class MainWindow
                     open = null; signature = ""; Refresh();
                 }
                 catch (Exception e) { message.Text = e.Message; }
-                finally { dialogOpen = false; }
+                finally { discarding = false; }
             });
             body.Children.Add(Row(apply, Button("Open the run", (_, _) => openRun()), discard));
             body.Children.Add(result);
@@ -327,27 +330,25 @@ public sealed partial class MainWindow
         }
         var startTerminal = Button("Start workspace terminal", async (_, _) =>
         {
-            if (dialogOpen) return;
-            dialogOpen = true;
-            try
+            if (session.Mode != "build" || session.Permission < CodePermission.Auto) { message.Text = "Select Auto in Build to start a workspace terminal."; return; }
+            var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
+            var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
+            await Form("Start a terminal", Stack(executable, args), "Start", () =>
             {
-                if (session.Mode != "build" || session.Permission < CodePermission.Auto) throw new InvalidOperationException("Select Auto in Build to start a workspace terminal.");
-                var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
-                var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
-                var dialog = new ContentDialog { Title = "Start a terminal", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Content = Stack(executable, args), PrimaryButtonText = "Start", CloseButtonText = "Cancel" };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-                var command = new TerminalLaunch(executable.Text.Trim(), System.Text.Json.JsonSerializer.Deserialize<string[]>(args.Text) ?? [], ".");
+                string[] given;
+                try { given = System.Text.Json.JsonSerializer.Deserialize<string[]>(args.Text) ?? []; }
+                catch (System.Text.Json.JsonException) { throw new ArgumentException("Write the arguments as a list, for example [\"/D\",\"/Q\"]."); }
+                var command = new TerminalLaunch(executable.Text.Trim(), given, ".");
                 tasks.Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), session.Workspace, "Terminal · " + command.Executable, "", "terminal", CodePermission.Auto, terminal: command);
                 RefreshTerminals();
-            }
-            catch (Exception e) { message.Text = e.Message; }
-            finally { dialogOpen = false; }
+            });
         });
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) => { Refresh(); RefreshTerminals(); };
+        void Follow() => WindowWork.Run(() => { Refresh(); RefreshTerminals(); });
+        timer.Tick += (_, _) => Follow();
         var page = Stack(Heading("Background"), CodeNote(CodeBackground.Caption), list, message, terminalArea, startTerminal);
         page.Padding = new Thickness(18);
-        page.Loaded += (_, _) => { Refresh(); RefreshTerminals(); timer.Start(); };
+        page.Loaded += (_, _) => { Follow(); timer.Start(); };
         page.Unloaded += (_, _) => timer.Stop();
         entry.Refresh = () => { if (backgroundFocus is { } focus) { open = focus; backgroundFocus = null; } signature = ""; Refresh(); };
         return CodeScroll(page);
@@ -357,10 +358,12 @@ public sealed partial class MainWindow
     async Task ReviewBackground(LocalTasks tasks, Guid id, TaskDecision request, TextBlock message, Action refresh)
     {
         if (dialogOpen) return;
-        dialogOpen = true;
         try
         {
-            var body = Stack(CodeNote(request.Approval.Description), CodeNote(request.Approval.Detail));
+            // The whole request, as a question in the thread shows it: a dialog scrolls, so nothing is left out.
+            var asked = new TextBlock { Text = CodeVisible.Text(request.Approval.Description), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+            if (CodeCommandRules.IsCommandTool(request.Approval.Tool)) { asked.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"); asked.FontSize = 12.5; }
+            var body = Stack(asked, CodeNote(CodeVisible.Text(request.Approval.Detail)));
             if (request.Approval.Jpeg is { } jpeg)
             {
                 using var bytes = new MemoryStream(Convert.FromBase64String(jpeg)); using var stream = bytes.AsRandomAccessStream();
@@ -377,7 +380,7 @@ public sealed partial class MainWindow
                 if (choices.Length == 3) { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = choices[2]; }
                 else { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = "Later"; }
             }
-            var result = await dialog.ShowAsync();
+            if (await ShowDialog(dialog) is not { } result) return;
             if (choices.Length is 2 or 3)
             {
                 int chosen = result switch { ContentDialogResult.Primary => 0, ContentDialogResult.Secondary => 1, _ => choices.Length == 3 ? 2 : -1 };
@@ -387,6 +390,5 @@ public sealed partial class MainWindow
             refresh();
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException) { message.Text = e.Message; }
-        finally { dialogOpen = false; }
     }
 }

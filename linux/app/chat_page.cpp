@@ -2,6 +2,7 @@
 // 720 px column of request bubbles and plain replies, and the same request box as a session. Attach, Options and
 // Tools live in its + menu; New chat and Delete chat in ⋯.
 #include "window.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,8 +16,7 @@ namespace {
 Gtk::Label* wrapped(const std::string& text) {
     auto* label = Gtk::make_managed<Gtk::Label>(text);
     label->set_xalign(0);
-    label->set_wrap(true);
-    label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+    wrap_text(*label);
     label->set_selectable(true);
     label->set_can_focus(false);
     return label;
@@ -118,13 +118,19 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     auto keys = Gtk::EventControllerKey::create();
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType state) {
         if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && (state & Gdk::ModifierType::CONTROL_MASK) == Gdk::ModifierType::CONTROL_MASK) {
-            send_.activate();
+            // Now, not after the button's animation, by when another chat could be in view.
+            g_signal_emit_by_name(send_.gobj(), "clicked");
             return true;
         }
         return false;
     }, false);
     draft_.add_controller(keys);
-    draft_.get_buffer()->signal_changed().connect([this] { refresh_buttons(); });
+    draft_.get_buffer()->signal_changed().connect([this] {
+        if (showing_draft_) return;
+        // What is typed belongs to its chat, and is there again when that one is opened (docs/design/review-fixes.md §18).
+        controller_.drafts[box_shown_].text = draft_.get_buffer()->get_text();
+        refresh_buttons();
+    });
     auto* draft_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
     draft_scroll->set_child(draft_);
     draft_scroll->set_min_content_height(40);
@@ -157,10 +163,12 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     attach_.add_css_class("flat");
     attach_.add_css_class("plus-row");
     send_.signal_clicked().connect([this] {
-        const std::string text = draft_.get_buffer()->get_text();
-        if (trim(text).empty() && controller_.chat_attachments.empty()) return;
-        draft_.get_buffer()->set_text("");
-        controller_.send_chat(text);
+        // One that can't be sent stays in the box.
+        const std::string box = box_shown_;
+        if (!controller_.send_chat(draft_.get_buffer()->get_text())) return;
+        controller_.drafts[box].text.clear();
+        show_draft();
+        refresh_buttons();
     });
     stop_.signal_clicked().connect([this] { controller_.stop_chat(); });
     // The + menu: Attach files…, Options and Tools, one row each.
@@ -312,23 +320,20 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     composer->append(attachments_);
     composer->append(*draft_overlay);
     composer->append(*buttons);
-    // Above the box, as in a session: the held message while a model loads, and the no-model line
-    // (docs/design/small-model-harness.md §7).
-    for (Gtk::Label* words : {&held_text_, &gate_text_}) {
+    // Above the box, as in a session: the held message while a model loads or another chat is answered, and the no-model
+    // line (docs/design/small-model-harness.md §7).
+    for (Gtk::Label* words : {&held_text_, &gate_text_, &context_text_}) {
         words->add_css_class("held-note");
         words->set_xalign(0);
         words->set_hexpand(true);
         words->set_wrap(true);
     }
-    held_text_.set_text(Controller::kHeldNote);
-    auto* cancel_load = Gtk::make_managed<Gtk::Button>("Cancel");
-    cancel_load->add_css_class("header-button");
-    cancel_load->set_valign(Gtk::Align::CENTER);
-    cancel_load->set_tooltip_text("Stop loading the model");
-    cancel_load->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.cancel_load(); }); });
+    held_cancel_.add_css_class("header-button");
+    held_cancel_.set_valign(Gtk::Align::CENTER);
+    held_cancel_.signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.cancel_held(true); }); });
     held_row_.add_css_class("held-row");
     held_row_.append(held_text_);
-    held_row_.append(*cancel_load);
+    held_row_.append(held_cancel_);
     held_row_.set_visible(false);
     gate_load_.add_css_class("suggested-action");
     gate_load_.set_valign(Gtk::Align::CENTER);
@@ -341,9 +346,11 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     gate_row_.append(gate_load_);
     gate_row_.append(gate_models_);
     gate_row_.set_visible(false);
+    context_text_.set_visible(false);
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
     composer_stack->append(gate_row_);
+    composer_stack->append(context_text_);
     composer_stack->append(*composer);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 720);
@@ -384,7 +391,7 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
         });
         actions->add_action("delete", [this] {
             Glib::signal_idle().connect_once([this] {
-                if (const ChatConversation* current = controller_.chat()) controller_.remove_chat(current->id);
+                if (const ChatConversation* current = controller_.chat()) controller_.delete_chat(current->id);
             });
         });
         more_.set_menu_model(model);
@@ -419,15 +426,28 @@ void ChatPage::choose_files() {
     else dialog->open_multiple(done);
 }
 
+void ChatPage::show_draft() {
+    const std::string box = controller_.chat_box();
+    // What was typed while there was no chat goes in the first one.
+    if (box_shown_ == message_box::of_chat("")) controller_.drafts.move(box_shown_, box);
+    const std::string& typed = controller_.chat_draft().text;
+    if (box == box_shown_ && typed == draft_.get_buffer()->get_text().raw()) return;
+    showing_draft_ = true;
+    show_typed(draft_, typed, box == box_shown_);
+    showing_draft_ = false;
+    box_shown_ = box;
+}
+
 void ChatPage::refresh_buttons() {
-    const bool running = controller_.chat_running;
+    const bool running = controller_.answering_here();
+    const std::vector<ChatAttachment>& files = controller_.chat_draft().files;
     const bool has_chat = controller_.chat() != nullptr;
     send_.set_visible(!running);
     stop_.set_visible(running);
     // No model to answer: the draft is kept and Send waits (docs/design/small-model-harness.md §7).
-    send_.set_sensitive(has_chat && !gate_.blocks() && (!trim(draft_.get_buffer()->get_text()).empty() || !controller_.chat_attachments.empty()));
+    send_.set_sensitive(has_chat && !gate_.blocks() && (!trim(draft_.get_buffer()->get_text()).empty() || !files.empty()));
     send_.set_tooltip_text(gate_.blocks() ? gate_.text() : "Send (Ctrl+Enter)");
-    attach_.set_sensitive(has_chat && !running && controller_.chat_attachments.size() < ChatAttachment::kMaxPerMessage);
+    attach_.set_sensitive(has_chat && !running && files.size() < ChatAttachment::kMaxPerMessage);
     options_.set_sensitive(has_chat && !running);
     if (const ChatConversation* current = controller_.chat()) {
         // The popover shows the selected chat's own settings; it is filled when the chat or its settings change, not while typing.
@@ -456,7 +476,8 @@ void ChatPage::refresh_buttons() {
     const bool can_call = controller_.chat_calls_tools();
     const ChatConversation* current = controller_.chat();
     const bool online = !controller_.home().empty() && network_settings::web(controller_.home());
-    const std::string tools_print = (current ? current->id + (current->web ? "w" : "-") + (current->skills ? "s" : "-") + (current->mcp ? "m" : "-") : std::string("none")) + (can_call ? "c" : "-") + (online ? "o" : "-");
+    const std::string offline = online ? "" : network_settings::chat_note(controller_.home());
+    const std::string tools_print = (current ? current->id + (current->web ? "w" : "-") + (current->skills ? "s" : "-") + (current->mcp ? "m" : "-") : std::string("none")) + (can_call ? "c" : "-") + offline;
     if (tools_print != tools_shown_) {
         tools_shown_ = tools_print;
         tools_updating_ = true;
@@ -467,7 +488,7 @@ void ChatPage::refresh_buttons() {
         int on = current ? (current->web && online ? 1 : 0) + (current->skills ? 1 : 0) + (current->mcp ? 1 : 0) : 0;
         tools_.set_label(can_call && current ? "Tools " + std::to_string(on) : "Tools");
         tools_subtitle_.set_text("This chat · " + std::to_string(on) + " on");
-        tools_note_.set_text(!can_call ? chat::kNoTools : online ? "Chat never reads your files or runs commands." : "The internet is off on this computer, so the web tools are not offered. Change it in Settings, under Internet.");
+        tools_note_.set_text(!can_call ? chat::kNoTools : online ? "Chat never reads your files or runs commands." : offline);
         tools_.set_tooltip_text(can_call ? "What this chat may use: the web, skills and your MCP servers" : chat::kNoTools);
     }
     tools_web_.set_sensitive(can_call && online && !running);
@@ -512,7 +533,7 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     card->add_css_class("approval-card");
     auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
     top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
-    auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
+    auto* heading = Gtk::make_managed<Gtk::Label>(visible::text(request.title));
     heading->set_xalign(0);
     heading->set_wrap(true);
     heading->set_hexpand(true);
@@ -520,7 +541,7 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     top->append(*heading);
     card->append(*top);
     if (!request.detail.empty()) {
-        auto* detail = text_label(utf8_prefix(request.detail, 1200));
+        auto* detail = text_label(visible::text(visible::part(request.detail, 1200)));
         detail->add_css_class("dim-label");
         if (request.tool != "network") detail->add_css_class("monospace");
         card->append(*detail);
@@ -528,14 +549,15 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     auto* once = Gtk::make_managed<Gtk::Button>("Once");
     once->add_css_class("suggested-action");
-    once->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::Once); });
+    const auto counts = answers_count(*card);
+    once->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::Once); });
     auto* always = Gtk::make_managed<Gtk::Button>("Always");
     always->set_tooltip_text(request.tool == "network" ? "Keep this host for every chat on this computer" : "Keep this call allowed in Chat");
-    always->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::Always); });
+    always->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::Always); });
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     auto* no = Gtk::make_managed<Gtk::Button>("No");
-    no->signal_clicked().connect([this] { controller_.answer_chat(ChatAnswer::No); });
+    no->signal_clicked().connect([this, counts] { if (counts()) controller_.answer_chat(ChatAnswer::No); });
     buttons->append(*once);
     buttons->append(*always);
     buttons->append(*spacer);
@@ -563,7 +585,7 @@ void ChatPage::refresh() {
             remove->set_tooltip_text("Delete this chat");
             gtk_accessible_update_property(GTK_ACCESSIBLE(remove->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Delete chat " + chat.title).c_str(), -1);
             const std::string id = chat.id;
-            remove->signal_clicked().connect([this, id] { controller_.remove_chat(id); });
+            remove->signal_clicked().connect([this, id] { controller_.delete_chat(id); });
             auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
             line->append(*title);
             line->append(*remove);
@@ -576,13 +598,15 @@ void ChatPage::refresh() {
         updating_ = false;
     }
 
-    // ---- attachments waiting to be sent ----
+    // ---- what is typed, and attachments waiting to be sent ----
+    show_draft();
+    const std::vector<ChatAttachment>& files = controller_.chat_draft().files;
     std::string attachment_print;
-    for (const ChatAttachment& file : controller_.chat_attachments) attachment_print += file.name + "|";
+    for (const ChatAttachment& file : files) attachment_print += file.name + "|";
     if (attachment_print != attachments_shown_) {
         attachments_shown_ = attachment_print;
         clear(attachments_);
-        for (const ChatAttachment& file : controller_.chat_attachments) {
+        for (const ChatAttachment& file : files) {
             auto* chip = Gtk::make_managed<Gtk::Button>("📎 " + file.name + "  ✕");
             chip->add_css_class("flat");
             chip->add_css_class("caption");
@@ -591,18 +615,21 @@ void ChatPage::refresh() {
             chip->signal_clicked().connect([this, name] { controller_.detach_from_chat(name); });
             attachments_.append(*chip);
         }
-        attachments_.set_visible(!controller_.chat_attachments.empty());
+        attachments_.set_visible(!files.empty());
     }
 
     // ---- conversation ----
     // The saved messages' widgets are kept; new messages are added after them; the answer being written is one live
     // part at the end, updated row by row (docs/design/live-runs.md).
     const ChatConversation* chat = controller_.chat();
+    const bool answering = controller_.answering_here();
     const std::string chat_id = chat ? chat->id : "none";
     const size_t count = chat ? chat->messages.size() : 0;
-    const bool hint = (!chat || chat->messages.size() <= 1) && !controller_.chat_running;
+    const bool hint = (!chat || chat->messages.size() <= 1) && !answering;
     const std::string start = chat_id + (hint ? "|hint" : "");
-    if (start != shown_chat_ || count < shown_messages_) {
+    // A question that got no answer takes in the next message, so the last one on the page may have more in it now.
+    const bool more = shown_messages_ > 0 && shown_messages_ <= count && chat->messages[shown_messages_ - 1].content != shown_last_;
+    if (start != shown_chat_ || count < shown_messages_ || more) {
         shown_chat_ = start;
         shown_messages_ = 0;
         live_box_ = nullptr;
@@ -623,13 +650,15 @@ void ChatPage::refresh() {
         }
         Glib::signal_idle().connect_once([this] { scroll_to_latest(); });
     }
-    const bool failed = !controller_.chat_running && chat && !chat->messages.empty() && chat->messages.back().role == "user";
+    const bool failed = !answering && chat && !chat->messages.empty() && chat->messages.back().role == "user";
+    // Why there is no answer is known for the chat answered last.
+    const std::string problem = chat && chat->id == controller_.running_chat ? controller_.chat_problem : "";
     std::string live_print;
-    if (controller_.chat_running) live_print = "run|" + controller_.chat_sending + "|" + (controller_.chat_approval ? controller_.chat_approval->title : "");
-    else if (failed) live_print = "failed|" + controller_.chat_problem;
+    if (answering) live_print = "run|" + controller_.chat_sending + "|" + (controller_.chat_approval ? std::to_string(controller_.chat_approval->number) : "");
+    else if (failed) live_print = "failed|" + problem;
     if (count > shown_messages_ || live_print != live_shown_) {
         // The live part goes before the saved messages that now hold it are added; an approval changes only its card.
-        const bool same_run = live_box_ && controller_.chat_running && count == shown_messages_ && starts_with(live_shown_, "run|" + controller_.chat_sending + "|");
+        const bool same_run = live_box_ && answering && count == shown_messages_ && starts_with(live_shown_, "run|" + controller_.chat_sending + "|");
         if (live_box_ && !same_run) {
             transcript_.remove(*live_box_);
             live_box_ = nullptr;
@@ -646,10 +675,11 @@ void ChatPage::refresh() {
         if (Gtk::Widget* made = message_widget(*chat, i)) transcript_.append(*made);
     }
     shown_messages_ = count;
+    shown_last_ = count > 0 ? chat->messages.back().content : "";
     if (!live_box_ && !live_print.empty()) {
         live_shown_ = live_print;
         live_box_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 16);
-        if (controller_.chat_running) {
+        if (answering) {
             // The message being answered, until the saved conversation holds it, then the answer as it is written.
             if (!trim(controller_.chat_sending).empty()) live_box_->append(*request_bubble(controller_.chat_sending));
             live_view_ = std::make_unique<LiveView>(true, chat_tables);
@@ -663,7 +693,7 @@ void ChatPage::refresh() {
             // The question was saved but no answer came back.
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
             row->append(*pose_picture(pose::failed, 28, "no answer"));
-            auto* note = wrapped(controller_.chat_problem.empty() ? "No answer arrived. Send the message again to retry." : "No answer arrived: " + controller_.chat_problem);
+            auto* note = wrapped(problem.empty() ? "No answer arrived. Send the message again to retry." : "No answer arrived: " + problem);
             note->add_css_class("error");
             note->set_hexpand(true);
             row->append(*note);
@@ -675,12 +705,22 @@ void ChatPage::refresh() {
     refresh_buttons();
 }
 
+bool ChatPage::says(const std::string& problem) const {
+    return !problem.empty() && (live_shown_ == "failed|" + problem || (context_text_.get_visible() && context_text_.get_text().raw() == problem));
+}
+
 void ChatPage::refresh_gate() {
     gate_ = controller_.send_gate();
     const bool loading = gate_.kind == models_view::SendGate::Kind::Loading;
-    held_row_.set_visible(loading && controller_.chat() != nullptr);
+    const std::string held = controller_.held_line(true);
+    held_row_.set_visible(!held.empty() && controller_.chat() != nullptr);
+    held_text_.set_text(held);
+    held_cancel_.set_tooltip_text(loading ? "Keep the message in the box and stop loading the model" : "Keep the message in the box");
     const bool blocked = gate_.blocks() && controller_.chat() != nullptr;
     gate_row_.set_visible(blocked);
+    const std::string line = blocked || !held.empty() ? "" : controller_.chat_line();
+    context_text_.set_visible(!line.empty());
+    context_text_.set_text(line);
     if (!blocked) return;
     gate_text_.set_text(gate_.text());
     const bool known = gate_.kind == models_view::SendGate::Kind::StoppedKnown;
@@ -765,11 +805,11 @@ void ChatPage::scroll_to_latest() {
 }
 
 void ChatPage::live_frame() {
-    if (live_view_ && controller_.chat_running) live_view_->update(controller_.chat_turn);
+    if (live_view_ && controller_.answering_here()) live_view_->update(controller_.chat_turn);
 }
 
 void ChatPage::live_tick() {
-    if (live_view_ && controller_.chat_running) live_view_->tick(controller_.chat_turn);
+    if (live_view_ && controller_.answering_here()) live_view_->tick(controller_.chat_turn);
 }
 
 }  // namespace mason::app

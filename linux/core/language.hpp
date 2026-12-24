@@ -129,9 +129,15 @@ const Language* language_for(const std::string& kind);
 fs::path folder(const fs::path& home = data_home());
 /// The language server for a file of this kind, when one is installed. `language-servers.json` in Mason's data
 /// folder and `MASON_LANGUAGE_SERVERS` can name one for any extension, as JSON such as {"zig": ["/opt/zls/zls"]}.
-std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home = data_home());
+/// Here and below, a program that came with `project` is not taken for an installed one (programs.hpp).
+std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home = data_home(), const std::string& project = "");
+/// How such a line begins: a script reads it on stderr, apart from the answers.
+inline constexpr const char* kNamedServers = "The list of language servers";
+/// What to say when `language-servers.json` or an entry in it can't be read: "The list of language servers could not be
+/// read: language-servers.json." Empty when all of it can, or there is none.
+std::string problem(const fs::path& home = data_home());
 /// True when some language server is installed, so the tool is worth offering.
-bool available();
+bool available(const std::string& project = "");
 
 std::string frame(const json& message);
 /// The whole messages at the start of what a server wrote, and how many bytes they took.
@@ -149,13 +155,13 @@ std::string errors(const Workspace& workspace, const LanguageServer& server, con
 /// What Jedi or the TypeScript compiler, which ship with Mason, report for a file that was just written.
 std::string built_in_errors(const Workspace& workspace, const std::string& path, const CancelToken& cancel = nullptr);
 
-LanguageState state(const Language& language, const fs::path& home = data_home());
+LanguageState state(const Language& language, const fs::path& home = data_home(), const std::string& project = "");
 /// The same state in words for a settings row, and whether an Install button belongs beside it.
-std::pair<std::string, bool> described(const Language& language, const fs::path& home = data_home());
+std::pair<std::string, bool> described(const Language& language, const fs::path& home = data_home(), const std::string& project = "");
 /// The languages with files in the project.
 std::vector<const Language*> present(const Workspace& workspace);
 /// Installs a language's server with the language's own tool. Nothing is installed without this being called.
-std::string install(const Language& language, const fs::path& home = data_home());
+std::string install(const Language& language, const fs::path& home = data_home(), const std::string& project = "");
 /// The /languages command, shared by the command line and the app. `workspace` may be null.
 std::string command(const std::string& rest, const Workspace* workspace, const fs::path& home = data_home());
 extern const char* const kHelp;

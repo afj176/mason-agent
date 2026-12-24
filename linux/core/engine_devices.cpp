@@ -1,10 +1,11 @@
 #include "engine_devices.hpp"
+#include "programs.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <mutex>
-#include <regex>
 
 #include <unistd.h>
 
@@ -15,15 +16,9 @@ namespace {
 constexpr double kMiB = 1048576.0;
 constexpr std::chrono::seconds kFresh{15}, kLimit{15};
 
-/// A program on the PATH or in the usual folder, looked up once: without it, no program is started for a reading.
-bool has_nvidia_smi() {
-    static const bool found = [] {
-        const char* search = std::getenv("PATH");
-        for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
-            if (::access((folder + "/nvidia-smi").c_str(), X_OK) == 0) return true;
-        }
-        return ::access("/usr/bin/nvidia-smi", X_OK) == 0;
-    }();
+/// Looked up once: without it, no program is started for a reading.
+const std::string& nvidia_smi() {
+    static const std::string found = programs::find("nvidia-smi", "", {"/usr/bin"});
     return found;
 }
 
@@ -134,21 +129,21 @@ std::string backend(const std::string& id) {
 }
 
 std::optional<std::vector<EngineDevice>> parse(const std::string& output) {
-    static const std::regex numbers(R"(\((\d+) MiB, (\d+) MiB free\)\s*$)"), id(R"(^\s*([A-Za-z]+\d+)\s*:\s*(.*)$)"), uma(R"(ggml_([a-z]+): (\d+) = .*\| uma: ([01])\b)");
+    static const rx::regex numbers(R"(\((\d+) MiB, (\d+) MiB free\)\s*$)"), id(R"(^\s*([A-Za-z]+\d+)\s*:\s*(.*)$)"), uma(R"(ggml_([a-z]+): (\d+) = .*\| uma: ([01])\b)");
     std::map<std::string, bool> shared;
     std::optional<std::vector<EngineDevice>> found;
     for (const std::string& line : split(output, '\n', false)) {
         if (line.size() > 2000) continue;
-        std::smatch match, size;
-        if (std::regex_search(line, match, uma)) shared[match[1].str() + match[2].str()] = match[3].str() == "1";
+        rx::smatch match, size;
+        if (rx::regex_search(line, match, uma)) shared[match[1].str() + match[2].str()] = match[3].str() == "1";
         if (line.find("Available devices") != std::string::npos) {
             found.emplace();
             continue;
         }
         // The name may hold brackets of its own, so the numbers are matched from the end of the line.
-        if (!found || !std::regex_match(line, match, id)) continue;
+        if (!found || !rx::regex_match(line, match, id)) continue;
         const std::string rest = match[2].str();
-        if (!std::regex_search(rest, size, numbers)) continue;
+        if (!rx::regex_search(rest, size, numbers)) continue;
         EngineDevice device{match[1].str(), trim(rest.substr(0, static_cast<size_t>(size.position(0)))), std::stod(size[1].str()) * kMiB, std::stod(size[2].str()) * kMiB};
         // BLAS and remote entries are not a place for a model here.
         if (device.total_bytes > 0 && !starts_with(device.id, "RPC")) found->push_back(device);
@@ -219,7 +214,7 @@ std::vector<MemoryReading> parse_nvidia(const std::string& output) {
 
 SystemGraphics read_system(const fs::path& drm_root) {
     SystemGraphics system;
-    if (has_nvidia_smi()) system.nvidia = parse_nvidia(program_output({"nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"}, std::chrono::seconds(3)));
+    if (!nvidia_smi().empty()) system.nvidia = parse_nvidia(program_output({nvidia_smi(), "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"}, std::chrono::seconds(3)));
     system.listed = gpu::read_drm(drm_root, true);
     system.vulkan_loader = llama::vulkan_loader();
     try {

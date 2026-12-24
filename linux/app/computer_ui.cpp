@@ -77,10 +77,11 @@ Gtk::Widget* MainWindow::app_access_card(const ApprovalRequest& request) {
     }
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     buttons->set_margin_top(4);
+    const auto counts = answers_count(*card);
     for (size_t i = 0; i < request.choices.size(); i++) {
         auto* button = Gtk::make_managed<Gtk::Button>(request.choices[i]);
         if (i == 0) button->add_css_class("suggested-action");
-        button->signal_clicked().connect([this, i] { controller_.answer_choice(i); });
+        button->signal_clicked().connect([this, i, counts] { if (counts()) controller_.answer_choice(i); });
         buttons->append(*button);
     }
     card->append(*buttons);

@@ -115,6 +115,12 @@ public sealed class ChartView : Grid
     {
         // Hidden output tabs retain their bindings; materialize native marks only on display.
         if (!IsLoaded) return;
+        // The window asks for this when it gets its size or changes its theme, where an error would close the app.
+        try { DrawMarks(); }
+        catch (Exception) { plot.Children.Clear(); caption.Text = Mason.Code.RichReplies.Undrawn; }
+    }
+    void DrawMarks()
+    {
         Dataset = table == null ? new([], "Category", unavailable ?? "No table to chart.", 0) : ChartModel.Build(table, Definition);
         Dataset = Dataset with { Scope = $"Result {Definition.ResultSet + 1} · {Dataset.Rows:N0} visible / {loadedRows:N0} loaded" + (truncated ? " · Display cap reached: totals may be incomplete" : "") };
         Scene = ChartLayout.Build(Definition, Dataset, plot.Width, Math.Max(plot.Height, Definition.Kind == "Big number" ? 180 + Dataset.Series.Count / 3 * 100 : plot.Height), hidden, Compact);

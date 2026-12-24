@@ -8,10 +8,10 @@ extension AppModel {
     /// Which ask of which session the answers panel is for: closing it with ✕ hides that one only.
     func askKey(_ session: Session) -> String? { session.ask.map { session.id.uuidString + "\n" + $0.kind.rawValue + "\n" + $0.question } }
 
-    /// Whether the message box shows the answers panel: the session waits on an ask with answers, nothing runs, and
-    /// the user has not closed it.
+    /// Whether the message box shows the answers panel: the session waits on an ask with answers, nothing runs, the
+    /// answer isn't waiting for a model already, and the user has not closed it.
     func showsAskPanel(_ session: Session) -> Bool {
-        Asks.showsPanel(session.ask) && !running && closedAsk != askKey(session)
+        Asks.showsPanel(session.ask) && !running && !held.holds(.session(session.id)) && closedAsk != askKey(session)
     }
 
     /// ✕ or Esc: the panel goes; the normal message box is there to type in.
@@ -20,12 +20,14 @@ extension AppModel {
     /// Picking an answer sends it as the user's next message, exactly as if typed. An access answer 1–3 first sets the
     /// session's level, as the access chip does.
     func answerAsk(_ choice: Asks.Choice) {
+        guard let current = session, trusts(current.workspace, then: { $0.answerAsk(choice) }) else { return }
         if let level = choice.level { setLevel(level) }
         answerAsk(text: choice.message)
     }
 
     /// Sends an answer through the same path as typing; what was in the message box stays there.
     func answerAsk(text: String) {
+        guard let current = session, trusts(current.workspace, then: { $0.answerAsk(text: text) }) else { return }
         let kept = draft
         draft = text
         send()
@@ -56,8 +58,9 @@ struct AskPanel: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.accent.opacity(0.35), lineWidth: 1))
         .onAppear {
             highlighted = Asks.highlighted(ask)
-            // After the message box has taken focus on appearing, so the keys reach the panel.
-            DispatchQueue.main.async { focused = true }
+            // After the message box has taken focus on appearing, so the keys reach the panel. Not while a message is being
+            // written: the rest of it would go into the answer.
+            DispatchQueue.main.async { if model.draft.isEmpty { focused = true } }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Asks.title(ask))

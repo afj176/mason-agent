@@ -83,7 +83,7 @@ bool matches(const IgnoreRules::Rule& rule, const std::string& relative, bool di
         const size_t slash = subject.rfind('/');
         if (slash != std::string::npos) subject = subject.substr(slash + 1);
     }
-    return std::regex_match(subject, rule.match);
+    return rx::regex_match(subject, rule.match);
 }
 
 }  // namespace
@@ -105,8 +105,8 @@ std::vector<IgnoreRules::Rule> IgnoreRules::parse(const std::string& text, const
         if (line[0] == '/') line.erase(0, 1);
         if (starts_with(line, "**/")) rule.anchored = true;
         try {
-            rule.match = std::regex(to_regex(line));
-        } catch (const std::regex_error&) {
+            rule.match = rx::regex(to_regex(line));
+        } catch (const rx::regex_error&) {
             continue;
         }
         rules.push_back(std::move(rule));
@@ -131,6 +131,11 @@ const std::vector<IgnoreRules::Rule>& IgnoreRules::rules_in(const std::string& f
     const std::vector<Rule> mason = parse(read_or_empty(where / ".masonignore"), folder);
     rules.insert(rules.end(), mason.begin(), mason.end());
     return folders_.emplace(folder, std::move(rules)).first->second;
+}
+
+bool IgnoreRules::holds_rules(const std::string& path) {
+    const std::string name = path.substr(path.rfind('/') + 1);
+    return name == ".gitignore" || name == ".masonignore";
 }
 
 bool IgnoreRules::ignored_here(const std::string& relative, bool directory) const {

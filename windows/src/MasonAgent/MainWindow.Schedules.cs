@@ -11,7 +11,7 @@ public sealed partial class MainWindow
 
     void StartScheduler()
     {
-        scheduleTimer.Tick += (_, _) => RunDueSchedules();
+        scheduleTimer.Tick += (_, _) => WindowWork.Run(RunDueSchedules);
         scheduleTimer.Start();
         Closed += (_, _) => scheduleTimer.Stop();
     }
@@ -20,11 +20,12 @@ public sealed partial class MainWindow
     {
         List<CodeSchedule> all;
         try { all = CodeSchedules.Load(Store.Root); } catch (Exception) { return; }
-        foreach (var due in CodeSchedules.Due(all, DateTimeOffset.Now, scheduleSeen).ToArray()) _ = RunSchedule(due);
+        foreach (var due in CodeSchedules.Due(all, DateTimeOffset.Now, scheduleSeen).ToArray()) _ = RunSchedule(due, scheduleSeen);
     }
 
-    /// <summary>B6: starts one scheduled request as a background run (its own worktree) with its saved connection and permission.</summary>
-    async Task RunSchedule(CodeSchedule schedule)
+    /// <summary>B6: starts one scheduled request as a background run (its own worktree) with its saved connection and permission.
+    /// <paramref name="dueSince"/>: see <see cref="CodeSchedules.Start"/>; null when the user asked for the run.</summary>
+    async Task RunSchedule(CodeSchedule schedule, DateTimeOffset? dueSince = null)
     {
         // The connection is resolved here, on the UI thread; making the worktree runs off it.
         TaskModelConnection Bind(CodeSchedule due)
@@ -37,8 +38,10 @@ public sealed partial class MainWindow
             return new TaskModelConnection(LocalAiClient.ValidateEndpoint((live?.Profile ?? profile).Endpoint).AbsoluteUri, profile.Model, key, live?.Owner.Lifetime);
         }
         TaskModelConnection? bound = null; string? skipped = null;
-        try { bound = Bind(schedule); } catch (Exception e) when (e is InvalidOperationException or ArgumentException or UriFormatException) { skipped = e.Message; }
-        var (outcome, _) = await Task.Run(() => CodeSchedules.Start(Store.Root, schedule, Path.Combine(AppContext.BaseDirectory, "mason.exe"), _ => bound ?? throw new InvalidOperationException(skipped ?? "its model connection was removed")));
-        status.Text = outcome == "started" ? "Scheduled run started · " + schedule.Name : "Scheduled run “" + schedule.Name + "” skipped · " + outcome["skipped: ".Length..];
+        try { bound = Bind(schedule); } catch (Exception e) when (e is not OutOfMemoryException) { skipped = e.Message; }
+        var (outcome, _) = await Task.Run(() => CodeSchedules.Start(Store.Root, schedule, Path.Combine(AppContext.BaseDirectory, "mason.exe"), _ => bound ?? throw new InvalidOperationException(skipped ?? "its model connection was removed"), dueSince: dueSince));
+        if (outcome.Length == 0) return; // mason --run-due has this one
+        const string lead = "skipped: ";
+        status.Text = outcome == "started" ? "Scheduled run started · " + schedule.Name : "Scheduled run “" + schedule.Name + "” skipped · " + (outcome.StartsWith(lead) ? outcome[lead.Length..] : outcome);
     }
 }

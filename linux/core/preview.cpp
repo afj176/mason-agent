@@ -67,13 +67,33 @@ const char* const kScript = R"JS((function () {
   window.__masonPicker = { arm: function () { armed = true; }, disarm: function () { armed = false; mark(null); } };
 })();)JS";
 
-const char* const kLoopbackOnly = R"JS([{"trigger":{"url-filter":".*"},"action":{"type":"block"}},{"trigger":{"url-filter":"^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$)"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^(about|data|blob):"},"action":{"type":"ignore-previous-rules"}}])JS";
+const char* const kLoopbackOnly = R"JS([{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+{"trigger":{"url-filter":"^https?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^https?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^https?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://127\\.0\\.0\\.1(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://localhost(:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^wss?://\\[::1\\](:[0-9]+)?/"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+{"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}}])JS";
+
+bool loopback(const std::string& address) {
+    if (address == "about:blank") return true;
+    // What stands before an @ is a user's name, and the computer comes after it.
+    const std::string place = address.substr(0, address.find_first_of("/\\?#", std::string("http://").size()));
+    if (place.find('@') != std::string::npos) return false;
+    for (const char* own : {"http://127.0.0.1", "http://localhost", "http://[::1]"}) {
+        if (place == own || starts_with(place, std::string(own) + ":")) return true;
+    }
+    return false;
+}
 
 const char* const kArm = "window.__masonPicker && window.__masonPicker.arm();";
 const char* const kDisarm = "window.__masonPicker && window.__masonPicker.disarm();";
 
 std::optional<PreviewPick> pick(const std::string& message, const std::string& page) {
-    const json object = json::parse(message, nullptr, false);
+    const json object = outside_json(message);
     if (!object.is_object() || !object.contains("selector") || !object["selector"].is_string()) return std::nullopt;
     auto text = [&](const char* key, size_t limit) {
         const std::string value = object.contains(key) && object[key].is_string() ? object[key].get<std::string>() : "";
@@ -153,13 +173,19 @@ std::optional<std::string> fetch(int port, const std::string& path) {
     return reply.substr(head + 4);
 }
 
-DevServer::DevServer(const Workspace& workspace, const std::string& workflow, int port, const CancelToken& cancel) : port_(port) {
-    if (port < 1024 || port > 65535) throw Error("Use a port from 1024 to 65535.");
+static std::string command_of(const Workspace& workspace, const std::string& workflow) {
     const auto known = workflows::load(workspace);
     const auto found = known.find(workflow);
     if (found == known.end()) throw Error("No workflow named " + workflow + " in mason.workflows.json.");
+    return workflows::command_line(found->second);
+}
+
+DevServer::DevServer(const Workspace& workspace, const std::string& workflow, int port, const CancelToken& cancel) : DevServer(workspace, workflow, command_of(workspace, workflow), port, cancel) {}
+
+DevServer::DevServer(const Workspace& workspace, const std::string& workflow, const std::string& command, int port, const CancelToken& cancel) : port_(port) {
+    if (port < 1024 || port > 65535) throw Error("Use a port from 1024 to 65535.");
     if (listening(port)) throw Error("Something is already listening on port " + std::to_string(port) + ". Stop it, or choose another port.");
-    id_ = jobs_.start(workflows::command_line(found->second), workspace, false);
+    id_ = jobs_.start(command, workspace, false);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
     while (!listening(port)) {
         const std::string state = jobs_.observe(id_, false, 0);

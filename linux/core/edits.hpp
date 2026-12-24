@@ -29,8 +29,8 @@ struct Found {
 /// ignoring leading indentation too. The first try that matches anywhere gives every place it matches.
 Found find(const std::string& text, const std::string& old_text);
 
-/// The text with the matches replaced by new_text: the first match only, or all of them. A loose match in a file
-/// with CRLF line ends gets new_text with CRLF line ends.
+/// The text with the matches replaced by new_text: the first match only, or all of them. New lines end the way the
+/// replaced ones do, or else the way most of the file does, and a CRLF is never taken apart.
 std::string apply(const std::string& text, const Found& found, const std::string& new_text, bool all);
 
 /// "matched ignoring whitespace", added to an edit's result when the match was loose.
@@ -50,9 +50,29 @@ std::string changed_region(const std::optional<std::string>& before, const std::
 /// at most 80 lines, else the lines most like old_text (or the first 40).
 std::string current_region(const std::string& text, const std::string& old_text);
 
+/// What the model is told when a file is no longer the one its approval card was made from (docs/design/review-fixes.md
+/// §13): that nothing was written, and the text as it is now (all of it up to 200 lines, else where it changed).
+/// `current` is nothing when the file is gone or holds no text.
+std::string changed_while_waiting(const std::string& path, const std::optional<std::string>& shown, const std::optional<std::string>& current);
+
 /// "Edited app.js (+2 −1)." or "Created app.js (+4 −0)." with ", matched ignoring whitespace" when loose, then the
 /// changed region on the following lines.
 std::string result(const std::string& verb, const std::string& path, const std::optional<std::string>& before, const std::string& after, bool loose, const std::string& extra = "");
+
+/// A file as the question about a patch shows it: "Edit src/a.txt", and its text before and after (none: it goes).
+struct Asked {
+    std::string title;
+    std::optional<std::string> before, after;
+};
+
+/// What the question about an edit shows: the changed lines, each with its sign. What it leaves out it says, in a line of
+/// its own: "… 240 more changed lines" (docs/design/review-fixes.md §22).
+std::string question(const std::optional<std::string>& before, const std::string& after);
+/// The same for the files of a patch: every file is named, and the lines share the room.
+std::string question(const std::vector<Asked>& files);
+/// At most `most` of these lines, and what is missing then. Where there is less room they can be cut again: the numbers
+/// add up.
+std::vector<std::string> cut(std::vector<std::string> rows, size_t most);
 
 /// What edit_file says when old_text matched more than once: how many and where.
 std::string several(const std::string& path, const Found& found);

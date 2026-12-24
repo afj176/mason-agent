@@ -12,7 +12,7 @@ Like Codex and Claude Code, the model decides what to do and when it is done. Ma
 ## 2. After the model is done
 
 - Results the language servers already have are passed to the model.
-- The project's own hooks and verify workflow run when it has them.
+- The project's own hooks and verify workflow run when it has them and the user trusted the folder. A workflow that runs commands asks like any other command (`review-fixes.md`, section 4).
 - A review uses the model in use. There is no separate reviewer model.
 - All of these together hand the work back to the model at most once.
 - The prompt never asks for tests the user didn't request.
@@ -53,7 +53,7 @@ There is no time limit by default; Settings can set one. Time spent waiting for 
 
 ## 9. Cheap bookkeeping
 
-- **Undo snapshots:** in a git repository they come from git. Outside one, they come from the files the run touched, checked by size and time. No whole-tree walk per request.
+- **Undo snapshots:** in a git repository they come from git. Outside one, the project's files are listed, and only those whose size or time changed since the last snapshot are read. A snapshot also notes what the ignore rules hide, and in a repository the commit that was current ([review-fixes.md](review-fixes.md), sections 2 and 3).
 - **Knowing what the model has read:** that carries across requests in a session. It is reset for a file only when the file changed outside the model's own tools.
 - **No automatic page checks:** writing an HTML file does not start a browser check by itself.
 
@@ -63,8 +63,9 @@ There is no time limit by default; Settings can set one. Time spent waiting for 
 
 - the files the run changed, including files its commands changed
 - never unrelated edits the user made meanwhile
+- nothing of a file that held other uncommitted changes: it stays out and is named
 
-The message is a short summary of what changed, written from the run's own answer and file list. The user's git settings, signing included, are respected.
+What the request changed before a pause is in the commit too. The message is a short summary of what changed, written from the run's own answer and file list. A project that is a folder inside a repository is committed too, with only its own files. The user's git settings are respected, signing and hooks included, from the global or the computer's settings and never from the project's. What a hook makes of the run's files is in the commit. What became of the commit stands after the run's result. The rules and words are in [review-fixes.md](review-fixes.md), section 3.
 
 ## 11. The answer is the answer
 
@@ -72,11 +73,11 @@ The model's final message is what the user gets, always. A status ("Needs verifi
 
 ## 12. Nobody to ask
 
-In `mason exec`, and in a scheduled or background run with no one watching, a question gets this reply: "No one can answer during this run; decide yourself and say what you assumed." The run then carries on. Within one run, an approval refused for a host or command is remembered for that run. A tool that keeps retrying the same host doesn't get asked about again.
+In `mason exec`, and in a scheduled or background run with no one watching, a question gets this reply: "No one can answer during this run; decide yourself and say what you assumed." The run then carries on. Within one run, a "no" is remembered for that host, for exactly that command and for exactly that edit, so a tool that keeps retrying doesn't get asked about again. Any message from the user clears it (`review-fixes.md`, section 8).
 
 ## 13. Sandbox hints only for real sandbox refusals
 
-The note that offers to run a command outside the sandbox is added only when the sandbox reported a refusal for that command. An ordinary failure, such as a failing test or a missing command, gets no such note. A sandbox that cannot start at all counts as a sandbox refusal too, so the note is added. Examples are bubblewrap missing, user namespaces forbidden, or the Windows sandbox setup absent.
+The note that offers to run a command outside the sandbox is added only when the sandbox reported a refusal for that command. An ordinary failure, such as a failing test or a missing command, gets no such note. A sandbox that cannot start at all counts as a sandbox refusal too, so the note is added. Examples are bubblewrap missing or user namespaces forbidden. Windows has no command sandbox, so the note never appears there.
 
 ## 14. Commands
 
@@ -92,4 +93,4 @@ The model's reasoning is shown to the user and kept in the session, but it is no
 
 ## 17. When compaction fails
 
-A failed compaction never ends the run with a half-finished line as the answer. Mason retries with a smaller summary. If that also fails, it keeps the newest steps that fit and goes on. The run ends only when the model says it is done. When the model's closing summary is incomplete, Mason keeps the work and the last complete answer, and says the summary was cut short. The run does not end as Failed for that.
+A failed compaction never ends the run with a half-finished line as the answer. Mason retries with a smaller summary; an empty one is asked for once more. If that also fails, the run goes on with the whole conversation while it fits, and otherwise with the newest steps that fit. The run ends only when the model says it is done. When the model's closing summary is incomplete, Mason keeps the work and the last complete answer, and says the summary was cut short. The run does not end as Failed for that. Stopping a compaction leaves the conversation as it was, and Mason says so.

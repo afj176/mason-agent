@@ -50,17 +50,18 @@ final class ChatCLI: ModelSelection {
     static func run(_ arguments: [String]) async -> Int32 {
         if arguments.contains("--help") || arguments.contains("-h") { print(usage); return 0 }
         if let unknown = arguments.first(where: { $0 != "--resume" }) {
-            FileHandle.standardError.write(Data("Unknown option \(unknown). Run mason chat --help.\n".utf8))
+            Term.complain("Unknown option \(unknown). Run mason chat --help.")
             return 1
         }
         do {
             let store = try ChatStore()
             let conversation: ChatConversation
             if arguments.contains("--resume") {
-                guard let latest = store.conversations.first(where: { $0.messages.count > 1 }) else { throw MasonError("No saved chat to resume.") }
+                guard let latest = store.conversations.first(where: { $0.messages.count > 1 }) else { throw MasonError("No saved chat to resume." + (store.unreadableWords.map { "\n" + $0 } ?? "")) }
                 conversation = latest
             } else {
-                conversation = try store.conversations.first(where: { $0.messages.count <= 1 }) ?? store.create()
+                // A chat of its own: one in the list that has no message yet may be open in another Mason.
+                conversation = ChatConversation()
             }
             let chat = ChatCLI(store: store, conversation: conversation)
             await chat.resolveModel(startup: true)
@@ -68,7 +69,7 @@ final class ChatCLI: ModelSelection {
             await chat.loop()
             return 0
         } catch {
-            FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
+            Term.complain((error as? MasonError)?.description ?? error.localizedDescription)
             return 1
         }
     }
@@ -78,11 +79,17 @@ final class ChatCLI: ModelSelection {
     func banner(resumed: Bool) {
         Term.line()
         Term.line("  " + Term.paint(Term.bold + Term.accent, "Mason Chat") + Term.paint(Term.dim, "  ·  model ") + (endpoint == nil ? Term.paint(Term.yellow, needsModelChoice ? "choose with /model" : "none running") : endpointName) + Term.paint(Term.dim, "  ·  /help for commands"))
+        nameUnreadable()
         if resumed {
             Term.line(Term.paint(Term.dim, "  resumed ") + conversation.title)
             showHistory()
         }
         if endpoint == nil && !needsModelChoice { Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here.")) }
+    }
+
+    /// The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).
+    func nameUnreadable() {
+        if let words = store.unreadableWords { Term.line(Term.paint(Term.yellow, "  " + words)) }
     }
 
     /// The end of a resumed conversation, so it is clear where it stands.
@@ -102,8 +109,17 @@ final class ChatCLI: ModelSelection {
         while true {
             Term.line()
             if text.isEmpty, !attachments.isEmpty { Term.line(Term.paint(Term.dim, "  attached: " + attachments.map(\.name).joined(separator: ", "))) }
-            Term.write(text.isEmpty ? prompt : Term.paint(Term.dim, "  … "))
-            guard let line = readLine() else { return text.isEmpty ? nil : text }
+            // What was typed while the answer was written is there to go on with.
+            var line = text.isEmpty && Term.interactive ? Typing.message.message : ""
+            if !line.isEmpty {
+                Typing.message.clear()
+                line = Typing.edit(prompt: prompt, start: line)
+            } else {
+                Term.write(text.isEmpty ? prompt : Term.paint(Term.dim, "  … "))
+                guard let read = readLine() else { return text.isEmpty ? nil : text }
+                // Lines pasted at the prompt are one message.
+                line = Typing.cameWithMore() ? Typing.edit(prompt: prompt, start: read + "\n") : read
+            }
             if line.hasSuffix("\\") { text += line.dropLast() + "\n"; continue }
             return (text + line).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -129,14 +145,14 @@ final class ChatCLI: ModelSelection {
         case "/exit", "/quit": return false
         case "/help", "/?": help()
         case "/new":
-            conversation = try store.conversations.first(where: { $0.messages.count <= 1 }) ?? store.create()
+            conversation = ChatConversation()
             attachments = []
             Term.line(Term.paint(Term.dim, "  New chat."))
         case "/resume":
             // The app may have started or continued chats since this one began.
             try store.reload()
             let recent = store.conversations.filter { $0.messages.count > 1 }.prefix(20).map { $0 }
-            guard !recent.isEmpty else { Term.line(Term.paint(Term.dim, "  No saved chats yet.")); break }
+            guard !recent.isEmpty else { Term.line(Term.paint(Term.dim, "  No saved chats yet.")); nameUnreadable(); break }
             var choice = Int(rest)
             if choice == nil {
                 Term.line()
@@ -144,6 +160,7 @@ final class ChatCLI: ModelSelection {
                     let current = item.id == conversation.id
                     Term.line("  " + Term.paint(Term.dim, String(index + 1).leftPad(2)) + "  " + (current ? Term.paint(Term.bold, Term.clip(item.title, 60)) : Term.clip(item.title, 60)) + Term.paint(Term.dim, "  ·  " + (item.model ?? "no answer yet") + (current ? "  ← current" : "")))
                 }
+                nameUnreadable()
                 Term.write("  Number (Enter keeps this chat): ")
                 choice = Int(readLine()?.trimmingCharacters(in: .whitespaces) ?? "")
             }
@@ -164,18 +181,18 @@ final class ChatCLI: ModelSelection {
             guard !rest.isEmpty else { Term.line(ThinkingLevel(saved: conversation.reasoning).line(code: false)); break }
             guard let level = ThinkingLevel(typed: rest) else { throw MasonError("Use /thinking \(ThinkingLevel.choices).") }
             conversation.reasoning = level.saved
-            try store.save(conversation)
+            try store.saveSetting(conversation)
             Term.line(level.line(code: false))
         case "/compact":
             guard rest.lowercased() == "auto" || rest.lowercased().hasPrefix("auto ") else { throw MasonError("Use /compact auto on or /compact auto off.") }
             let said = try Compaction.autoText(String(rest.dropFirst(4)).trimmingCharacters(in: .whitespaces), current: conversation.compactsAutomatically, chat: true)
-            if said.on != conversation.compactsAutomatically { conversation.automaticCompaction = said.on; try store.save(conversation) }
+            if said.on != conversation.compactsAutomatically { conversation.automaticCompaction = said.on; try store.saveSetting(conversation) }
             Term.line("  " + said.text)
         case "/tools":
             let words = rest.lowercased().split(separator: " ").map(String.init)
             if words.count == 2, ["on", "off"].contains(words[0]) {
                 try Chat.setTools(&conversation, kind: words[1], on: words[0] == "on")
-                try store.save(conversation)
+                try store.saveSetting(conversation)
             } else if !words.isEmpty { throw MasonError("Use /tools, or /tools on|off web|skills|mcp.") }
             showTools()
         case "/model": try await chooseModel(rest)
@@ -226,12 +243,12 @@ final class ChatCLI: ModelSelection {
         let model = endpoint.flatMap { try? OpenAIClient($0) }
         Term.line()
         if let model, !Chat.canCallTools(model) { Term.line(Term.paint(Term.yellow, "  This model can't call tools.")) }
-        let internet = NetworkSettings.webAllowed(home: home)
+        let internet = NetworkSettings.webAllowed(home: home), off = NetworkSettings.computerProblem(home: home).map { $0 + " It counts as off." } ?? "the internet is off on this computer (/network in mason)"
         let skills = Chat.skills(home: home).count, servers = Mcp.enabled(home: home)
         func row(_ name: String, _ on: Bool, _ note: String) {
             Term.line("  " + name.padding(toLength: 8, withPad: " ", startingAt: 0) + (on ? Term.paint(Term.green, "on ") : Term.paint(Term.dim, "off")) + "  " + Term.paint(Term.dim, note))
         }
-        row("web", switches.web, internet ? "web_fetch and web_search; each new host asks first" : "the internet is off on this computer (/network in mason)")
+        row("web", switches.web, internet ? "web_fetch and web_search; each new host asks first" : off)
         row("skills", switches.skills, skills == 0 ? "no skills in bundles or \(home.appendingPathComponent("skills").path)" : "\(skills) skill\(skills == 1 ? "" : "s") from bundles and this computer")
         row("mcp", switches.mcp, servers.isEmpty ? "no MCP servers are switched on" : servers.map { "\($0.name) (\($0.tools.count) tools allowed)" }.joined(separator: ", ") + "; every call asks first")
         Term.line(Term.paint(Term.dim, "  Change one with /tools on|off web|skills|mcp. The choice is saved with this chat."))
@@ -279,14 +296,14 @@ final class ChatCLI: ModelSelection {
             feed.end(failure)
         }
         Term.line()
-        Term.raw(true)
+        Typing.listen()
         Term.cursor(false)
         var stopping = false
         while !feed.done {
-            feed.screen.tick(extras: ["Esc to stop"])
+            feed.screen.tick(extras: ["Esc to stop"], draft: Typing.message.isEmpty ? nil : Typing.line)
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request, task: task)); Term.cursor(false); continue }
             if Term.interactive {
-                if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+                if Typing.stopPressed() { task.cancel() }
             } else { usleep(50_000) }
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
         }
@@ -323,21 +340,15 @@ final class ChatCLI: ModelSelection {
         let bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         Term.line(bar + Term.paint(Term.bold, request.title))
-        for line in request.detail.split(separator: "\n").prefix(20) { Term.line(bar + Term.paint(Term.dim, Term.clip(String(line), Term.width - 6))) }
+        for line in Visible.wrap(request.detail, width: max(20, Term.width - 6)) { Term.line(bar + Term.paint(Term.dim, line)) }
         guard Term.interactive else { Term.line(bar + "Declined: there is no terminal to ask."); return .no }
         let always = request.tool == "network" ? "always for every chat" : "always"
         Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) \(always)   \(Term.paint(Term.accent, "n")) no  › ")
-        Term.drainKeys()
-        while true {
-            if task.isCancelled { Term.line("cancelled"); return .no }
-            guard let key = Term.key() else { continue }
-            if key == 3 || key == 27 { Term.line(Term.paint(Term.yellow, "no")); return .no }
-            switch Character(Unicode.Scalar(key)).lowercased() {
-            case "y": Term.line(Term.paint(Term.green, "once")); return .once
-            case "a": Term.line(Term.paint(Term.green, "always")); return .always
-            case "n": Term.line(Term.paint(Term.yellow, "no")); return .no
-            default: continue
-            }
+        switch Typing.answer("yan", while: { !task.isCancelled }) {
+        case nil: Term.line("cancelled"); return .no
+        case "y": Term.line(Term.paint(Term.green, "once")); return .once
+        case "a": Term.line(Term.paint(Term.green, "always")); return .always
+        default: Term.line(Term.paint(Term.yellow, "no")); return .no
         }
     }
 }

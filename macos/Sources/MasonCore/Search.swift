@@ -56,24 +56,22 @@ public struct SearchQuery: Equatable {
 /// ones the ignore engine listed, so the results are the scanner's either way.
 public enum Ripgrep {
     public static var disabled = false
-    private static let found: String? = {
+    static func path(for workspace: Workspace? = nil) -> String? {
+        if disabled { return nil }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/rg").path
-        let places = [bundled, "/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]
-            + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/rg" }
-        return places.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }()
-    public static var path: String? { disabled ? nil : found }
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        return OwnPrograms.find("rg", in: OwnPrograms.usual + LoginPath.shared.folders, for: workspace)
+    }
 
     /// The files among `paths` that hold a match, in their order; nil when ripgrep is not there or failed.
-    static func filter(_ paths: [String], query: SearchQuery, root: URL) -> [String]? {
-        guard let rg = path, !paths.isEmpty else { return nil }
+    static func filter(_ paths: [String], query: SearchQuery, in workspace: Workspace) -> [String]? {
+        guard !paths.isEmpty, let rg = path(for: workspace) else { return nil }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: rg)
-        process.currentDirectoryURL = root
+        process.currentDirectoryURL = workspace.root
         var arguments = ["--no-config", "--files-with-matches", "--no-ignore", "--hidden", "--no-messages", "--max-filesize", "2M"]
         if !query.regex { arguments.append("--fixed-strings") }
         if !query.caseSensitive { arguments.append("--ignore-case") }
-        process.arguments = arguments + ["-e", query.pattern, "--"] + paths
+        process.prepare(rg, arguments + ["-e", query.pattern, "--"] + paths, environment: OwnPrograms.environment(for: workspace))
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -99,7 +97,7 @@ extension Workspace {
         // Ripgrep narrows the files to read; positions still count in `paths`.
         var position: [String: Int] = [:]
         for (offset, path) in rest.enumerated() where position[path] == nil { position[path] = first + offset }
-        let candidates = Ripgrep.filter(rest, query: query, root: root) ?? rest
+        let candidates = Ripgrep.filter(rest, query: query, in: self) ?? rest
         var matches: [SearchMatch] = []
         var seen = 0
         for path in candidates {

@@ -2,12 +2,13 @@
 
 #include "bundles.hpp"
 #include "policy.hpp"
+#include "rx.hpp"
+#include "tool_failure.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <regex>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -17,18 +18,34 @@ namespace mason {
 
 namespace workflows {
 
+/// The line where a text stops being JSON, or 0.
+static size_t broken_line(const std::string& text) {
+    try {
+        // Nothing of it is kept, however deep it nests.
+        (void)json::parse(text, [](int, json::parse_event_t, json&) { return false; });
+    } catch (const json::parse_error& error) {
+        return 1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(std::min(std::max<size_t>(error.byte, 1) - 1, text.size())), '\n'));
+    }
+    return 0;
+}
+
 std::map<std::string, ProjectWorkflow> load(const Workspace& workspace) {
     std::map<std::string, ProjectWorkflow> found;
     if (!workspace.exists("mason.workflows.json")) return found;
-    const json parsed = json::parse(workspace.read("mason.workflows.json"), nullptr, false);
-    if (!parsed.is_object() || parsed.value("version", 0) != 1 || !parsed.contains("workflows") || !parsed["workflows"].is_object() || parsed["workflows"].size() > 24) {
+    const std::string text = workspace.read("mason.workflows.json");
+    const json parsed = outside_json(text);
+    if (const size_t line = parsed.is_discarded() ? broken_line(text) : 0) throw Error("Line " + std::to_string(line) + " of mason.workflows.json is not valid JSON.");
+    if (!parsed.is_object() || parsed.value("version", json()) != 1 || !parsed.contains("workflows") || !parsed["workflows"].is_object() || parsed["workflows"].size() > 24) {
         throw Error("mason.workflows.json must be version 1 with at most 24 workflows.");
     }
-    static const std::regex name_pattern("^[A-Za-z][A-Za-z0-9_-]{0,49}$");
+    static const rx::regex name_pattern("^[A-Za-z][A-Za-z0-9_-]{0,49}$");
     for (auto item = parsed["workflows"].begin(); item != parsed["workflows"].end(); ++item) {
-        const json& value = item.value();
+        // A field that is null is one that was left out.
+        json value = item.value();
+        if (value.is_object()) std::erase_if(value.get_ref<json::object_t&>(), [](const auto& field) { return field.second.is_null(); });
+        const std::string which = "The workflow " + (item.key().size() > 60 ? utf8_prefix(item.key(), 60) + "…" : item.key()) + " in mason.workflows.json ";
         ProjectWorkflow workflow;
-        bool valid = std::regex_match(item.key(), name_pattern) && value.is_object() && value.contains("executable") && value["executable"].is_string();
+        bool valid = rx::regex_match(item.key(), name_pattern) && value.is_object() && value.contains("executable") && value["executable"].is_string();
         if (valid) {
             workflow.executable = value["executable"].get<std::string>();
             valid = !trim(workflow.executable).empty();
@@ -40,22 +57,38 @@ std::map<std::string, ProjectWorkflow> load(const Workspace& workspace) {
                 workflow.arguments.push_back(argument.get<std::string>());
             }
         }
-        if (!valid) throw Error("The workflow " + item.key() + " in mason.workflows.json is not valid.");
-        if (value.contains("directory") && value["directory"].is_string()) workflow.directory = value["directory"].get<std::string>();
-        if (workflow.directory != ".") workspace.resolve(workflow.directory);
-        if (value.contains("events") && value["events"].is_array()) {
+        // One that isn't what it should be is said, or a check the project asks for would be skipped without a word.
+        if (!valid || (value.contains("directory") && !value["directory"].is_string()) || (value.contains("events") && !value["events"].is_array()) || (value.contains("beforeVerify") && !value["beforeVerify"].is_boolean())) {
+            throw Error(which + "is not valid.");
+        }
+        if (value.contains("directory")) workflow.directory = value["directory"].get<std::string>();
+        try {
+            if (workflow.directory != ".") workspace.resolve(workflow.directory);
+        } catch (const std::exception&) {
+            throw Error(which + "runs in a folder that is not in this project.");
+        }
+        if (value.contains("events")) {
             for (const json& event : value["events"]) {
                 const std::string name = event.is_string() ? event.get<std::string>() : "";
-                if (name != "afterPlan" && name != "afterEdit" && name != "beforeVerify") throw Error("The workflow " + item.key() + " names an event other than afterPlan, afterEdit or beforeVerify.");
+                if (name != "afterPlan" && name != "afterEdit" && name != "beforeVerify") throw Error(which + "names an event other than afterPlan, afterEdit or beforeVerify.");
                 workflow.events.push_back(name);
             }
         }
-        if (value.contains("beforeVerify") && value["beforeVerify"].is_boolean() && value["beforeVerify"].get<bool>() && std::find(workflow.events.begin(), workflow.events.end(), "beforeVerify") == workflow.events.end()) {
+        if (value.contains("beforeVerify") && value["beforeVerify"].get<bool>() && std::find(workflow.events.begin(), workflow.events.end(), "beforeVerify") == workflow.events.end()) {
             workflow.events.push_back("beforeVerify");
         }
         found[item.key()] = std::move(workflow);
     }
     return found;
+}
+
+std::string unread(const Workspace& workspace) {
+    try {
+        load(workspace);
+        return "";
+    } catch (const std::exception& error) {
+        return kLeftOut + tool_failure::words(error);
+    }
 }
 
 /// A word quoted so the shell passes it on exactly.
@@ -143,8 +176,8 @@ const std::vector<std::string>& folders() {
 }
 
 bool valid_name(const std::string& name) {
-    static const std::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
-    return std::regex_match(name, pattern);
+    static const rx::regex pattern("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
+    return rx::regex_match(name, pattern);
 }
 
 std::vector<Skill> all(const Workspace& workspace, const fs::path& home) {
@@ -166,7 +199,7 @@ std::vector<Skill> all(const Workspace& workspace, const fs::path& home) {
     }
     outside(found, home, false);
     shadow(found);
-    const std::vector<std::string> off = policies::disabled_skills(home, workspace.root());
+    const std::vector<std::string> off = policies::disabled_skills(home, workspace.project());
     for (Skill& skill : found) {
         skill.enabled = std::none_of(off.begin(), off.end(), [&](const std::string& name) { return to_lower(name) == to_lower(skill.name); });
     }
@@ -277,7 +310,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     if (verb == "on" || verb == "off") {
         if (words.size() < 2) throw Error("Use /skills " + verb + " NAME.");
         const Skill& skill = find(words[1]);
-        policies::set_skill(skill.name, verb == "on", workspace.root(), home);
+        policies::set_skill(skill.name, verb == "on", workspace.project(), home);
         return "The skill " + skill.name + " is " + verb + " for this project.";
     }
     return kUsage;
@@ -292,20 +325,20 @@ constexpr size_t kMaxFiles = 400, kMaxBytes = 48 * 1024;
 
 struct Family {
     std::vector<std::string> extensions;
-    std::regex pattern;  ///< Captures the name being defined.
+    rx::regex pattern;  ///< Captures the name being defined.
 };
 
 const std::vector<Family>& families() {
     static const std::vector<Family> list = {
-        {{"py"}, std::regex(R"(^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*))")},
-        {{"js", "jsx", "ts", "tsx", "mjs", "cjs"}, std::regex(R"(^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*))")},
-        {{"swift"}, std::regex(R"(^(?:public\s+|private\s+|internal\s+|fileprivate\s+|open\s+|final\s+|static\s+)*(?:func|class|struct|enum|protocol|extension|actor)\s+([A-Za-z_][A-Za-z0-9_.]*))")},
-        {{"go"}, std::regex(R"(^(?:func\s+(?:\([^)]*\)\s*)?|type\s+)([A-Za-z_][A-Za-z0-9_]*))")},
-        {{"rs"}, std::regex(R"(^(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][A-Za-z0-9_]*))")},
-        {{"c", "h", "cc", "cpp", "cxx", "hpp", "hh"}, std::regex(R"(^(?:class|struct|enum(?:\s+class)?|namespace)\s+([A-Za-z_][A-Za-z0-9_]*))")},
-        {{"cs", "java", "kt"}, std::regex(R"(^\s{0,8}(?:public|internal|private|protected)\s+(?:static\s+|final\s+|sealed\s+|abstract\s+|partial\s+|data\s+)*(?:class|interface|enum|record|struct|object|fun)\s+([A-Za-z_][A-Za-z0-9_]*))")},
-        {{"rb"}, std::regex(R"(^\s{0,4}(?:def|class|module)\s+([A-Za-z_][A-Za-z0-9_.?!]*))")},
-        {{"php"}, std::regex(R"(^\s{0,4}(?:abstract\s+|final\s+)?(?:function|class|interface|trait)\s+([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"py"}, rx::regex(R"(^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"js", "jsx", "ts", "tsx", "mjs", "cjs"}, rx::regex(R"(^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*))")},
+        {{"swift"}, rx::regex(R"(^(?:public\s+|private\s+|internal\s+|fileprivate\s+|open\s+|final\s+|static\s+)*(?:func|class|struct|enum|protocol|extension|actor)\s+([A-Za-z_][A-Za-z0-9_.]*))")},
+        {{"go"}, rx::regex(R"(^(?:func\s+(?:\([^)]*\)\s*)?|type\s+)([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"rs"}, rx::regex(R"(^(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"c", "h", "cc", "cpp", "cxx", "hpp", "hh"}, rx::regex(R"(^(?:class|struct|enum(?:\s+class)?|namespace)\s+([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"cs", "java", "kt"}, rx::regex(R"(^\s{0,8}(?:public|internal|private|protected)\s+(?:static\s+|final\s+|sealed\s+|abstract\s+|partial\s+|data\s+)*(?:class|interface|enum|record|struct|object|fun)\s+([A-Za-z_][A-Za-z0-9_]*))")},
+        {{"rb"}, rx::regex(R"(^\s{0,4}(?:def|class|module)\s+([A-Za-z_][A-Za-z0-9_.?!]*))")},
+        {{"php"}, rx::regex(R"(^\s{0,4}(?:abstract\s+|final\s+)?(?:function|class|interface|trait)\s+([A-Za-z_][A-Za-z0-9_]*))")},
     };
     return list;
 }
@@ -328,8 +361,8 @@ std::string outline(const Workspace& workspace, const std::string& under) {
                 for (const std::string& row : rows) {
                     if (names.size() >= 40) break;
                     const std::string line = row.size() > 300 ? row.substr(0, 300) : row;
-                    std::smatch match;
-                    if (std::regex_search(line, match, family.pattern) && match.size() > 1) names.push_back(match[1].str());
+                    rx::smatch match;
+                    if (rx::regex_search(line, match, family.pattern) && match.size() > 1) names.push_back(match[1].str());
                 }
                 if (!names.empty()) entry += ": " + join(names, ", ");
                 break;

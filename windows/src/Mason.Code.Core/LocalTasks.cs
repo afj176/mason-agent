@@ -59,18 +59,13 @@ public sealed class LocalTasks
         try {
             using (var stream = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
             { JsonSerializer.Serialize(stream, data); stream.Flush(true); }
-            // Windows refuses to replace a file for a moment while another process has it open (a client reading
-            // status.json, or a virus scanner opening the new file). That is transient, so retry for up to two
-            // seconds instead of failing the task.
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(temp,target,replace); break; }
-                catch (Exception e) when (replace && attempt < 40 && e is UnauthorizedAccessException or IOException && e is not FileNotFoundException && e is not DirectoryNotFoundException)
-                { Thread.Sleep(50); }
-            }
+            if (replace) CodeSavedFile.Replace(temp, target); else File.Move(temp, target);
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     public LocalTaskSpec Spec(Guid id) => Read<LocalTaskSpec>(Path.Combine(Folder(id),"request.json"));
+    /// <summary>The user deleted the run's session, so it isn't listed again. The run keeps its place in /bg, and its files.</summary>
+    public void SessionDeleted(Guid id) { if (Directory.Exists(Folder(id))) File.WriteAllText(Path.Combine(Folder(id),"session-deleted"), ""); }
+    public bool IsSessionDeleted(Guid id) => File.Exists(Path.Combine(Folder(id),"session-deleted"));
     public void ForgetKeys(LocalTaskSpec spec)
     {
         if(spec.Models is not {} options)return;
@@ -83,11 +78,19 @@ public sealed class LocalTasks
         try {
             using var process = Process.GetProcessById(result.Pid);
             if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == result.Started) return result;
-        } catch (ArgumentException) { } catch (InvalidOperationException) { }
+        }
+        // Windows gives a process id out again. Its new owner can be a program of the system's that Mason may not ask about.
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
         return result with {State="Interrupted", Detail="The worker exited. Its journal is retained. Tools were not replayed.", Decision=null};
     }
     public void Update(Guid id, LocalTaskStatus status) => Write(Path.Combine(Folder(id),"status.json"),status,true);
-    public IEnumerable<Guid> All(string workspace) => Everything().Where(id => { var spec = Spec(id); return string.Equals(spec.Home,workspace,StringComparison.OrdinalIgnoreCase) || string.Equals(spec.Workspace,workspace,StringComparison.OrdinalIgnoreCase); }).ToArray();
+    public IEnumerable<Guid> All(string workspace) => Everything().Where(Readable).Where(id => { var spec = Spec(id); return string.Equals(spec.Home,workspace,StringComparison.OrdinalIgnoreCase) || string.Equals(spec.Workspace,workspace,StringComparison.OrdinalIgnoreCase); }).ToArray();
+    /// <summary>A record that can't be read is left out where runs are listed, so the others still show.</summary>
+    public bool Readable(Guid id)
+    {
+        try { Spec(id); Status(id); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
+    }
     /// <summary>Every task in the profile that has a status, except the ones the user discarded.</summary>
     public IEnumerable<Guid> Everything() => Directory.Exists(root) ? Directory.EnumerateDirectories(root)
         .Select(Path.GetFileName).Where(x => Guid.TryParseExact(x,"N",out _)).Select(x => Guid.Parse(x!))

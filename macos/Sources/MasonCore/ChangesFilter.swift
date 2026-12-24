@@ -23,15 +23,11 @@ public enum ChangesFilter: String, CaseIterable, Equatable, Sendable {
 
     /// This run when the latest request changed files, otherwise the whole session.
     public static func preferred(_ session: Session) -> ChangesFilter {
-        guard let last = session.turns.last, !last.undone, !last.changes.isEmpty else { return .wholeSession }
-        return .thisRun
+        session.turns.last?.listed.isEmpty == false ? .thisRun : .wholeSession
     }
 
-    /// The files the latest request changed (as the session recorded them).
-    public static func latestPaths(_ session: Session) -> Set<String> {
-        guard let last = session.turns.last, !last.undone else { return [] }
-        return Set(last.changes.map(\.path))
-    }
+    /// The files the latest request changed (as the session recorded them), and those you changed in the Design tab after it.
+    public static func latestPaths(_ session: Session) -> Set<String> { Set((session.turns.last?.listed ?? []).map(\.path)) }
 
     /// The session's files the filter shows. Not committed is read from Git with `uncommitted`.
     public static func files(_ files: [Keeping.File], filter: ChangesFilter, session: Session, uncommitted: Set<String> = []) -> [Keeping.File] {
@@ -82,39 +78,22 @@ public enum ChangesFilter: String, CaseIterable, Equatable, Sendable {
         return text + " \(count) \(from) \(verb) — see them under Whole session."
     }
 
-    /// The paths `git status --porcelain=v1 -z` names (renames by their new path).
-    public static func porcelain(_ output: String) -> [String] {
-        var paths: [String] = []
-        let fields = output.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
-        var index = 0
-        while index < fields.count {
-            let field = fields[index]
-            guard field.count > 3 else { index += 1; continue }
-            let status = field.prefix(2)
-            paths.append(String(field.dropFirst(3)))
-            // A rename or copy is followed by the path it came from.
-            index += status.contains("R") || status.contains("C") ? 2 : 1
-        }
-        return paths
-    }
-
     /// The files that differ from Git's HEAD, as files to review: the session's own where it changed them, the others
     /// against HEAD. nil when the project is not a Git repository.
     public static func uncommitted(_ session: Session, files: [Keeping.File], workspace: Workspace) async -> [Keeping.File]? {
-        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path),
-              let status = try? await Experiments.git(workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]) else { return nil }
+        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path), let git = try? await OwnGit(workspace.root), let open = try? await git.open().files.prefix(400) else { return nil }
         let own = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        var made: [Keeping.File] = []
-        let fallback = session.turns.last?.id ?? UUID()
-        for path in porcelain(status).prefix(400) {
-            if let file = own[path] { made.append(file); continue }
-            let head = try? await Experiments.git(workspace, ["show", "HEAD:" + path])
-            let current = (try? workspace.data(path)).flatMap { String(data: $0, encoding: .utf8) }
-            let counts = Diff.counts(before: head, after: current ?? "")
-            made.append(Keeping.File(path: path, turn: fallback, state: .open, created: head == nil, deleted: current == nil, opaque: false,
-                                     before: head, current: current, added: counts.added, removed: counts.removed))
+        let fallback = session.turns.last?.id ?? UUID(), head = (try? await git.atHead(open.map(\.path).filter { own[$0] == nil })) ?? [:]
+        return open.map { file in
+            if let mine = own[file.path] { return mine }
+            func text(_ data: Data?) -> String? { data.flatMap { LfsPointer($0) == nil ? String(data: $0, encoding: .utf8) : nil } }
+            let created = file.code == "??" || file.code.hasPrefix("A"), deleted = !OwnGit.isFile(workspace.root.appendingPathComponent(file.path))
+            let before = text(head[file.path]), current = deleted ? nil : text(try? workspace.data(file.path))
+            // What is no text, or what Mason does not read, is not shown as text.
+            let opaque = (!created && before == nil) || (!deleted && current == nil), counts = opaque ? (0, 0) : Diff.counts(before: before, after: current ?? "")
+            return Keeping.File(path: file.path, turn: fallback, state: .open, created: created, deleted: deleted, opaque: opaque,
+                                before: opaque ? nil : before, current: opaque ? nil : current, added: counts.0, removed: counts.1)
         }
-        return made
     }
 }
 
@@ -130,15 +109,8 @@ extension Keeping {
 
     /// Undo these (This run): each named file goes back as Undo file puts it; a file changed since is left alone.
     public static func undo(_ session: inout Session, paths: Set<String>, store: SessionStore) throws -> Outcome {
-        var outcome = Outcome()
-        for entry in merged(session) where paths.contains(entry.change.path) && decision(session, path: entry.change.path, turn: entry.turn) != .undone {
-            let one = try undo(&session, path: entry.change.path, store: store)
-            outcome.done += one.done; outcome.conflicts += one.conflicts
-        }
-        let count = outcome.done.count
-        outcome.message = (count == 0 && outcome.conflicts.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files").")
-            + (outcome.conflicts.isEmpty ? "" : " " + conflictWords(outcome.conflicts))
-        return outcome
+        let last = session.turns.last, unread = last?.undone == false ? last?.unread ?? [] : []
+        return try undoEach(&session, where: paths.contains, unread: unread, store: store)
     }
 }
 

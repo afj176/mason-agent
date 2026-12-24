@@ -1,6 +1,7 @@
 #include "policy.hpp"
 
 #include "experiments.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <map>
@@ -58,7 +59,7 @@ std::string described(const ProjectPolicy& policy) {
     return "Policy " + policy.name + "\ntools off   " + (policy.disabled_tools.empty() ? std::string("none") : listed(policy.disabled_tools)) +
            (policy.disabled_skills.empty() ? std::string() : "\nskills off  " + listed(policy.disabled_skills)) + "\nworkflows   " +
            (policy.workflows ? (policy.workflows->empty() ? std::string("none may run") : listed(*policy.workflows)) : std::string("any")) + "\nhooks       " +
-           (policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves in Auto" : "off") + "\nexpires     " + when;
+           (policy.hooks ? "on: workflows marked afterEdit or beforeVerify run by themselves at Auto and Full access; below those Mason asks before one marked beforeVerify" : "off") + "\nexpires     " + when;
 }
 
 /// A new policy for the project, with nothing switched off.
@@ -66,6 +67,28 @@ ProjectPolicy fresh(const std::string& root) {
     ProjectPolicy policy;
     policy.name = "for " + fs::path(root).filename().string();
     policy.workspace = real(root);
+    return policy;
+}
+
+constexpr const char* kPolicy = "This project's policy";
+
+/// What a policy's file says. None when there is no file, or it is another folder's.
+std::optional<ProjectPolicy> policy_from(const json& saved, const std::string& root) {
+    if (saved_file::object(saved).empty()) return std::nullopt;
+    if (saved.at("workspace").get<std::string>() != root) return std::nullopt;
+    const auto names = [&](const char* key) { return saved.contains(key) ? saved[key].get<std::vector<std::string>>() : std::vector<std::string>(); };
+    ProjectPolicy policy;
+    policy.name = saved.value("name", "");
+    policy.workspace = root;
+    for (const std::string& tool : names("disabledTools")) {
+        // Saved under an older name, switched off under the name offered now; each name once.
+        const std::string name = canonical_tool(tool);
+        if (std::find(policy.disabled_tools.begin(), policy.disabled_tools.end(), name) == policy.disabled_tools.end()) policy.disabled_tools.push_back(name);
+    }
+    policy.disabled_skills = names("disabledSkills");
+    if (saved.contains("workflows")) policy.workflows = names("workflows");
+    policy.expires = static_cast<std::time_t>(saved.value("expires", 0LL));
+    policy.hooks = saved.value("hooks", false);
     return policy;
 }
 
@@ -107,43 +130,30 @@ const char* const kUsage =
     "/policy                         This project's policy\n"
     "/policy disable TOOL…           Switch tools off for this project (enable TOOL… switches them back on)\n"
     "/policy workflows NAME…         The only workflows that may run (any: no limit)\n"
-    "/policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, in Auto\n"
+    "/policy hooks on|off            Whether workflows marked afterEdit or beforeVerify run by themselves, at Auto and Full access\n"
     "/policy expires DAYS            When the policy lapses (never: it stays)\n"
     "/policy name NAME               What the policy is called when it refuses something\n"
     "/policy clear                   Remove the policy";
 
 std::optional<ProjectPolicy> load(const fs::path& home, const std::string& workspace, bool include_expired) {
     const fs::path path = file(home, workspace);
-    std::error_code ignored;
-    if (!fs::exists(path, ignored) || fs::file_size(path, ignored) > 32 * 1024) return std::nullopt;
-    const json value = json::parse(read_file(path), nullptr, false);
-    if (!value.is_object() || value.value("workspace", "") != real(workspace)) return std::nullopt;
-    ProjectPolicy policy;
-    policy.name = value.value("name", "");
-    policy.workspace = value.value("workspace", "");
-    if (value.contains("disabledTools") && value["disabledTools"].is_array()) {
-        for (const json& item : value["disabledTools"]) {
-            // Saved under an older name, switched off under the name offered now; each name once.
-            if (!item.is_string()) continue;
-            const std::string name = canonical_tool(item.get<std::string>());
-            if (std::find(policy.disabled_tools.begin(), policy.disabled_tools.end(), name) == policy.disabled_tools.end()) policy.disabled_tools.push_back(name);
-        }
+    std::optional<ProjectPolicy> policy;
+    try {
+        policy = saved_file::read(path, kPolicy, [root = real(workspace)](const json& saved) { return policy_from(saved, root); });
+    } catch (const std::exception&) {
+        throw Error(saved_file::unread_at(kPolicy, path));
     }
-    if (value.contains("disabledSkills") && value["disabledSkills"].is_array()) {
-        for (const json& item : value["disabledSkills"]) {
-            if (item.is_string()) policy.disabled_skills.push_back(item.get<std::string>());
-        }
-    }
-    if (value.contains("workflows") && value["workflows"].is_array()) {
-        policy.workflows.emplace();
-        for (const json& item : value["workflows"]) {
-            if (item.is_string()) policy.workflows->push_back(item.get<std::string>());
-        }
-    }
-    policy.expires = static_cast<std::time_t>(value.value("expires", 0LL));
-    policy.hooks = value.value("hooks", false);
-    if (!include_expired && policy.expires != 0 && policy.expires <= std::time(nullptr)) return std::nullopt;
+    if (policy && !include_expired && policy->expires != 0 && policy->expires <= std::time(nullptr)) return std::nullopt;
     return policy;
+}
+
+std::string problem(const fs::path& home, const std::string& workspace) {
+    try {
+        load(home, workspace);
+        return "";
+    } catch (const std::exception& error) {
+        return error.what();
+    }
 }
 
 void set(const std::optional<ProjectPolicy>& policy, const fs::path& home, const std::string& workspace) {
@@ -163,19 +173,22 @@ void set(const std::optional<ProjectPolicy>& policy, const fs::path& home, const
     json value = {{"name", policy->name}, {"workspace", policy->workspace}, {"disabledTools", policy->disabled_tools}, {"expires", static_cast<long long>(policy->expires)}, {"hooks", policy->hooks}};
     if (!policy->disabled_skills.empty()) value["disabledSkills"] = policy->disabled_skills;
     if (policy->workflows) value["workflows"] = *policy->workflows;
-    fs::create_directories(path.parent_path());
-    write_file_atomic(path, value.dump(2));
+    saved_file::write(path, value.dump(2), kPolicy, [root = real(workspace)](const json& saved) { return policy_from(saved, root); });
 }
 
 std::string command(const std::string& rest, const Workspace& workspace, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
-    const std::string root = workspace.root();
+    const std::string root = workspace.project();
+    const std::string verb = words.empty() ? "" : to_lower(words[0]);
+    if (verb == "clear") {
+        set(std::nullopt, home, root);
+        return "Removed this project's policy.";
+    }
     const std::optional<ProjectPolicy> existing = load(home, root, true);
     if (words.empty()) {
         return existing ? described(*existing) : std::string("This project has no policy: every tool is available, any workflow may run, and hooks are off.\n") + kUsage;
     }
     ProjectPolicy policy = existing.value_or(fresh(root));
-    const std::string verb = to_lower(words[0]);
     std::vector<std::string> named(words.begin() + 1, words.end());
     if (verb == "disable" || verb == "enable") {
         for (std::string& name : named) name = canonical_tool(name);
@@ -209,9 +222,6 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     } else if (verb == "name") {
         if (named.empty()) throw Error("Give the policy a name.");
         policy.name = join(named, " ");
-    } else if (verb == "clear") {
-        set(std::nullopt, home, root);
-        return "Removed this project's policy.";
     } else {
         return kUsage;
     }

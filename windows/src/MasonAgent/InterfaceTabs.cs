@@ -56,7 +56,7 @@ public static class InterfaceTabs
         void QueueRefresh()
         {
             if(queued)return;queued=true;
-            tabs.DispatcherQueue.TryEnqueue(()=>{queued=false;if(tabs.IsLoaded)Refresh(false);});
+            tabs.DispatcherQueue.Later(()=>{queued=false;if(tabs.IsLoaded)Refresh(false);});
         }
         void Token(string name,Color color)
         {

@@ -101,7 +101,7 @@ func saveImage<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String
 // MARK: - Code
 
 /// Code: header with the file and lines when the block names a project file, else the language; Copy everywhere and
-/// Open file for a project file; colours by language.
+/// Open file for a project file; colours by language. `note` is a quiet line under it.
 struct CodeCard: View {
     @EnvironmentObject var model: AppModel
     let block: MarkdownBlock
@@ -114,13 +114,13 @@ struct CodeCard: View {
         let header = self.header
         let file = header.path.flatMap { model.projectFile($0) }
         VStack(alignment: .leading, spacing: 6) {
-            if let note { Text(note).font(.system(size: 12)).foregroundStyle(Brand.critical) }
             BlockCard(label: file != nil ? header.label : (header.language.isEmpty ? "Code" : header.language)) {
                 Button("Copy") { copyToPasteboard(block.text) }
                 if let file { Button("Open file") { model.openFile(file, line: header.lines?.lowerBound ?? 1) } }
             } content: {
                 CodeLines(text: block.text, language: header.language.isEmpty ? CodeHeader.language(of: header.path ?? "") : header.language)
             }
+            if let note { Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted) }
         }
     }
 }
@@ -367,31 +367,24 @@ struct ChartDrawing: View {
 
 // MARK: - Diagrams
 
-/// A mermaid flowchart or sequence diagram drawn natively. Header: Diagram · Show source · Copy image · Open. A kind
-/// that is not drawn shows as code with Show source pressed and a note.
+/// A mermaid flowchart or sequence diagram drawn natively. Header: Diagram · Show source · Copy image · Open.
 struct DiagramCard: View {
     @EnvironmentObject var model: AppModel
+    let diagram: Diagram
     let source: String
     @State private var sourceShown = false
 
     var body: some View {
-        let diagram = Diagram.parse(source)
-        let drawable: Bool = { if case .unsupported = diagram { return false }; return true }()
-        VStack(alignment: .leading, spacing: 6) {
-            BlockCard(label: "Diagram", showing: model.isShowing(source)) {
-                Button(sourceShown || !drawable ? "Hide source" : "Show source") { sourceShown.toggle() }.disabled(!drawable)
-                if drawable {
-                    Button("Copy image") { let size = DiagramDrawing.size(diagram); copyImage(DiagramDrawing(diagram: diagram), width: size.width, height: size.height) }
-                    Button("Open") { model.openInPreview(PreviewItem(kind: .diagram, title: "Diagram", source: source, fromConversation: true)) }
-                }
-            } content: {
-                if sourceShown || !drawable {
-                    CodeLines(text: source, language: "text")
-                } else {
-                    ScrollView(.horizontal) { DiagramDrawing(diagram: diagram).padding(12) }
-                }
+        BlockCard(label: "Diagram", showing: model.isShowing(source)) {
+            Button(sourceShown ? "Hide source" : "Show source") { sourceShown.toggle() }
+            Button("Copy image") { let size = DiagramDrawing.size(diagram); copyImage(DiagramDrawing(diagram: diagram), width: size.width, height: size.height) }
+            Button("Open") { model.openInPreview(PreviewItem(kind: .diagram, title: "Diagram", source: source, fromConversation: true)) }
+        } content: {
+            if sourceShown {
+                CodeLines(text: source, language: "text")
+            } else {
+                ScrollView(.horizontal) { DiagramDrawing(diagram: diagram).padding(12) }
             }
-            if !drawable { Text(Diagram.notDrawn).font(.system(size: 12)).foregroundStyle(Brand.muted) }
         }
     }
 }
@@ -499,9 +492,11 @@ struct DiagramDrawing: View {
 struct PictureCard: View {
     @EnvironmentObject var model: AppModel
     let picture: ReplyPicture
+    /// Whether a picture on the web has been read and is shown.
+    @State private var read = false
 
     var url: URL? {
-        if picture.source.hasPrefix("http://") || picture.source.hasPrefix("https://") || picture.source.hasPrefix("file://") { return URL(string: picture.source) }
+        if picture.source.hasPrefix("file://") { return URL(string: picture.source) }
         if picture.source.hasPrefix("/") { return URL(fileURLWithPath: picture.source) }
         guard let root = model.session?.workspace, model.pane == .code else { return nil }
         return URL(fileURLWithPath: root).appendingPathComponent(picture.source)
@@ -509,23 +504,66 @@ struct PictureCard: View {
 
     var body: some View {
         BlockCard(label: picture.alt.isEmpty ? (picture.source as NSString).lastPathComponent : picture.alt, showing: model.isShowing(picture.source)) {
-            Button("Open") { model.openInPreview(PreviewItem(kind: .picture, title: picture.alt, source: picture.source, fromConversation: true)) }
+            if read || WebPictures.address(picture.source) == nil {
+                Button("Open") { model.openInPreview(PreviewItem(kind: .picture, title: picture.alt, source: picture.source, fromConversation: true)) }
+            }
         } content: {
-            PictureView(url: url).frame(maxWidth: 480, maxHeight: 360, alignment: .leading).padding(10)
+            Group {
+                if let address = WebPictures.address(picture.source) { WebPictureView(address: address, read: $read) } else { PictureView(url: url) }
+            }
+            .frame(maxWidth: 480, maxHeight: 360, alignment: .leading).padding(10)
         }
         .frame(maxWidth: 500, alignment: .leading)
     }
 }
 
-/// A picture from a file or the web, fitted.
+extension AppModel {
+    /// Which sites the pictures of the reply in view may be read from without asking.
+    var pictureSites: (String) -> Bool {
+        let home = dataHome
+        if pane == .chat { return { [chat] host in chat.map { WebPictures.allows(host, in: $0, home: home) } ?? false } }
+        return { [session] host in session.map { WebPictures.allows(host, in: $0, home: home) } ?? false }
+    }
+}
+
+/// A picture on the web: its address as a link, and the picture instead once Mason may read it and has.
+struct WebPictureView: View {
+    @EnvironmentObject var model: AppModel
+    let address: URL
+    @Binding var read: Bool
+    @State private var image: NSImage?
+    /// What was read already: the thread draws its rows again as they scroll by.
+    private static let seen = NSCache<NSURL, NSImage>()
+
+    var body: some View {
+        // A stack, not a Group: the task belongs to it, and does not start again when the picture takes the link's place.
+        ZStack(alignment: .topLeading) {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Link(address.absoluteString, destination: address)
+                    .font(.system(size: 12)).multilineTextAlignment(.leading).lineLimit(6)
+                    .help("Open it in your browser")
+            }
+        }
+        .task(id: address) {
+            image = Self.seen.object(forKey: address as NSURL)
+            if image == nil, let data = await WebPictures.read(address, allows: model.pictureSites), let made = NSImage(data: data), !Task.isCancelled {
+                Self.seen.setObject(made, forKey: address as NSURL)
+                image = made
+            }
+            read = image != nil
+        }
+    }
+}
+
+/// A picture from a file, fitted.
 struct PictureView: View {
     let url: URL?
 
     var body: some View {
         if let url, url.isFileURL, let image = NSImage(contentsOf: url) {
             Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-        } else if let url, !url.isFileURL {
-            AsyncImage(url: url) { image in image.resizable().aspectRatio(contentMode: .fit) } placeholder: { ProgressView() }
         } else {
             Text("The picture could not be found.").font(.system(size: 12)).foregroundStyle(Brand.muted)
         }
@@ -595,7 +633,7 @@ struct PreviewItemView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(16)
-            }
+            } else { notDrawn("chart") }
         case .table:
             if let table = Tables.find(in: item.source).first {
                 ScrollView {
@@ -604,12 +642,15 @@ struct PreviewItemView: View {
                     }
                     .padding(12)
                 }
-            }
+            } else { notDrawn("") }
         case .diagram:
             let diagram = Diagram.parse(item.source)
-            ScrollView([.horizontal, .vertical]) { DiagramDrawing(diagram: diagram).padding(16) }
+            if diagram.drawable { ScrollView([.horizontal, .vertical]) { DiagramDrawing(diagram: diagram).padding(16) } } else { notDrawn("mermaid") }
         case .picture:
-            PictureView(url: url(item.source)).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Group {
+                if let address = WebPictures.address(item.source) { WebPictureView(address: address, read: .constant(false)) } else { PictureView(url: url(item.source)) }
+            }
+            .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .pdf:
             PDFHost(url: url(item.source))
         case .page:
@@ -617,8 +658,14 @@ struct PreviewItemView: View {
         }
     }
 
+    /// Its source, as in the reply.
+    func notDrawn(_ language: String) -> some View {
+        let block = MarkdownBlock(kind: .code, text: item.source, language: language, closed: true)
+        return ScrollView { CodeCard(block: block, note: block.undrawn).padding(16) }
+    }
+
     func url(_ source: String) -> URL? {
-        if source.hasPrefix("http://") || source.hasPrefix("https://") || source.hasPrefix("file://") { return URL(string: source) }
+        if source.hasPrefix("file://") { return URL(string: source) }
         if source.hasPrefix("/") { return URL(fileURLWithPath: source) }
         guard let root = model.session?.workspace else { return nil }
         return URL(fileURLWithPath: root).appendingPathComponent(source)

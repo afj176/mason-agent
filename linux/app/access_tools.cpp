@@ -4,7 +4,7 @@
 
 #include "access.hpp"
 #include "bundles.hpp"
-#include "mcp.hpp"
+#include "mcp_environment.hpp"
 
 #include <set>
 
@@ -435,14 +435,16 @@ void MainWindow::fill_tools() {
     tool_row_widgets_.clear();
     if (!session) return;
     const fs::path home = controller_.home();
-    const std::string workspace = session->workspace;
+    const std::string project = session->listed_under();
     const std::vector<access_tools::ToolRow> rows = access_tools::tool_rows(*session, home);
     const access_tools::ToolRow::Kind kinds[] = {access_tools::ToolRow::Kind::BuiltIn, access_tools::ToolRow::Kind::Skill, access_tools::ToolRow::Kind::Connector};
     for (int section = 0; section < 3; section++) {
         auto* heading = section_label(access_tools::sections()[section]);
         if (section == 0) heading->set_margin_top(0);
         tools_list_.append(*heading);
-        bool any = false;
+        const std::string unread = access_tools::unreadable(kinds[section], *session, home);
+        if (!unread.empty()) tools_list_.append(*line_label(unread, {"dim-label"}, 40));
+        bool any = !unread.empty();
         for (const access_tools::ToolRow& row : rows) {
             if (row.kind != kinds[section]) continue;
             any = true;
@@ -468,9 +470,9 @@ void MainWindow::fill_tools() {
                 const std::string label = row.kind == access_tools::ToolRow::Kind::Skill ? "Use " + row.name + " in this project"
                                           : row.kind == access_tools::ToolRow::Kind::Connector ? "Enable " + row.name : "Use " + row.name;
                 gtk_accessible_update_property(GTK_ACCESSIBLE(toggle->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, label.c_str(), -1);
-                toggle->property_active().signal_changed().connect([this, toggle, row, workspace, home] {
+                toggle->property_active().signal_changed().connect([this, toggle, row, project, home] {
                     try {
-                        access_tools::set_row(row, toggle->get_active(), workspace, home);
+                        access_tools::set_row(row, toggle->get_active(), project, home);
                     } catch (const std::exception& error) {
                         controller_.notice.emit(error.what());
                     }
@@ -575,16 +577,35 @@ void MainWindow::show_add_tools(const std::string& section) {
         name->set_hexpand(true);
         name->set_placeholder_text("files");
         gtk_accessible_update_property(GTK_ACCESSIBLE(name->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Name", -1);
-        auto* how = Gtk::make_managed<Gtk::DropDown>(Gtk::StringList::create({"Local program", "HTTP on this computer"}));
+        auto* how = Gtk::make_managed<Gtk::DropDown>(Gtk::StringList::create({"Local program", "HTTP or HTTPS"}));
         gtk_accessible_update_property(GTK_ACCESSIBLE(how->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "How it runs", -1);
         auto* where_label = caption("Program and arguments");
         auto* where = Gtk::make_managed<Gtk::Entry>();
-        where->set_placeholder_text("/full/path/to/program --stdio");
+        const std::string example = "npx -y docs-mcp, or /full/path/to/program --stdio";
+        where->set_placeholder_text(example);
         gtk_accessible_update_property(GTK_ACCESSIBLE(where->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Program and arguments", -1);
-        how->property_selected().signal_changed().connect([how, where_label, where] {
+        // docs/design/review-fixes.md §20: what the program finds in its environment.
+        auto* environment = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+        auto* variables = Gtk::make_managed<Gtk::TextView>();
+        variables->set_monospace(true);
+        variables->set_accepts_tab(false);
+        variables->set_top_margin(6);
+        variables->set_bottom_margin(6);
+        variables->set_left_margin(8);
+        variables->set_right_margin(8);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(variables->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Environment (one per line, NAME=value)", -1);
+        auto* variables_frame = Gtk::make_managed<Gtk::ScrolledWindow>();
+        variables_frame->set_child(*variables);
+        variables_frame->set_min_content_height(56);
+        variables_frame->set_has_frame(true);
+        environment->append(*line_label("Environment (one per line, NAME=value)", {}));
+        environment->append(*variables_frame);
+        environment->append(*line_label("Values are kept in Mason's data folder on this computer. ${NAME} is read from your environment when the server starts.", {"dim-label", "caption"}, 60));
+        how->property_selected().signal_changed().connect([how, where_label, where, environment, example] {
             const bool http = how->get_selected() == 1;
             where_label->set_text(http ? "Address" : "Program and arguments");
-            where->set_placeholder_text(http ? "http://127.0.0.1:8088/mcp" : "/full/path/to/program --stdio");
+            where->set_placeholder_text(http ? "https://HOST/mcp or http://127.0.0.1:PORT/mcp" : example);
+            environment->set_visible(!http);
             gtk_accessible_update_property(GTK_ACCESSIBLE(where->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, http ? "Address" : "Program and arguments", -1);
         });
         grid->attach(*caption("Name"), 0, 0);
@@ -594,6 +615,7 @@ void MainWindow::show_add_tools(const std::string& section) {
         grid->attach(*where_label, 0, 2);
         grid->attach(*where, 1, 2);
         connectors_page->append(*grid);
+        connectors_page->append(*environment);
         auto* find = Gtk::make_managed<Gtk::Button>("Find its tools");
         find->set_halign(Gtk::Align::START);
         connectors_page->append(*find);
@@ -604,16 +626,19 @@ void MainWindow::show_add_tools(const std::string& section) {
         add->set_halign(Gtk::Align::START);
         connectors_page->append(*add);
         // The server as the form describes it.
-        auto described = [name, how, where]() {
+        auto described = [name, how, where, variables]() {
+            const std::string called = trim(name->get_text());
+            std::vector<std::string> words = mcp::command_words(where->get_text());
+            if (called.empty()) throw Error("Give the connector a name.");
+            if (words.empty()) throw Error(how->get_selected() == 1 ? "Give the server's address on this computer." : "Give the program, then its arguments.");
             McpServer server;
-            server.name = trim(name->get_text());
-            const std::vector<std::string> words = split(trim(where->get_text()), ' ', false);
-            if (server.name.empty()) throw Error("Give the connector a name.");
-            if (words.empty()) throw Error(how->get_selected() == 1 ? "Give the server's address on this computer." : "Give the full path of the program, then its arguments.");
-            if (how->get_selected() == 1) server.endpoint = words[0];
-            else {
-                server.executable = words[0];
+            server.name = called;
+            if (how->get_selected() == 1) {
+                server.endpoint = words[0];
+            } else {
+                server.executable = mcp::require_program(words[0]);
                 server.arguments.assign(words.begin() + 1, words.end());
+                server.env = mcp::parse_environment(variables->get_buffer()->get_text());
             }
             mcp::validate(server);
             return server;
@@ -648,10 +673,10 @@ void MainWindow::show_add_tools(const std::string& section) {
                 }
             });
         });
-        add->signal_clicked().connect([this, described, found, name, where, home] {
+        add->signal_clicked().connect([this, described, found, name, where, variables, home] {
             try {
                 McpServer server = described();
-                std::vector<McpServer> all = mcp::all(home);
+                std::vector<McpServer> all = mcp::to_change(home);
                 for (const McpServer& existing : all) {
                     if (to_lower(existing.name) == to_lower(server.name)) throw Error("A connector named " + server.name + " is already added.");
                 }
@@ -663,6 +688,7 @@ void MainWindow::show_add_tools(const std::string& section) {
                 controller_.notice.emit("Added " + server.name + (server.tools.empty() ? ". No tools are allowed yet; choose them in Settings." : "."));
                 name->set_text("");
                 where->set_text("");
+                variables->get_buffer()->set_text("");
                 clear(*found);
                 tools_dirty_ = true;
                 controller_.changed.emit();
@@ -804,11 +830,13 @@ void MainWindow::refresh_add_tools() {
         bool can_install;
     };
     std::vector<Shown> languages;
+    const std::string project = controller_.session() ? controller_.session()->workspace : "";
     for (const Language& entry : language_servers::known()) {
-        const auto [said, can_install] = language_servers::described(entry, home);
-        languages.push_back({&entry, language_servers::state(entry, home), said, can_install});
+        const auto [said, can_install] = language_servers::described(entry, home, project);
+        languages.push_back({&entry, language_servers::state(entry, home, project), said, can_install});
     }
-    std::string print = add_tools_scripts_ ? "scripts|" : "|";
+    const std::string unread = home.empty() ? "" : language_servers::problem(home);
+    std::string print = (add_tools_scripts_ ? "scripts|" : "|") + unread + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
     for (const Shown& item : languages) print += item.said + (item.can_install ? "1" : "0") + item.state.installed.value_or("") + "|";
     if (print == add_tools_shown_) return;
@@ -834,6 +862,7 @@ void MainWindow::refresh_add_tools() {
     };
     clear(*languages_list_);
     AdwPreferencesGroup* project_group = pref_group(*languages_list_, "In this project");
+    if (!unread.empty()) pref_row(project_group, unread, home.string());
     // TypeScript and JavaScript are read by the compiler that ships with Mason.
     if (add_tools_scripts_) pref_row(project_group, "TypeScript and JavaScript", "Built in");
     for (const Shown& item : languages) {

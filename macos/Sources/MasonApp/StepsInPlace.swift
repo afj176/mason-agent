@@ -50,7 +50,7 @@ struct WorkFold: View {
                     ForEach(Array(Steps.entries(turn, activities: activities).enumerated()), id: \.offset) { _, entry in
                         switch entry {
                         case .thought(let seconds):
-                            Text("Thought for \(max(1, Int(seconds.rounded())))s").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                            Text("Thought for \(max(1, Int(bounded: seconds.rounded())))s").font(.system(size: 12)).foregroundStyle(Brand.muted)
                                 .padding(.horizontal, 12).frame(height: 26)
                         case .note(let text):
                             Text(MarkdownBlockView.inline(text)).font(.system(size: 12.5)).foregroundStyle(Brand.ink.opacity(0.85))

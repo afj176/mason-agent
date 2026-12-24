@@ -109,7 +109,7 @@ public enum Steps {
     public static func row(_ scene: ActivityScene, _ activities: [Activity], changes: [FileChange]) -> StepRow {
         let calls = scene.indices.filter { $0 < activities.count }.map { activities[$0] }
         let failed = ActivityScenes.failed(scene, activities)
-        // "Allowed by Full access" or "Allowed for this session" where Mason answered the step's ask itself.
+        // "Allowed by Full access" or "Denied by project rule · git push" where Mason answered the step's ask itself.
         let allowed = calls.compactMap(\.allowedBy).last
         func make(_ glyph: String, _ label: String, _ detail: String, _ figure: String, added: Bool = false) -> StepRow {
             let shown = allowed.map { detail.isEmpty ? $0 : detail + " · " + $0 } ?? detail
@@ -135,7 +135,7 @@ public enum Steps {
             var figure = "Finished"
             if let last {
                 let summary = ActivityScenes.command(last)
-                if ActivityScenes.failed(last) { figure = last.state == .denied ? "Declined" : "Failed" }
+                if ActivityScenes.failed(last) { figure = last.state == .denied ? last.refusedBy == nil ? "Declined" : "" : "Failed" }
                 else if let exit = summary.exitCode, exit != 0 { figure = "Exit \(exit)" }
                 else if let bad = summary.failed, bad > 0 { figure = "\(bad) failed" + (summary.passed.map { " · \($0) passed" } ?? "") }
                 else if let good = summary.passed { figure = "\(good) passed" }
@@ -196,7 +196,7 @@ public enum Steps {
             let output = Array(lines.suffix(full ? fullLines : outputLines))
             let failed = Steps.commandFailed(last)
             let status: String
-            if last.state == .denied { status = "Declined" }
+            if last.state == .denied { status = last.refusedBy ?? "Declined" }
             else if let exit = summary.exitCode { status = exit == 0 ? "Finished · exit 0" : "Exit \(exit)" }
             else { status = failed ? "Failed" : last.state == .running ? "Running" : "Finished" }
             return .command(line: "$ " + ActivityScenes.commandLine(last.subject), output: output, status: status, failed: failed)

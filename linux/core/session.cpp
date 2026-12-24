@@ -1,5 +1,9 @@
 #include "session.hpp"
 #include "chat.hpp"
+#include "planning.hpp"
+#include "session_changes.hpp"
+#include "session_lock.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -66,6 +70,7 @@ std::optional<EndingStyle> ending_style(const std::string& code) {
         {"step_limit", {"⏸", "warning", "Paused at the step limit", "Mason limit"}},
         {"time_limit", {"⏸", "warning", "Paused at the time limit", "Mason limit"}},
         {"model_dropped", {"⏸", "warning", "Paused: the model server dropped", "model server"}},
+        {"empty_reply", {"⏸", "warning", "Paused: the model sent no answer", "model"}},
         {"blocked", {"⊘", "warning", "Blocked by checks", "project"}},
         {"stopped", {"■", "neutral", "Stopped by you", "you"}},
         {"model_unavailable", {"✗", "danger", "Model unavailable", "model server"}},
@@ -83,8 +88,15 @@ std::string ending_hint(const std::string& code, bool terminal) {
     if (code == "model_stuck") return std::string(RepeatStop::kOrigin) + " Try rephrasing, or " + larger;
     if (code == "step_limit" || code == "time_limit") return terminal ? "Type /continue to resume this request with a fresh step budget, or send another message." : "Continue resumes this request with a fresh step budget, or send another message.";
     if (code == "model_dropped") return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.";
+    if (code == "empty_reply") return terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
+}
+
+std::string finished_note(const Session& session) {
+    if (session.state != "Completed" || !session.ending || session.ending->code != "done") return "";
+    const bool check = !session.verification.empty() && starts_with(session.detail, session.verification);
+    return visible::line(trim(check ? session.detail.substr(session.verification.size()) : session.detail));
 }
 
 json message_json(const ChatMessage& message) {
@@ -200,6 +212,116 @@ std::string outcome(const std::vector<Caught>& entries) {
 }
 }  // namespace caught
 
+namespace {
+json change_json(const FileChange& change) {
+    json item = {{"path", change.path}, {"after", change.after}};
+    if (change.before) item["before"] = *change.before;
+    if (!change.before_blob.empty()) item["beforeBlob"] = change.before_blob;
+    if (!change.after_blob.empty()) item["afterBlob"] = change.after_blob;
+    if (change.after_missing) item["afterMissing"] = true;
+    if (change.by_command) item["byCommand"] = true;
+    if (change.noted) item["noted"] = true;
+    if (change.yours) item["yours"] = true;
+    if (change.executable) item["executable"] = true;
+    if (change.since) {
+        item["since"] = json::object();
+        if (change.since->text) item["since"]["text"] = *change.since->text;
+        if (!change.since->blob.empty()) item["since"]["blob"] = change.since->blob;
+    }
+    return item;
+}
+
+FileChange change_from_json(const json& change) {
+    FileChange entry{change.value("path", ""), std::nullopt, change.value("after", "")};
+    if (change.contains("before") && change["before"].is_string()) entry.before = change["before"].get<std::string>();
+    entry.before_blob = change.value("beforeBlob", "");
+    entry.after_blob = change.value("afterBlob", "");
+    entry.after_missing = change.value("afterMissing", false);
+    entry.by_command = change.value("byCommand", false);
+    entry.noted = change.value("noted", false);
+    entry.yours = change.value("yours", false);
+    entry.executable = change.value("executable", false);
+    if (change.contains("since") && change["since"].is_object()) {
+        const json& since = change["since"];
+        entry.since = FileChange::Version{std::nullopt, since.value("blob", "")};
+        if (since.contains("text") && since["text"].is_string()) entry.since->text = since["text"].get<std::string>();
+    }
+    return entry;
+}
+}  // namespace
+
+bool FileChange::left(const std::string* text, const std::string& blob) const {
+    const bool there = text || !blob.empty();
+    if (after_missing || !there) return after_missing && !there;
+    if (after_blob.empty() && blob.empty()) return after == *text;
+    return (after_blob.empty() ? sha256_hex(after) : after_blob) == (blob.empty() ? sha256_hex(*text) : blob);
+}
+
+void Turn::add(FileChange change) {
+    // While the request was paused, the user may have changed the file in the Design tab. Its own change begins after that.
+    std::erase_if(design, [&](const FileChange& item) { return item.path == change.path; });
+    const auto known = std::find_if(changes.begin(), changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+    if (known == changes.end()) {
+        changes.push_back(std::move(change));
+        return;
+    }
+    if (change.since) known->since = std::move(change.since);
+    else if (!known->left(change.before ? &*change.before : nullptr, change.before_blob)) known->since = FileChange::Version{std::move(change.before), change.before_blob};
+    known->after = std::move(change.after);
+    known->after_blob = std::move(change.after_blob);
+    known->after_missing = change.after_missing;
+    known->by_command = known->by_command || change.by_command;
+    known->executable = known->executable || change.executable;
+}
+
+std::vector<const FileChange*> Turn::listed(bool tab) const {
+    std::vector<const FileChange*> found;
+    for (const FileChange& change : changes) {
+        if (!undone) found.push_back(&change);
+    }
+    for (const FileChange& change : design) {
+        if (tab) found.push_back(&change);
+    }
+    return found;
+}
+
+void add_change(Session& session, FileChange change) {
+    const auto of = [&](std::vector<FileChange>& changes) {
+        return std::find_if(changes.begin(), changes.end(), [&](const FileChange& item) { return item.path == change.path; });
+    };
+    Turn& latest = session.turns.back();
+    // A turn that the Design tab made is the user's own, and so are all changes in it.
+    if (change.yours && std::none_of(latest.changes.begin(), latest.changes.end(), [](const FileChange& item) { return item.yours; })) {
+        const auto known = of(latest.design);
+        if (known != latest.design.end()) {
+            // When the user typed in the file in between, the change begins there now.
+            if (known->left(change.before ? &*change.before : nullptr)) {
+                change.before = std::move(known->before);
+                change.before_blob = std::move(known->before_blob);
+                change.since = std::move(known->since);
+            }
+            latest.design.erase(known);
+        }
+        // Nothing is left of it when the file is again as it was.
+        if (!change.left(change.from() ? &*change.from() : nullptr, change.since ? change.since->blob : change.before_blob)) latest.design.push_back(std::move(change));
+        return;
+    }
+    if (!change.yours && !change.since && !change.lost()) {
+        for (auto turn = session.turns.rbegin(); turn != session.turns.rend(); ++turn) {
+            const bool after = of(turn->design) != turn->design.end();
+            const auto last = of(turn->changes);
+            if (!after && (turn->undone || last == turn->changes.end())) continue;
+            if (after || last->yours) change.since = FileChange::Version{change.before, change.before_blob};
+            break;
+        }
+    }
+    latest.add(std::move(change));
+}
+
+void Turn::add_unread(const FileChange& file) {
+    if (std::none_of(unread.begin(), unread.end(), [&](const FileChange& known) { return known.path == file.path; })) unread.push_back(file);
+}
+
 json to_json(const Session& session) {
     json messages = json::array();
     for (const ChatMessage& message : session.messages) messages.push_back(message_json(message));
@@ -208,21 +330,24 @@ json to_json(const Session& session) {
         json item = {{"id", activity.id}, {"tool", activity.tool}, {"subject", activity.subject}, {"state", activity.state}, {"result", activity.result}};
         if (!activity.image.empty()) item["image"] = activity.image;
         if (!activity.helper.empty()) item["helper"] = json::parse(activity.helper, nullptr, false);
+        if (!activity.rule.empty()) item["rule"] = activity.rule;
         activities.push_back(std::move(item));
     }
     json turns = json::array();
     for (const Turn& turn : session.turns) {
-        json changes = json::array();
-        for (const FileChange& change : turn.changes) {
-            json item = {{"path", change.path}, {"after", change.after}};
-            if (change.before) item["before"] = *change.before;
-            if (!change.before_blob.empty()) item["beforeBlob"] = change.before_blob;
-            if (!change.after_blob.empty()) item["afterBlob"] = change.after_blob;
-            if (change.after_missing) item["afterMissing"] = true;
-            if (change.by_command) item["byCommand"] = true;
-            changes.push_back(std::move(item));
-        }
+        json changes = json::array(), unread = json::array();
+        for (const FileChange& change : turn.changes) changes.push_back(change_json(change));
+        for (const FileChange& file : turn.unread) unread.push_back(change_json(file));
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
+        if (!unread.empty()) saved["unread"] = std::move(unread);
+        if (turn.undo_number) saved["undoNumber"] = *turn.undo_number;
+        if (turn.first_message) saved["firstMessage"] = *turn.first_message;
+        for (const FileChange& change : turn.design) saved["design"].push_back(change_json(change));
+        if (turn.others) {
+            json& others = saved["others"] = {{"repository", turn.others->repository}, {"since", json::object()}, {"partly", json::array()}};
+            if (turn.others->inside) others["inside"] = true;
+            for (const auto& [path, commit] : turn.others->files) (commit ? others["since"][*commit] : others["partly"]).push_back(path);
+        }
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
@@ -253,6 +378,7 @@ json to_json(const Session& session) {
     if (session.asked_for_images) result["askedForImages"] = true;
     if (!session.network.empty()) result["network"] = session.network;
     if (session.compactions > 0) result["compactions"] = session.compactions;
+    if (session.earlier) result["earlier"] = {{"summary", session.earlier->summary}, {"requests", session.earlier->requests}};
     if (!session.caught.empty()) result["caught"] = caught_json(session.caught);
     if (session.tokens_per_second > 0) result["tokensPerSecond"] = session.tokens_per_second;
     if (!session.automatic_compaction) result["automaticCompaction"] = false;
@@ -391,12 +517,14 @@ Session session_from_json(const json& value) {
         }
         session.milestones.push_back(std::move(milestone));
     }
+    if (value.contains("earlier") && value["earlier"].is_object()) session.earlier = Session::Earlier{value["earlier"].value("summary", ""), value["earlier"].value("requests", "")};
     for (const json& item : value.value("messages", json::array())) session.messages.push_back(message_from_json(item));
     for (const json& item : value.value("archived", json::array())) session.archived.push_back(message_from_json(item));
     for (const json& item : value.value("activities", json::array())) {
         Activity activity{item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")};
         activity.image = item.value("image", "");
         if (item.contains("helper") && item["helper"].is_object()) activity.helper = item["helper"].dump();
+        if (item.contains("rule") && item["rule"].is_string()) activity.rule = item["rule"].get<std::string>();
         session.activities.push_back(std::move(activity));
     }
     for (const json& item : value.value("turns", json::array())) {
@@ -405,7 +533,9 @@ Session session_from_json(const json& value) {
         turn.request = item.value("request", "");
         turn.answer = item.value("answer", "");
         turn.undone = item.value("undone", false);
+        if (item.contains("undoNumber") && item["undoNumber"].is_number_integer()) turn.undo_number = item["undoNumber"].get<int>();
         turn.first_activity = item.value("firstActivity", size_t{0});
+        if (item.contains("firstMessage") && item["firstMessage"].is_number_integer()) turn.first_message = item["firstMessage"].get<std::ptrdiff_t>();
         if (item.contains("steering") && item["steering"].is_array()) {
             for (const json& text : item["steering"]) {
                 if (text.is_string()) turn.steering.push_back(text.get<std::string>());
@@ -428,15 +558,19 @@ Session session_from_json(const json& value) {
                 turn.notes.push_back({one.value("kind", ""), one.value("text", ""), one.value("at", size_t{0}), one.value("seconds", 0), one.value("state", "")});
             }
         }
-        for (const json& change : item.value("changes", json::array())) {
-            FileChange entry{change.value("path", ""), std::nullopt, change.value("after", "")};
-            if (change.contains("before") && change["before"].is_string()) entry.before = change["before"].get<std::string>();
-            entry.before_blob = change.value("beforeBlob", "");
-            entry.after_blob = change.value("afterBlob", "");
-            entry.after_missing = change.value("afterMissing", false);
-            entry.by_command = change.value("byCommand", false);
-            turn.changes.push_back(std::move(entry));
+        for (const json& change : item.value("changes", json::array())) turn.changes.push_back(change_from_json(change));
+        for (const json& change : item.value("design", json::array())) turn.design.push_back(change_from_json(change));
+        if (item.contains("others") && item["others"].is_object()) {
+            turn.others.emplace();
+            turn.others->repository = item["others"].value("repository", true);
+            turn.others->inside = item["others"].value("inside", false);
+            const json since = item["others"].value("since", json::object());
+            for (const auto& [commit, paths] : since.items()) {
+                for (const json& path : paths) turn.others->files[path.get<std::string>()] = commit;
+            }
+            for (const json& path : item["others"].value("partly", json::array())) turn.others->files[path.get<std::string>()] = std::nullopt;
         }
+        for (const json& file : item.value("unread", json::array())) turn.unread.push_back(change_from_json(file));
         session.turns.push_back(std::move(turn));
     }
     return session;
@@ -467,7 +601,7 @@ std::optional<int64_t> stamp_of(const fs::path& file, uintmax_t* size) {
 /// A session's summary, as the index keeps it: everything but the heavy parts.
 json light_json(const Session& session) {
     json light = to_json(session);
-    for (const char* heavy : {"messages", "activities", "turns", "archived", "caught"}) light.erase(heavy);
+    for (const char* heavy : {"messages", "activities", "turns", "archived", "caught", "earlier"}) light.erase(heavy);
     return light;
 }
 
@@ -680,7 +814,7 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
                 entry->contains("light")) {
                 Session stub = from_entry(*entry);
                 if (stub.id == id) {
-                    mark_interrupted(stub);
+                    if (!running_elsewhere(stub)) mark_interrupted(stub);
                     sessions_.push_back(std::move(stub));
                     continue;
                 }
@@ -689,10 +823,11 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
             // Its index entry is brought up to date in the background, from the file as it is.
             writer().add({home_, session->id, session, false, size, modified});
             Session shown = *session;
-            mark_interrupted(shown);
+            if (!running_elsewhere(shown)) mark_interrupted(shown);
             sessions_.push_back(std::move(shown));
         } catch (const std::exception&) {
             // A file that is not a session is left alone; it is neither loaded nor deleted.
+            unreadable_.insert(it->path().filename().string());
         }
     }
     std::sort(sessions_.begin(), sessions_.end(), [](const Session& a, const Session& b) { return a.updated > b.updated; });
@@ -716,44 +851,127 @@ std::optional<Session> SessionStore::whole(const Session& stub) const {
     flush();
     try {
         Session found = session_from_json(json::parse(read_file(folder_ / (stub.id + ".json"))));
-        mark_interrupted(found);
+        if (!running_elsewhere(found)) mark_interrupted(found);
         return found;
     } catch (const std::exception&) {
         return std::nullopt;
     }
 }
 
+std::vector<std::string> SessionStore::unreadable() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    return {unreadable_.begin(), unreadable_.end()};
+}
+
+std::string SessionStore::unreadable_words() const {
+    const std::vector<std::string> names = unreadable();
+    if (names.empty()) return "";
+    return names.size() == 1 ? "1 session could not be read: " + names[0] : std::to_string(names.size()) + " sessions could not be read: " + join(names, ", ");
+}
+
+void SessionStore::leave_out(const std::string& id) const {
+    if (!persist_) return;
+    std::error_code failure;
+    if (fs::exists(folder_ / (id + ".json"), failure)) unreadable_.insert(id + ".json");
+    std::erase_if(sessions_, [&](const Session& item) { return item.id == id && item.partial; });
+}
+
 std::optional<Session> SessionStore::load(const std::string& id) {
     std::lock_guard<std::mutex> guard(lock_);
     const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (found == sessions_.end()) return std::nullopt;
-    return whole(*found);
+    std::optional<Session> full = whole(*found);
+    if (!full) leave_out(id);
+    return full;
 }
 
 const std::vector<Session>& SessionStore::sessions() const {
     std::lock_guard<std::mutex> guard(lock_);
+    std::vector<std::string> damaged;
     for (Session& session : sessions_) {
         if (!session.partial) continue;
         if (std::optional<Session> full = whole(session)) session = std::move(*full);
+        else damaged.push_back(session.id);
     }
+    for (const std::string& id : damaged) leave_out(id);
     return sessions_;
 }
 
-std::optional<Session> SessionStore::reload(const std::string& id) {
+std::optional<Session> SessionStore::reload(const std::string& id) { return read_again(id, false); }
+
+std::optional<Session> SessionStore::read_again(const std::string& id, bool interrupted) {
     if (!persist_ || id.empty() || id.find('/') != std::string::npos || id.find("..") != std::string::npos) return std::nullopt;
     flush();
     std::optional<Session> found;
     try {
         found = session_from_json(json::parse(read_file(folder_ / (id + ".json"))));
     } catch (const std::exception&) {
+        std::lock_guard<std::mutex> guard(lock_);
+        leave_out(id);
         return std::nullopt;
     }
+    if (interrupted) mark_interrupted(*found);
     std::lock_guard<std::mutex> guard(lock_);
+    unreadable_.erase(id + ".json");
     recent_.erase(id);
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (existing != sessions_.end()) *existing = *found;
     else sessions_.insert(sessions_.begin(), *found);
     return found;
+}
+
+bool SessionStore::take(const std::string& id) { return !persist_ || session_lock::take(lock_file(id)); }
+
+bool SessionStore::has(const std::string& id) const { return !persist_ || session_lock::held(lock_file(id)); }
+
+bool SessionStore::elsewhere(const std::string& id) const { return persist_ && session_lock::elsewhere(lock_file(id)); }
+
+std::vector<std::string> SessionStore::leave(const std::set<std::string>& keep) {
+    std::vector<std::string> leaving;
+    if (!persist_) return leaving;
+    for (const fs::path& file : session_lock::held_in(folder_)) {
+        if (!keep.count(file.stem().string())) leaving.push_back(file.stem().string());
+    }
+    if (leaving.empty()) return leaving;
+    flush();
+    // A session that could not be written is newer here than its file, so nobody else may open it.
+    leaving.erase(std::remove_if(leaving.begin(), leaving.end(), [&](const std::string& id) { return writer().unwritten(home_, id) != nullptr; }), leaving.end());
+    for (const std::string& id : leaving) session_lock::release(lock_file(id));
+    return leaving;
+}
+
+bool SessionStore::running_elsewhere(const Session& session) const { return (session.state == "Running" || session.state == "Awaiting review") && elsewhere(session.id); }
+
+std::optional<Session> SessionStore::open(const std::string& id) {
+    const bool had = has(id);
+    if (!take(id)) throw Error(session_lock::kElsewhere);
+    // No other program has it, so a run it says is going on ended with its program.
+    std::optional<Session> found = read_again(id, true);
+    if (!found && !had) session_lock::release(lock_file(id));
+    return found;
+}
+
+std::optional<Session> SessionStore::open_newest(const std::string& workspace, bool used, std::vector<std::string>& skipped) {
+    std::vector<std::pair<std::string, std::string>> known;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        for (const Session& item : sessions_) {
+            // A background run's session can be gone on with, but is never the start of something new.
+            const bool here = item.workspace == workspace && (used || !starts_with(item.title, "Background: "));
+            if ((here || (used && item.project == workspace)) && (item.turn_count() > 0) == used) known.emplace_back(item.id, item.title);
+        }
+    }
+    for (const auto& [id, title] : known) {
+        if (!take(id)) {
+            skipped.push_back(title);
+            continue;
+        }
+        // The program that had it may have used it since the list was read.
+        std::optional<Session> found = read_again(id, true);
+        if (found && !found->turns.empty() == used) return found;
+        session_lock::release(lock_file(id));
+    }
+    return std::nullopt;
 }
 
 bool untouched(const Session& session) {
@@ -764,14 +982,24 @@ bool untouched(const Session& session) {
 
 bool listed_in_sidebar(const Session& session, const std::string& open_id) { return !untouched(session) || session.id == open_id; }
 
+RowMark row_mark(const Session& session, const std::string& running, const std::string& asking, const std::set<std::string>& waiting, bool review) {
+    if (session.id == asking || waiting.count(session.id)) return RowMark::NeedsYou;
+    if (session.id == running) return RowMark::Working;
+    if (session.ask) return RowMark::NeedsYou;
+    return review ? RowMark::Review : RowMark::None;
+}
+
 std::vector<Session> SessionStore::sessions_in(const std::string& workspace) const {
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;
+    std::vector<std::string> damaged;
     for (const Session& session : sessions_) {
         if (session.workspace != workspace && session.project != workspace) continue;
         // Only this project's sessions are read whole.
         if (std::optional<Session> full = whole(session)) mine.push_back(std::move(*full));
+        else damaged.push_back(session.id);
     }
+    for (const std::string& id : damaged) leave_out(id);
     return mine;
 }
 
@@ -784,7 +1012,50 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 }
 
 void SessionStore::save(Session& session) {
+    if (!take(session.id)) throw Error(session_lock::kElsewhere);
     std::lock_guard<std::mutex> guard(lock_);
+    const auto changed = meanwhile_.find(session.id);
+    if (changed == meanwhile_.end()) return write(session);
+    // A run saves its own copy, which stays as it is while the run works on it.
+    Session copy = session;
+    for (const SessionChange& change : changed->second) session_changes::make(change, copy);
+    write(copy);
+    session.updated = copy.updated;
+}
+
+void SessionStore::change_during_run(const Session& before, const Session& after) {
+    std::lock_guard<std::mutex> guard(lock_);
+    std::vector<SessionChange>& changes = meanwhile_[after.id];
+    changes.push_back(session_changes::between(before, after));
+    // On disk at once, so it is not lost with the run. One that can't be read now gets it with the run's next save.
+    const auto listed = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == after.id; });
+    std::optional<Session> latest = listed != sessions_.end() ? whole(*listed) : std::nullopt;
+    if (!latest || latest->partial) return;
+    // Read from disk, a session that runs is taken for one that was cut off.
+    latest->state = listed->state;
+    latest->detail = listed->detail;
+    for (const SessionChange& change : changes) session_changes::make(change, *latest);
+    write(*latest);
+}
+
+Session SessionStore::with_changes(Session session) const {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (const auto changed = meanwhile_.find(session.id); changed != meanwhile_.end()) {
+        for (const SessionChange& change : changed->second) session_changes::make(change, session);
+    }
+    return session;
+}
+
+void SessionStore::end_run(Session& session) {
+    std::lock_guard<std::mutex> guard(lock_);
+    const auto changed = meanwhile_.find(session.id);
+    if (changed == meanwhile_.end()) return;
+    for (const SessionChange& change : changed->second) session_changes::make(change, session);
+    meanwhile_.erase(changed);
+    write(session);
+}
+
+void SessionStore::write(Session& session) {
     // A summary from the index is never written as the session: its conversation, activities and turns are read
     // first and kept, with the summary's own changes on top.
     if (session.partial) {
@@ -796,6 +1067,7 @@ void SessionStore::save(Session& session) {
         session.turns = std::move(full->turns);
         session.archived = std::move(full->archived);
         session.caught = std::move(full->caught);
+        session.earlier = std::move(full->earlier);
         session.partial = false;
     }
     session.updated = now_iso();
@@ -808,16 +1080,18 @@ void SessionStore::save(Session& session) {
         std::vector<Activity> activities = std::move(session.activities);
         std::vector<Turn> turns = std::move(session.turns);
         std::vector<Caught> caught = std::move(session.caught);
-        session.messages.clear(), session.archived.clear(), session.activities.clear(), session.turns.clear(), session.caught.clear();
+        std::optional<Session::Earlier> earlier = std::move(session.earlier);
+        session.messages.clear(), session.archived.clear(), session.activities.clear(), session.turns.clear(), session.caught.clear(), session.earlier.reset();
         stub = session;
         session.messages = std::move(messages), session.archived = std::move(archived), session.activities = std::move(activities);
-        session.turns = std::move(turns), session.caught = std::move(caught);
+        session.turns = std::move(turns), session.caught = std::move(caught), session.earlier = std::move(earlier);
     }
     stub.partial = true;
     stub.partial_turns = latest->turns.size();
     stub.partial_untouched = untouched(*latest);
     if (persist_) {
         recent_[session.id] = latest;
+        unreadable_.erase(session.id + ".json");
         writer().add({home_, session.id, latest, true});
     } else {
         kept_[session.id] = latest;
@@ -828,6 +1102,7 @@ void SessionStore::save(Session& session) {
 }
 
 void SessionStore::remove(const std::string& id) {
+    if (!take(id)) throw Error(session_lock::kElsewhere);
     std::lock_guard<std::mutex> guard(lock_);
     std::error_code failure;
     fs::remove(folder_ / (id + ".json"), failure);
@@ -835,7 +1110,9 @@ void SessionStore::remove(const std::string& id) {
     if (persist_) writer().add({home_, id, nullptr, true});
     kept_.erase(id);
     recent_.erase(id);
+    meanwhile_.erase(id);
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; }), sessions_.end());
+    if (persist_) session_lock::release(lock_file(id));
 }
 
 }  // namespace mason

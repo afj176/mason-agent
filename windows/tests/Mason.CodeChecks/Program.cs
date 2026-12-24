@@ -10,6 +10,10 @@ using Mason.Code;
 
 // The relauncher check starts this program as a stand-in for Mason's Setup.
 if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsChecks.FakeSetup(args);return;}
+// And as a stand-in for Explorer, which opens Mason again after it.
+if(Environment.GetEnvironmentVariable("MASON_FAKE_EXPLORER") is { } opened){File.WriteAllLines(opened,args);return;}
+// So does a model start, as a stand-in for llama.cpp.
+if(SavedPromptChecks.IsEngine){SavedPromptChecks.Engine(args);return;}
 if (args.Length == 1 && args[0] == "--journal-benchmark")
 {
     AuditChecks.Benchmark();
@@ -31,6 +35,14 @@ if(args.Length==2 && args[0]=="--discover-live"){await DiscoverChecks.Live(Path.
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
+if(args.Length==2 && args[0]=="--mcp-server-checks"){int count=0;await McpServerChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" MCP server checks passed.");return;}
+if(args.Length==2 && args[0]=="--mcp-silent-checks"){int count=0;await McpSilentChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" silent MCP server checks passed.");return;}
+if(args.Length==2 && args[0]=="--trust-checks"){int count=0;await TrustChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" trust checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-timeout-checks"){int count=0;await ModelTimeoutChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model time limit checks passed.");return;}
+if(args.Length==2 && args[0]=="--download-break-checks"){int count=0;await DownloadBreakChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" download break checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-prompts-checks"){int count=0;await SavedPromptChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" saved prompt checks passed.");return;}
+if(args.Length==2 && args[0]=="--llama-builds-checks"){int count=0;await LlamaBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" llama.cpp build checks passed.");return;}
+if(args.Length==2 && args[0]=="--server-key-checks"){int count=0;await ServerKeyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" server key checks passed.");return;}
 if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -41,17 +53,88 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
+if(args.Length==2 && args[0]=="--sanitized-export-checks"){int count=0;SanitizedExportChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" sanitized export checks passed.");return;}
+if(args.Length==2 && args[0]=="--question-line-checks"){int count=0;await QuestionLineChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" question line checks passed.");return;}
+if(args.Length==2 && args[0]=="--open-sessions-checks"){int count=0;OpenSessionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" open-session checks passed.");return;}
+if(args.Length==2 && args[0]=="--schedule-checks"){int count=0;ScheduleChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" schedule checks passed.");return;}
+if(args.Length==2 && args[0]=="--damaged-file-checks"){int count=0;DamagedFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" damaged-file checks passed.");return;}
+if(args.Length==2 && args[0]=="--large-session-checks"){int count=0;await LargeSessionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" large-session checks passed.");return;}
+if(args.Length==2 && args[0]=="--request-places-checks"){int count=0;await RequestPlacesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" request-place checks passed.");return;}
 if(args.Length==2 && args[0]=="--engine-build-checks"){int count=0;await EngineBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" engine build checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent run checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-loop-checks"){int count=0;await AgentLoopChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent loop checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-model-checks"){int count=0;await HarnessParityModelChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness parity model checks ran.");return;}
+if(args.Length==2 && args[0]=="--computer-focus-checks"){int count=0;await ComputerUseChecks.Focus(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" computer focus checks passed.");return;}
 if(args.Length==2 && args[0]=="--computer-use-checks"){int count=0;await ComputerUseChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" computer use checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-checks"){int count=0;await DesignChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" design checks passed.");return;}
 if(args.Length==2 && args[0]=="--design-live-checks"){int count=0,failed=0;await DesignLiveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else{failed++;Environment.ExitCode=1;}});Console.WriteLine(count+" design live checks passed"+(failed>0?", "+failed+" failed.":"."));return;}
+if(args.Length==2 && args[0]=="--web-view-checks"){int count=0;await WebViewChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" web view checks passed.");return;}
 if(args.Length==2 && args[0]=="--run-fixes-checks"){int count=0;await RunFixesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run fixes checks passed.");return;}
+if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOffReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" cut-off reply checks passed.");return;}
+if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
+if(args.Length==2 && args[0]=="--parameter-end-checks"){int count=0;await ParameterEndChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" parameter end checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-shortening-checks"){int count=0;await ChatShorteningChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat shortening checks passed.");return;}
+if(args.Length==2 && args[0]=="--web-page-text-checks"){int count=0;await WebPageTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" web page text checks passed.");return;}
+if(args.Length==2 && args[0]=="--context-window-checks"){int count=0;await ContextWindowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" context window checks passed.");return;}
+if(args.Length==2 && args[0]=="--small-context-checks"){int count=0;await SmallContextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" small context checks passed.");return;}
+if(args.Length==2 && args[0]=="--after-no-checks"){int count=0;await AfterNoChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" after a no checks passed.");return;}
+if(args.Length==2 && args[0]=="--tool-failure-checks"){int count=0;await ToolFailureChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" tool failure checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-reply-checks"){int count=0;await ModelReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model reply checks passed.");return;}
+if(args.Length==2 && args[0]=="--server-question-checks"){int count=0;await ServerQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" server question checks passed.");return;}
+if(args.Length==2 && args[0]=="--odd-reply-checks"){int count=0;await OddReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" odd reply checks passed.");return;}
+if(args.Length==2 && args[0]=="--workflow-file-checks"){int count=0;await WorkflowFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" workflow file checks passed.");return;}
+if(args.Length==2 && args[0]=="--typed-ahead-checks"){int count=0;TypedAheadChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed ahead checks passed.");return;}
+if(args.Length==2 && args[0]=="--output-letter-checks"){int count=0;await OutputLetterChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" output letter checks passed.");return;}
+if(args.Length==2 && args[0]=="--command-prompt-checks"){int count=0;await CommandPromptChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" command prompt checks passed.");return;}
+if(args.Length==2 && args[0]=="--taskbar-checks"){int count=0;TaskbarChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" taskbar checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-history-checks"){int count=0;ChatHistoryChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat history checks passed.");return;}
+if(args.Length==2 && args[0]=="--chat-text-checks"){int count=0;ChatTextChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" chat text checks passed.");return;}
+if(args.Length==2 && args[0]=="--background-command-checks"){int count=0;await BackgroundCommandChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" background command checks passed.");return;}
+if(args.Length==2 && args[0]=="--update-install-checks"){int count=0;await UpdateInstallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" update install checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-file-checks"){int count=0;await SavedFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" saved file checks passed.");return;}
+if(args.Length==2 && args[0]=="--crash-log-checks"){int count=0;CrashLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" crash log checks passed.");return;}
+if(args.Length==2 && args[0]=="--closing-checks"){int count=0;await ClosingChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" closing checks passed.");return;}
+if(args.Length==2 && args[0]=="--window-guard-checks"){int count=0;await WindowGuardChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" window guard checks passed.");return;}
+if(args.Length==2 && args[0]=="--answers-place-checks"){int count=0;AnswersPlaceChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" answers place checks passed.");return;}
+if(args.Length==2 && args[0]=="--moved-sessions-checks"){int count=0;MovedSessionsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} moved session checks passed.");return;}
+if(args.Length==2 && args[0]=="--background-draft-checks"){int count=0;BackgroundDraftChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} background draft checks passed.");return;}
+if(args.Length==2 && args[0]=="--run-in-the-way-checks"){int count=0;RunInTheWayChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} run in the way checks passed.");return;}
+if(args.Length==2 && args[0]=="--unsaved-always-checks"){int count=0;UnsavedAlwaysChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} unsaved answer checks passed.");return;}
+if(args.Length==2 && args[0]=="--failed-save-checks"){int count=0;FailedSaveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} failed save checks passed.");return;}
+if(args.Length==2 && args[0]=="--open-session-checks"){int count=0;OpenSessionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} open session checks passed.");return;}
+if(args.Length==2 && args[0]=="--discover-sharing-checks"){int count=0;await DiscoverSharingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} Discover sharing checks passed.");return;}
+if(args.Length==2 && args[0]=="--repaired-file-checks"){int count=0;await RepairedFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} repaired file checks passed.");return;}
+if(args.Length==2 && args[0]=="--copying-checks"){int count=0;await CopyingChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} copying checks passed.");return;}
+if(args.Length==2 && args[0]=="--damaged-extension-checks"){int count=0;DamagedExtensionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} damaged extension checks passed.");return;}
+if(args.Length==2 && args[0]=="--held-chat-message-checks"){int count=0;HeldChatMessageChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} held chat message checks passed.");return;}
+if(args.Length==2 && args[0]=="--update-wait-checks"){int count=0;UpdateWaitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} update wait checks passed.");return;}
+if(args.Length==2 && args[0]=="--stale-run-checks"){int count=0;StaleRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" stale run checks passed.");return;}
+if(args.Length==2 && args[0]=="--typed-text-checks"){int count=0;TypedTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed text checks passed.");return;}
+if(args.Length==2 && args[0]=="--session-question-checks"){int count=0;await SessionQuestionChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" session question checks passed.");return;}
+if(args.Length==2 && args[0]=="--held-message-checks"){int count=0;HeldMessageChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" held message checks passed.");return;}
+if(args.Length==2 && args[0]=="--kept-rows-checks"){int count=0;KeptRowsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" kept rows checks passed.");return;}
+if(args.Length==2 && args[0]=="--rich-block-checks"){int count=0;RichBlockChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rich block checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-rules-checks"){int count=0;await SavedRulesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" saved rules checks passed.");return;}
 if(args.Length==2 && args[0]=="--full-access-checks"){int count=0;await FullAccessChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" full access checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
+if(args.Length==2 && args[0]=="--undo-commit-checks"){int count=0;await UndoCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo and commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--rewind-fork-checks"){int count=0;await RewindForkChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" rewind and fork checks passed.");return;}
+if(args.Length==2 && args[0]=="--undo-file-checks"){int count=0;await UndoFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo file checks passed.");return;}
+if(args.Length==2 && args[0]=="--hook-rewrite-checks"){int count=0;await HookRewriteChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" hook rewrite checks passed.");return;}
+if(args.Length==2 && args[0]=="--saved-during-run-checks"){int count=0;await SavedDuringARunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" saved during a run checks passed.");return;}
+if(args.Length==2 && args[0]=="--undo-part-checks"){int count=0;await UndoPartChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" undo part checks passed.");return;}
+if(args.Length==2 && args[0]=="--run-commit-checks"){int count=0;await RunCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--snapshot-keeping-checks"){int count=0;await SnapshotKeepingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" snapshot keeping checks passed.");return;}
+if(args.Length==2 && args[0]=="--far-commit-checks"){int count=0;await FarCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" far commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--edit-question-checks"){int count=0;await EditQuestionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit question checks passed.");return;}
+if(args.Length==2 && args[0]=="--edit-apply-checks"){int count=0;await EditApplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit and apply checks passed.");return;}
+if(args.Length==2 && args[0]=="--design-file-checks"){int count=0;DesignFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" design file checks passed.");return;}
+if(args.Length==2 && args[0]=="--moved-file-commit-checks"){int count=0;await MovedFileCommitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" moved file commit checks passed.");return;}
+if(args.Length==2 && args[0]=="--partly-written-patch-checks"){int count=0;await PartlyWrittenPatchChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" partly written patch checks passed.");return;}
+if(args.Length==2 && args[0]=="--edit-endings-checks"){int count=0;EditEndingsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" edit endings checks passed.");return;}
+if(args.Length==2 && args[0]=="--apply-run-checks"){int count=0;await ApplyRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" apply run checks passed.");return;}
+if(args.Length==2 && args[0]=="--own-git-checks"){int count=0;await OwnGitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" own Git checks passed.");return;}
 if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
@@ -140,13 +223,55 @@ void Check(bool value, string name) { if (!value) throw new Exception("FAIL " + 
 void Reject(Action action, string name) { try { action(); } catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or InvalidOperationException or JsonException) { Check(true, name); return; } throw new Exception("FAIL did not reject " + name); }
 CodeAction Tool(string name, object args, string message = "") => new(message, name, JsonSerializer.SerializeToElement(args));
 CodeAction Done(string message = "Finished.") => new(message, null, default);
+// The suites that start Git hundreds of times. Run-Checks.ps1 runs them beside the others (--git-suites and --other-suites),
+// which takes half as long; without a flag every suite runs, one after the other.
+async Task GitSuites()
+{
+    await OwnGitChecks.Run(root,Check);
+    await ApplyRunChecks.Run(root,Check);
+    await UndoCommitChecks.Run(root,Check);
+    await RewindForkChecks.Run(root,Check);
+    await UndoFileChecks.Run(root,Check);
+    await HookRewriteChecks.Run(root,Check);
+    await UndoPartChecks.Run(root,Check);
+    await SavedDuringARunChecks.Run(root,Check);
+    await RunCommitChecks.Run(root,Check);
+    await SnapshotKeepingChecks.Run(root,Check);
+    await FarCommitChecks.Run(root,Check);
+    await MovedFileCommitChecks.Run(root,Check);
+}
 try
 {
+    if(args is ["--git-suites"]){await GitSuites();Console.WriteLine($"{passed} coding checks passed.");return;}
     EnvironmentChecks.Run(Check);
     await AccessToolsUpdateChecks.Run(root, Check);
     await UpdatesModelsChecks.Run(root, Check);
     await StepsVisualsChecks.Run(root, Check);
     await ParityExtensionsChecks.Run(root, Check);
+    await CutOffReplyChecks.Run(root, Check);
+    await TextCallChecks.Run(root, Check);
+    await ParameterEndChecks.Run(root, Check);
+    await ChatShorteningChecks.Run(root, Check);
+    await WebPageTextChecks.Run(root, Check);
+    await ContextWindowChecks.Run(root, Check);
+    await SmallContextChecks.Run(root, Check);
+    await AfterNoChecks.Run(root, Check);
+    await ToolFailureChecks.Run(root, Check);
+    await ModelReplyChecks.Run(root, Check);
+    await ServerQuestionChecks.Run(root, Check);
+    await OddReplyChecks.Run(root, Check);
+    await WorkflowFileChecks.Run(root, Check);
+    TypedAheadChecks.Run(Check);
+    await OutputLetterChecks.Run(root, Check);
+    await CommandPromptChecks.Run(root, Check);
+    await McpServerChecks.Run(Path.Combine(root, "mcp-servers"), Check);
+    await McpSilentChecks.Run(root, Check);
+    await TrustChecks.Run(root, Check);
+    await ModelTimeoutChecks.Run(Path.Combine(root, "model-timeouts"), Check);
+    await DownloadBreakChecks.Run(root, Check);
+    await SavedPromptChecks.Run(root, Check);
+    await LlamaBuildChecks.Run(root, Check);
+    await ServerKeyChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
@@ -313,12 +438,49 @@ try
     await AgentLoopChecks.Run(root,Check);
     await HarnessFollowChecks.Run(root,Check);
     await FullAccessChecks.Run(root,Check);
+    await SavedRulesChecks.Run(root,Check);
     await DesignChecks.Run(root,Check);
     await RunFixesChecks.Run(root,Check);
+    TaskbarChecks.Run(Check);
+    RichBlockChecks.Run(Check);
+    ChatHistoryChecks.Run(Path.Combine(root, "chat-history"), Check);
+    ChatTextChecks.Run(Check);
+    HeldMessageChecks.Run(Check);
+    await SessionQuestionChecks.Run(Check);
+    TypedTextChecks.Run(root, Check);
+    KeptRowsChecks.Run(Check);
+    await ClosingChecks.Run(Check);
+    await WindowGuardChecks.Run(root, Check);
+    AnswersPlaceChecks.Run(Check);
+    StaleRunChecks.Run(root, Check);
+    MovedSessionsChecks.Run(Check);
+    BackgroundDraftChecks.Run(Check);
+    RunInTheWayChecks.Run(root, Check);
+    UnsavedAlwaysChecks.Run(root, Check);
+    FailedSaveChecks.Run(root, Check);
+    OpenSessionChecks.Run(root, Check);
+    await DiscoverSharingChecks.Run(root, Check);
+    await RepairedFileChecks.Run(root, Check);
+    await CopyingChecks.Run(Check);
+    DamagedExtensionChecks.Run(root, Check);
+    HeldChatMessageChecks.Run(Check);
+    UpdateWaitChecks.Run(root, Check);
+    CrashLogChecks.Run(root, Check);
+    await BackgroundCommandChecks.Run(root, Check);
+    await SavedFileChecks.Run(root, Check);
+    await UpdateInstallChecks.Run(root, Check);
     await DesignLiveChecks.Run(root,Check);
+    await WebViewChecks.Run(root,Check);
     await ComputerUseChecks.Run(root,Check);
+    await ComputerUseChecks.Focus(root,Check);
     await HarnessParityModelChecks.Run(root,Check);
     await ParityFilesChecks.Run(root,Check);
+    if(args is not ["--other-suites"])await GitSuites();
+    await EditQuestionChecks.Run(root,Check);
+    await EditApplyChecks.Run(root,Check);
+    await PartlyWrittenPatchChecks.Run(root,Check);
+    EditEndingsChecks.Run(Check);
+    DesignFileChecks.Run(root,Check);
     await HarnessCodexClaudeChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
@@ -455,7 +617,7 @@ try
 
         // Every ending maps to one look, unknown codes fall back, and each way out of a request records its ending.
         Check(CodeRunEnding.Codes.All(c=>CodeRunEnding.Look(c) is {Headline.Length:>0})&&CodeRunEnding.Look("from_the_future")==null&&CodeRunEnding.Look(null)==null&&
-            CodeRunEnding.Codes.Distinct().Count()==11&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
+            CodeRunEnding.Codes.Distinct().Count()==12&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
             "the ending table covers every code, keeps red for breakage only, and has no look for an unknown code");
         Check(new CodeRunEnding(CodeRunEnding.ModelLoop,2).KeptText=="2 files kept"&&new CodeRunEnding(CodeRunEnding.Done,2).KeptText==null&&new CodeRunEnding(CodeRunEnding.Stopped,0).KeptText==null&&
             CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable).Contains("/models")&&!CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable,terminal:false).Contains('/'),
@@ -504,6 +666,13 @@ try
     await SkillsToolsWebChecks.Run(root, Check);
     await CliCommandChecks.Run(root, Check);
     await AgentsChecks.Run(root, Check);
+    SanitizedExportChecks.Run(root, Check);
+    await RequestPlacesChecks.Run(root, Check);
+    OpenSessionsChecks.Run(root, Check);
+    DamagedFileChecks.Run(root, Check);
+    ScheduleChecks.Run(root, Check);
+    await LargeSessionChecks.Run(root, Check);
+    await QuestionLineChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);
     await CodingCompactionChecks.Run(root, workspace, Check);
     await CodingPanelChecks.Run(root, workspace, Check);

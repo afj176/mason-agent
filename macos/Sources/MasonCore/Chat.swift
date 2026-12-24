@@ -41,7 +41,13 @@ public struct ChatConversation: Codable, Identifiable, Equatable {
     /// Text the user pinned to this conversation; the model is given it with every message.
     public var reference: String?
     public var promptTokens: Int?
-    /// Messages a compaction replaced with a summary, oldest first.
+    /// What Mason estimated for the prompt that count is of, so the next one can be measured the same way.
+    public var promptEstimate: Int?
+    /// What stands for the older messages when the model is asked. They stay in `messages`.
+    public var summary: ChatSummary?
+    /// What the user is told about how the last message was sent, when it was not sent with everything before it.
+    public var notice: String?
+    /// Messages an earlier version of Mason replaced with a summary, oldest first.
     public var archived: [ChatMessage]?
     public var compactions: Int?
     /// The conversation's tool switches; nil is the defaults.
@@ -84,7 +90,7 @@ public struct ChatAttachment: Equatable {
         }
         if kind == "pdf" || kind == "docx" {
             guard size.intValue <= ChatAttachment.maxDocumentBytes else { throw MasonError("\(name) is larger than 20 MiB.") }
-            let text = (kind == "pdf" ? try ChatAttachment.pdfText(file) : ChatAttachment.wordText(xml: try ChatAttachment.output(of: ["unzip", "-p", file.path, "word/document.xml"], missing: "Reading a Word document needs the unzip program.")))
+            let text = (kind == "pdf" ? try ChatAttachment.pdfText(file) : ChatAttachment.wordText(xml: try ChatAttachment.output(of: ["/usr/bin/unzip", "-p", file.path, "word/document.xml"], missing: "Reading a Word document needs the unzip program.")))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw MasonError("No text could be taken from \(name). A scanned document has none; attach a picture of the page for a model that can see.") }
             self.name = name; self.image = nil
@@ -96,11 +102,12 @@ public struct ChatAttachment: Equatable {
         self.name = name; self.content = text; self.image = nil
     }
 
-    /// What a program prints. The program is found on the PATH.
+    /// What a program prints. One that is not named by its full path is looked for like Mason's other programs.
     static func output(of command: [String], missing: String) throws -> String {
+        guard let program = command[0].hasPrefix("/") ? command[0] : OwnPrograms.find(command[0]) else { throw MasonError(missing) }
         let process = Process(), pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = command
+        process.executableURL = URL(fileURLWithPath: program)
+        process.arguments = Array(command.dropFirst())
         process.standardOutput = pipe; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError(missing) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -128,7 +135,21 @@ public struct ChatAttachment: Equatable {
 
 public final class ChatStore {
     public let folder: URL
-    public private(set) var conversations: [ChatConversation] = []
+    /// An answer is saved from its own task while the window reads the list and other chats are made.
+    public var conversations: [ChatConversation] { lock.lock(); defer { lock.unlock() }; return list }
+    /// The names of the files that can't be read as a chat. They stay as they are, and are left out of every list
+    /// (docs/design/review-fixes.md §25).
+    public var unreadable: [String] { lock.lock(); defer { lock.unlock() }; return damaged.sorted() }
+    /// What a list of chats says about them: "1 chat could not be read: NAME.json", with five names at most. Nil when
+    /// there are none.
+    public var unreadableWords: String? {
+        let names = unreadable
+        guard !names.isEmpty else { return nil }
+        return (names.count == 1 ? "1 chat" : "\(names.count) chats") + " could not be read: " + names.prefix(5).joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
+    }
+    private var list: [ChatConversation] = []
+    private var damaged: Set<String> = []
+    private let lock = NSLock()
     let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }()
 
     public init(home: URL = DataHome.url) throws {
@@ -140,11 +161,15 @@ public final class ChatStore {
     /// Reads the folder again, newest first, so chats another Mason (the app or `mason chat`) saved since are seen.
     public func reload() throws {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        var found: [ChatConversation] = []
+        var found: [ChatConversation] = [], left: Set<String> = []
         for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
             if let data = try? Data(contentsOf: file), let conversation = try? decoder.decode(ChatConversation.self, from: data) { found.append(conversation) }
+            // It is left as it is and named; one that was deleted meanwhile is just gone.
+            else if FileManager.default.fileExists(atPath: file.path) { left.insert(file.lastPathComponent) }
         }
-        conversations = found.sorted { $0.updated > $1.updated }
+        lock.lock(); defer { lock.unlock() }
+        list = found.sorted { $0.updated > $1.updated }
+        damaged = left
     }
 
     public func create() throws -> ChatConversation {
@@ -156,13 +181,23 @@ public final class ChatStore {
     public func save(_ conversation: ChatConversation) throws {
         var copy = conversation
         copy.updated = Date()
+        lock.lock(); defer { lock.unlock() }
         try encoder.encode(copy).write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
-        if let index = conversations.firstIndex(where: { $0.id == copy.id }) { conversations[index] = copy } else { conversations.insert(copy, at: 0) }
+        damaged.remove(copy.id.uuidString + ".json")
+        if let index = list.firstIndex(where: { $0.id == copy.id }) { list[index] = copy } else { list.insert(copy, at: 0) }
+    }
+
+    /// Saves a changed setting of a chat. A chat of its own for `mason chat` is saved with its first message
+    /// (docs/design/review-fixes.md §14), so until then its settings wait too.
+    public func saveSetting(_ conversation: ChatConversation) throws {
+        if conversation.messages.count > 1 { try save(conversation) }
     }
 
     public func delete(_ id: UUID) {
+        lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
-        conversations.removeAll { $0.id == id }
+        damaged.remove(id.uuidString + ".json")
+        list.removeAll { $0.id == id }
     }
 }
 
@@ -233,7 +268,7 @@ public enum Chat {
     public static func refusesTools(_ error: Error) -> Bool {
         guard let error = error as? MasonError, let status = error.httpStatus else { return false }
         if status == 501 { return true }
-        let text = error.description.lowercased()
+        let text = (error.answer ?? error.description).lowercased()
         return (status == 400 || status == 422) && (text.contains("tool") || text.contains("function"))
     }
 
@@ -295,7 +330,7 @@ public enum Chat {
     }
 
     /// The rules a chat's MCP calls are always allowed by, for the whole computer, kept apart from every project's.
-    static func chatRules(_ home: URL) -> ApprovalRules { ApprovalRules(home: home, workspace: "mason-chat") }
+    static func chatRules(_ home: URL) -> ApprovalRules { ApprovalRules(home: home, workspace: "mason-chat", what: "The tools always allowed in Chat") }
 
     /// The step a call ended as, in the conversation's words: the host, query or tool, and the outcome.
     static func step(_ call: ToolCall, arguments: [String: Any], state: Activity.State, result: String) -> ChatStep {
@@ -309,7 +344,8 @@ public enum Chat {
         var outcome: String
         switch state {
         case .denied: outcome = "denied"
-        case .failed: outcome = "error: " + String(result.prefix(160))
+        // A tool of an MCP server says itself what went wrong, for the model to read (docs/design/review-fixes.md §20).
+        case .failed: outcome = call.name == "mcp_call" && result.hasPrefix("{") ? "the tool reported an error" : "error: " + String(result.prefix(160))
         default:
             if call.name == "web_fetch", let line = result.split(separator: "\n").first(where: { $0.hasPrefix("Size: ") }) { outcome = "allowed · " + line.dropFirst(6) }
             else if call.name == "web_search" {
@@ -322,8 +358,9 @@ public enum Chat {
         return ChatStep(id: call.id, tool: call.name, subject: subject, state: state, outcome: outcome)
     }
 
-    /// Carries out one tool call of a chat and returns its state and what the model is told.
-    static func perform(_ call: ToolCall, arguments: [String: Any], tools: ChatTools, reader: inout WebReader?) async -> (Activity.State, String) {
+    /// Carries out one tool call of a chat and returns its state and what the model is told. `reader` and `always` last for
+    /// one message: what it may use without asking again.
+    static func perform(_ call: ToolCall, arguments: [String: Any], tools: ChatTools, reader: inout WebReader?, always: ChatAlways) async -> (Activity.State, String) {
         let home = tools.home
         do {
             switch call.name {
@@ -336,7 +373,7 @@ public enum Chat {
                         let answer = await approve(ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                                                    detail: "This chat reads pages from \(host) over HTTPS. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for every chat on this computer.",
                                                                    subject: host))
-                        if answer == .always { try? NetworkSettings.addChatHost(host, home: home) }
+                        if answer == .always { always.save { try NetworkSettings.addChatHost(host, home: home) } }
                         return answer != .no
                     }, transport: tools.webTransport, resolve: tools.webResolve, home: home)
                 }
@@ -351,7 +388,7 @@ public enum Chat {
             case "read_skill":
                 let all = skills(home: home)
                 guard let name = arguments["name"] as? String, let skill = all.first(where: { $0.name.lowercased() == name.lowercased() }) else {
-                    throw MasonError("No skill named \(arguments["name"] as? String ?? ""). Skills: " + all.map(\.name).joined(separator: ", "))
+                    throw MasonError("No skill named \(arguments["name"] as? String ?? ""). Skills: " + (all.isEmpty ? "none" : all.map(\.name).joined(separator: ", ")))
                 }
                 return (.completed, "Skill \(skill.name) (\(skill.source)):\n" + skill.body)
             case "mcp_tools", "mcp_call":
@@ -359,30 +396,29 @@ public enum Chat {
                     throw MasonError("No MCP server named \(arguments["server"] as? String ?? "") is switched on. Switched on: " + Mcp.enabled(home: home).map(\.name).joined(separator: ", "))
                 }
                 if call.name == "mcp_tools" {
-                    if server.executable != nil, !chatRules(home).rules.contains(where: { $0.tool == "mcp_tools" && $0.prefix == server.name }) {
+                    if server.executable != nil, !always.allows("mcp_tools", server.name, home: home) {
                         let answer = await tools.approve(ApprovalRequest(tool: "mcp_tools", title: "Start \(server.name) to list what it offers", detail: server.transport, subject: server.name))
                         if answer == .no { return (.denied, "The user declined. Do not retry it.") }
-                        if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_tools", prefix: server.name) }
+                        if answer == .always { always.keep("mcp_tools", server.name, home: home) }
                     }
                     return (.completed, try await Mcp.request(server, .tools(all: false)))
                 }
                 guard let tool = arguments["tool"] as? String, server.tools.contains(tool) else { throw MasonError("Choose one of the tools allowed for \(server.name): " + server.tools.joined(separator: ", ")) }
                 guard let parsed = try? JSONSerialization.jsonObject(with: Data(((arguments["arguments_json"] as? String) ?? "{}").utf8)) as? [String: Any] else { throw MasonError("arguments_json must be a JSON object.") }
                 let subject = server.name + "/" + tool
-                if !chatRules(home).rules.contains(where: { $0.tool == "mcp_call" && $0.prefix == subject }) {
+                if !always.allows("mcp_call", subject, home: home) {
                     let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
                     let answer = await tools.approve(ApprovalRequest(tool: "mcp_call", title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: subject))
                     if answer == .no { return (.denied, "The user declined this MCP call. Do not retry it.") }
-                    if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_call", prefix: subject) }
+                    if answer == .always { always.keep("mcp_call", subject, home: home) }
                 }
-                return (.completed, try await Mcp.request(server, .call(tool: tool, arguments: parsed)))
+                let said = try await Mcp.call(server, tool: tool, arguments: parsed, home: home)
+                return (said.failed ? .failed : .completed, said.text)
             default:
                 throw MasonError("Unknown tool \(call.name).")
             }
-        } catch is CancellationError {
-            return (.failed, "Stopped by the user.")
         } catch {
-            return (.failed, (error as? MasonError)?.description ?? error.localizedDescription)
+            return (.failed, Task.isCancelled ? "Stopped by the user." : ToolFailure.words(error))
         }
     }
 
@@ -406,8 +442,8 @@ public enum Chat {
     }
 
     /// Sends one message and appends the answer. The conversation is saved before the model is asked and again after,
-    /// so a stopped or failed request keeps the question. A long conversation is compacted first when the model's
-    /// context is nearly full.
+    /// so a stopped or failed request keeps the question. A long conversation is shortened for the model first when its
+    /// context is nearly full (ChatContext).
     public static func send(_ conversation: inout ChatConversation, text: String, attachments: [ChatAttachment] = [], model: ChatModel, store: ChatStore,
                             tools: ChatTools? = nil, onText: @escaping (String) -> Void) async throws {
         try await stream(&conversation, text: text, attachments: attachments, model: model, store: store, tools: tools, onEvent: { event in
@@ -431,7 +467,8 @@ public enum Chat {
         guard !typed.isEmpty || !attachments.isEmpty else { throw MasonError("Type a message first.") }
         guard attachments.count <= ChatAttachment.maxPerMessage else { throw MasonError("Attach at most \(ChatAttachment.maxPerMessage) files to one message.") }
         let content = compose(typed, attachments: attachments)
-        guard content.count <= 400_000 else { throw MasonError("That message is too long for a chat.") }
+        guard content.utf8.count <= ChatContext.mostText else { throw MasonError("That message is too long for a chat.") }
+        let before = conversation
         // Tools are offered by the conversation's switches; without a ChatTools there are none.
         var offered = tools.map { offeredTools(conversation, model: model, home: $0.home) } ?? []
         let intro = offered.isEmpty ? systemPrompt : toolPrompt(offered, skills: tools.map { skills(home: $0.home) } ?? [], home: tools?.home ?? DataHome.url)
@@ -445,47 +482,61 @@ public enum Chat {
             let label = typed.isEmpty ? (attachments.first?.name ?? "New chat") : typed
             conversation.title = label.count > 55 ? String(label.prefix(55)) + "…" : label
         }
-        // A request that was stopped leaves a question without an answer; the next message joins it, so turns keep alternating.
-        if conversation.messages.last?.role == "user" { conversation.messages[conversation.messages.count - 1].content += "\n\n" + content }
-        else { conversation.messages.append(ChatMessage(role: "user", content: content)) }
+        var message = ChatMessage(role: "user", content: content)
         let pictures = attachments.compactMap(\.image)
-        if !pictures.isEmpty { conversation.messages[conversation.messages.count - 1].images = (conversation.messages[conversation.messages.count - 1].images ?? []) + pictures }
+        if !pictures.isEmpty { message.images = pictures }
+        conversation.messages.append(message)
         conversation.model = model.name
         try store.save(conversation)
 
-        let window = await model.contextWindow()
-        if !conversation.compactsAutomatically {
-            if Compaction.full(promptTokens: conversation.promptTokens, window: window) { throw MasonError(Compaction.chatFullMessage) }
-        } else if Compaction.needed(promptTokens: conversation.promptTokens, window: window) {
-            var holder = Session(workspace: "")
-            holder.messages = conversation.messages; holder.archived = conversation.archived
-            if try await Compaction.compact(&holder, model: model, keep: 4) {
-                conversation.messages = holder.messages; conversation.archived = holder.archived
-                conversation.compactions = (conversation.compactions ?? 0) + 1
-            }
-            conversation.promptTokens = nil
+        // A long conversation is shortened for the model and goes on (docs/design/review-fixes.md §25).
+        var context = ChatContext(tools: offered, window: await model.contextWindow())
+        if context.join(&conversation) { try store.save(conversation) }
+        do { try await context.prepare(&conversation, model: model, onEvent: onEvent) }
+        catch {
+            // Stop keeps the question. A message a full chat cannot take goes back to the user.
+            if !Task.isCancelled { conversation = before; try? store.save(conversation) }
+            throw error
         }
         // Up to eight rounds of tools; after that the model is sent no tools, so it must answer.
         var reader: WebReader?
+        let always = ChatAlways()
         defer { reader?.transport.close() }
         do {
             for round in 0...maxToolRounds {
                 var tooled = round < maxToolRounds ? offered : []
-                var reply: ModelReply
-                do {
-                    onEvent(.modelCallStarted("step"))
-                    reply = try await model.stream(messages: conversation.messages, tools: tooled, onDelta: onDelta)
-                } catch where !tooled.isEmpty && Chat.refusesTools(error) {
-                    // The server will not take tools: remember it for this run, and ask once more without them.
-                    Chat.markCannotCallTools(model)
-                    offered = []; tooled = []
-                    conversation.messages[0].content = systemPrompt + pinned
-                    onEvent(.modelCallStarted("step"))
-                    reply = try await model.stream(messages: conversation.messages, tools: [], onDelta: onDelta)
+                var answered: ModelReply?
+                while answered == nil {
+                    do {
+                        onEvent(.modelCallStarted("step"))
+                        let request = context.request(conversation)
+                        answered = try await ModelPurpose.$maxTokens.withValue(context.answerLimit(conversation)) {
+                            try await model.stream(messages: request, tools: tooled, onDelta: onDelta)
+                        }
+                    } catch {
+                        if let refusal = PromptSize.refusal(error) {
+                            // Larger than the context: the older messages give way. A message that does not fit by itself goes
+                            // back to the user, so it does not stand in the way of the next one.
+                            guard let why = try await context.refused(refusal, &conversation, model: model, onEvent: onEvent) else { continue }
+                            guard round == 0 else { throw error }
+                            conversation = before
+                            throw MasonError(why + " " + ToolFailure.words(error))
+                        }
+                        guard !tooled.isEmpty, Chat.refusesTools(error) else { throw error }
+                        // The server will not take tools: remember it for this run, and ask once more without them.
+                        Chat.markCannotCallTools(model)
+                        offered = []; tooled = []; context.tools = 0
+                        conversation.messages[0].content = systemPrompt + pinned
+                    }
                 }
+                guard var reply = answered else { return }
                 try Task.checkCancellation()
-                if reply.toolCalls.isEmpty, !tooled.isEmpty, case let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled).calls, !written.isEmpty { reply.toolCalls = written }
-                if let tokens = reply.promptTokens { conversation.promptTokens = tokens }
+                if reply.toolCalls.isEmpty, !tooled.isEmpty {
+                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled, markers: await model.toolCallMarkers(), lengthLimit: reply.finishReason == "length")
+                    if !written.calls.isEmpty { reply.toolCalls = written.calls; reply.text = written.before }
+                }
+                reply.readCalls()
+                if let tokens = reply.promptTokens { context.counted(tokens, &conversation) }
                 guard let tools, !tooled.isEmpty, !reply.toolCalls.isEmpty else {
                     guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The model returned an empty answer. Try again, or choose another model.") }
                     var answer = ChatMessage(role: "assistant", content: reply.text)
@@ -507,14 +558,19 @@ public enum Chat {
                     tools.onStepStarted(starting)
                     onEvent(.activityStarted(row))
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
-                    if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader) }
+                    if let why = call.notRun { outcome = (.failed, why == WrittenJSON.cutWords ? WrittenJSON.cutInChat : why) }
+                    else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader, always: always) }
+                    // Stop takes back the question that is open. Nobody said no, so the next message doesn't go on from one.
+                    if outcome.0 == .denied, Task.isCancelled { outcome = (.failed, "Stopped by the user.") }
                     let (state, result) = outcome
-                    let made = step(call, arguments: arguments, state: state, result: result)
+                    var made = step(call, arguments: arguments, state: state, result: result)
+                    if call.notRun == WrittenJSON.cutWords { made.outcome = "not run · the reply was cut off" }
+                    if let why = always.unsaved { made.outcome += " · " + why; always.unsaved = nil }
                     row.state = state; row.result = made.outcome
                     onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))
                     tools.onStep(made)
-                    conversation.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(state == .completed ? result : "Error: " + result, tool: call.name, window: window), toolCallId: call.id))
+                    conversation.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(state == .completed ? result : "Error: " + result, tool: call.name, window: context.window, room: context.room(conversation)), toolCallId: call.id))
                     try store.save(conversation)
                 }
             }
@@ -523,6 +579,24 @@ public enum Chat {
             try? store.save(conversation)
             throw error
         }
+    }
+}
+
+/// What was answered with "Always" during one message of a chat. It counts for that message also when it can't be saved, and
+/// its step says why (docs/design/review-fixes.md §26).
+final class ChatAlways {
+    private var given: Set<String> = []
+    var unsaved: String?
+
+    func allows(_ tool: String, _ subject: String, home: URL) -> Bool {
+        given.contains(tool + "\n" + subject) || Chat.chatRules(home).rules.contains { $0.tool == tool && $0.prefix == subject && $0.deny != true }
+    }
+    func keep(_ tool: String, _ subject: String, home: URL) {
+        given.insert(tool + "\n" + subject)
+        save { var rules = Chat.chatRules(home); try rules.add(tool: tool, prefix: subject) }
+    }
+    func save(_ work: () throws -> Void) {
+        do { try work() } catch { unsaved = "“Always” was not saved: " + ToolFailure.words(error) }
     }
 }
 

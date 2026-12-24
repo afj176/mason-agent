@@ -37,7 +37,7 @@ static class ParityExtensionsChecks
         Write(Path.Combine(project, "CLAUDE.local.md"), "LOCAL rule");
         Write(Path.Combine(project, "src", "CLAUDE.md"), "SRC-CLAUDE rule");
         Write(Path.Combine(project, "src", "app.ts"), "export {}");
-        var workspace = new CodeWorkspace(project);
+        var workspace = new CodeWorkspace(project) { Trusted = true };
         var start = workspace.Instructions();
         check(start.Contains("USER-CLAUDE rule") && start.Contains("ROOT-AGENTS rule") && start.Contains("LOCAL rule"), "project instructions: user CLAUDE.md, AGENTS.md and CLAUDE.local.md are read");
         check(start.IndexOf("USER-CLAUDE", StringComparison.Ordinal) < start.IndexOf("ROOT-AGENTS", StringComparison.Ordinal), "project instructions: the user's file comes before the project's");

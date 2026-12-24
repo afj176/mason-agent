@@ -2,6 +2,8 @@
 
 #include "model.hpp"
 #include "planning.hpp"
+#include "programs.hpp"
+#include "rx.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -16,7 +18,6 @@
 #include <fstream>
 #include <mutex>
 #include <random>
-#include <regex>
 #include <thread>
 
 namespace mason::mcp::oauth {
@@ -29,11 +30,13 @@ std::mutex& opener_lock() {
 }
 std::function<void(const std::string&)>& opener() {
     static std::function<void(const std::string&)> open = [](const std::string& url) {
+        const std::string program = programs::find("xdg-open");
+        if (program.empty()) return;
         // xdg-open with the address as one argument, no shell.
         const pid_t child = fork();
         if (child == 0) {
             setsid();
-            execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char*>(nullptr));
+            execl(program.c_str(), "xdg-open", url.c_str(), static_cast<char*>(nullptr));
             _exit(127);
         }
         if (child > 0) {
@@ -94,9 +97,9 @@ std::string random_text(size_t length) {
 
 /// "https://host:port" of a URL.
 std::string origin_of(const std::string& url) {
-    static const std::regex pattern(R"(^(https?://[^/?#]+))");
-    std::smatch match;
-    return std::regex_search(url, match, pattern) ? match[1].str() : "";
+    static const rx::regex pattern(R"(^(https?://[^/?#]+))");
+    rx::smatch match;
+    return rx::regex_search(url, match, pattern) ? match[1].str() : "";
 }
 
 std::string path_of(const std::string& url) {
@@ -110,8 +113,8 @@ std::string path_of(const std::string& url) {
 
 /// OAuth endpoints go over https, or plain http only on this computer.
 void check_secure(const std::string& url, const std::string& what) {
-    static const std::regex local(R"(^http://(127(\.\d{1,3}){3}|\[::1\]|localhost)(:\d{1,5})?(/.*)?$)");
-    if (starts_with(url, "https://") || std::regex_match(url, local)) return;
+    static const rx::regex local(R"(^http://(127(\.\d{1,3}){3}|\[::1\]|localhost)(:\d{1,5})?(/.*)?$)");
+    if (starts_with(url, "https://") || rx::regex_match(url, local)) return;
     throw Error("The " + what + " " + url + " is not https, so Mason will not sign in through it.");
 }
 
@@ -119,13 +122,13 @@ json get_json(const std::string& url) {
     check_secure(url, "address");
     const HttpResponse response = http_send("GET", url, {"Accept: application/json"}, "", 15, 256 * 1024);
     if (response.status != 200) return json();
-    return json::parse(response.body, nullptr, false);
+    return outside_json(response.body);
 }
 
 json post(const std::string& url, const std::string& type, const std::string& body) {
     check_secure(url, "address");
     const HttpResponse response = http_send("POST", url, {"Content-Type: " + type, "Accept: application/json"}, body, 15, 256 * 1024);
-    const json parsed = json::parse(response.body, nullptr, false);
+    const json parsed = outside_json(response.body);
     if (response.status < 200 || response.status >= 300) {
         const std::string detail = parsed.is_object() ? parsed.value("error_description", parsed.value("error", "")) : "";
         throw Error(url + " answered HTTP " + std::to_string(response.status) + (detail.empty() ? "." : ": " + detail));
@@ -297,9 +300,9 @@ std::string challenge_of(const std::string& verifier) {
 Token sign_in(const fs::path& home, const std::string& endpoint, const std::string& www_authenticate, double seconds, const CancelToken& cancel) {
     // 1. The protected resource's metadata: from the 401's resource_metadata, else the well-known addresses.
     std::vector<std::string> places;
-    static const std::regex named(R"re(resource_metadata\s*=\s*"([^"]+)")re");
-    std::smatch match;
-    if (std::regex_search(www_authenticate, match, named)) places.push_back(match[1].str());
+    static const rx::regex named(R"re(resource_metadata\s*=\s*"([^"]+)")re");
+    rx::smatch match;
+    if (rx::regex_search(www_authenticate, match, named)) places.push_back(match[1].str());
     const std::string origin = origin_of(endpoint), path = path_of(endpoint);
     if (!path.empty()) places.push_back(origin + "/.well-known/oauth-protected-resource" + path);
     places.push_back(origin + "/.well-known/oauth-protected-resource");

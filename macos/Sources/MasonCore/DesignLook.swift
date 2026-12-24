@@ -396,7 +396,7 @@ public enum DesignMatch {
             for rule in rules where !found.contains(where: { $0.key.hasPrefix(group + "|" + rule.part + "|") }) {
                 let all: [Page] = pages.compactMap { card in parts[card.path].flatMap(rule.of).map { Page(card: card, value: $0) } }
                 guard let sets = disagree(all, rule), let like = sets.first else { continue }
-                func say(_ v: Double) -> String { rule.links ? v == 0 ? "none" : v == 1 ? "1 link" : "\(Int(v)) links" : DesignLook.plain((v * 10).rounded() / 10) + " px" }
+                func say(_ v: Double) -> String { rule.links ? v == 0 ? "none" : v == 1 ? "1 link" : "\(Int(bounded: v)) links" : DesignLook.plain((v * 10).rounded() / 10) + " px" }
                 let odd = sets.dropFirst().flatMap { $0.cards.map(\.path) }
                 var uses: [Use] = []
                 if rule.usable {
@@ -496,23 +496,22 @@ public enum DesignMatch {
 
     // MARK: Leave it
 
-    private static let leftFile = ".mason/design-match.json"
-    /// The findings the user left. One comes back when the pages or the value in it change.
-    public static func left(_ workspace: Workspace) -> [String] {
-        guard let data = try? workspace.data(leftFile) else { return [] }
-        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    static func leftFile(_ workspace: Workspace) throws -> SavedFile<[String]> {
+        SavedFile(try workspace.resolve(".mason/design-match.json"), "The list of what you left as it is")
     }
+    /// The findings the user left. One comes back when the pages or the value in it change.
+    public static func left(_ workspace: Workspace) -> [String] { (try? leftFile(workspace).read()) ?? [] }
     public static func leaveIt(_ workspace: Workspace, key: String) throws {
-        let all = left(workspace)
+        let file = try leftFile(workspace), all = try file.toChange() ?? []
         guard !all.contains(key) else { return }
-        try workspace.write(leftFile, data: JSONEncoder().encode(all + [key]))
+        try file.write(JSONEncoder().encode(all + [key]))
     }
 }
 
 extension DesignRecord {
     /// Keep on Look, recorded: every value in the tokens file as one change of the user's. Returns how many it wrote.
     public static func keepLook(_ session: inout Session, workspace: Workspace, file: String, values: [DesignLook.Value]) throws -> Int {
-        let before = read(workspace, [file])
+        let before = try read(workspace, [file])
         let kept = try DesignLook.write(workspace, file: file, values: values)
         guard kept > 0 else { return 0 }
         if !record(&session, workspace: workspace, before: before, paths: [file], note: DesignLook.kept(kept, file: (file as NSString).lastPathComponent)).isEmpty {
@@ -523,7 +522,7 @@ extension DesignRecord {
 
     /// Use 72 px, recorded: each page's title takes the token, as the user's change.
     public static func useTitle(_ session: inout Session, workspace: Workspace, use: DesignMatch.Use) throws {
-        let before = read(workspace, use.paths)
+        let before = try read(workspace, use.paths)
         // Every page is worked out before one is written, so a page without a title leaves them all as they were.
         var changed: [(path: String, file: DesignFileText)] = []
         for path in use.paths where workspace.exists(path) {
@@ -549,7 +548,7 @@ public enum DesignStretch {
     /// The width a page is shown at when the handle is at `wanted`: 320 to 1440, caught at a phone, a tablet and a desktop.
     public static func width(_ wanted: Double, own: Int) -> Int {
         let width = min(Double(max(1440, own)), max(320, wanted)).rounded()
-        return [390, 834, 1440].first { abs(width - Double($0)) < 14 } ?? Int(width)
+        return [390, 834, 1440].first { abs(width - Double($0)) < 14 } ?? Int(bounded: width)
     }
 
     /// Whether a page has the handle: one of a size, not a slide, a piece or an SVG.

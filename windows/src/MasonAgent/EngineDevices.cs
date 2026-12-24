@@ -38,7 +38,8 @@ public static partial class EngineDevices
     {
         var driver = await GpuTelemetry.Read(ct).ConfigureAwait(false);
         var (devices, _) = await Ask(server, python, found => Matches(found, driver.Adapters).All(m => m != null), ct).ConfigureAwait(false);
-        return Combine(devices, File.Exists(server) ? LlamaRuntime.BackendKey(server) : "", driver, DisplayAdapters.List(), SystemMemory.Read());
+        var memory = SystemMemory.Read();
+        return Combine(devices, File.Exists(server) ? LlamaRuntime.BackendKey(server) : "", driver, DisplayAdapters.List(), memory) with { PromptsGiB = SavedPrompts.RoomGiB(server, memory.TotalGiB) };
     }
     /// <summary>The folder the engine's CUDA libraries came from, for the tools beside it; null when it needs none.</summary>
     public static string? Libraries(string server) { lock (answers) return answers.GetValueOrDefault(Key(server))?.Libraries; }
@@ -76,7 +77,7 @@ public static partial class EngineDevices
     }
     /// <summary>The reading for a Transformers model, which runs on an NVIDIA card or on the processor.</summary>
     public static GpuSample? ForTransformers(GpuSample? sample) => sample is not { Error: null } || sample.Devices.Length == 0 && sample.Driver.Length == 0 && sample.Engine == EngineGraphics.Ready ? sample
-        : sample with { Devices = [], Adapters = Order(sample.Driver).Take(1).ToArray(), Engine = sample.Driver.Length > 0 ? EngineGraphics.Ready : sample.Listed.Length > 0 ? EngineGraphics.NoDevice : EngineGraphics.None };
+        : sample with { Devices = [], PromptsGiB = 0, Adapters = Order(sample.Driver).Take(1).ToArray(), Engine = sample.Driver.Length > 0 ? EngineGraphics.Ready : sample.Listed.Length > 0 ? EngineGraphics.NoDevice : EngineGraphics.None };
     /// <summary>Cards with their own memory first, then the one with the most free.</summary>
     public static IEnumerable<GpuReading> Order(IEnumerable<GpuReading> devices) => devices.OrderBy(d => d.Shared).ThenByDescending(d => d.FreeMiB ?? 0);
 

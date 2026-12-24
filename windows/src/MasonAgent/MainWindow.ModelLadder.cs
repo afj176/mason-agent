@@ -18,24 +18,14 @@ public sealed partial class MainWindow
         return Enumerable.Range(1, count).Select(i => Path.Combine(Path.GetDirectoryName(model.Path) ?? "", $"{split.Groups["stem"].Value}-{i:00000}-of-{split.Groups["count"].Value}.gguf")).Where(File.Exists).ToArray();
     }
 
-    async Task<bool> ConfirmRecycle(string name, string size)
+    async Task<bool> ConfirmRecycle(string name, string size) => await ShowDialog(new ContentDialog
     {
-        if (dialogOpen) return false;
-        dialogOpen = true;
-        try
-        {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = root.XamlRoot,
-                RequestedTheme = root.RequestedTheme,
-                Title = "Move " + name + " to the Recycle Bin?",
-                Content = new TextBlock { Text = size + " will be freed. Mason stops listing it. You can restore it from the Recycle Bin.", TextWrapping = TextWrapping.Wrap },
-                PrimaryButtonText = "Move to Recycle Bin",
-                CloseButtonText = "Cancel",
-                DefaultButton = ContentDialogButton.Close
-            };
-            return await dialog.ShowAsync() == ContentDialogResult.Primary;
-        }
-        finally { dialogOpen = false; }
-    }
+        XamlRoot = root.XamlRoot,
+        RequestedTheme = root.RequestedTheme,
+        Title = "Move " + name + " to the Recycle Bin?",
+        Content = new TextBlock { Text = size + " will be freed. Mason stops listing it. You can restore it from the Recycle Bin.", TextWrapping = TextWrapping.Wrap },
+        PrimaryButtonText = "Move to Recycle Bin",
+        CloseButtonText = "Cancel",
+        DefaultButton = ContentDialogButton.Close
+    }) == ContentDialogResult.Primary;
 }

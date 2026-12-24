@@ -133,22 +133,22 @@ public static class CodePageCheck
         bool canvasMeasured = false;
         string? shot = null;
         var console = new List<string>();
-        await CodeIsolatedBrowser.Interact(scope, relative, async (page, token) =>
+        try { await CodeIsolatedBrowser.Interact(scope, relative, async (page, token) =>
         {
-            foreach (var step in steps)
+            async Task<StepResult> Do(Step step)
             {
                 token.ThrowIfCancellationRequested();
                 StepResult done;
                 if (step.Action == "press")
                 {
                     try { await page.Keyboard.PressAsync(step.Key!); await page.WaitForTimeoutAsync(200); done = new(step.Action, true, step.Key!); }
-                    catch (Microsoft.Playwright.PlaywrightException e) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
+                    catch (Exception e) when (Failure(e)) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
                 }
                 else if (step.Action == "hover")
                 {
                     var target = step.Selector is { Length: > 0 } css ? page.Locator(css).First : page.GetByText(step.Text!).First;
                     try { await target.HoverAsync(new() { Timeout = 2200 }); await page.WaitForTimeoutAsync(200); done = new(step.Action, true, ""); }
-                    catch (Microsoft.Playwright.PlaywrightException) { done = new(step.Action, false, "nothing on the page matches"); }
+                    catch (Exception e) when (Failure(e)) { done = new(step.Action, false, "nothing on the page matches"); }
                 }
                 else if (step.Action == "screenshot")
                 {
@@ -159,7 +159,7 @@ public static class CodePageCheck
                 else if (step.Action == "load")
                 {
                     try { await page.ReloadAsync(); done = new(step.Action, true, ""); }
-                    catch (Microsoft.Playwright.PlaywrightException e) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
+                    catch (Exception e) when (Failure(e)) { done = new(step.Action, false, e.Message.Split('\n')[0]); }
                 }
                 else if (step.Action == "look")
                 {
@@ -197,20 +197,80 @@ public static class CodePageCheck
                     using var reply = JsonDocument.Parse(await page.EvaluateAsync<string>(StepScript, json));
                     done = new(step.Action, reply.RootElement.GetProperty("ok").GetBoolean(), reply.RootElement.GetProperty("detail").GetString() ?? "");
                 }
+                return done;
+            }
+            // The page a click leads to can arrive a moment after the click is done: it is named once it is there.
+            int acted = -1; string before = "";
+            void Arrived()
+            {
+                if (acted >= 0 && results[acted] is { Ok: true, Detail: "" } earlier && Where(page) != before)
+                    results[acted] = Away(page) ? earlier with { Ok = false, Detail = CodeIsolatedBrowser.Left } : earlier with { Detail = "the page is now " + Where(page) };
+                acted = -1;
+            }
+            foreach (var step in steps)
+            {
+                StepResult done; string was = page.Url;
+                if (step.Action is "click" or "fill" or "press") { Arrived(); acted = results.Count; before = Where(page); }
+                try { done = await Do(step); }
+                catch (Exception e) when (Failure(e))
+                {
+                    if (!CodeToolFailure.Moved(e)) done = new(step.Action, false, CodeToolFailure.Words(e));
+                    else
+                    {
+                        // docs/design/review-fixes.md §7: a link took the page elsewhere while the step ran. A step that acts did
+                        // its work; one that reads is done again on the page that is there now.
+                        await Settle(page);
+                        if (step.Action is "click" or "fill" or "press") done = new(step.Action, true, page.Url == was ? "" : "the page is now " + Where(page));
+                        else
+                            for (int attempt = 0; ; attempt++)
+                                try { done = await Do(step); break; }
+                                catch (Exception again) when (Failure(again))
+                                {
+                                    // The page it went to can still be on its way.
+                                    if (attempt == 1 || !CodeToolFailure.Moved(again)) { done = new(step.Action, false, CodeToolFailure.Words(again)); break; }
+                                    await Settle(page);
+                                }
+                    }
+                }
+                // What the browser shows in place of another site is not a page of the project.
+                if (done.Ok && Away(page)) done = new(step.Action, false, CodeIsolatedBrowser.Left);
                 results.Add(done);
                 if (!done.Ok) break;
             }
-            using var state = JsonDocument.Parse(await page.EvaluateAsync<string>(StateScript));
+            string? shown = null;
+            for (int attempt = 0; shown == null && attempt < 3 && !Away(page); attempt++)
+                try { shown = await page.EvaluateAsync<string>(StateScript); }
+                catch (Exception e) when (Failure(e))
+                {
+                    if (attempt == 2 || !CodeToolFailure.Moved(e)) { errors.Add(CodeToolFailure.Words(e)); return ""; }
+                    await Settle(page);
+                }
+            Arrived();
+            if (shown == null || Away(page)) return "";
+            using var state = JsonDocument.Parse(shown);
             title = state.RootElement.GetProperty("title").GetString() ?? "";
             text = state.RootElement.GetProperty("text").GetString() ?? "";
             controls = state.RootElement.GetProperty("controls").EnumerateArray().Select(c => c.GetString() ?? "").Take(MaxControls).ToArray();
             if (!canvasMeasured && state.RootElement.GetProperty("canvases").GetInt32() > 0) canvas = (await Canvas(page)).Detail;
             return "";
-        }, ct, scriptErrors: errors, console: console);
+        }, ct, scriptErrors: errors, console: console); }
+        // What the steps before it found is worth more than the reason the visit ended.
+        catch (Exception e) when (results.Count > 0 && !ct.IsCancellationRequested && (Failure(e) || e is OperationCanceledException)) { errors.Add(CodeToolFailure.Words(e)); }
+        if (results.Any(r => r.Detail == CodeIsolatedBrowser.Left)) errors.Remove(CodeIsolatedBrowser.Left); // the step says it
         if (text.Length > MaxText) text = text[..MaxText] + "…";
         string[] messages; lock (console) messages = console.ToArray();
         return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas) { Console = messages, Screenshot = shot, Captured = captured };
     }
+
+    static bool Failure(Exception error) => error is Microsoft.Playwright.PlaywrightException or TimeoutException;
+    /// <summary>Waits until the page that replaced the last one has loaded.</summary>
+    internal static async Task Settle(Microsoft.Playwright.IPage page)
+    {
+        try { await page.WaitForLoadStateAsync(Microsoft.Playwright.LoadState.Load, new() { Timeout = 10000 }); }
+        catch (Exception e) when (Failure(e)) { }
+    }
+    static bool Away(Microsoft.Playwright.IPage page) => !page.Url.StartsWith(CodeIsolatedBrowser.Origin + "/", StringComparison.Ordinal);
+    static string Where(Microsoft.Playwright.IPage page) => Away(page) ? page.Url : Uri.UnescapeDataString(page.Url[(CodeIsolatedBrowser.Origin.Length + 1)..]);
 
     static async Task<(bool Ok, string Detail)> Canvas(Microsoft.Playwright.IPage page)
     {

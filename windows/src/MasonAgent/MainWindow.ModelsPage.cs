@@ -40,9 +40,9 @@ public sealed partial class MainWindow
         ModelsChanged += () =>
         {
             if (modelsQueued) return; modelsQueued = true;
-            if (!DispatcherQueue.TryEnqueue(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
+            if (!DispatcherQueue.Later(() => { modelsQueued = false; ShowModels(); refreshPicker?.Invoke(); })) modelsQueued = false;
         };
-        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(() => ModelsChanged?.Invoke());
+        modelServing.StateChanged += () => DispatcherQueue.Later(() => ModelsChanged?.Invoke());
         modelInUse.Changed += () => { cardPath = null; };
         root.ActualThemeChanged += (_, _) => { modelsSeen = ""; ShowModels(); };
         selectResources = index => OpenModels(index == 2 ? ModelsView.Connections : ModelsView.Card, false);
@@ -58,7 +58,7 @@ public sealed partial class MainWindow
             modelsOpened = true; modelsView = view; modelsSeen = ""; SetHead();
             modelsScroll?.ChangeView(null, 0, null, true);
         }
-        if (view == ModelsView.Discover) ReadDay();
+        DownloadsReady(); if (view == ModelsView.Discover) ReadDay();
         bool whole = view == ModelsView.Connections;
         if (modelsScroll != null)
         {
@@ -114,6 +114,7 @@ public sealed partial class MainWindow
     void ShowModels()
     {
         if (modelsPage == null || openMenus > 0 || modelsView == ModelsView.Connections || currentRoute != "Models and connections") return;
+        if (!libraryReadable) ReadLibrarySettings(); // the file may be right again
         var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), ModelsView.Discover => DiscoverPage(), _ => CardPage() };
         FreshenHead();
         var seen = modelsView + Seen(next);
@@ -124,7 +125,7 @@ public sealed partial class MainWindow
         var place = modelsView + "|" + (modelsView == ModelsView.Card ? CardModel()?.Path : filesFolder);
         bool settled = modelsSeen.Length > 0 && place == modelsPlace && (modelsView is ModelsView.Card ? SettleCard(modelsBody.Content as UIElement, next) : modelsView is not ModelsView.Discover && Settle(modelsBody.Content as UIElement, next));
         modelsSeen = seen; modelsPlace = place; if (!settled) modelsBody.Content = next;
-        if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.TryEnqueue(() =>
+        if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.Later(() =>
         {
             var controls = Controls(settled ? modelsBody : next).ToArray();
             (controls.FirstOrDefault(x => AutomationProperties.GetName(x) == focused) ?? controls.FirstOrDefault())?.Focus(FocusState.Programmatic);
@@ -548,7 +549,7 @@ public sealed partial class MainWindow
             foreach (var row in next.Children.ToArray()) { next.Children.Remove(row); list.Children.Add(row); }
         }
         box.TextChanged += (_, _) => { wait.Stop(); if (box.Text.Trim().Length > 1) wait.Start(); else ClearHubSearch(); Rows(); };
-        wait.Tick += (_, _) => { wait.Stop(); _ = SearchHub(box.Text.Trim()); };
+        wait.Tick += (_, _) => WindowWork.Run(() => { wait.Stop(); _ = SearchHub(box.Text.Trim()); });
         box.KeyDown += (_, e) =>
         {
             if (e.Key == Windows.System.VirtualKey.Enter) { wait.Stop(); _ = SearchHub(box.Text.Trim()); e.Handled = true; }
@@ -595,7 +596,7 @@ public sealed partial class MainWindow
     /// <summary>Searches Hugging Face and picks, for each result, the file that fits this PC best. A quant in the text ("q5_k_m") asks for that file.</summary>
     async Task SearchHub(string query)
     {
-        if (modelHub == null || query.Length < 2 || query == hubQuery && hubProblem.Length == 0) return;
+        if (!DownloadsReady() || modelHub == null || query.Length < 2 || query == hubQuery && hubProblem.Length == 0) return;
         hubSearch?.Cancel(); var ct = new CancellationTokenSource(TimeSpan.FromSeconds(60)); hubSearch = ct; hubQuery = query; hubRows = null; hubProblem = ""; refreshPicker?.Invoke();
         try
         {

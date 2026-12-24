@@ -285,7 +285,7 @@ public static class DesignMatch
     public const string Stretch = "Page width";
 
     // ── Leave it ────────────────────────────────────────────────────────────────────────────────────
-    static string LeftFile(string workspace) => Path.Combine(workspace, ".mason", "design-match.json");
+    static string LeftFile(string workspace) => CodePaths.InMason(workspace, "design-match.json");
     /// <summary>The findings the user left. One comes back when the pages or the value in it change.</summary>
     public static IReadOnlyList<string> Left(string workspace)
     {
@@ -294,8 +294,9 @@ public static class DesignMatch
     }
     public static void LeaveIt(string workspace, string key)
     {
+        var left = CodeSavedFile.ToChange<string[]>(LeftFile(workspace), "The list of what you left as it is") ?? [];
         Directory.CreateDirectory(Path.GetDirectoryName(LeftFile(workspace))!);
-        File.WriteAllText(LeftFile(workspace), System.Text.Json.JsonSerializer.Serialize(Left(workspace).Append(key).Distinct().ToArray()));
+        File.WriteAllText(LeftFile(workspace), System.Text.Json.JsonSerializer.Serialize(left.Append(key).Distinct().ToArray()));
         CodeDesign.Raise(workspace, [CodeDesign.LivePath]);
     }
 }

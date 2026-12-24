@@ -29,6 +29,7 @@ public enum LlamaRuntime {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["--version"]
+        OwnPrograms.ready(process)
         process.standardOutput = pipe; process.standardError = pipe; process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
         let deadline = Date().addingTimeInterval(5)
@@ -62,23 +63,22 @@ public enum LlamaRuntime {
     /// The llama-server Mason uses: the one chosen in settings (`/models runtime PATH`, or Choose in the app), else the
     /// newest build Mason installed, else one on this computer.
     public static func find(chosen: String? = Preferences.load().llamaServer) -> String? {
-        if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return chosen }
-        var candidates = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server"]
-        candidates += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { $0 + "/llama-server" }
-        return (managedServers() + candidates).first { FileManager.default.isExecutableFile(atPath: $0) }
+        if let chosen, FileManager.default.isExecutableFile(atPath: chosen) { return URL(fileURLWithPath: chosen).path }
+        return managedServers().first { FileManager.default.isExecutableFile(atPath: $0) }
+            ?? OwnPrograms.find("llama-server", in: OwnPrograms.usual + LoginPath.shared.folders)
     }
 
     /// Settings: use this llama-server rather than Mason's own; nil goes back to Mason's.
     public static func choose(_ path: String?) throws {
         var preferences = Preferences.load()
         if let path {
-            let expanded = (path as NSString).expandingTildeInPath
+            let expanded = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).path
             guard FileManager.default.isExecutableFile(atPath: expanded) else { throw MasonError("\(expanded) is not a program.") }
             preferences.llamaServer = expanded
         } else {
             preferences.llamaServer = nil
         }
-        preferences.save()
+        try preferences.save()
     }
 
     /// The release asset name suffix for this computer, as published by ggml-org.
@@ -213,7 +213,7 @@ public enum LlamaRuntime {
     }
 
     /// A folder name for a release that is not in use: the tag, or the tag with -2, -3… when a build is already there.
-    /// A build already installed is never deleted, so a model it is serving keeps running.
+    /// A build already installed is never replaced in its folder, so a model it is serving keeps running.
     public static func freshFolder(for tag: String, in folder: URL = managedFolder) -> URL {
         var target = folder.appendingPathComponent(tag), count = 2
         while FileManager.default.fileExists(atPath: target.path) { target = folder.appendingPathComponent("\(tag)-\(count)"); count += 1 }
@@ -230,7 +230,8 @@ public enum LlamaRuntime {
     }
 
     /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a fresh folder and returns
-    /// the llama-server path. Older builds stay where they are. `work` gets each step with how far it is.
+    /// the llama-server path. Older builds stay until this one has served a reply (LlamaBuilds). `work` gets each step with
+    /// how far it is.
     public static func install(_ release: Release, progress: @escaping (String) -> Void, work: @escaping (EngineWork) -> Void = { _ in }) async throws -> String {
         if let path = installed(for: release) { return path }
         try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)

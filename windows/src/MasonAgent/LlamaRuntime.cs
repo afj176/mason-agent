@@ -40,8 +40,9 @@ public static partial class LlamaRuntime
     public static string ManagedRoot => System.IO.Path.Combine(Store.Root, "runtimes", "llama.cpp");
     static readonly Dictionary<string, (DateTime Stamp, LlamaBuildInfo Info)> cache = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Version from --version and supported architectures from the library's own name table.</summary>
-    public static async Task<LlamaBuildInfo?> Inspect(string server, CancellationToken ct)
+    /// <summary>Version from --version and supported architectures from the library's own name table. An engine that takes
+    /// longer than <paramref name="limit"/> to say its version keeps an unknown one and is asked again the next time.</summary>
+    public static async Task<LlamaBuildInfo?> Inspect(string server, CancellationToken ct, TimeSpan? limit = null)
     {
         if (string.IsNullOrWhiteSpace(server) || !File.Exists(server)) return null;
         var folder = System.IO.Path.GetDirectoryName(server)!;
@@ -50,21 +51,28 @@ public static partial class LlamaRuntime
         var stamp = File.GetLastWriteTimeUtc(source);
         lock (cache) if (cache.TryGetValue(server, out var hit) && hit.Stamp == stamp) return hit.Info;
         var architectures = await Task.Run(() => Architectures(File.ReadAllBytes(source)), ct).ConfigureAwait(false);
-        string version = ""; int? build = null;
+        string version = ""; int? build = null; bool late = false;
         try
         {
             using var process = Process.Start(new ProcessStartInfo(server, "--version") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder })!;
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(limit ?? TimeSpan.FromSeconds(15));
             var output = process.StandardOutput.ReadToEndAsync(timeout.Token); var error = process.StandardError.ReadToEndAsync(timeout.Token);
-            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); } catch (OperationCanceledException) { try { process.Kill(true); } catch (InvalidOperationException) { } throw; }
-            var text = await output.ConfigureAwait(false) + "\n" + await error.ConfigureAwait(false);
+            string text = "";
+            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); text = await output.ConfigureAwait(false) + "\n" + await error.ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(true); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException) { }
+                // Taking too long is not the user's Stop (docs/design/review-fixes.md §21).
+                if (ct.IsCancellationRequested) throw;
+                late = true;
+            }
             var match = BuildPattern().Match(text); if (match.Success) build = int.Parse(match.Groups[1].Value);
             version = text.Split('\n').FirstOrDefault(l => l.StartsWith("version", StringComparison.OrdinalIgnoreCase))?.Trim() ?? "";
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { }
         var backend = File.Exists(System.IO.Path.Combine(folder, "ggml-cuda.dll")) ? "CUDA" : File.Exists(System.IO.Path.Combine(folder, "ggml-vulkan.dll")) ? "Vulkan" : "CPU";
         var info = new LlamaBuildInfo(server, build, version, architectures, backend);
-        lock (cache) cache[server] = (stamp, info);
+        if (!late) lock (cache) cache[server] = (stamp, info);
         return info;
     }
 
@@ -125,11 +133,17 @@ public static partial class LlamaRuntime
         return File.Exists(System.IO.Path.Combine(folder, "ggml-vulkan.dll")) ? "vulkan" : "cpu";
     }
 
+    /// <summary>The client's own time-out means GitHub didn't answer; only <paramref name="ct"/> is the user's Stop.</summary>
+    static async Task<HttpResponseMessage> Ask(HttpClient http, HttpRequestMessage request, HttpCompletionOption how, CancellationToken ct)
+    {
+        try { return await http.SendAsync(request, how, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new IOException("GitHub didn't answer in time.", e); }
+    }
     static async Task<JsonDocument> ReleaseMetadata(HttpClient http, string path, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases" + path);
         request.Headers.UserAgent.ParseAdd("MasonAgent/1.1"); request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await Ask(http, request, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException("GitHub release check failed (HTTP " + (int)response.StatusCode + ").");
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         return await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
@@ -199,13 +213,16 @@ public static partial class LlamaRuntime
             if (ParseRelease(release) is { } parsed) yield return parsed;
     }
 
+    /// <summary>In the name of a folder a release is being unpacked into.</summary>
+    internal const string Installing = ".partial-";
+
     /// <summary>Downloads, verifies and unpacks a release into Mason's runtime folder. Returns the new llama-server.exe.
     /// <paramref name="part"/> hears how much of all its files has arrived, 0 to 1.</summary>
     public static async Task<string> Install(HttpClient http, LlamaRelease release, string backend, Action<string> progress, CancellationToken ct, Action<double>? part = null)
     {
         var assets = release.For(backend) ?? throw new InvalidOperationException("This release has no " + BackendLabel(backend) + " build for Windows x64.");
         var target = System.IO.Path.Combine(ManagedRoot, release.Tag + "-" + backend);
-        var staging = target + ".partial-" + Guid.NewGuid().ToString("N")[..8];
+        var staging = target + Installing + Guid.NewGuid().ToString("N")[..8];
         Directory.CreateDirectory(staging);
         try
         {
@@ -243,7 +260,7 @@ public static partial class LlamaRuntime
             if (hops > 5) throw new IOException("Too many download redirects.");
             if (uri.Scheme != "https" || !(uri.Host == "github.com" || uri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase))) throw new IOException("GitHub redirected to an unexpected host.");
             using var request = new HttpRequestMessage(HttpMethod.Get, uri); request.Headers.UserAgent.ParseAdd("MasonAgent/1.1");
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var response = await Ask(http, request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } next) { uri = next.IsAbsoluteUri ? next : new Uri(uri, next); continue; }
             if (!response.IsSuccessStatusCode) throw new IOException("Download failed (HTTP " + (int)response.StatusCode + ").");
             await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -296,13 +313,7 @@ public static partial class LlamaRuntime
 
     static void SaveCheck(string root, LlamaRuntimeCheck check)
     {
-        lock (checkGate)
-        {
-            Directory.CreateDirectory(root);
-            var path = CheckFile(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-            try { File.WriteAllText(temp, JsonSerializer.Serialize(check)); File.Move(temp, path, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-        }
+        lock (checkGate) Mason.Code.ModelRecords.WriteAtomic(CheckFile(root), JsonSerializer.Serialize(check));
     }
 
     /// <summary>A build as it is now: one replaced in place is another build.</summary>

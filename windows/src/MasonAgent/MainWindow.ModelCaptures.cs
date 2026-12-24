@@ -148,11 +148,15 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-both-other", () => { var s = Served(lfm, 32768); Show([s, Served(ocr, 16384)], s); cardPath = ocr.Path; ModelsChanged?.Invoke(); }));
         // The Files and Engine panels (docs/design/mockups-files-engine).
         LlamaNotice Newer() => new(13102, 13019, "CUDA", "b13102", new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b13102"), "cuda-12.4");
-        ModelDownload Glimmer(double got, string state = "Downloading") => new() { Repository = "maker/Muse-Glimmer-1.5-30B-GGUF", Variant = "Q5_K_L", Format = "GGUF", State = state, Files = [new("a", (long)(18.4 * GiB), "", true)], Received = (long)(got * GiB), BytesPerSecond = 58e6, LastByteAt = DateTimeOffset.UtcNow, Detail = state == "Needs attention" ? "The connection was lost." : "" };
+        ModelDownload Glimmer(double got, string state = "Downloading") => new() { Repository = "maker/Muse-Glimmer-1.5-30B-GGUF", Variant = "Q5_K_L", Format = "GGUF", State = state, Files = [new("a", (long)(18.4 * GiB), "", true)], Received = (long)(got * GiB), BytesPerSecond = 58e6, LastByteAt = DateTimeOffset.UtcNow, Detail = state == "Needs attention" ? DownloadRetry.Stopped(new HttpRequestException()) : "" };
         extraCaptures.Add(("models-panels", () => { Show([], null); downloadsPreview = [Glimmer(9.6)]; SetLlamaNotice(Newer()); ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-panels-full", () => { Show([], null); spacePreview = ((long)(3.1 * GiB), "C:"); engineWork = "Downloading"; engineTitle = "Downloading llama.cpp b13102"; enginePart = .64; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-panels-none", () => { Show([], null); libraryFiles = []; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-panels-stopped", () => { Show([], null); downloadsPreview = [Glimmer(9.6, "Needs attention"), Glimmer(1, "Paused") with { Id = Guid.NewGuid() }]; ModelsChanged?.Invoke(); }));
+        ModelDownload Waiting() => Glimmer(9.6) with { BytesPerSecond = 0, Notice = DownloadRetry.Line("Connection lost.", 8) };
+        extraCaptures.Add(("models-panels-waiting", () => { Show([], null); downloadsPreview = [Waiting()]; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-files-waiting", () => { Show([], null, ModelsView.Files); downloadsPreview = [Waiting()]; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-files-stopped", () => { Show([], null, ModelsView.Files); downloadsPreview = [Glimmer(9.6, "Needs attention") with { Detail = DownloadRetry.Stopped(new UnauthorizedAccessException()) }]; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-files", () => Show([], null, ModelsView.Files)));
         extraCaptures.Add(("models-files-downloading", () =>
         {

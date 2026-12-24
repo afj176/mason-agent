@@ -78,15 +78,13 @@ public struct DiscoverKept: Codable, Equatable {
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        putAway = c.value(.putAway, [])
+        putAway = try c.decodeIfPresent([String].self, forKey: .putAway) ?? []
     }
 
-    public static func load(home: URL = DataHome.url) -> DiscoverKept {
-        (try? Data(contentsOf: home.appendingPathComponent(file))).flatMap { try? JSONDecoder().decode(DiscoverKept.self, from: $0) } ?? DiscoverKept()
-    }
+    static func saved(_ home: URL) -> SavedFile<DiscoverKept> { SavedFile(home.appendingPathComponent(file)) }
+    public static func load(home: URL = DataHome.url) -> DiscoverKept { (try? saved(home).read()) ?? DiscoverKept() }
     public func save(home: URL = DataHome.url) {
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(self) { try? data.write(to: home.appendingPathComponent(DiscoverKept.file), options: .atomic) }
+        if let data = try? JSONEncoder().encode(self) { try? DiscoverKept.saved(home).write(data) }
     }
 
     public mutating func putAway(_ id: String) { putAway = Array((putAway.filter { $0 != id } + [id]).suffix(200)) }

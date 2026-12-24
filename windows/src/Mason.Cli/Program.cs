@@ -12,11 +12,11 @@ try{
     if(args.Length>0&&args[0]=="theme"){Term.Start();Interactive.Theme(string.Join(' ',args[1..]));return 0;}
     if(args.Length>0&&args[0]=="discover"){
         try{return await Interactive.StartDiscover(args[1..]);}
-        catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(e.Message);return 1;}
+        catch(Exception e) when(e is ArgumentException or IOException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(CodeVisible.Text(e.Message));return 1;}
     }
     if(!help&&(args.Length==0?!Console.IsInputRedirected:args[0]=="chat"||args[0].StartsWith("--",StringComparison.Ordinal))){
         try{return args.Length>0&&args[0]=="chat"?await Interactive.StartChat(args[1..]):await Interactive.Start(args);}
-        catch(Exception e) when(e is ArgumentException or DirectoryNotFoundException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(e.Message);return 1;}
+        catch(Exception e) when(e is ArgumentException or DirectoryNotFoundException or UnauthorizedAccessException or InvalidDataException){Console.Error.WriteLine(CodeVisible.Text(e.Message));return 1;}
     }
     if(args.Length==0||help){
         Console.WriteLine(Interactive.Usage);
@@ -29,7 +29,7 @@ try{
             mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics
             mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH
             mason map --workspace PATH --query SYMBOL
-            mason task-start --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--auto] [--same-folder]
+            mason task-start --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--auto] [--same-folder] [--trust]
             task-start works in its own worktree (branch mason/NAME) unless --same-folder; a folder without Git runs in place.
             exec --fail-on-approval exits 2 if any tool needed interactive approval, even after recovery.
             mason terminal-start --workspace PATH --executable PROGRAM --arguments JSON_ARRAY [--directory RELATIVE_PATH]
@@ -43,10 +43,11 @@ try{
             Each invocation uses a separate journal by default. Use --profile PATH --resume SESSION_ID to continue.
             """);return 0;
     }
-    var values=new Dictionary<string,string>(StringComparer.Ordinal);bool auto=false,edits=false,failOnApproval=false;var images=new List<string>();string? positional=null;
+    var values=new Dictionary<string,string>(StringComparer.Ordinal);bool auto=false,edits=false,failOnApproval=false,trust=false;var images=new List<string>();string? positional=null;
     for(int i=1;i<args.Length;i++){
         if(args[0]=="exec"&&args[i]=="--fail-on-approval"){failOnApproval=true;continue;}
         if(args[i]=="--auto"){auto=true;continue;}
+        if(args[0] is "exec" or "task-start"&&args[i]=="--trust"){trust=true;continue;}
         // docs/design/harness-parity.md §14: --plan (the default), --edits, -o FILE, -i IMAGE and a plain prompt for exec.
         if(args[0]=="exec"&&args[i]=="--edits"){edits=true;continue;}
         if(args[0]=="exec"&&args[i]=="--plan")continue;
@@ -57,11 +58,13 @@ try{
         if(!args[i].StartsWith("--")||i+1>=args.Length||!values.TryAdd(args[i][2..],args[++i]))throw new ArgumentException("Expected unique --option value pairs.");
     }
     string Get(string name)=>values.TryGetValue(name,out var value)?value:throw new ArgumentException("--"+name+" is required.");
-    if(args[0].StartsWith("task-",StringComparison.Ordinal) || args[0].StartsWith("terminal-",StringComparison.Ordinal))return await TaskCommands.Run(args[0],values,auto,Event,stop.Token);
+    if(args[0].StartsWith("task-",StringComparison.Ordinal) || args[0].StartsWith("terminal-",StringComparison.Ordinal))return await TaskCommands.Run(args[0],values,auto,trust,Event,stop.Token);
     if(args[0]=="exec"&&!values.ContainsKey("workspace"))values["workspace"]=Environment.CurrentDirectory; // exec works in the current folder (§14)
     var scope=new CodeWorkspace(Get("workspace"));var ct=stop.Token;
     if(args[0]=="worktree"){
-        var path=await CodeWorktree.Create(scope.Root,Get("destination"),Get("branch"),ct);Event("worktree.created",new{path});return 0;
+        var settings=CodeCopySettings.Of(Path.GetFullPath(Interactive.DataHome()),scope.Root);
+        var path=await CodeWorktree.Create(scope.Root,Get("destination"),Get("branch"),ct);
+        settings(path);Event("worktree.created",new{path});return 0;
     }
     if(args[0]=="map"){ Event("map.result",await new CodeRepositoryMap(scope).Query(Get("query"),32,ct)); return 0; }
     if(args[0]=="git-status"){Event("git.status",await CodeGit.FullStatus(scope.Root,ct));return 0;}
@@ -103,17 +106,22 @@ try{
             Event("review.result",new{file.Path,file.Sha256,findings});return findings.Length==0?0:2;
         }
     }
-    var host=Environment.GetEnvironmentVariable("MASON_DATA_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent");
-    using var store=new CodeStore(profile,host,lazy:true);
+    var host=Path.GetFullPath(Interactive.DataHome());
+    CodeTrust.FirstStart(host);
+    if(trust&&CodeTrust.Trust(host,scope.Root) is {} note)Console.Error.WriteLine(CodeVisible.Text(note));
+    using var store=CodeTerminalStores.Journal(profile,host,values.ContainsKey("resume"));
     var session=values.TryGetValue("resume",out var id)?store.Find(Guid.Parse(id))??throw new InvalidOperationException("No saved session has that id."):store.New(scope.Root);
     if(!scope.Root.Equals(session.Workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Resumed workspace mismatch.");
     session.Mode=auto||edits?"build":"ask";session.Permission=auto?CodePermission.Auto:edits?CodePermission.WorkspaceEdits:CodePermission.ReadOnly;
     session.ActionLimit=Interactive.ExecSteps(values,host);
     session.Reasoning = reasoning;
-    Event("run.started",new{session.Id,workspace=scope.Root,profile,model=Get("model"),session.Mode});int emitted=0;
+    Event("run.started",new{session.Id,workspace=scope.Root,profile,model=Get("model"),session.Mode});int emitted=0;string? leftOut=null;
     void Progress(){
         while(emitted<session.Activities.Count && session.Activities[emitted].State is not ("Pending" or "Running")){
-            var a=session.Activities[emitted++];Event("tool.result",new{a.Id,a.Tool,a.State,a.Result});
+            var a=session.Activities[emitted++];
+            if(a.Tool==CodeTrust.LeftOutTool)leftOut=a.Result;
+            if(a.Tool is CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool){Console.Error.WriteLine(a.Result);continue;}
+            Event("tool.result",new{a.Id,a.Tool,a.State,a.Result});
         }
     }
     // agent-loop.md §12: nobody can answer during exec; questions get the standard reply and the run continues.
@@ -138,8 +146,10 @@ try{
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException){throw new IOException("The -o file could not be written.");}
     }
     var request = session.Turns.LastOrDefault(t => t.Role == "user");
-    Event("run.checks", new { approvalsUnavailable, session.Verification, session.SaveWarning, paths = request?.CommandPaths, snapshot = request?.VerifiedSnapshot });
-    Event("run.finished",outputSchema==null?new{session.Id,session.State,session.Detail,answer}:follows?new{session.Id,session.State,session.Detail,answer,output}:(object)new{session.Id,session.State,session.Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
+    Event("run.checks", new { approvalsUnavailable, session.Verification, session.SaveWarning, paths = request?.CommandPaths, snapshot = request?.VerifiedSnapshot, leftOut });
+    // With what became of the commit after the run (review-fixes.md §3).
+    var Detail=session.CommitSaid is {} committed?session.Detail+" · "+committed:session.Detail;
+    Event("run.finished",outputSchema==null?new{session.Id,session.State,Detail,answer}:follows?new{session.Id,session.State,Detail,answer,output}:(object)new{session.Id,session.State,Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
     return session.State=="Completed"&&follows&&(!failOnApproval||approvalsUnavailable==0)?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
 

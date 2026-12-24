@@ -8,6 +8,8 @@ namespace Mason.Code;
 // pending revisions, and spliced back into the original JSON format when writing to disk.
 internal sealed class CodeJournal
 {
+    /// <summary>The most a session's file holds. Every Mason refuses to read a larger one.</summary>
+    public const int Limit = 24 * 1024 * 1024;
     readonly record struct Slice(int Offset, byte[] Content);
     readonly List<Slice> slices = [];
     // Serializer metadata is expensive. Each worker owns its converter, never a live session.
@@ -18,13 +20,14 @@ internal sealed class CodeJournal
     sealed class Strings : JsonConverter<string>
     {
         static readonly ConditionalWeakTable<string, byte[]> encoded = new();
+        public static byte[] Literal(string value) => encoded.GetValue(value, static text => JsonSerializer.SerializeToUtf8Bytes(text));
         public override string? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
             => throw new NotSupportedException();
 
         public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
         {
             if (value.Length < 4096) { writer.WriteStringValue(value); return; }
-            var literal = encoded.GetValue(value, static text => JsonSerializer.SerializeToUtf8Bytes(text));
+            var literal = Literal(value);
             writer.WriteStringValue("");
             // Offset just inside the quotes, including any separator and indentation.
             active!.Add(new(checked((int)(writer.BytesCommitted + writer.BytesPending - 1)), literal));
@@ -33,15 +36,28 @@ internal sealed class CodeJournal
             => writer.WritePropertyName(value);
     }
 
-    public CodeJournal(CodeSession session, JsonSerializerOptions json)
+    /// <summary>The session as its file will hold it: whole, or without its oldest pictures when it is too large.</summary>
+    public static CodeJournal Of(CodeSession session, JsonSerializerOptions json)
+    {
+        var data = new CodeJournal(session, json);
+        if (data.Size <= Limit) { CodeSavedPictures.Forget(session); return data; }
+        if (Smaller(session, data.Size) is { } smaller) data = new CodeJournal(smaller, json);
+        if (data.Size > Limit) throw new InvalidDataException("This session has grown past 24 MB, so the latest part of it is not saved. Start a new session.");
+        return data;
+    }
+    /// <summary>The session itself, or without its oldest pictures when its file would be too large.</summary>
+    public static CodeSession Fitting(CodeSession session, JsonSerializerOptions json) =>
+        new CodeJournal(session, json).Size is var size && size > Limit && Smaller(session, size) is { } smaller ? smaller : session;
+    static CodeSession? Smaller(CodeSession session, long size) => CodeSavedPictures.Without(session, size - Limit, static picture => Strings.Literal(picture).Length);
+    long Size => skeleton.Length + slices.Sum(s => (long)s.Content.Length - 2);
+
+    CodeJournal(CodeSession session, JsonSerializerOptions json)
     {
         cached ??= new JsonSerializerOptions(json) { Converters = { new Strings() } };
         var prior = active;
         active = slices;
         try { skeleton = JsonSerializer.SerializeToUtf8Bytes(session, cached); }
         finally { active = prior; }
-        if (skeleton.Length + slices.Sum(s => (long)s.Content.Length - 2) > 24 * 1024 * 1024)
-            throw new InvalidDataException("Session storage exceeds 24 MiB. Start a new session. The previous snapshot is retained.");
     }
 
     public void Write(Stream file)

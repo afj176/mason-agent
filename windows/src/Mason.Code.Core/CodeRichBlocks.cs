@@ -9,6 +9,25 @@ namespace Mason.Code;
 // app (which draws them natively) and mason (which prints tables as columns and saves charts and diagrams as SVG).
 // Nothing here runs generated code; every block is parsed as data.
 
+/// <summary>How much one block may hold and still be drawn (docs/design/review-fixes.md §10). Past these it shows as its
+/// source, so no block can hold up the window or the terminal.</summary>
+public static class RichLimits
+{
+    /// <summary>A chart draws numbers up to this, above and below zero.</summary>
+    public const double Number = 1e15;
+    /// <summary>A chart: labels (or points in a line) and series.</summary>
+    public const int Points = 500, Series = 12;
+    /// <summary>A diagram: a flowchart's boxes and arrows, a sequence's participants and messages, the characters of one label, one line and the whole.</summary>
+    public const int Boxes = 60, Arrows = 200, Participants = 12, Messages = 80, Label = 300, Line = 2_000, Source = 20_000;
+    /// <summary>A table: its columns, and the cells drawn in the reply and in Preview. Past those the first rows show, and how many there are.</summary>
+    public const int Columns = 50, Cells = 4_000, PreviewCells = 5_000;
+    /// <summary>Code: the lines and characters that are coloured. Past these it shows in one colour.</summary>
+    public const int CodeLines = 1_000, CodeCharacters = 80_000;
+
+    /// <summary>How many of a table's rows are drawn, at most <paramref name="most"/>.</summary>
+    public static int Rows(RichTable table, int most, int cells) => Math.Min(Math.Min(most, table.Rows.Length), Math.Max(1, cells / Math.Max(1, table.Header.Length)));
+}
+
 /// <summary>A Markdown pipe table: header, rows and which columns hold numbers.</summary>
 public sealed record RichTable(string[] Header, string[][] Rows)
 {
@@ -39,12 +58,12 @@ public sealed record RichTable(string[] Header, string[][] Rows)
     /// <summary>Aligned columns for a terminal: numbers to the right; box rules only when <paramref name="rules"/>.</summary>
     public IEnumerable<string> Columns(bool rules, int maxWidth = 120)
     {
-        int n = Header.Length;
+        int n = Header.Length; var numeric = Enumerable.Range(0, n).Select(Numeric).ToArray();
         var widths = Enumerable.Range(0, n).Select(i => Math.Max(Header[i].Length, Rows.Select(r => i < r.Length ? r[i].Length : 0).DefaultIfEmpty(0).Max())).ToArray();
         // Narrow the widest columns until the table fits.
         int Total() => widths.Sum() + (rules ? 3 * n + 1 : 2 * (n - 1));
         while (Total() > maxWidth && widths.Max() > 6) widths[Array.IndexOf(widths, widths.Max())]--;
-        string Fit(string value, int i) { if (value.Length > widths[i]) value = value[..Math.Max(1, widths[i] - 1)] + "…"; return Numeric(i) ? value.PadLeft(widths[i]) : value.PadRight(widths[i]); }
+        string Fit(string value, int i) { if (value.Length > widths[i]) value = value[..Math.Max(1, widths[i] - 1)] + "…"; return numeric[i] ? value.PadLeft(widths[i]) : value.PadRight(widths[i]); }
         string Line(string[] cells) => rules ? "│ " + string.Join(" │ ", Enumerable.Range(0, n).Select(i => Fit(i < cells.Length ? cells[i] : "", i))) + " │"
             : string.Join("  ", Enumerable.Range(0, n).Select(i => Fit(i < cells.Length ? cells[i] : "", i))).TrimEnd();
         string Rule(char left, char mid, char right) => left + string.Join(mid.ToString(), widths.Select(w => new string('─', w + 2))) + right;
@@ -56,6 +75,20 @@ public sealed record RichTable(string[] Header, string[][] Rows)
     }
 }
 
+/// <summary>Patterns over a reply's text. One that takes too long (or a computer that slept in the middle) finds nothing more
+/// instead of stopping the reply from showing.</summary>
+public static class RichText
+{
+    /// <summary>How long a pattern may look at one piece of a reply.</summary>
+    public static readonly TimeSpan Time = TimeSpan.FromSeconds(1);
+    public static IEnumerable<Match> Matches(Regex pattern, string text)
+    {
+        for (var match = First(pattern, text); match is { Success: true }; ) { yield return match; var last = match; match = Try(last.NextMatch); }
+    }
+    public static Match First(Regex pattern, string text) => Try(() => pattern.Match(text));
+    static Match Try(Func<Match> find) { try { return find(); } catch (RegexMatchTimeoutException) { return Match.Empty; } }
+}
+
 public enum RichInlineKind { Plain, Bold, Italic, Code, Link }
 
 /// <summary>One run of a line of Markdown text: plain, **bold**, *italic*, `code` or a [link](https://…).</summary>
@@ -64,13 +97,13 @@ public sealed record RichInlineSpan(RichInlineKind Kind, string Text, string? Ur
 /// <summary>Inline Markdown as replies use it in paragraphs, lists and table cells.</summary>
 public static class RichInline
 {
-    static readonly Regex Token = new(@"(\*\*(?!\s)[^*]+?\*\*|__(?!\s)[^_]+?__|`[^`]+`|\[[^\]]+\]\(https?://[^\s)]+\)|(?<![\w*])\*(?![\s*])[^*\n]+?(?<!\s)\*(?![\w*])|(?<![\w_])_(?![\s_])[^_\n]+?(?<!\s)_(?![\w_]))", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly Regex Token = new(@"(\*\*(?!\s)[^*]+?\*\*|__(?!\s)[^_]+?__|`[^`]+`|\[[^\]]{1,1000}\]\(https?://[^\s)]+\)|(?<![\w*])\*(?![\s*])[^*\n]+?(?<!\s)\*(?![\w*])|(?<![\w_])_(?![\s_])[^_\n]+?(?<!\s)_(?![\w_]))", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     public static IReadOnlyList<RichInlineSpan> Spans(string value)
     {
         var spans = new List<RichInlineSpan>();
         int offset = 0;
-        foreach (Match match in Token.Matches(value))
+        foreach (Match match in RichText.Matches(Token, value))
         {
             if (match.Index > offset) spans.Add(new(RichInlineKind.Plain, value[offset..match.Index]));
             string token = match.Value;
@@ -119,7 +152,7 @@ public static class RichTables
     public static RichTable Parse(string markdown)
     {
         var lines = markdown.Replace("\r", "").Split('\n').Where(l => l.Trim().Length > 0).ToArray();
-        if (lines.Length < 2 || !Regex.IsMatch(lines[1], @"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")) throw new FormatException("A table needs a header and a --- line.");
+        if (lines.Length < 2 || !IsRule(lines[1])) throw new FormatException("A table needs a header and a --- line.");
         static string[] Cells(string line)
         {
             var text = line.Trim();
@@ -136,8 +169,33 @@ public static class RichTables
             return cells.ToArray();
         }
         var header = Cells(lines[0]);
+        if (header.Length > RichLimits.Columns) throw new FormatException($"it has more than {RichLimits.Columns} columns");
         var rows = lines.Skip(2).Select(Cells).Select(r => r.Length >= header.Length ? r[..header.Length] : [.. r, .. Enumerable.Repeat("", header.Length - r.Length)]).ToArray();
         return new(header, rows);
+    }
+
+    /// <summary>The line under a table's header: |---|:---:|, dashes in every column.</summary>
+    public static bool IsRule(string line)
+    {
+        var text = line.Trim();
+        if (text.StartsWith('|')) text = text[1..];
+        if (text.EndsWith('|')) text = text[..^1];
+        return text.Split('|').All(c => Dashes(c.Trim()));
+    }
+    static bool Dashes(string cell)
+    {
+        if (cell.StartsWith(':')) cell = cell[1..];
+        if (cell.EndsWith(':')) cell = cell[..^1];
+        return cell.Length >= 3 && cell.All(c => c == '-');
+    }
+
+    /// <summary>A line that starts like the one under a table's header: dashes, then a column line.</summary>
+    public static bool StartsRule(string line)
+    {
+        var text = line.TrimStart();
+        if (text.StartsWith('|')) text = text[1..];
+        int end = text.IndexOf('|');
+        return end > 0 && Dashes(text[..end].Trim());
     }
 
     /// <summary>A cell read as a number: "$19,836" → 19836, "41%" → 41, "1.2k" stays text. Null when it is not a number.</summary>
@@ -157,13 +215,17 @@ public static class RichTables
     {
         int numbers = Enumerable.Range(0, table.Header.Length).FirstOrDefault(i => i > 0 && table.Numeric(i), -1);
         if (numbers < 0) throw new FormatException("This table has no column of numbers to chart.");
+        if (table.Rows.Length > RichLimits.Points) throw new FormatException($"it has more than {RichLimits.Points} rows");
         var x = table.Rows.Select(r => r.Length > 0 ? r[0] : "").ToArray();
         bool dates = x.Length > 1 && x.All(LooksLikeDate);
         var series = Enumerable.Range(1, table.Header.Length - 1).Where(table.Numeric).Take(dates ? 4 : 1)
-            .Select(i => new RichSeries(table.Header[i], table.Rows.Select(r => i < r.Length ? RichTables.Number(r[i]) ?? 0 : 0).ToArray())).ToArray();
+            .Select(i => new RichSeries(table.Header[i], table.Rows.Select(r => RichCharts.Drawable(i < r.Length ? RichTables.Number(r[i]) ?? 0 : 0, table.Header[i])).ToArray())).ToArray();
         string unit = table.Rows.Select(r => numbers < r.Length ? r[numbers].Trim() : "").FirstOrDefault(c => c.Length > 0) is { } sample ? sample.StartsWith('$') ? "$" : sample.EndsWith('%') ? "%" : "" : "";
         return new(dates ? "line" : "bar", title ?? table.Header[numbers] + " by " + table.Header[0].ToLowerInvariant(), x, series, unit);
     }
+
+    /// <summary>The table's chart, or null when it has nothing to chart or more than a chart can hold.</summary>
+    public static RichChart? TryChart(RichTable table) { try { return Chart(table); } catch (FormatException) { return null; } }
 
     static readonly string[] Months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     public static bool LooksLikeDate(string cell)
@@ -188,18 +250,28 @@ public sealed record RichChart(string Kind, string Title, string[] X, RichSeries
 
 public static class RichCharts
 {
+    /// <summary>A number a chart can draw: finite, and within ±1e15.</summary>
+    internal static double Drawable(double value, string series) =>
+        double.IsFinite(value) && Math.Abs(value) <= RichLimits.Number ? value : throw new FormatException("series “" + series + "” has a number too big to draw");
+
+    // A block's text can hold half of a character pair, which JSON hands over as an error of its own.
+    static string Words(JsonElement text) { try { return Short(text.GetString()!); } catch (InvalidOperationException) { throw new FormatException("it has text that can't be read"); } }
+    static string Name(JsonProperty field) { try { return field.Name; } catch (InvalidOperationException) { throw new FormatException("it has text that can't be read"); } }
+    // Labels are drawn in 60 px; a huge one is cut long after what shows.
+    static string Short(string text) => text.Length <= RichLimits.Label ? text : text[..(RichLimits.Label - 1)] + "…";
+
     /// <summary>Reads a chart block. Throws <see cref="FormatException"/> with a reason a person can act on.</summary>
     public static RichChart Parse(string json)
     {
         JsonDocument document;
         try { document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16, AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip }); }
-        catch (JsonException) { throw new FormatException("it isn't valid JSON"); }
+        catch (Exception e) when (e is JsonException or ArgumentException) { throw new FormatException("it isn't valid JSON"); }
         using (document)
         {
             var root = document.RootElement;
             if (root.ValueKind == JsonValueKind.Array || (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out _) && !root.TryGetProperty("series", out _))) return FromRows(root);
             if (root.ValueKind != JsonValueKind.Object) throw new FormatException("it isn't a JSON object");
-            string Text(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : "";
+            string Text(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? Words(v).Trim() : "";
             string kind = Text("kind").ToLowerInvariant(); if (kind.Length == 0) kind = Text("type").ToLowerInvariant();
             if (kind.Length == 0) kind = "bar";
             if (kind is "big number" or "bignumber" or "kpi") kind = "number";
@@ -207,30 +279,38 @@ public static class RichCharts
             if (kind is "column" or "bars") kind = "bar";
             if (!RichChart.Kinds.Contains(kind)) throw new FormatException("“" + kind + "” isn't a kind it can draw; use bar, line, area, donut or number");
             if (!root.TryGetProperty("series", out var seriesJson) || seriesJson.ValueKind != JsonValueKind.Array || seriesJson.GetArrayLength() == 0) throw new FormatException("it has no series");
-            var x = root.TryGetProperty("x", out var xs) && xs.ValueKind == JsonValueKind.Array ? xs.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText()).ToArray() : [];
-            if (x.Length > 500) throw new FormatException("it has more than 500 labels");
+            if (seriesJson.GetArrayLength() > RichLimits.Series) throw new FormatException($"it has more than {RichLimits.Series} series");
+            var x = root.TryGetProperty("x", out var xs) && xs.ValueKind == JsonValueKind.Array ? xs.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? Words(v) : Short(v.GetRawText())).ToArray() : [];
+            if (x.Length > RichLimits.Points) throw new FormatException($"it has more than {RichLimits.Points} labels");
             var series = new List<RichSeries>();
             foreach (var item in seriesJson.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) throw new FormatException("each series needs a name and values");
-                string name = item.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()! : "Series " + (series.Count + 1);
+                string name = item.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? Words(n) : "Series " + (series.Count + 1);
                 if (!item.TryGetProperty("values", out var values) || values.ValueKind != JsonValueKind.Array) throw new FormatException("series “" + name + "” has no values");
+                if (kind != "number" && values.GetArrayLength() > RichLimits.Points) throw new FormatException($"series “{name}” has more than {RichLimits.Points} values");
                 var numbers = new List<double>();
                 foreach (var v in values.EnumerateArray())
                 {
-                    if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && double.IsFinite(d)) numbers.Add(d);
-                    else if (v.ValueKind == JsonValueKind.String && RichTables.Number(v.GetString()!) is { } parsed) numbers.Add(parsed);
+                    if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) numbers.Add(Drawable(d, name));
+                    else if (v.ValueKind == JsonValueKind.String && RichTables.Number(Words(v)) is { } parsed) numbers.Add(Drawable(parsed, name));
                     else throw new FormatException("series “" + name + "” has a value that isn't a number");
                 }
                 if (kind != "number" && x.Length > 0 && numbers.Count != x.Length) throw new FormatException($"series “{name}” has {numbers.Count} values for {x.Length} labels");
                 series.Add(new(name, numbers.ToArray()));
             }
-            if (series.Count > 12) throw new FormatException("it has more than 12 series");
+            if (series.All(s => s.Values.Length == 0) || kind is "number" or "donut" && series[0].Values.Length == 0) throw new FormatException("it has no values");
             if (x.Length == 0 && kind != "number") x = Enumerable.Range(1, series.Max(s => s.Values.Length)).Select(i => i.ToString(CultureInfo.InvariantCulture)).ToArray();
-            if (kind == "donut" && series[0].Values.Any(v => v < 0)) throw new FormatException("a donut can't show negative values");
+            if (kind == "donut") Donut(series[0]);
             string title = Text("title"); if (title.Length == 0) title = series.Count == 1 ? series[0].Name : "Chart";
             return new(kind, title, x, series.ToArray(), Text("unit"));
         }
+    }
+
+    static void Donut(RichSeries series)
+    {
+        if (series.Values.Any(v => v < 0)) throw new FormatException("a donut can't show negative values");
+        if (series.Values.Sum() <= 0) throw new FormatException("a donut needs a value above zero");
     }
 
     /// <summary>The older chart block (rows of objects with "x" and "y" names) is still drawn.</summary>
@@ -238,17 +318,21 @@ public static class RichCharts
     {
         var rows = root.ValueKind == JsonValueKind.Array ? root : root.GetProperty("data");
         if (rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() == 0) throw new FormatException("it has no rows");
-        string Text(string name) => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+        if (rows.GetArrayLength() > RichLimits.Points) throw new FormatException($"it has more than {RichLimits.Points} rows");
+        if (rows.EnumerateArray().Any(r => r.ValueKind != JsonValueKind.Object)) throw new FormatException("use an array of row objects");
+        string Text(string name) => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? Words(v) : "";
         var first = rows[0];
-        if (first.ValueKind != JsonValueKind.Object) throw new FormatException("use an array of row objects");
-        var names = first.EnumerateObject().Select(p => p.Name).ToArray();
+        var names = first.EnumerateObject().Select(Name).ToArray();
+        if (names.Length == 0) throw new FormatException("it has no column of numbers");
         string xName = Text("x") is { Length: > 0 } given ? given : names.FirstOrDefault(n => first.GetProperty(n).ValueKind == JsonValueKind.String) ?? names[0];
-        string[] yNames = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("y", out var y) && y.ValueKind == JsonValueKind.Array ? y.EnumerateArray().Select(v => v.GetString() ?? "").ToArray()
+        string[] yNames = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("y", out var y) && y.ValueKind == JsonValueKind.Array ? y.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? Words(v) : throw new FormatException("“y” names the columns to draw")).ToArray()
             : names.Where(n => n != xName && first.GetProperty(n).ValueKind == JsonValueKind.Number).ToArray();
-        if (yNames.Length == 0) throw new FormatException("it has no column of numbers");
-        var x = rows.EnumerateArray().Select(r => r.TryGetProperty(xName, out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText() : "").ToArray();
-        var series = yNames.Select(n => new RichSeries(n, rows.EnumerateArray().Select(r => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0).ToArray())).ToArray();
+        if (yNames.Length == 0 || !rows.EnumerateArray().Any(r => yNames.Any(n => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number))) throw new FormatException("it has no column of numbers");
+        if (yNames.Length > RichLimits.Series) throw new FormatException($"it has more than {RichLimits.Series} series");
+        var x = rows.EnumerateArray().Select(r => r.TryGetProperty(xName, out var v) ? v.ValueKind == JsonValueKind.String ? Words(v) : Short(v.GetRawText()) : "").ToArray();
+        var series = yNames.Select(n => new RichSeries(Short(n), rows.EnumerateArray().Select(r => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number ? Drawable(v.GetDouble(), n) : 0).ToArray())).ToArray();
         string kind = Text("type").ToLowerInvariant() switch { "line" => "line", "area" => "area", "donut" or "pie" => "donut", _ => "bar" };
+        if (kind == "donut") Donut(series[0]);
         return new(kind, Text("title") is { Length: > 0 } t ? t : "Chart", x, series, "");
     }
 
@@ -275,7 +359,8 @@ public static class RichCharts
     {
         if (max <= 0) return [0];
         double rough = max / count, power = Math.Pow(10, Math.Floor(Math.Log10(rough)));
-        double step = new[] { 1, 2, 2.5, 5, 10 }.Select(m => m * power).First(s => s >= rough);
+        double step = new[] { 1, 2, 2.5, 5, 10 }.Select(m => m * power).FirstOrDefault(s => s >= rough);
+        if (step <= 0) return [0]; // a value too small to have steps
         var ticks = new List<double>();
         for (double v = 0; v < max + step * 0.999 && ticks.Count < 12; v += step) ticks.Add(Math.Round(v, 10));
         return ticks.ToArray();
@@ -359,9 +444,13 @@ public sealed record RichFence(string Language, string? Path, int? From, int? To
 
     static readonly Regex PathToken = new(@"(?<path>(?:[\w.-]+[/\\])*[\w.-]+\.[A-Za-z][\w]{0,7})(?::(?<a>\d+)(?:[-–](?<b>\d+))?)?", RegexOptions.CultureInvariant);
 
+    // A number too long for a line number (a time in a log's name) leaves the file without one.
+    static int? Line(Group digits) => digits.Success && int.TryParse(digits.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int line) ? line : null;
+
     public static RichFence Parse(string info, string? lineBefore = null)
     {
         info = info.Trim();
+        if (info.Length > 400) info = info[..400]; // a language, a path and lines are never this long
         string language = info.Split([' ', '\t', '{'], 2)[0];
         string? path = null; int? from = null, to = null;
         // ```js path=src/checkout.js:18-22, ```js title="src/a.js", ```src/a.js:3, ```js:src/a.js
@@ -372,8 +461,8 @@ public sealed record RichFence(string Language, string? Path, int? From, int? To
         if (candidate != null && PathToken.Match(candidate) is { Success: true } m)
         {
             path = m.Groups["path"].Value.Replace('\\', '/');
-            if (m.Groups["a"].Success) from = int.Parse(m.Groups["a"].Value, CultureInfo.InvariantCulture);
-            if (m.Groups["b"].Success) to = int.Parse(m.Groups["b"].Value, CultureInfo.InvariantCulture);
+            from = Line(m.Groups["a"]);
+            if (from != null) to = Line(m.Groups["b"]);
         }
         // A short line just before the block that names one file: "In `src/checkout.js` (lines 18–22):".
         if (path == null && lineBefore is { } before && before.Trim().Length is > 0 and < 160 && before.TrimEnd().EndsWith(':'))
@@ -382,10 +471,10 @@ public sealed record RichFence(string Language, string? Path, int? From, int? To
             if (named.Length == 1)
             {
                 path = named[0].Groups["path"].Value.Replace('\\', '/');
-                if (named[0].Groups["a"].Success) from = int.Parse(named[0].Groups["a"].Value, CultureInfo.InvariantCulture);
-                if (named[0].Groups["b"].Success) to = int.Parse(named[0].Groups["b"].Value, CultureInfo.InvariantCulture);
+                from = Line(named[0].Groups["a"]);
+                if (from != null) to = Line(named[0].Groups["b"]);
                 var lines = Regex.Match(before, @"lines?\s+(?<a>\d+)(?:\s*[-–]\s*(?<b>\d+))?", RegexOptions.IgnoreCase);
-                if (lines.Success && from == null) { from = int.Parse(lines.Groups["a"].Value, CultureInfo.InvariantCulture); if (lines.Groups["b"].Success) to = int.Parse(lines.Groups["b"].Value, CultureInfo.InvariantCulture); }
+                if (lines.Success && from == null) { from = Line(lines.Groups["a"]); if (from != null) to = Line(lines.Groups["b"]); }
             }
         }
         if (language.Length == 0 && path != null) language = Extension(path);
@@ -432,7 +521,7 @@ public static class RichCode
         string comment = family switch { "python" or "bash" => @"#[^\n]*", "html" => @"<!--[\s\S]*?-->", "css" => @"/\*[\s\S]*?\*/", "sql" => @"--[^\n]*", _ => @"//[^\n]*|/\*[\s\S]*?\*/" };
         var pattern = new Regex($@"(?<comment>{comment})|(?<string>""(?:\\.|[^""\\\n])*""|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(?<number>\b\d+(?:\.\d+)?\b)|(?<word>[A-Za-z_$][\w$]*)(?<call>\s*\()?", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
         var tokens = new List<RichToken>(); int at = 0;
-        foreach (Match m in pattern.Matches(code))
+        foreach (Match m in RichText.Matches(pattern, code))
         {
             if (m.Index > at) tokens.Add(new(RichTokenKind.Plain, code[at..m.Index]));
             if (m.Groups["comment"].Success) tokens.Add(new(RichTokenKind.Comment, m.Value));
@@ -449,10 +538,12 @@ public static class RichCode
         }
         if (at < code.Length) tokens.Add(new(RichTokenKind.Plain, code[at..]));
         // Neighbouring plain parts are joined, so a renderer makes fewer runs.
-        var joined = new List<RichToken>();
+        var joined = new List<RichToken>(); var plain = new StringBuilder();
+        void Flush() { if (plain.Length > 0) joined.Add(new(RichTokenKind.Plain, plain.ToString())); plain.Clear(); }
         foreach (var token in tokens)
-            if (joined.Count > 0 && joined[^1].Kind == token.Kind && token.Kind == RichTokenKind.Plain) joined[^1] = joined[^1] with { Text = joined[^1].Text + token.Text };
-            else joined.Add(token);
+            if (token.Kind == RichTokenKind.Plain) plain.Append(token.Text);
+            else { Flush(); joined.Add(token); }
+        Flush();
         return joined;
     }
 }
@@ -471,11 +562,18 @@ public static class Mermaid
     public const string Unsupported = "This kind of diagram isn't drawn yet";
 
     /// <summary>Reads a flowchart/graph (LR, RL, TD, TB, BT) or a sequenceDiagram. Other kinds throw <see cref="NotSupportedException"/>;
-    /// a flowchart that names nothing throws <see cref="FormatException"/>.</summary>
+    /// a flowchart that names nothing, or a diagram past <see cref="RichLimits"/>, throws <see cref="FormatException"/>.</summary>
     public static Diagram Parse(string source)
     {
+        try { return Read(source); }
+        catch (RegexMatchTimeoutException) { throw TooBig(); }
+    }
+    static Diagram Read(string source)
+    {
+        if (source.Length > RichLimits.Source) throw TooBig();
         var lines = source.Replace("\r", "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith("%%", StringComparison.Ordinal)).ToList();
         if (lines.Count == 0) throw new FormatException("the diagram is empty");
+        if (lines.Any(l => l.Length > RichLimits.Line)) throw TooBig();
         var head = lines[0].Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         if (head[0] is "flowchart" or "graph")
         {
@@ -488,34 +586,74 @@ public static class Mermaid
         throw new NotSupportedException(Unsupported);
     }
 
-    static readonly Regex NodeRef = new(@"^(?<id>[\p{L}\p{N}_](?:[\p{L}\p{N}_.]|-(?=[\p{L}\p{N}_]))*)\s*(?<shape>\[\[.*?\]\]|\[\(.*?\)\]|\(\(.*?\)\)|\(\[.*?\]\)|\[.*?\]|\(.*?\)|\{\{.*?\}\}|\{.*?\}|>.*?\])?", RegexOptions.CultureInvariant);
-    static readonly Regex Link = new(@"^\s*(?:(?<a>--\s*(?<text>[^->|][^>]*?)\s*-->)|(?<a>-\.\s*(?<text>[^.>|][^>]*?)\s*\.->)|(?<a>==\s*(?<text>[^=>|][^>]*?)\s*==>)|(?<a><-->|-->|---|-\.->|-\.-|==>|===|--x|--o|~~~))\s*(?:\|(?<pipe>[^|]*)\|)?\s*", RegexOptions.CultureInvariant);
+    // Spaces can be split between the parts of these patterns in very many ways; a line that needs longer than this isn't a diagram's.
+    static readonly TimeSpan Time = TimeSpan.FromMilliseconds(250);
+    static FormatException TooBig() => new("it is too big to draw");
+    static string Label(string text) => text.Length <= RichLimits.Label ? text : throw new FormatException("a label is too long to draw");
+
+    static readonly Regex NodeId = new(@"^(?<id>[\p{L}\p{N}_](?:[\p{L}\p{N}_.]|-(?=[\p{L}\p{N}_]))*)\s*", RegexOptions.CultureInvariant, Time);
+    /// <summary>The brackets a box's label can stand in, the longer ones first, and the shape each draws.</summary>
+    static readonly (string Open, string Close, string Shape)[] Brackets = [("[[", "]]", "box"), ("[(", ")]", "box"), ("((", "))", "circle"), ("([", "])", "round"), ("[", "]", "box"), ("(", ")", "round"), ("{{", "}}", "diamond"), ("{", "}", "diamond"), (">", "]", "box")];
+
+    /// <summary>A box as a statement names it: its id, its label when it has one, its shape, and how much of the text that took.</summary>
+    sealed record NodeRef(string Id, string? Label, string Shape, int Length)
+    {
+        public static NodeRef? Match(string text)
+        {
+            var id = NodeId.Match(text);
+            if (!id.Success) return null;
+            foreach (var (open, close, shape) in Brackets)
+            {
+                if (string.CompareOrdinal(text, id.Length, open, 0, open.Length) != 0) continue;
+                int start = id.Length + open.Length, end = Quoted(text, start, close);
+                if (end < 0) end = End(text, start, open, close);
+                if (end < 0) continue;
+                string label = text[start..end].Trim().Trim('"').Replace("<br>", " ").Replace("<br/>", " ");
+                return new(id.Groups["id"].Value, Mermaid.Label(label), shape, end + close.Length);
+            }
+            return new(id.Groups["id"].Value, null, "box", id.Length);
+        }
+
+        /// <summary>Where a label in quotes ends, which may hold any bracket: A["() => load"]. -1 when it isn't in quotes.</summary>
+        static int Quoted(string text, int start, string close)
+        {
+            while (start < text.Length && text[start] == ' ') start++;
+            if (start >= text.Length || text[start] != '"') return -1;
+            int end = text.IndexOf('"', start + 1);
+            if (end < 0) return -1;
+            for (end++; end < text.Length && text[end] == ' '; ) end++;
+            return string.CompareOrdinal(text, end, close, 0, close.Length) == 0 ? end : -1;
+        }
+
+        /// <summary>Where a label ends: at the bracket that closes it, past brackets of its own as in A(() => load); without one, at the first.</summary>
+        static int End(string text, int start, string open, string close)
+        {
+            char up = close[0] switch { ']' => '[', ')' => '(', _ => '{' }, down = close[0];
+            int first = text.IndexOf(close, start, StringComparison.Ordinal), depth = 0;
+            for (int i = start; first >= 0 && i < text.Length; i++)
+            {
+                if (depth <= 0 && string.CompareOrdinal(text, i, close, 0, close.Length) == 0) return i;
+                if (text[i] == up) depth++; else if (text[i] == down) depth--;
+            }
+            return first;
+        }
+    }
+
+    static readonly Regex Link = new(@"^\s*(?:(?<a>--\s*(?<text>[^->|][^>]*?)\s*-->)|(?<a>-\.\s*(?<text>[^.>|][^>]*?)\s*\.->)|(?<a>==\s*(?<text>[^=>|][^>]*?)\s*==>)|(?<a><-->|-->|---|-\.->|-\.-|==>|===|--x|--o|~~~))\s*(?:\|(?<pipe>[^|]*)\|)?\s*", RegexOptions.CultureInvariant, Time);
 
     static Diagram Flowchart(string direction, IEnumerable<string> statements)
     {
         var nodes = new List<DiagramNode>(); var edges = new List<DiagramEdge>();
-        DiagramNode Node(string id, string? label, string shape)
+        DiagramNode Node(NodeRef found)
         {
-            int at = nodes.FindIndex(n => n.Id == id);
-            if (at < 0) { nodes.Add(new(id, label ?? id, shape)); return nodes[^1]; }
-            if (label != null) nodes[at] = nodes[at] with { Label = label, Shape = shape };
+            int at = nodes.FindIndex(n => n.Id == found.Id);
+            if (at < 0)
+            {
+                if (nodes.Count == RichLimits.Boxes) throw new FormatException($"it has more than {RichLimits.Boxes} boxes");
+                nodes.Add(new(Label(found.Id), found.Label ?? found.Id, found.Shape)); return nodes[^1];
+            }
+            if (found.Label != null) nodes[at] = nodes[at] with { Label = found.Label, Shape = found.Shape };
             return nodes[at];
-        }
-        static (string? Label, string Shape) Shape(string text)
-        {
-            if (text.Length == 0) return (null, "box");
-            string inner; string shape;
-            if (text.StartsWith("((")) { inner = text[2..^2]; shape = "circle"; }
-            else if (text.StartsWith("([")) { inner = text[2..^2]; shape = "round"; }
-            else if (text.StartsWith("[(")) { inner = text[2..^2]; shape = "box"; }
-            else if (text.StartsWith("[[")) { inner = text[2..^2]; shape = "box"; }
-            else if (text.StartsWith("{{")) { inner = text[2..^2]; shape = "diamond"; }
-            else if (text.StartsWith('{')) { inner = text[1..^1]; shape = "diamond"; }
-            else if (text.StartsWith('(')) { inner = text[1..^1]; shape = "round"; }
-            else if (text.StartsWith('>')) { inner = text[1..^1]; shape = "box"; }
-            else { inner = text[1..^1]; shape = "box"; }
-            inner = inner.Trim().Trim('"').Replace("<br>", " ").Replace("<br/>", " ");
-            return (inner, shape);
         }
         foreach (var statement in statements)
         {
@@ -524,14 +662,16 @@ public static class Mermaid
             string rest = statement; DiagramNode? previous = null; string? pendingLabel = null; bool pendingDashed = false, pendingArrow = true;
             while (rest.Length > 0)
             {
-                var node = NodeRef.Match(rest);
-                if (!node.Success) break;
-                var (label, shape) = Shape(node.Groups["shape"].Value);
+                if (NodeRef.Match(rest) is not { } node) break;
                 // A & B --> C: the first of the group is enough for layout.
-                var current = Node(node.Groups["id"].Value, label, shape);
-                if (previous != null) edges.Add(new(previous.Id, current.Id, pendingLabel ?? "", pendingDashed, pendingArrow));
+                var current = Node(node);
+                if (previous != null)
+                {
+                    if (edges.Count == RichLimits.Arrows) throw new FormatException($"it has more than {RichLimits.Arrows} arrows");
+                    edges.Add(new(previous.Id, current.Id, Label(pendingLabel ?? ""), pendingDashed, pendingArrow));
+                }
                 rest = rest[node.Length..].TrimStart();
-                while (rest.StartsWith('&')) { var other = NodeRef.Match(rest[1..].TrimStart()); if (!other.Success) break; var (l2, s2) = Shape(other.Groups["shape"].Value); Node(other.Groups["id"].Value, l2, s2); rest = rest[1..].TrimStart()[other.Length..].TrimStart(); }
+                while (rest.StartsWith('&') && NodeRef.Match(rest[1..].TrimStart()) is { } other) { Node(other); rest = rest[1..].TrimStart()[other.Length..].TrimStart(); }
                 var link = Link.Match(rest);
                 if (!link.Success || link.Length == 0) break;
                 string arrow = link.Groups["a"].Value;
@@ -541,27 +681,28 @@ public static class Mermaid
             }
         }
         if (nodes.Count == 0) throw new FormatException("it names no boxes");
-        if (nodes.Count > 60) throw new FormatException("it has more than 60 boxes");
         return new("flowchart", direction, nodes.ToArray(), edges.ToArray());
     }
 
-    static readonly Regex Message = new(@"^(?<from>[^-<>:+]+?)\s*(?<arrow>-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?(?<to>[^:]+?)\s*:\s*(?<text>.*)$", RegexOptions.CultureInvariant);
+    static readonly Regex Message = new(@"^(?<from>[^-<>:+]+?)\s*(?<arrow>-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?(?<to>[^:]+?)\s*:\s*(?<text>.*)$", RegexOptions.CultureInvariant, Time);
+    static readonly Regex Participant = new(@"^(participant|actor)\s+(?<id>.+?)(?:\s+as\s+(?<label>.+))?$", RegexOptions.CultureInvariant, Time);
 
     static Diagram Sequence(IEnumerable<string> lines)
     {
         var nodes = new List<DiagramNode>(); var edges = new List<DiagramEdge>();
-        void Add(string id, string? label = null) { id = id.Trim(); if (nodes.All(n => n.Id != id)) nodes.Add(new(id, label ?? id, "box")); else if (label != null) { int at = nodes.FindIndex(n => n.Id == id); nodes[at] = nodes[at] with { Label = label }; } }
+        void Add(string id, string? label = null) { id = Label(id.Trim()); if (nodes.All(n => n.Id != id)) nodes.Add(new(id, Label(label ?? id), "box")); else if (label != null) { int at = nodes.FindIndex(n => n.Id == id); nodes[at] = nodes[at] with { Label = Label(label) }; } }
         foreach (var line in lines)
         {
-            var participant = Regex.Match(line, @"^(participant|actor)\s+(?<id>.+?)(?:\s+as\s+(?<label>.+))?$");
+            var participant = Participant.Match(line);
             if (participant.Success) { Add(participant.Groups["id"].Value, participant.Groups["label"].Success ? participant.Groups["label"].Value.Trim() : null); continue; }
             var message = Message.Match(line);
             if (!message.Success) continue;
             Add(message.Groups["from"].Value); Add(message.Groups["to"].Value);
-            edges.Add(new(message.Groups["from"].Value.Trim(), message.Groups["to"].Value.Trim(), message.Groups["text"].Value.Trim(), message.Groups["arrow"].Value.StartsWith("--"), true));
+            edges.Add(new(message.Groups["from"].Value.Trim(), message.Groups["to"].Value.Trim(), Label(message.Groups["text"].Value.Trim()), message.Groups["arrow"].Value.StartsWith("--", StringComparison.Ordinal), true));
+            if (nodes.Count > RichLimits.Participants || edges.Count > RichLimits.Messages) throw TooBig();
         }
         if (nodes.Count == 0) throw new FormatException("it names no participants");
-        if (nodes.Count > 12 || edges.Count > 80) throw new FormatException("it is too big to draw");
+        if (nodes.Count > RichLimits.Participants) throw TooBig();
         return new("sequence", "LR", nodes.ToArray(), edges.ToArray());
     }
 
@@ -731,5 +872,21 @@ public static class Mermaid
 /// <summary>What the chat and Ask prompts teach the model about drawable blocks (rich-replies.md).</summary>
 public static class RichReplies
 {
+    /// <summary>The line under a block that is shown as its source because it can't be read or drawn (docs/design/review-fixes.md §10).</summary>
+    public const string Undrawn = "This block could not be drawn.";
+
+    /// <summary>A chart or diagram as mason saves it: its title, a file name and the SVG; or no SVG, and the line that goes under its source.</summary>
+    public static (string Title, string Name, string? Svg, string Note) Picture(string language, string source)
+    {
+        try
+        {
+            if (language == "chart") { var chart = RichCharts.Parse(source); return (chart.Title, RichCharts.Slug(chart.Title), RichCharts.Svg(chart), ""); }
+            var diagram = Mermaid.Parse(source);
+            return ("", "diagram-" + RichCharts.Slug(string.Join(" ", diagram.Nodes.Take(3).Select(n => n.Label))), Mermaid.Svg(Mermaid.Layout(diagram)), "");
+        }
+        catch (NotSupportedException) { return ("", "", null, Mermaid.Unsupported); }
+        catch (Exception) { return ("", "", null, Undrawn); }
+    }
+
     public const string Guide = "When a chart or diagram helps, draw it with a fenced block. A chart: ```chart with JSON {\"kind\":\"bar\",\"title\":\"Revenue by month\",\"x\":[\"Jan\",\"Feb\"],\"series\":[{\"name\":\"Revenue\",\"values\":[4200,5100]}],\"unit\":\"$\"}; kinds are bar, line, area, donut and number. A diagram: ```mermaid with a flowchart (flowchart LR or TD) or a sequenceDiagram. Put tables in Markdown. When code comes from a project file, name it on the fence: ```js path=src/app.js:18-22.";
 }

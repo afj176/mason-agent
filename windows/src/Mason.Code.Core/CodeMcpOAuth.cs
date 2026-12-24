@@ -106,8 +106,7 @@ public static partial class CodeMcpOAuth
         var file = TokenFile(home, endpoint);
         try
         {
-            if (!File.Exists(file)) return null;
-            if (JsonNode.Parse(File.ReadAllText(file)) is not JsonObject saved || saved["endpoint"]?.GetValue<string>() != endpoint) return null;
+            if (CodeSavedFile.Text(file) is not { } text || JsonNode.Parse(text) is not JsonObject saved || saved["endpoint"]?.GetValue<string>() != endpoint) return null;
             var secret = CodeProtect.Unprotect(saved["protected"]?.GetValue<string>() ?? "");
             if (JsonNode.Parse(secret.Length == 0 ? "{}" : secret) is not JsonObject inner) return null;
             string S(string name) => inner[name]?.GetValue<string>() ?? "";
@@ -119,12 +118,9 @@ public static partial class CodeMcpOAuth
 
     public static void Save(string home, string endpoint, Token token)
     {
-        var file = TokenFile(home, endpoint);
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var inner = new JsonObject { ["accessToken"] = token.AccessToken, ["refreshToken"] = token.RefreshToken, ["tokenEndpoint"] = token.TokenEndpoint, ["clientId"] = token.ClientId, ["resource"] = token.Resource, ["expiresAt"] = token.ExpiresAt };
         var text = new JsonObject { ["endpoint"] = endpoint, ["protected"] = CodeProtect.Protect(inner.ToJsonString()) }.ToJsonString();
-        var temporary = file + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temporary, text); File.Move(temporary, file, true);
+        ModelRecords.WriteAtomic(TokenFile(home, endpoint), text);
     }
 
     public static void Forget(string home, string endpoint) { try { File.Delete(TokenFile(home, endpoint)); } catch (IOException) { } }

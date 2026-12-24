@@ -43,7 +43,9 @@ struct State {
     std::vector<Asset> assets;
     std::string dismissed;  ///< The version whose card the user put off with Later.
 };
+/// Switched off when they can't be read; `problem` says so then, and nothing can be changed (docs/design/review-fixes.md §26).
 State load(const fs::path& home);
+std::string problem(const fs::path& home);
 void save(const State& state, const fs::path& home);
 void set_enabled(bool on, const fs::path& home);
 void set_automatic(bool on, const fs::path& home);
@@ -81,6 +83,9 @@ enum class Kind { Deb, Tarball, None };
 Kind install_kind(const fs::path& program);
 /// The running program, from /proc/self/exe.
 fs::path self();
+/// What /proc/self/exe says, as a place to start a program from: once an update has put a new file in this one's place,
+/// Linux adds " (deleted)" to the path it had.
+fs::path program_path(const fs::path& said);
 /// The prefix the tarball installed into (the folder above bin), for PREFIX.
 fs::path prefix_of(const fs::path& program);
 /// The release file for this kind of install: `mason-agent-<v>-linux-amd64.tar.gz` or `mason-agent_<v>_amd64.deb`.
@@ -104,8 +109,11 @@ size_t prune(const fs::path& home, const std::string& installed = current());
 std::string install(const fs::path& file, Kind kind, const fs::path& program);
 /// The program to start after an install: the installed mason-agent (or mason for the command line).
 fs::path relaunch_target(Kind kind, const fs::path& program);
-/// Starts a program on its own after this one exits (a second later), detached from this process.
-void relaunch_later(const fs::path& program);
+/// Starts a program once this one has ended, however long that takes, detached from it. Until then this one holds the
+/// name that keeps Mason to one window, and a new one would only hand over to it and leave
+/// (docs/design/review-fixes.md §25). After `longest` seconds it starts anyway. Throws Error, and nothing is started
+/// later, when the program is not there: then this one had better stay open.
+void relaunch_after_exit(const fs::path& program, int longest = 30);
 /// Opens a web page or file with xdg-open, detached.
 void open(const std::string& target);
 

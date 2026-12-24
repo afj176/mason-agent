@@ -3,10 +3,15 @@
 // (CONNECT) and carries plain HTTP requests to a public, named host and port, only after the user has allowed that
 // host and port ("host" for 443, "host:port" otherwise). A command cannot use it to reach this computer or the local network.
 #pragma once
+#include "question_line.hpp"
 #include "session.hpp"
 #include "workspace.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <list>
 #include <set>
 
 #include <cstdint>
@@ -34,8 +39,9 @@ bool is_public(std::vector<uint8_t> address);
 /// choose its own ("ask", "web" or "off"; empty follows the computer, and an older "default" reads as web).
 namespace network_settings {
 extern const char* const kHelp;
-/// "ask", "web" or "off".
+/// "ask", "web" or "off". While the computer's setting can't be read it counts as off; `computer_problem` says so then.
 std::string mode(const fs::path& home);
+std::string computer_problem(const fs::path& home);
 /// This session's setting: its own choice when it has made one, otherwise the computer's.
 std::string mode(const Session& session, const fs::path& home);
 /// The settings in the order the app lists them, and their labels.
@@ -48,7 +54,11 @@ void set_computer(const fs::path& home, const std::string& mode);
 /// A project's own setting ("ask", "web" or "off"), saved by "Allow internet for this project"; empty when it has none.
 /// A session without its own choice follows its project's, then the computer's.
 std::string project_mode(const fs::path& home, const std::string& project);
+/// Says that the projects' own settings can't be read; empty when they can. Sessions follow the computer's until then.
+std::string projects_problem(const fs::path& home);
 void set_project(const fs::path& home, const std::string& project, const std::string& mode);
+/// What Chat's tools say while the internet is off on this computer; empty while it isn't.
+std::string chat_note(const fs::path& home);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
 /// Whether this session's commands ask: its own choice when it has made one, otherwise the computer's.
@@ -60,8 +70,10 @@ bool web(const Session& session, const fs::path& home);
 /// tools share this one list.
 std::set<std::string> always_allowed(const fs::path& home, const std::string& workspace);
 void forget(const fs::path& home, const std::string& workspace, const std::string& host);
-/// The hosts always allowed in Chat, for the whole computer, kept apart from the projects' lists.
+/// The hosts always allowed in Chat, for the whole computer, kept apart from the projects' lists. None when the list can't
+/// be read; `chat_hosts_problem` says so then.
 std::set<std::string> chat_hosts(const fs::path& home);
+std::string chat_hosts_problem(const fs::path& home);
 void allow_in_chat(const fs::path& home, const std::string& host);
 void forget_in_chat(const fs::path& home, const std::string& host);
 /// /network in a session: ask, web and off choose for this session, default goes back to the computer's setting, and
@@ -78,14 +90,30 @@ struct RelayAddress {
 
 class NetworkRelay {
 public:
-    using Approve = std::function<bool(const std::string& host)>;
+    /// The user's answer about a host, or nothing when the question was taken back: `over` is set once nobody needs it any
+    /// more, because the command that wants to reach the host has ended or the relay ends. That is no "no" of the user's.
+    using Approve = std::function<std::optional<bool>(const std::string& host, const CancelToken& over)>;
     using Resolve = std::function<std::vector<RelayAddress>(const std::string& host)>;
     /// The port commands inside the sandbox use; a forwarder there carries it to the relay's socket.
     static constexpr int kInsidePort = 3128;
 
-    /// `approve` is asked once for each host. `resolve` and `public_only` exist for tests; a real relay looks names up
-    /// with the system and connects only to public addresses.
+    /// A command that may use the relay, while it runs. What it wanted to reach is asked about no longer than that
+    /// (docs/design/review-fixes.md §16).
+    class Command {
+    public:
+        explicit Command(NetworkRelay& relay) : relay_(relay) { relay_.command_began(); }
+        ~Command() { relay_.command_ended(); }
+        Command(const Command&) = delete;
+        Command& operator=(const Command&) = delete;
+
+    private:
+        NetworkRelay& relay_;
+    };
+
+    /// `approve` is asked once for each host, on a thread of the relay's. `resolve` and `public_only` exist for tests; a real
+    /// relay looks names up with the system and connects only to public addresses.
     explicit NetworkRelay(Approve approve, Resolve resolve = nullptr, bool public_only = true);
+    /// Takes back what it still asks, and waits for its connections.
     ~NetworkRelay();
     NetworkRelay(const NetworkRelay&) = delete;
     NetworkRelay& operator=(const NetworkRelay&) = delete;
@@ -97,24 +125,40 @@ public:
     std::vector<std::string> receipts();
     /// Allows a destination key from now on, without asking (the user chose "Allow <host> for this project").
     void allow(const std::string& key);
+    /// Asks again about the hosts the user said no to.
+    void forget_declined();
+    /// How long questions about hosts have waited for the user so far, one that is open now included.
+    std::chrono::milliseconds waited() const { return waits_.waited(); }
 
 private:
+    struct Connection {
+        std::thread thread;
+        std::atomic<bool> ended{false};
+    };
     void serve();
-    void handle(int client);
-    bool allowed(const std::string& host);
+    void handle(int client, const CancelToken& over);
+    std::optional<bool> allowed(const std::string& host, const CancelToken& over);
     void record(const std::string& line);
+    void command_began();
+    void command_ended();
 
     Approve approve_;
     Resolve resolve_;
-    bool custom_resolve_ = false;
     bool public_only_;
     fs::path folder_;
     int listener_ = -1;
+    /// Can be read once the relay ends, so that nothing waits on after that.
+    int stop_ = -1;
     std::thread thread_;
-    std::mutex lock_, asking_;
+    std::list<Connection> connections_;  ///< only for `serve`, and for the destructor after it
+    std::mutex lock_;
+    std::condition_variable changed_;    ///< a question about a host has ended
     std::map<std::string, bool> decided_;
+    std::set<std::string> asking_;
+    CancelToken over_ = make_cancel();   ///< for the command that runs now
+    int commands_ = 0;
+    WaitClock waits_;
     std::vector<std::string> log_;
-    bool stopped_ = false;
 };
 
 namespace network {

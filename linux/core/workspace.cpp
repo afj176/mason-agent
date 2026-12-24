@@ -1,14 +1,18 @@
 #include "workspace.hpp"
 #include "edits.hpp"
 #include "ignore.hpp"
+#include "programs.hpp"
+#include "rx.hpp"
 
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <regex>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <functional>
 #include <set>
 
 namespace mason {
@@ -19,9 +23,23 @@ namespace {
 const char* const kSecretSuffixes[] = {".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring"};
 
 std::string shown(const std::string& relative) { return relative.size() > 160 ? relative.substr(0, 160) + "…" : relative; }
+
+/// Runs a step that writes or deletes a file. When it fails, the words name the file as the project knows it, and why.
+void put(const std::string& relative, const char* what, const std::function<void()>& step) {
+    std::string why;
+    errno = 0;
+    try {
+        return step();
+    } catch (const fs::filesystem_error& error) {
+        why = error.code().message();
+    } catch (const Error&) {
+        if (errno != 0) why = std::strerror(errno);
+    }
+    throw Error(relative + " could not be " + what + (why.empty() ? "." : ": " + why + "."));
+}
 }  // namespace
 
-Workspace::Workspace(const std::string& path) {
+Workspace::Workspace(const std::string& path, const std::string& project) : project_(project) {
     std::error_code failure;
     fs::path real = fs::canonical(path, failure);
     if (failure || !fs::is_directory(real)) throw Error("Open an existing project folder.");
@@ -60,16 +78,22 @@ bool Workspace::forbidden(const std::string& name) {
     return false;
 }
 
+bool Workspace::forbidden_path(const std::string& path) {
+    const std::vector<std::string> parts = split(path, '/', false);
+    return std::any_of(parts.begin(), parts.end(), forbidden);
+}
+
 fs::path Workspace::resolve(const std::string& given) const {
     const std::string relative = relative_form(given);
     if (relative.empty() || relative.size() > 1000 || relative[0] == '/' || relative[0] == '~' ||
         std::any_of(relative.begin(), relative.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         throw InvalidPath("Rejected path \"" + shown(relative) + "\". Use a path relative to the project folder.");
     }
+    const auto excluded = [&] { return InvalidPath("Rejected path \"" + shown(relative) + "\". It is outside the project or addresses excluded content."); };
     fs::path full = root_;
     for (const std::string& part : split(relative, '/', false)) {
         if (part == ".") continue;
-        if (part == ".." || forbidden(part)) throw InvalidPath("Rejected path \"" + shown(relative) + "\". It is outside the project or addresses excluded content.");
+        if (part == ".." || forbidden(part)) throw excluded();
         full /= part;
     }
     // A link inside the project must not lead out of it. For a file that does not exist yet, check its nearest existing parent.
@@ -80,7 +104,17 @@ fs::path Workspace::resolve(const std::string& given) const {
     if (failure || !(real == root_ || starts_with(real, root_ + "/"))) {
         throw InvalidPath("Rejected path \"" + shown(relative) + "\". It follows a link out of the project.");
     }
+    // Nor to excluded content under another name: a repository can bring settings -> .git and example.txt -> .env.
+    if (forbidden_path(real.substr(root_.size()))) throw excluded();
     return full;
+}
+
+std::string Workspace::name_of(const std::string& path) const {
+    const fs::path file = resolve(path);
+    std::error_code failure;
+    const fs::path folder = fs::weakly_canonical(file.parent_path(), failure);
+    const std::string whole = (failure ? file : folder / file.filename()).string();
+    return whole.size() > root_.size() + 1 ? whole.substr(root_.size() + 1) : path;
 }
 
 std::string Workspace::read(const std::string& relative) const {
@@ -110,7 +144,7 @@ void Workspace::write(const std::string& relative, const std::string& content) c
     std::error_code failure;
     const bool existed = fs::exists(path, failure);
     const fs::perms previous = existed ? fs::status(path, failure).permissions() : fs::perms::none;
-    write_file_atomic(path, content);
+    put(relative, "written", [&] { write_file_atomic(path, content); });
     if (existed) fs::permissions(path, previous, failure);
 }
 
@@ -131,13 +165,29 @@ void Workspace::write_data(const std::string& relative, const std::string& bytes
     if (existed) fs::permissions(path, previous, failure);
 }
 
-void Workspace::remove(const std::string& relative) const {
+bool Workspace::can_run(const fs::path& file) {
     std::error_code failure;
-    fs::remove(resolve(relative), failure);
+    const fs::file_status there = fs::status(file, failure);
+    return fs::is_regular_file(there) && (there.permissions() & fs::perms::owner_exec) != fs::perms::none;
 }
 
-FileListing Workspace::files(const std::string& under, size_t limit) const {
+void Workspace::let_run(const fs::path& file) {
+    std::error_code failure;
+    const fs::perms readers = fs::status(file, failure).permissions() & (fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read);
+    // The right to run is two bits below the right to read.
+    if (!failure) fs::permissions(file, static_cast<fs::perms>(static_cast<unsigned>(readers) >> 2), fs::perm_options::add, failure);
+}
+
+void Workspace::remove(const std::string& relative) const {
+    const fs::path path = resolve(relative);
+    put(relative, "deleted", [&] { fs::remove(path); });
+}
+
+FileListing Workspace::files(const std::string& under, size_t limit, const std::function<void(const std::string&)>& left_out) const {
     FileListing listing;
+    const auto leave = [&](const std::string& name) {
+        if (left_out) left_out(name);
+    };
     const IgnoreRules rules(root_);
     std::vector<fs::path> pending = {under.empty() || relative_form(under) == "." ? fs::path(root_) : resolve(under)};
     while (!pending.empty() && !listing.truncated) {
@@ -145,19 +195,31 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
         pending.pop_back();
         std::vector<fs::directory_entry> entries;
         std::error_code failure;
-        for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) entries.push_back(*it);
+        for (fs::directory_iterator it(folder, failure), end; !failure && it != end; it.increment(failure)) entries.push_back(*it);
+        if (failure && folder != root_) leave(folder.native().substr(root_.size() + 1) + "/");
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.path().native() < b.path().native(); });
         for (const auto& entry : entries) {
             const std::string name = entry.path().filename().string();
-            if (forbidden(name) || entry.is_symlink(failure)) continue;
-            const bool folder = entry.is_directory(failure);
+            if (forbidden(name)) continue;
             auto relative = entry.path().native().substr(root_.size() + 1);
-            if (rules.ignored_here(relative, folder)) continue;
+            if (entry.is_symlink(failure)) {
+                leave(relative);
+                leave(relative + "/");
+                continue;
+            }
+            const bool folder = entry.is_directory(failure);
+            if (rules.ignored_here(relative, folder)) {
+                leave(folder ? relative + "/" : relative);
+                continue;
+            }
             if (folder) {
                 pending.push_back(entry.path());
                 continue;
             }
-            if (!entry.is_regular_file(failure)) continue;
+            if (!entry.is_regular_file(failure)) {
+                leave(relative);
+                continue;
+            }
             if (listing.paths.size() >= limit) {
                 listing.truncated = true;
                 break;
@@ -169,18 +231,7 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
     return listing;
 }
 
-bool Workspace::ripgrep_available() {
-    static const bool found = [] {
-        const char* path = std::getenv("PATH");
-        for (const std::string& folder : split(path ? path : "", ':', false)) {
-            if (::access((fs::path(folder) / "rg").c_str(), X_OK) == 0) return true;
-        }
-        return false;
-    }();
-    return found;
-}
-
-std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const {
+std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const std::string& program, const Grep& query, const std::vector<std::string>& paths) const {
     std::map<std::string, std::set<int>> found;
     // In batches of files, so a large project stays within the argument limit. Run directly, without a shell.
     for (size_t from = 0; from < paths.size(); from += 400) {
@@ -201,7 +252,7 @@ std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& quer
             const int null = ::open("/dev/null", O_WRONLY);
             if (null >= 0) ::dup2(null, 2);
             if (::chdir(root_.c_str()) != 0) ::_exit(126);
-            ::execvp("rg", argv.data());
+            ::execv(program.c_str(), argv.data());
             ::_exit(127);
         }
         ::close(out[1]);
@@ -229,11 +280,11 @@ std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& quer
 
 std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matched_lines) const {
     if (query.pattern.empty() || query.pattern.size() > 400) throw Error("Search for a pattern of 1–400 characters.");
-    std::optional<std::regex> pattern;
+    std::optional<rx::regex> pattern;
     if (query.regex) {
         try {
-            pattern.emplace(query.pattern, query.case_sensitive ? std::regex::ECMAScript : std::regex::ECMAScript | std::regex::icase);
-        } catch (const std::regex_error& error) {
+            pattern.emplace(query.pattern, query.case_sensitive ? rx::regex::ECMAScript : rx::regex::ECMAScript | rx::regex::icase);
+        } catch (const rx::regex_error& error) {
             throw Error("The pattern is not a valid regular expression (" + std::string(error.what()) + "). Leave regex out to search for the text as written.");
         }
     }
@@ -256,7 +307,7 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
     // docs/design/harness-parity.md §7: ripgrep finds the matching lines when it is installed. It is handed exactly the
     // files the ignore rules leave, so both ways search the same files and give the same result.
     std::optional<std::map<std::string, std::set<int>>> found_by_rg;
-    if (use_ripgrep && ripgrep_available()) found_by_rg = ripgrep_matches(query, paths);
+    if (const std::string program = use_ripgrep ? programs::find("rg", root_) : ""; !program.empty()) found_by_rg = ripgrep_matches(program, query, paths);
     std::vector<GrepLine> out;
     size_t seen = 0;
     for (const std::string& path : paths) {
@@ -280,7 +331,7 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
         auto matches = [&](size_t index) {
             if (rg_lines) return rg_lines->count(static_cast<int>(index) + 1) > 0;
             const std::string& text = lines[index];
-            return pattern ? std::regex_search(text, *pattern) : (query.case_sensitive ? text : to_lower(text)).find(needle) != std::string::npos;
+            return pattern ? rx::regex_search(text, *pattern) : (query.case_sensitive ? text : to_lower(text)).find(needle) != std::string::npos;
         };
         int shown_to = -1;  // the last line index already in `out` for this file
         for (size_t i = 0; i < lines.size(); i++) {
@@ -367,6 +418,22 @@ std::vector<std::string> lines_of(const std::optional<std::string>& text) {
     return split(normalized, '\n');
 }
 }  // namespace
+
+FileLines file_lines(const std::string& text) {
+    FileLines file;
+    for (size_t start = 0; start < text.size();) {
+        const size_t stop = text.find('\n', start);
+        std::string line = text.substr(start, stop == std::string::npos ? stop : stop - start);
+        const bool crlf = stop != std::string::npos && !line.empty() && line.back() == '\r';
+        if (crlf) line.pop_back();
+        file.lines.push_back(std::move(line));
+        file.ends.push_back(stop == std::string::npos ? "" : crlf ? "\r\n" : "\n");
+        start = stop == std::string::npos ? text.size() : stop + 1;
+    }
+    return file;
+}
+
+std::string FileLines::usual() const { return std::count(ends.begin(), ends.end(), "\r\n") > std::count(ends.begin(), ends.end(), "\n") ? "\r\n" : "\n"; }
 
 std::vector<DiffLine> diff_lines(const std::optional<std::string>& before, const std::string& after) {
     const std::vector<std::string> old_lines = lines_of(before), new_lines = lines_of(after);

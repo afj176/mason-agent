@@ -95,7 +95,7 @@ public sealed partial class MainWindow
         FrameworkElement? shown = null;
         void Set(bool show)
         {
-            if (show && shown == null) { shown = StepDetail(session, step, openInChanges, openTab); holder.Children.Add(shown); }
+            if (show && shown == null) { shown = Drawn(() => StepDetail(session, step, openInChanges, openTab), name); holder.Children.Add(shown); }
             if (shown != null) shown.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             chevron.Glyph = show ? "" : "";
             label.FontWeight = show ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal;
@@ -148,7 +148,7 @@ public sealed partial class MainWindow
                     else if (call.Tool == "web_search" && CodeScenes.Argument(call, "query") is { } searched) lines.Add("web search “" + searched + "”");
                 }
                 // search-providers.md §4: a failed search shows the same words the model got, with a way to Settings › Web search.
-                var searchFailure = calls.LastOrDefault(c => c.Tool == "web_search" && CodeScenes.Failed(c) && c.Result.Contains(CodeWebSearchSettings.Place, StringComparison.Ordinal));
+                var searchFailure = calls.LastOrDefault(c => c.Tool == "web_search" && CodeScenes.Failed(c) && CodeWebSearchSettings.FixedInSettings(c.Result));
                 if (searchFailure != null) lines.Add(searchFailure.Result);
                 return DetailLines(lines, searchFailure == null ? null : ("Search settings", () => openTab("settings", "web-search")));
             }
@@ -240,6 +240,6 @@ public sealed partial class MainWindow
         if (index < 0) return null;
         var call = session.Activities[index];
         string key = call.State + "|" + call.Result.Length;
-        return (key, () => CodeSteps.For(session, index, index + 1) is { Count: > 0 } steps ? StepDetail(session, steps[0], openInChanges, openTab) : new Border());
+        return (key, () => Drawn(() => CodeSteps.For(session, index, index + 1) is { Count: > 0 } steps ? StepDetail(session, steps[0], openInChanges, openTab) : new Border(), session.Activities[index].Tool));
     }
 }

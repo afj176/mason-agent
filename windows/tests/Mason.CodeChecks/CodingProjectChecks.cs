@@ -144,17 +144,19 @@ static class CodingProjectChecks
         using(var removed=new CodeStore(offlineProfile))check(removed.Projects.Count==0&&!Directory.Exists(missing),"removing an offline folder never recreates it");
 
         int malformed=0;
-        void RejectCatalog(JsonObject catalog)
+        // docs/design/review-fixes.md §25: a project list that can't be read is put aside and named; Mason opens all the same.
+        void PutAsideCatalog(JsonObject catalog)
         {
-            string bad=Path.Combine(area,"bad-"+(malformed++));Directory.CreateDirectory(bad);string path=Path.Combine(bad,"code-projects.json");string text=catalog.ToJsonString();File.WriteAllText(path,text);
-            bool rejected=false;try{using var invalid=new CodeStore(bad);}catch(Exception error)when(error is InvalidDataException or JsonException){rejected=true;}
-            check(rejected&&File.ReadAllText(path)==text,"invalid project catalog is rejected and preserved (case "+malformed+")");
+            string bad=Path.Combine(area,"bad-"+(malformed++));Directory.CreateDirectory(bad);string path=Path.Combine(bad,"code-projects.json"),aside=Path.Combine(bad,"code-projects.damaged.json");string text=catalog.ToJsonString();File.WriteAllText(path,text);
+            using(var opened=new CodeStore(bad))
+                check(opened.Projects.Count==0&&opened.Unreadable is ["The project list could not be read: code-projects.damaged.json"]&&File.ReadAllText(aside)==text,"an invalid project catalog is put aside unchanged, and Mason opens (case "+malformed+"): "+string.Join(" | ",opened.Unreadable));
+            using(var again=new CodeStore(bad))check(again.Unreadable.Count==0&&File.ReadAllText(aside)==text,"the next start has nothing left to say about it (case "+malformed+")");
         }
-        RejectCatalog(new(){["Version"]=99,["Projects"]=new JsonArray()});
+        PutAsideCatalog(new(){["Version"]=99,["Projects"]=new JsonArray()});
         var id=Guid.NewGuid();
-        RejectCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=id,Workspace=a},new{Id=id,Workspace=b}}}))!.AsObject());
-        RejectCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace=a},new{Id=Guid.NewGuid(),Workspace=Path.Combine(a,".")}}}))!.AsObject());
-        RejectCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace="relative"}}}))!.AsObject());
+        PutAsideCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=id,Workspace=a},new{Id=id,Workspace=b}}}))!.AsObject());
+        PutAsideCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace=a},new{Id=Guid.NewGuid(),Workspace=Path.Combine(a,".")}}}))!.AsObject());
+        PutAsideCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace="relative"}}}))!.AsObject());
     }
     sealed class EditModel(string hash):ICodeModel
     {

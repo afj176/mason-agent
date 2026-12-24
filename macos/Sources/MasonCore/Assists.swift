@@ -27,9 +27,9 @@ extension Agent {
 
     /// A whole number the model sent as a number or as text.
     static func integer(_ value: Any?) -> Int? {
-        if let number = value as? Int { return number }
-        if let number = value as? Double, number.isFinite { return Int(number) }
-        if let text = value as? String { return Int(text.trimmingCharacters(in: .whitespaces)) }
+        if let number = value as? Int { return Int(bounded: number) }
+        if let number = value as? Double, number.isFinite { return Int(bounded: number) }
+        if let text = value as? String { return Int(text.trimmingCharacters(in: .whitespaces)).map { Int(bounded: $0) } }
         return nil
     }
 

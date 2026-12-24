@@ -64,7 +64,9 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, ICodeVisualJudge
         var result=await client.StreamChat(profile,key,messages,output,s=>{buf.Append(s);if(buf.Length>24000)throw new InvalidDataException("Decision too large.");},ct,options:options,server:server);
         InferenceCompleted?.Invoke(result);
         if(ChatCompletionFeedback.From(result,plan).State!="Complete")throw new InvalidDataException("Independent decision was incomplete.");
-        return JsonSerializer.Deserialize<T>(buf.ToString(),new JsonSerializerOptions{PropertyNameCaseInsensitive=true})??throw new InvalidDataException("Empty decision.");
+        // Where the server doesn't hold the model to the wanted shape, it may answer in another one.
+        try{return JsonSerializer.Deserialize<T>(buf.ToString(),new JsonSerializerOptions{PropertyNameCaseInsensitive=true,RespectNullableAnnotations=true,RespectRequiredConstructorParameters=true})??throw new JsonException();}
+        catch(JsonException e){throw new InvalidDataException("The model's answer could not be read. Try again, or choose another model.",e);}
     }
 
     public Task<ComputerAction> ChooseAction(string task,ComputerObservation observation,IReadOnlyList<string> history,CancellationToken ct)=>

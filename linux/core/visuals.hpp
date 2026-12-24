@@ -65,7 +65,8 @@ struct Chart {
     std::vector<std::string> x;
     std::vector<Series> series;
 };
-/// Reads a chart block. Nothing, with `problem` set to a plain reason, when it can't be drawn.
+/// Reads a chart block. Nothing, with `problem` set to a plain reason, when it can't be drawn: a number that isn't finite
+/// or is beyond ±1e15 can't.
 std::optional<Chart> parse_chart(const std::string& source, std::string& problem);
 /// The chart as the block's JSON again.
 std::string chart_json(const Chart& chart);
@@ -96,7 +97,7 @@ struct Message {
     bool dashed = false, arrow = true;
 };
 /// A flowchart (`flowchart`/`graph` LR, RL, TD, TB, BT) or a sequence diagram. Any other kind has `kind` empty and a
-/// `problem` that says it isn't drawn yet.
+/// `problem` that says it isn't drawn yet. A `problem` also names a diagram with nothing in it, or too much.
 struct Diagram {
     std::string kind;  ///< "flowchart", "sequence", or empty
     std::string direction = "LR";
@@ -111,6 +112,30 @@ Diagram parse_mermaid(const std::string& source);
 Drawing draw_diagram(const Diagram& diagram);
 /// "This kind of diagram isn't drawn yet".
 extern const char* const kNotDrawn;
+
+// ---- whether a block can be drawn (docs/design/review-fixes.md §10) ----
+
+/// Under the source of a block that can't be read or drawn: "This block could not be drawn."
+extern const char* const kUndrawn;
+/// The drawing has something in it, every place in it is a number, and it isn't larger than a picture can be.
+bool paintable(const Drawing& drawing);
+/// A chart block's chart, and a mermaid block's drawing. Nothing when the block can't be read or drawn: it shows as its
+/// source then. Neither throws, whatever the block says.
+std::optional<Chart> drawable_chart(const std::string& source);
+std::optional<Drawing> drawable_diagram(const std::string& source);
+/// The table a block of a reply is, when every line of it can be read. A row may have fewer cells than the header, not more.
+std::optional<TableData> readable_table(const std::string& block);
+/// Lines that start with a bar were meant as a table when one of them is the row of dashes. Without it they are text.
+bool meant_as_table(const std::string& block);
+/// The line under a block that isn't drawn: kUndrawn, or kNotDrawn for a diagram of a kind Mason doesn't draw.
+const char* undrawn_note(const std::string& language, const std::string& source);
+
+// ---- long lines ----
+
+/// Whether a text has a stretch of more than a thousand characters with nowhere to break a line: no space, and no
+/// character of a script that is written without them. Wrapped at words, each of its lines would be looked for in all
+/// that is left of the stretch, for minutes; such a text wraps at any character (docs/design/review-fixes.md §25).
+bool unbroken(const std::string& text);
 
 // ---- code ----
 
@@ -179,7 +204,7 @@ bool numeric_column(const TableData& table, size_t column);
 /// The table as aligned columns for a terminal, numbers to the right; box rules only when `rules`. Cells show their
 /// words without Markdown markers. With `width`, text columns wrap so each line fits that many characters (numbers
 /// never wrap). With `styled`, the header and **bold** words are bold.
-std::vector<std::string> table_lines(const TableData& table, bool rules, int width = 0, bool styled = false);
+std::vector<std::string> table_lines(const TableData& table, bool rules, int width = 0, bool styled = false, const std::string& escape = "\x1b");
 /// Rows sorted by one column (numbers by value), for Preview.
 TableData sorted(const TableData& table, size_t column, bool descending);
 /// The tables a reply holds, with no row limit below ~2000 (Preview shows them all).

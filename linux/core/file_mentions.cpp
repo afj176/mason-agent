@@ -185,8 +185,12 @@ std::vector<TreeRow> tree(const std::vector<std::string>& given, const Marks& ma
 Marks marks(const Session& session, const std::vector<std::string>& undone) {
     Marks result;
     for (const Turn& turn : session.turns) {
-        if (turn.undone) continue;
-        for (const FileChange& change : turn.changes) result[change.path] = change.created() ? "A" : "M";
+        // A page the request made is still new after the user changed it in the Design tab.
+        std::set<std::string> made;
+        for (const FileChange* change : turn.listed()) {
+            if (change->created()) made.insert(change->path);
+            result[change->path] = made.count(change->path) ? "A" : "M";
+        }
     }
     for (const std::string& path : undone) result.erase(path);
     return result;

@@ -2,14 +2,16 @@
 #include "downloads.hpp"
 #include "abilities.hpp"
 #include "model_sizes.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <future>
 #include <map>
 #include <mutex>
-#include <regex>
+#include <set>
 #include <thread>
+#include <utility>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,7 +24,10 @@
 #include "engine_devices.hpp"
 #include "model_card.hpp"
 #include "model_memory.hpp"
+#include "programs.hpp"
+#include "saved_prompts.hpp"
 #include "shell.hpp"
+#include "rx.hpp"
 
 namespace mason {
 
@@ -46,8 +51,8 @@ std::string projector_for(const fs::path& weights) {
     if (!snapshot && !quant_folder) return "";
     // The model's stem: its name without the shard suffix, the quantisation and what follows it.
     std::string stem = to_lower(weights.stem().string());
-    static const std::regex shard("-\\d{5}-of-\\d{5}$");
-    stem = std::regex_replace(stem, shard, "");
+    static const rx::regex shard("-\\d{5}-of-\\d{5}$");
+    stem = rx::regex_replace(stem, shard, "");
     if (const std::string quant = to_lower(quant_in_name(stem)); !quant.empty()) {
         const size_t at = stem.find(quant);
         if (at != std::string::npos) stem = stem.substr(0, at);
@@ -56,13 +61,13 @@ std::string projector_for(const fs::path& weights) {
         if (ends_with(stem, tail)) stem.erase(stem.size() - 3);
     }
     while (!stem.empty() && (stem.back() == '-' || stem.back() == '_' || stem.back() == '.')) stem.pop_back();
-    static const std::regex generic("^mmproj(-(f16|bf16|f32))?\\.gguf$|^mmproj-model-.*\\.gguf$");
+    static const rx::regex generic("^mmproj(-(f16|bf16|f32))?\\.gguf$|^mmproj-model-.*\\.gguf$");
     std::vector<std::string> found;
     for (fs::directory_iterator it(parent, failure), end; !failure && it != end; it.increment(failure)) {
         if (!it->is_regular_file(failure)) continue;
         const std::string file = to_lower(it->path().filename().string());
         if (!starts_with(file, "mmproj") || !ends_with(file, ".gguf")) continue;
-        if (std::regex_match(file, generic) || (stem.size() >= 4 && file.find(stem) != std::string::npos)) found.push_back(it->path().string());
+        if (rx::regex_match(file, generic) || (stem.size() >= 4 && file.find(stem) != std::string::npos)) found.push_back(it->path().string());
     }
     if (found.empty()) return "";
     // F16 first, then BF16, then F32, as a download picks it.
@@ -116,14 +121,14 @@ std::string LocalModel::role_label() const {
 }
 
 std::string LocalModel::repository() const {
-    static const std::regex valid(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)");
+    static const rx::regex valid(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)");
     const fs::path file(path);
     // The Hugging Face cache names the repository in a folder above: models--org--name/snapshots/…
     for (const fs::path& part : file) {
         const std::string text = part.string();
         if (starts_with(text, "models--")) {
             const std::string id = replace_all(text.substr(8), "--", "/");
-            return std::regex_match(id, valid) ? id : "";
+            return rx::regex_match(id, valid) ? id : "";
         }
     }
     // Mason's downloads keep each repository in a folder named org--name.
@@ -135,7 +140,7 @@ std::string LocalModel::repository() const {
         const size_t split = name.find("--");
         if (split != std::string::npos && split > 0) {
             const std::string id = name.substr(0, split) + "/" + name.substr(split + 2);
-            return std::regex_match(id, valid) ? id : "";
+            return rx::regex_match(id, valid) ? id : "";
         }
     }
     return "";
@@ -169,7 +174,7 @@ bool same_folder(const std::string& a, const std::string& b) { return folder_pat
 }  // namespace
 
 void change_model_folder(const std::string& action, const std::string& value) {
-    Preferences prefs = Preferences::load();
+    Preferences prefs = Preferences::to_change();
     const auto same = [](const std::string& path) { return [path](const std::string& other) { return same_folder(other, path); }; };
     if (action == "common" && (value == "on" || value == "off")) {
         prefs.include_common = value == "on";
@@ -290,7 +295,7 @@ std::vector<fs::path> trash_paths(const LocalModel& model) {
 }
 
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
-    static const std::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    static const rx::regex part(R"(-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
     std::map<std::string, LocalModel> found;  // by real path, so a cache link and its blob count once
     // The first folder that holds a file names it; a folder inside another doesn't list it again.
     for (const auto& [kind, source, root] : folders) {
@@ -308,9 +313,9 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             if (to_lower(file.extension().string()) != ".gguf" || fs::is_directory(file, ignored)) continue;
             LocalModel model{file.stem().string(), file.string(), 0, source};
             // Parts 2…n of a split model belong to part 1.
-            std::smatch numbered;
+            rx::smatch numbered;
             const std::string name = file.filename().string();
-            if (std::regex_search(name, numbered, part) && numbered[1].str() != "00001") {
+            if (rx::regex_search(name, numbered, part) && numbered[1].str() != "00001") {
                 std::string first = name;
                 first.replace(static_cast<size_t>(numbered.position(1)), 5, "00001");
                 if (fs::exists(file.parent_path() / first, ignored)) continue;
@@ -325,7 +330,7 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
             const auto size = fs::file_size(real, ignored);
             // A split model counts all its parts.
             model.bytes = ignored ? 0 : std::max<int64_t>(static_cast<int64_t>(size), gguf_total_bytes(file));
-            if (std::smatch split; model.problem.empty() && std::regex_search(name, split, part)) {
+            if (rx::smatch split; model.problem.empty() && rx::regex_search(name, split, part)) {
                 const size_t parts = gguf_parts(file).size(), wanted = static_cast<size_t>(std::stoi(split[2].str()));
                 if (parts < wanted) model.problem = "Needs local files: " + std::to_string(parts) + " of " + std::to_string(wanted) + " shards are present.";
             }
@@ -401,6 +406,8 @@ std::vector<LocalModel> look_for_models(const fs::path& home, const std::vector<
 
 std::string program_output(const std::vector<std::string>& arguments, std::chrono::milliseconds limit, bool errors, const CancelToken& cancel) {
     if (arguments.empty()) return "";
+    const std::string program = arguments[0].find('/') == std::string::npos ? programs::find(arguments[0]) : arguments[0];
+    if (program.empty()) return "";
     std::vector<char*> argv;
     for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
@@ -418,7 +425,7 @@ std::string program_output(const std::vector<std::string>& arguments, std::chron
         }
         dup2(ends[1], 1);
         if (errors) dup2(ends[1], 2);
-        execvp(argv[0], argv.data());
+        execv(program.c_str(), argv.data());
         _exit(127);
     }
     close(ends[1]);
@@ -475,9 +482,9 @@ namespace llama {
 fs::path managed_folder() { return data_home() / "runtimes" / "llama.cpp"; }
 
 int build_number(const std::string& tag) {
-    static const std::regex pattern(R"(^b([0-9]{1,9})(-[0-9]+)?$)");
-    std::smatch match;
-    if (!std::regex_match(tag, match, pattern)) return 0;
+    static const rx::regex pattern(R"(^b([0-9]{1,9})(-[0-9]+)?$)");
+    rx::smatch match;
+    if (!rx::regex_match(tag, match, pattern)) return 0;
     try { return std::stoi(match[1].str()); } catch (const std::exception&) { return 0; }
 }
 
@@ -587,12 +594,7 @@ std::string find() {
     for (const fs::path& build : managed_builds()) {
         if (const std::string server = server_in(build); !server.empty()) return server;
     }
-    const char* search = std::getenv("PATH");
-    for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
-        const std::string candidate = folder + "/llama-server";
-        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    return "";
+    return programs::find("llama-server");
 }
 
 bool vulkan_loader() {
@@ -621,13 +623,13 @@ namespace {
 std::optional<Release> verified_asset(const json& release, const std::string& tag, const std::string& name) {
     if (!release.contains("assets") || !release["assets"].is_array()) return std::nullopt;
     const std::string url = "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name;
-    static const std::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
+    static const rx::regex digest_pattern("sha256:[a-fA-F0-9]{64}");
     for (const auto& asset : release["assets"]) {
         if (!asset.is_object() || asset.value("name", "") != name || asset.value("browser_download_url", "") != url ||
             !asset.contains("size") || !asset["size"].is_number_integer() || !asset.contains("digest") || !asset["digest"].is_string()) continue;
         const auto size = asset["size"].get<int64_t>();
         const auto digest = asset["digest"].get<std::string>();
-        if (size > 0 && std::regex_match(digest, digest_pattern))
+        if (size > 0 && rx::regex_match(digest, digest_pattern))
             return Release{tag, name, url, to_lower(digest.substr(7)), size, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
     }
     return std::nullopt;
@@ -643,7 +645,7 @@ std::optional<Release> build_release(const json& release, const std::string& suf
 }  // namespace
 
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix) {
-    const json releases = json::parse(body, nullptr, false);
+    const json releases = outside_json(body);
     if (!releases.is_array()) return std::nullopt;
     std::optional<Release> best;
     for (const auto& release : releases) {
@@ -656,23 +658,23 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
 namespace {
 Release resolve_stable(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
     const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
-    const json stable = json::parse(fetch(api + "latest", 0), nullptr, false);
+    const json stable = outside_json(fetch(api + "latest", 0));
     if (!stable.is_object() || stable.value("draft", false) || stable.value("prerelease", false))
         throw Error("GitHub did not return a stable llama.cpp release.");
     if (auto direct = build_release(stable, suffix)) return *direct;
 
     // Only the numbered build referenced by the stable v-tag may be a prerelease.
     const std::string version = stable.value("tag_name", "");
-    if (!std::regex_match(version, std::regex(R"(v[0-9]+\.[0-9]+\.[0-9]+)"))) throw Error("No verified llama.cpp build for " + suffix + ".");
+    if (!rx::regex_match(version, rx::regex(R"(v[0-9]+\.[0-9]+\.[0-9]+)"))) throw Error("No verified llama.cpp build for " + suffix + ".");
     const auto pointer = verified_asset(stable, version, "nightly-tag.txt");
     if (!pointer || pointer->size > 32) throw Error("The stable llama.cpp release has no verified build reference.");
     const std::string bytes = fetch(pointer->url, pointer->size);
     Sha256 hash;
     hash.update(bytes.data(), bytes.size());
     const std::string tag = trim(bytes);
-    if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !std::regex_match(tag, std::regex("b[0-9]{1,9}")))
+    if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !rx::regex_match(tag, rx::regex("b[0-9]{1,9}")))
         throw Error("Could not verify the llama.cpp build reference for " + version + ".");
-    const json build = json::parse(fetch(api + "tags/" + tag, 0), nullptr, false);
+    const json build = outside_json(fetch(api + "tags/" + tag, 0));
     if (auto result = build_release(build, suffix, tag)) return *result;
     throw Error("llama.cpp " + version + " points to " + tag + ", but it has no verified " + suffix + " download.");
 }
@@ -681,7 +683,7 @@ Release resolve_stable(const std::string& suffix, const std::function<std::strin
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch, int beyond) {
     Release stable = resolve_stable(suffix, fetch);
     if (beyond <= 0 || stable.build() > beyond) return stable;
-    const json releases = json::parse(fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", 0), nullptr, false);
+    const json releases = outside_json(fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", 0));
     if (!releases.is_array()) return stable;
     std::optional<Release> newest;
     for (const auto& release : releases) {
@@ -732,7 +734,7 @@ bool folder_in_use(const fs::path& folder) {
 }  // namespace
 
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int64_t, int64_t)>& bytes) {
-    if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
+    if (!rx::regex_match(release.tag, rx::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
     fs::create_directories(managed_folder());
     // The build already here is used as it is. A release has one build for each backend under the same tag: the CPU one
     // is not the Vulkan one, and keeps its folder while this gets a fresh one.
@@ -773,15 +775,49 @@ std::string install(const Release& release, const std::function<void(const std::
     return server;
 }
 
-void prune_older(const std::string& kept) {
-    const int build = build_of(kept);
-    const fs::path keep = build_folder_of(kept);
-    if (build == 0) return;
-    for (const fs::path& folder : managed_builds()) {
-        if (folder == keep || build_number(folder.filename().string()) >= build || folder_in_use(folder)) continue;
-        std::error_code ignored;
-        fs::remove_all(folder, ignored);
+namespace {
+/// What a build is called while it is removed, so one is there whole or not at all, also when Mason is closed meanwhile.
+constexpr const char* kGoing = ".removing-";
+bool is_link(const fs::path& path) {
+    std::error_code failure;
+    return fs::is_symlink(path, failure);
+}
+}  // namespace
+
+void prune_older(const std::string& answered) {
+    const fs::path root = managed_folder();
+    const int build = build_of(answered);
+    // A link leads to a folder that isn't Mason's own.
+    if (build == 0 || is_link(root) || is_link(root.parent_path())) return;
+    std::error_code failure;
+    // Without its settings Mason doesn't know which build was chosen, so nothing goes.
+    if (!Preferences::problem().empty()) return;
+    std::set<fs::path> kept;
+    for (const std::string& runtime : {answered, Preferences::load().runtime, find()}) kept.insert(build_folder_of(runtime).filename());
+    std::vector<fs::path> going;
+    // What was left of an earlier removal.
+    for (fs::directory_iterator it(root, failure), end; !failure && it != end; it.increment(failure)) {
+        const std::string name = it->path().filename().string();
+        const size_t mark = name.find(kGoing);
+        if (mark != std::string::npos && build_number(name.substr(0, mark)) > 0 && !is_link(it->path())) going.push_back(it->path());
     }
+    for (const fs::path& folder : managed_builds()) {
+        const int number = build_number(folder.filename().string());
+        if (number > build || kept.count(folder.filename()) || is_link(folder) || folder_in_use(folder)) continue;
+        // Another Mason may be unpacking the same release for another chip.
+        if (number == build && server_in(folder).empty()) continue;
+        const fs::path aside = root / (folder.filename().string() + kGoing + new_id().substr(0, 8));
+        std::error_code stays;
+        fs::rename(folder, aside, stays);
+        if (!stays) going.push_back(aside);
+    }
+    if (going.empty()) return;
+    std::thread([going] {
+        for (const fs::path& folder : going) {
+            std::error_code ignored;
+            fs::remove_all(folder, ignored);
+        }
+    }).detach();
 }
 
 // ---- what a build can load ----
@@ -948,9 +984,9 @@ std::string runtime_too_old_text(const std::string& architecture) {
 RuntimeTooOld::RuntimeTooOld(const std::string& arch, const std::string& server) : Error(runtime_too_old_text(arch)), architecture(arch), runtime(server) {}
 
 std::string load_failure(const std::string& tail, std::string* architecture) {
-    static const std::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
-    std::smatch match;
-    if (std::regex_search(tail, match, unknown)) {
+    static const rx::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
+    rx::smatch match;
+    if (rx::regex_search(tail, match, unknown)) {
         if (architecture) *architecture = match[1].str();
         return runtime_too_old_text(match[1].str());
     }
@@ -975,9 +1011,9 @@ std::string reader_off_text(bool too_new, bool sees) {
 ReaderFailed::ReaderFailed(bool newer) : Error(reader_off_text(newer, true)), too_new(newer) {}
 
 int load_percent(const std::string& line) {
-    static const std::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
-    std::smatch match;
-    if (!std::regex_search(line, match, percent)) return -1;
+    static const rx::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
+    rx::smatch match;
+    if (!rx::regex_search(line, match, percent)) return -1;
     const int value = std::stoi(match[1].str());
     return value <= 100 ? value : -1;
 }
@@ -1013,7 +1049,7 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
         still_there();
         if (left() <= 0) throw Error(endpoint.model + " did not finish loading in time." + (last.empty() ? "" : " " + last));
         try {
-            const HttpResponse response = http_get(endpoint.url + "health", {}, std::min(5.0, std::max(0.5, left())), cancel);
+            const HttpResponse response = http_get(endpoint.url + "health", key_headers(endpoint.url, endpoint.key), std::min(5.0, std::max(0.5, left())), cancel);
             if (response.status == 200 || response.status == 404) break;
             if (response.status != 503) last = "The server answered HTTP " + std::to_string(response.status) + ".";
         } catch (const Cancelled&) {
@@ -1028,8 +1064,8 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
     // 2. Warm-up: one short real reply. A 503 means still loading, and a timeout is tried again, until the deadline.
     if (warming) warming();
     const json body = {{"model", endpoint.model}, {"messages", json::array({{{"role", "user"}, {"content", "Reply with OK."}}})}, {"max_tokens", 8}, {"stream", false}};
-    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: measure"};
-    if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+    std::vector<std::string> headers = key_headers(endpoint.url, endpoint.key);
+    headers.insert(headers.end(), {"Content-Type: application/json", "X-Mason-Purpose: measure"});
     while (true) {
         check_cancel(cancel);
         still_there();
@@ -1038,7 +1074,7 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
             const HttpResponse response = http_send("POST", endpoint.url + "v1/chat/completions", headers, body.dump(), std::min(120.0, std::max(1.0, left())), 1 << 20, nullptr, cancel);
             if (response.status == 200) return;
             if (response.status != 503) {
-                const json reply = json::parse(response.body, nullptr, false);
+                const json reply = outside_json(response.body);
                 std::string message = reply.is_object() && reply.contains("error") && reply["error"].is_object() ? reply["error"].value("message", "") : "";
                 throw ModelUnavailable("The test reply failed (HTTP " + std::to_string(response.status) + ")" + (message.empty() ? "." : ": " + utf8_prefix(message, 300)), static_cast<int>(response.status));
             }
@@ -1054,6 +1090,22 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
     }
 }
 
+namespace {
+/// The servers Mason told to stop, by their logs, and until when they are waited for.
+std::vector<std::pair<fs::path, std::chrono::steady_clock::time_point>> stopped_servers;
+std::mutex stopped_lock;
+}  // namespace
+
+void ModelServer::wait_for_stopped(const CancelToken& cancel) {
+    std::unique_lock<std::mutex> guard(stopped_lock);
+    const auto waiting = stopped_servers;
+    guard.unlock();
+    for (const auto& [log, until] : waiting) shell::wait_for_end(log, until, cancel);
+    if (is_cancelled(cancel)) return;
+    guard.lock();
+    std::erase_if(stopped_servers, [&](const auto& server) { return std::find(waiting.begin(), waiting.end(), server) != waiting.end(); });
+}
+
 std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                 const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache) {
     if (!model.startable()) throw Error(model.name + " is not a chat model: " + model.verdict() + ".");
@@ -1065,6 +1117,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::string architecture = header.architecture;
         if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
     }
+    // The engine is asked about it beside the other questions, so it takes no time of its own.
+    auto limited = std::async(std::launch::async, [runtime, python = model.transformers] { return !python && saved_prompts::limited(runtime); });
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
     // when the GPU can be read before and after.
     const std::string key = abilities::key_of_file(model.path);
@@ -1087,9 +1141,10 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
     // The engine is always told which chip: the one the reading chose for this model.
     MemoryReading before = recent_memory(std::chrono::seconds(2));
+    const MemoryProfile profile = read_profile(model);
     {
         const std::optional<ModelRecord> record = records::find(key);
-        before = model_card::room_for({before, {}, {}}, model, read_profile(model), runtime, record ? &*record : nullptr).memory;
+        before = model_card::room_for({before, {}, {}}, model, profile, runtime, record ? &*record : nullptr).memory;
     }
     // An engine that was asked and has no chip to use runs it on the processor whatever was typed, and the start is
     // kept as one.
@@ -1106,8 +1161,19 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::vector<std::string> known = llama::lacks(data_home(), runtime);
         if (std::find(known.begin(), known.end(), model.path) != known.end()) reader_note = off(true);
     }
+    // What the prompts it keeps may take is worked out for every try: the size can be smaller by then.
+    const auto prompts = [&, says = limited.get()](bool reader) {
+        if (!says) return std::vector<std::string>{};
+        wait_for_stopped(cancel);
+        return saved_prompts::arguments(model_card::system_share([&](const model_card::Settings& settings) {
+            MemoryProfile seen = model_card::under(model, profile, settings, runtime, before);
+            if (!reader) seen.workspace_bytes -= std::exchange(seen.projector_bytes, 0);
+            return seen;
+        }, {context, cpu_only, cache}, before));
+    };
     while (!server) try {
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, has_reader && reader_note.empty());
+        const bool reader = has_reader && reader_note.empty();
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, reader, prompts(reader));
     } catch (const Cancelled&) {
         throw;
     } catch (const ReaderFailed& error) {
@@ -1141,6 +1207,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     }
     if (failed_at > 0) server->note = records::stepped_down(server->context, failed_at);
     server->reader_note = reader_note;
+    // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
+    if (!model.transformers) llama::prune_older(runtime);
     forget_memory_reading();
     abilities::register_server(server->endpoint, model.path);
     try {
@@ -1184,7 +1252,7 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                         const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache,
-                                                        const std::string& devices, bool with_reader) {
+                                                        const std::string& devices, bool with_reader, const std::vector<std::string>& prompts) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -1211,6 +1279,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->devices = devices;
     cache.apply(arguments);
     if (with_reader) arguments.insert(arguments.end(), {"--mmproj", model.projector()});
+    arguments.insert(arguments.end(), prompts.begin(), prompts.end());
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
 
@@ -1384,16 +1453,10 @@ fs::path script_folder() {
     return {};
 }
 
-std::string python() {
-    std::vector<std::string> candidates;
-    if (const char* named = std::getenv("MASON_PYTHON"); named && *named) candidates.push_back(named);
-    if (const std::string chosen = Preferences::load().python; !chosen.empty()) candidates.push_back(chosen);
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin", ':', false)) candidates.push_back(folder + "/python3");
-    for (const std::string& candidate : candidates) {
-        if (executable(candidate)) return candidate;
-    }
-    return "";
+std::string python(const std::string& project) {
+    if (const char* named = std::getenv("MASON_PYTHON"); named && *named && executable(named)) return named;
+    if (const std::string chosen = Preferences::load().python; !chosen.empty() && executable(chosen)) return chosen;
+    return programs::find("python3", project, {"/usr/local/bin", "/usr/bin"});
 }
 
 std::string device(bool cpu_only) {
@@ -1518,6 +1581,10 @@ bool ModelServer::running() const { return shell::is_running(pid_); }
 void ModelServer::stop() {
     if (pid_ > 0) {
         shell::stop_owned(pid_);
+        {
+            std::lock_guard<std::mutex> guard(stopped_lock);
+            stopped_servers.emplace_back(log, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        }
         forget_memory_reading();  // its memory is free again
     }
     pid_ = 0;
@@ -1545,49 +1612,57 @@ std::vector<RunningServer> detect_servers() {
     return all;
 }
 
-Preferences Preferences::load() {
+namespace {
+constexpr const char* kSavedSettings = "The saved settings";
+fs::path preferences_file() { return data_home() / "preferences.json"; }
+
+Preferences preferences_from(const json& given) {
     Preferences preferences;
-    try {
-        const json saved = json::parse(read_file(data_home() / "preferences.json"), nullptr, false);
-        if (!saved.is_object()) return preferences;
-        if (saved.contains("lastEndpoint") && saved["lastEndpoint"].is_object()) {
-            preferences.last_endpoint = ModelEndpoint{saved["lastEndpoint"].value("url", ""), saved["lastEndpoint"].value("model", ""), ""};
+    const json saved = saved_file::object(given);
+    if (saved.contains("lastEndpoint") && saved["lastEndpoint"].is_object()) {
+        preferences.last_endpoint = ModelEndpoint{saved["lastEndpoint"].value("url", ""), saved["lastEndpoint"].value("model", ""), ""};
+    }
+    preferences.last_model_path = saved.value("lastModelPath", "");
+    preferences.last_context = saved.value("lastContext", 0);
+    preferences.last_cpu = saved.value("lastCpu", false);
+    preferences.last_cache = {saved.value("lastKv", "f16"), saved.value("lastLayers", -1)};
+    if (saved.contains("modelSetups") && saved["modelSetups"].is_object()) {
+        for (const auto& [path, value] : saved["modelSetups"].items()) {
+            if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
+                !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
+            const auto context = value["context"].get<int64_t>();
+            if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}, value.value("byHand", false)};
         }
-        preferences.last_model_path = saved.value("lastModelPath", "");
-        preferences.last_context = saved.value("lastContext", 0);
-        preferences.last_cpu = saved.value("lastCpu", false);
-        preferences.last_cache = {saved.value("lastKv", "f16"), saved.value("lastLayers", -1)};
-        if (saved.contains("modelSetups") && saved["modelSetups"].is_object()) {
-            for (const auto& [path, value] : saved["modelSetups"].items()) {
-                if (!value.is_object() || !value.contains("context") || !value["context"].is_number_integer() ||
-                    !value.contains("cpu") || !value["cpu"].is_boolean()) continue;
-                const auto context = value["context"].get<int64_t>();
-                if (context >= 64 && context <= INT32_MAX) preferences.setups[path] = {static_cast<int>(context), value["cpu"].get<bool>(), {value.value("kv", "f16"), value.value("layers", -1)}, value.value("byHand", false)};
-            }
+    }
+    preferences.python = saved.value("python", "");
+    preferences.runtime = saved.value("runtime", "");
+    preferences.full_step_details = saved.value("fullStepDetails", false);
+    preferences.step_limit = saved.value("stepLimit", 0);
+    preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
+    preferences.thread_beside_panel = std::max(0, saved.value("threadBesidePanel", 0));
+    preferences.sidebar_width = std::max(0, saved.value("sidebarWidth", 0));
+    preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
+    preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
+    preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
+    preferences.include_common = saved.value("includeCommonModelFolders", true);
+    preferences.model_destination = saved.value("modelDestination", "");
+    preferences.previous_downloads = saved.value("previousDownloads", std::vector<std::string>{});
+    if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
+        for (const json& folder : saved["modelFolders"]) {
+            if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
         }
-        preferences.python = saved.value("python", "");
-        preferences.runtime = saved.value("runtime", "");
-        preferences.full_step_details = saved.value("fullStepDetails", false);
-        preferences.step_limit = saved.value("stepLimit", 0);
-        preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
-        preferences.thread_beside_panel = std::max(0, saved.value("threadBesidePanel", 0));
-        preferences.sidebar_width = std::max(0, saved.value("sidebarWidth", 0));
-        preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
-        preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
-        preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
-        preferences.include_common = saved.value("includeCommonModelFolders", true);
-        preferences.model_destination = saved.value("modelDestination", "");
-        preferences.previous_downloads = saved.value("previousDownloads", std::vector<std::string>{});
-        if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
-            for (const json& folder : saved["modelFolders"]) {
-                if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
-            }
-        }
-    } catch (const Error&) {
-        // Nothing remembered yet.
     }
     return preferences;
 }
+}  // namespace
+
+Preferences Preferences::load() { return saved_file::read_or_nothing(preferences_file(), preferences_from); }
+
+std::string Preferences::problem() { return saved_file::problem(preferences_file(), kSavedSettings, preferences_from); }
+
+Preferences Preferences::read() { return saved_file::read(preferences_file(), kSavedSettings, preferences_from); }
+
+Preferences Preferences::to_change() { return saved_file::to_change(preferences_file(), kSavedSettings, preferences_from); }
 
 void Preferences::save(bool report_failure) const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
@@ -1611,7 +1686,7 @@ void Preferences::save(bool report_failure) const {
     if (!previous_downloads.empty()) saved["previousDownloads"] = previous_downloads;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
-    try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) { if (report_failure) throw; }
+    try { saved_file::write(preferences_file(), saved.dump(1), kSavedSettings, preferences_from); } catch (const Error&) { if (report_failure) throw; }
 }
 
 // ---- Hugging Face ----------------------------------------------------------------------------------------------
@@ -1621,7 +1696,7 @@ namespace {
 bool has_tag(const HubModel& model, const char* tag) { return std::find(model.tags.begin(), model.tags.end(), tag) != model.tags.end(); }
 
 std::string checked_repository(const std::string& id) {
-    if (!std::regex_match(id, std::regex(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)")) || id.find("..") != std::string::npos) throw Error("Use a repository as OWNER/NAME.");
+    if (!rx::regex_match(id, rx::regex(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)")) || id.find("..") != std::string::npos) throw Error("Use a repository as OWNER/NAME.");
     return id;
 }
 
@@ -1631,7 +1706,7 @@ json hub_get(const std::string& path, const CancelToken& cancel) {
     if (response.status == 404) throw Error("Hugging Face has no such repository.");
     if (response.status == 429) throw HubBusy("Hugging Face asked Mason to wait a few minutes.");
     if (response.status != 200) throw Error("Hugging Face returned HTTP " + std::to_string(response.status) + ".");
-    return json::parse(response.body, nullptr, false);
+    return outside_json(response.body);
 }
 
 bool gated_flag(const json& item) { return item.contains("gated") && (item["gated"].is_string() || (item["gated"].is_boolean() && item["gated"].get<bool>())); }
@@ -1767,7 +1842,7 @@ HubRepository hub_repository(const std::string& id, const json& info, const json
     repository.entry = entry;
     repository.id = id;
     repository.revision = info.is_object() ? info.value("sha", "") : "";
-    if (!std::regex_match(repository.revision, std::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
+    if (!rx::regex_match(repository.revision, rx::regex("[a-f0-9]{40}"))) throw Error("Hugging Face did not return a pinned commit for " + id + ".");
     if (info.contains("cardData") && info["cardData"].is_object() && info["cardData"].contains("license") && info["cardData"]["license"].is_string()) {
         repository.license = info["cardData"]["license"].get<std::string>();
     }
@@ -1785,7 +1860,7 @@ HubRepository hub_repository(const std::string& id, const json& info, const json
 std::vector<HubBuild> hub_builds(const json& siblings) {
     // A split model's parts ("…-00001-of-00003.gguf") become one build, under the name of its first part; they may sit
     // in a folder of their own (BF16/…). The parts must all be listed, or the build is left out.
-    static const std::regex split_part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    static const rx::regex split_part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", rx::regex::icase);
     std::vector<HubBuild> builds;
     std::map<std::string, std::vector<std::pair<int, HubBuild>>> splits;
     std::map<std::string, int> counts;
@@ -1798,14 +1873,14 @@ std::vector<HubBuild> hub_builds(const json& siblings) {
         if (starts_with(to_lower(fs::path(name).filename().string()), "imatrix")) continue;
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
-        if (!std::regex_match(hash, std::regex("[a-f0-9]{64}"))) continue;
+        if (!rx::regex_match(hash, rx::regex("[a-f0-9]{64}"))) continue;
         // A size no file has (none, below zero, over 100 TB) is not a file to offer, and would not add up.
         const json& given = file["lfs"].contains("size") ? file["lfs"]["size"] : file.contains("size") ? file["size"] : file;
         const double said = given.is_number() ? given.get<double>() : 0;
         if (!(said >= 1 && said <= 1e14)) continue;
         const int64_t size = static_cast<int64_t>(said);
-        std::smatch part;
-        if (std::regex_match(name, part, split_part)) {
+        rx::smatch part;
+        if (rx::regex_match(name, part, split_part)) {
             const std::string stem = part[1].str() + "|" + part[3].str();
             splits[stem].push_back({std::stoi(part[2].str()), HubBuild{name, size, hash}});
             counts[stem] = std::stoi(part[3].str());

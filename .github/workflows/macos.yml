@@ -10,15 +10,23 @@ on:
     branches: [cross-platform]
     paths: ['macos/**', '.github/workflows/macos.yml']
   pull_request:
-    paths: ['macos/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/Poses/running.png', 'shared/tests/cli_model_recovery.py', 'shared/tests/design-board.json', 'shared/tests/design-look.json', '.github/workflows/macos.yml']
+    paths: ['macos/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/**', 'windows/scripts/language-tools/**', 'windows/scripts/Serve-Transformers.py', 'windows/scripts/ModelAdapters.json', 'shared/tests/**', '.github/workflows/macos.yml']
   workflow_dispatch:
+    inputs:
+      machine:
+        description: The kind of Mac to run on
+        type: choice
+        options: [macos-15, macos-15-intel]
+        default: macos-15
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    # The same choice as packages.yml: an Intel Mac from the third try on.
+    runs-on: ${{ inputs.machine || (github.run_attempt > 2 && 'macos-15-intel' || 'macos-15') }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Swift version
@@ -28,12 +36,12 @@ jobs:
         run: swift build --build-tests
       - name: Test
         working-directory: macos
-        # A test that hangs would otherwise run until the job's limit with nothing in the log. After ten minutes of
-        # testing (the build above is not counted) the stuck test's stacks are printed and the run is stopped.
+        # A test that hangs would otherwise run until the job's limit with nothing in the log. After thirty-five minutes
+        # of testing (the build above is not counted) the stuck test's stacks are printed and the run is stopped.
         run: |
           swift test --skip-build &
           tests=$!
-          ( sleep 600; echo "::error::The tests ran for ten minutes. Sampling them, then stopping them."; sample xctest 2 2>/dev/null | grep -v "^ *$" | head -220; pkill -9 xctest ) &
+          ( sleep 2100; echo "::error::The tests ran for thirty-five minutes. Sampling them, then stopping them."; sample xctest 2 2>/dev/null | grep -v "^ *$" | head -220; pkill -9 xctest ) &
           watchdog=$!
           status=0
           wait "$tests" || status=$?

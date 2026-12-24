@@ -49,9 +49,8 @@ public sealed class CodeLanguageHelper : IDisposable
         foreach (var arg in args) settings.ArgumentList.Add(arg);
         foreach (var name in new[] { "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT" }) settings.Environment.Remove(name);
         process = Process.Start(settings) ?? throw new IOException("Could not start " + Path.GetFileName(exe));
-        // What it prints on standard error is not read, but it must not fill the pipe.
-        process.ErrorDataReceived += (_, _) => { };
-        process.BeginErrorReadLine();
+        // What it prints on standard error is not used, but it must not fill the pipe.
+        CodeOwnedHelper.OnItsOwnThread(() => process.StandardError.BaseStream.CopyTo(Stream.Null));
         Interlocked.Increment(ref started);
     }
 

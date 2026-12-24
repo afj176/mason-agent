@@ -24,22 +24,42 @@ public static class CodeNotes
         foreach (var b in Encoding.UTF8.GetBytes(folder)) { hash ^= b; hash *= 0x100000001b3; }
         return hash.ToString("x");
     }
-    static string NotesFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(workspace) + ".json");
-    static string DismissedFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(workspace) + "-dismissed.json");
+    /// <summary>A background run works in a copy of the project, and what you noted about the project holds there too.</summary>
+    static string NotesFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(CodeTrust.ProjectOf(home, workspace)) + ".json");
+    static string DismissedFile(string home, string workspace) => Path.Combine(home, "project-notes", Key(CodeTrust.ProjectOf(home, workspace)) + "-dismissed.json");
 
-    static T[] Read<T>(string path)
+    const string What = "The saved notes";
+    static ProjectNote[] Read(string path)
     {
-        if (!File.Exists(path)) return [];
-        if (new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException("The saved notes exceed 1 MiB.");
-        return JsonSerializer.Deserialize<T[]>(File.ReadAllBytes(path), Json) ?? [];
+        if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException("The saved notes exceed 1 MiB.");
+        try { return CodeSavedFile.Read<ProjectNote[]>(path, What, Json) ?? []; }
+        catch (IOException error) { throw new IOException(What + " could not be read. Repair or remove this file first: " + path, error); }
     }
-    static void Write<T>(string path, T[] items)
+    /// <summary>The notes before a change to them: the error says that nothing was changed.</summary>
+    static ProjectNote[] ToChange(string home, string workspace)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(items, Json));
-        File.Move(temporary, path, true);
+        CodeSavedFile.ToChange<ProjectNote[]>(NotesFile(home, workspace), What, Json);
+        return Load(home, workspace);
     }
+    /// <summary>Reads the notes and what was dismissed; what is returned gives them to a copy of the project.</summary>
+    internal static Action<string> ForCopy(string home, string workspace)
+    {
+        lock (Gate)
+        {
+            var notes = ToChange(home, workspace); string[] dismissed;
+            try { dismissed = CodeSavedFile.Read<string[]>(DismissedFile(home, workspace), What, Json) ?? []; }
+            catch (IOException) { dismissed = []; }
+            return copy =>
+            {
+                lock (Gate)
+                {
+                    if (notes.Length > 0 || File.Exists(NotesFile(home, copy))) Write(NotesFile(home, copy), notes);
+                    if (dismissed.Length > 0 || File.Exists(DismissedFile(home, copy))) Write(DismissedFile(home, copy), dismissed);
+                }
+            };
+        }
+    }
+    static void Write<T>(string path, T[] items) => ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(items, Json));
 
     /// <summary>The project's notes, newest first. Notes saved by earlier versions in the project list move here once.</summary>
     public static ProjectNote[] Load(string home, string workspace, IReadOnlyList<ProjectNote>? legacy = null)
@@ -48,9 +68,17 @@ public static class CodeNotes
         {
             var path = NotesFile(home, workspace);
             if (!File.Exists(path) && legacy is { Count: > 0 }) Write(path, legacy.ToArray());
-            return Read<ProjectNote>(path).Where(n => n != null && n.Id != Guid.Empty && !string.IsNullOrWhiteSpace(n.Text))
+            return Read(path).Where(n => n != null && n.Id != Guid.Empty && !string.IsNullOrWhiteSpace(n.Text))
                 .Select(n => n with { Source = n.Source ?? "" }).OrderByDescending(n => n.Saved).ToArray();
         }
+    }
+
+    /// <summary>Whether there is no room for another note. Notes that can't be read are not full: keeping one says what is
+    /// wrong with their file.</summary>
+    public static bool Full(string home, string workspace, IReadOnlyList<ProjectNote>? legacy = null)
+    {
+        try { return Load(home, workspace, legacy).Length >= Limit; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
     }
 
     static string Clean(string text)
@@ -73,7 +101,7 @@ public static class CodeNotes
         lock (Gate)
         {
             text = Clean(text);
-            var notes = Load(home, scope.Root);
+            var notes = ToChange(home, scope.Root);
             if (notes.Length >= Limit) throw new InvalidOperationException($"{Limit} of {Limit}. Remove a note to add another.");
             if (notes.Any(n => Same(n.Text) == Same(text))) throw new InvalidOperationException("That note is already kept.");
             var note = Tie(scope, Guid.NewGuid(), text, source, DateTimeOffset.UtcNow);
@@ -87,7 +115,7 @@ public static class CodeNotes
     {
         lock (Gate)
         {
-            var notes = Load(home, workspace);
+            var notes = ToChange(home, workspace);
             var note = notes.SingleOrDefault(n => n.Id == id) ?? throw new ArgumentException("That note is no longer kept.");
             // An older note may be longer than the limit; it can be kept as it is, but new words must fit.
             text = note.Text == text ? text : Clean(text);
@@ -100,7 +128,7 @@ public static class CodeNotes
     {
         lock (Gate)
         {
-            var notes = Load(home, scope.Root);
+            var notes = ToChange(home, scope.Root);
             var note = notes.SingleOrDefault(n => n.Id == id) ?? throw new ArgumentException("That note is no longer kept.");
             var tied = Tie(scope, note.Id, note.Text, note.Source, DateTimeOffset.UtcNow);
             Write(NotesFile(home, scope.Root), notes.Select(n => n.Id == id ? tied : n).ToArray());
@@ -111,7 +139,7 @@ public static class CodeNotes
     {
         lock (Gate)
         {
-            var notes = Load(home, workspace);
+            var notes = ToChange(home, workspace);
             var removed = notes.FirstOrDefault(n => n.Id == id);
             if (removed != null) Write(NotesFile(home, workspace), notes.Where(n => n.Id != id).ToArray());
             return removed;
@@ -123,7 +151,7 @@ public static class CodeNotes
     {
         lock (Gate)
         {
-            var notes = Load(home, workspace);
+            var notes = ToChange(home, workspace);
             Write(NotesFile(home, workspace), Array.Empty<ProjectNote>());
             return notes;
         }
@@ -134,7 +162,7 @@ public static class CodeNotes
     {
         lock (Gate)
         {
-            var kept = Load(home, workspace).ToList();
+            var kept = ToChange(home, workspace).ToList();
             foreach (var note in notes) if (kept.All(n => n.Id != note.Id)) kept.Add(note);
             Write(NotesFile(home, workspace), kept.OrderByDescending(n => n.Saved).ToArray());
         }
@@ -152,15 +180,20 @@ public static class CodeNotes
         string.Join("\n", Load(home, scope.Root, legacy).Where(n => Current(scope, n)).Take(Limit)
             .Select(n => JsonSerializer.Serialize(new { n.Text, n.Source })));
 
+    /// <summary>A list of these that can't be read stops nothing: at worst a suggestion comes a second time.</summary>
     public static bool Dismissed(string home, string workspace, string text)
     {
-        lock (Gate) return Read<string>(DismissedFile(home, workspace)).Any(d => Same(d) == Same(text));
+        lock (Gate)
+        {
+            try { return (CodeSavedFile.Read<string[]>(DismissedFile(home, workspace), What, Json) ?? []).Any(d => Same(d) == Same(text)); }
+            catch (IOException) { return false; }
+        }
     }
     public static void Dismiss(string home, string workspace, string text)
     {
         lock (Gate)
         {
-            var dismissed = Read<string>(DismissedFile(home, workspace)).Where(d => Same(d) != Same(text)).Prepend(text.Trim()).Take(DismissedLimit).ToArray();
+            var dismissed = (CodeSavedFile.ReadOrPutAside<string[]>(DismissedFile(home, workspace), Json) ?? []).Where(d => Same(d) != Same(text)).Prepend(text.Trim()).Take(DismissedLimit).ToArray();
             Write(DismissedFile(home, workspace), dismissed);
         }
     }

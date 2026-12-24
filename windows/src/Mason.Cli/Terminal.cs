@@ -12,13 +12,20 @@ internal static class Term
     public static bool Styled { get; private set; }
     /// <summary>The console understands escape sequences (cursor movement), whether or not NO_COLOR turned colour off.</summary>
     public static bool Ansi { get; private set; }
+    /// <summary>Stands in Mason's own colours for the escape character, until they are printed (CodeVisible.Print).</summary>
+    public static readonly char Mark = (char)(0xE000 + Random.Shared.Next(0x1900));
     public static bool Interactive => !Console.IsInputRedirected && !Console.IsOutputRedirected;
     public static int Width { get { try { return Math.Clamp(Console.WindowWidth, 40, 200); } catch (IOException) { return 100; } } }
 
     public static void Start()
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        if (!Console.IsInputRedirected) Console.InputEncoding = Encoding.UTF8;
+        if (!Console.IsInputRedirected)
+        {
+            Console.InputEncoding = Encoding.UTF8;
+            // The console's own reader stops at about 4,000 characters in a line, and then Enter doesn't end it either.
+            Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false), false, 1 << 18));
+        }
         Ansi = !Console.IsOutputRedirected;
         if (Ansi && OperatingSystem.IsWindows())
         {
@@ -49,15 +56,19 @@ internal static class Term
         Theme = family;
         var tokens = family.For(dark: Mode switch { "Light" => false, "Dark" => true, _ => !LightBackground });
         static string Rgb(uint c) => $"{(c >> 16) & 0xFF};{(c >> 8) & 0xFF};{c & 0xFF}";
-        Accent = $"\x1b[38;2;{Rgb(tokens.Accent)}m";
-        Selected = $"\x1b[48;2;{Rgb(tokens.Accent)}m\x1b[38;2;{Rgb(tokens.OnAccent)}m\x1b[1m";
+        Accent = $"{Mark}[38;2;{Rgb(tokens.Accent)}m";
+        Selected = $"{Mark}[48;2;{Rgb(tokens.Accent)}m{Mark}[38;2;{Rgb(tokens.OnAccent)}m{Mark}[1m";
     }
 
-    public const string Reset = "\x1b[0m", Bold = "\x1b[1m", Dim = "\x1b[2m", Italic = "\x1b[3m";
-    public static string Accent { get; private set; } = "\x1b[38;2;180;184;255m";
-    public static string Selected { get; private set; } = "\x1b[48;2;180;184;255m\x1b[38;2;21;27;48m\x1b[1m";
-    public const string Green = "\x1b[38;2;120;200;140m", Red = "\x1b[38;2;240;120;120m", Yellow = "\x1b[38;2;230;190;110m", Cyan = "\x1b[38;2;130;190;220m";
+    public static readonly string Reset = Mark + "[0m", Bold = Mark + "[1m", Dim = Mark + "[2m", Italic = Mark + "[3m";
+    public static string Accent { get; private set; } = Mark + "[38;2;180;184;255m";
+    public static string Selected { get; private set; } = Mark + "[48;2;180;184;255m" + Mark + "[38;2;21;27;48m" + Mark + "[1m";
+    public static readonly string Green = Mark + "[38;2;120;200;140m", Red = Mark + "[38;2;240;120;120m", Yellow = Mark + "[38;2;230;190;110m", Cyan = Mark + "[38;2;130;190;220m";
     public static string Paint(string style, string text) => Styled && text.Length > 0 ? style + text + Reset : text;
+
+    /// <summary>What every line goes through on its way out: Mason's colours, and nothing else a terminal acts on
+    /// (docs/design/review-fixes.md §22). The moves of the cursor are added after it.</summary>
+    static string Shown(string text) => Mason.Code.CodeVisible.Print(text, Mark);
 
     // Each redraw is one write (live-runs.md): the text is built first, wrapped in synchronized output so the terminal
     // paints it at once, then written to the console in a single call. No clear-then-draw flashes between writes.
@@ -73,7 +84,7 @@ internal static class Term
         raw.Write(bytes, 0, bytes.Length); raw.Flush();
     }
     static void Erase(StringBuilder frame) { if (status.Length > 0) frame.Append("\r\x1b[2K"); }
-    static void Draw(StringBuilder frame) { if (status.Length > 0) frame.Append(Styled ? Dim + status + Reset : status); }
+    static void Draw(StringBuilder frame) { if (status.Length > 0) frame.Append(Shown(Styled ? Dim + status + Reset : status)); }
     static string NewLine => Ansi ? "\r\n" : Environment.NewLine;
 
     /// <summary>Writes complete lines above the status line.</summary>
@@ -82,7 +93,7 @@ internal static class Term
         lock (Gate)
         {
             var frame = new StringBuilder(); Erase(frame);
-            frame.Append(text).Append(NewLine);
+            frame.Append(Shown(text)).Append(NewLine);
             Draw(frame); Emit(frame);
         }
     }
@@ -92,17 +103,17 @@ internal static class Term
         lock (Gate)
         {
             var frame = new StringBuilder(); Erase(frame);
-            foreach (var line in lines) frame.Append(line).Append(NewLine);
+            foreach (var line in lines) frame.Append(Shown(line)).Append(NewLine);
             Draw(frame); Emit(frame);
         }
     }
     /// <summary>Writes text without a newline; the status line must be cleared by the caller's flow (prompts).</summary>
     public static void Write(string text)
     {
-        lock (Gate) { var frame = new StringBuilder(); Erase(frame); status = ""; frame.Append(text); Emit(frame); }
+        lock (Gate) { var frame = new StringBuilder(); Erase(frame); status = ""; frame.Append(Shown(text)); Emit(frame); }
     }
     /// <summary>Text straight through as it arrives, for output that is not a terminal.</summary>
-    public static void Raw(string text) { lock (Gate) { Console.Out.Write(text); Console.Out.Flush(); } }
+    public static void Raw(string text) { lock (Gate) { Console.Out.Write(Shown(text)); Console.Out.Flush(); } }
     /// <summary>Replaces the transient status line. An empty value removes it. Ignored when output is not a terminal; redrawn only when it changes.</summary>
     public static void Status(string text)
     {
@@ -138,7 +149,7 @@ internal static class Term
         {
             var frame = new StringBuilder(); Erase(frame);
             if (previous > 0) frame.Append($"\x1b[{previous}A");
-            foreach (var line in lines) frame.Append("\r\x1b[2K").Append(line).Append("\r\n");
+            foreach (var line in lines) frame.Append("\r\x1b[2K").Append(Shown(line)).Append("\r\n");
             for (int i = lines.Count; i < previous; i++) frame.Append("\r\x1b[2K\n");
             if (previous > lines.Count) frame.Append($"\x1b[{previous - lines.Count}A");
             Draw(frame); Emit(frame);
@@ -162,7 +173,7 @@ internal static class Term
     /// <summary>Draws a full screen from its first line, in one write and without scrolling.</summary>
     public static void Screen(IReadOnlyList<string> lines)
     {
-        lock (Gate) { var frame = new StringBuilder("\x1b[H"); for (int i = 0; i < lines.Count; i++) frame.Append(i > 0 ? "\r\n" : "").Append(lines[i]).Append("\x1b[K"); frame.Append("\x1b[J"); Emit(frame); }
+        lock (Gate) { var frame = new StringBuilder("\x1b[H"); for (int i = 0; i < lines.Count; i++) frame.Append(i > 0 ? "\r\n" : "").Append(Shown(lines[i])).Append("\x1b[K"); frame.Append("\x1b[J"); Emit(frame); }
     }
 
     /// <summary>
@@ -182,9 +193,9 @@ internal static class Term
                 string upper = top.Substring(x * 6, 6), lower = bottom.Substring(x * 6, 6);
                 static string Rgb(string hex) => $"{Convert.ToInt32(hex[..2], 16)};{Convert.ToInt32(hex[2..4], 16)};{Convert.ToInt32(hex[4..], 16)}";
                 if (upper == "......" && lower == "......") line.Append(Reset).Append(' ');
-                else if (lower == "......") line.Append(Reset).Append($"\x1b[38;2;{Rgb(upper)}m▀");
-                else if (upper == "......") line.Append(Reset).Append($"\x1b[38;2;{Rgb(lower)}m▄");
-                else line.Append($"\x1b[38;2;{Rgb(upper)}m\x1b[48;2;{Rgb(lower)}m▀");
+                else if (lower == "......") line.Append(Reset).Append($"{Mark}[38;2;{Rgb(upper)}m▀");
+                else if (upper == "......") line.Append(Reset).Append($"{Mark}[38;2;{Rgb(lower)}m▄");
+                else line.Append($"{Mark}[38;2;{Rgb(upper)}m{Mark}[48;2;{Rgb(lower)}m▀");
             }
             lines[row] = line.Append(Reset).ToString();
         }
@@ -194,8 +205,8 @@ internal static class Term
     /// <summary>Clips to a display width, counting each UTF-16 unit as one column (sufficient for status and summaries).</summary>
     public static string Clip(string text, int width) => width < 2 || text.Length <= width ? text : text[..(width - 1)] + "…";
 
-    /// <summary>Where charts and diagrams are saved (rich-replies.md §8); the project's .mason/out when unset.</summary>
-    public static string? OutFolder { get; set; }
+    /// <summary>The project whose .mason/out takes charts and diagrams (rich-replies.md §8); the current folder when unset.</summary>
+    public static string? Project { get; set; }
 
     /// <summary>
     /// Renders Markdown for a terminal: fenced code (coloured by language on a terminal), headings, bullet and numbered
@@ -205,7 +216,7 @@ internal static class Term
     /// </summary>
     public static IEnumerable<string> Markdown(string text, bool save = true)
     {
-        var lines = text.ReplaceLineEndings("\n").Split('\n');
+        var lines = Mason.Code.CodeVisible.Text(text).ReplaceLineEndings("\n").Split('\n');
         for (int i = 0; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd();
@@ -218,13 +229,13 @@ internal static class Term
                 foreach (var output in Fence(info, body, before, save)) yield return output;
                 continue;
             }
-            if (line.Contains('|') && i + 1 < lines.Length && System.Text.RegularExpressions.Regex.IsMatch(lines[i + 1], @"^\s*\|?\s*:?-{3,}:?\s*(\||$)"))
+            if (line.Contains('|') && i + 1 < lines.Length && (Mason.Code.RichTables.IsRule(lines[i + 1]) || Mason.Code.RichTables.StartsRule(lines[i + 1])))
             {
                 var table = new List<string> { line, lines[++i] };
                 while (i + 1 < lines.Length && lines[i + 1].Contains('|') && lines[i + 1].Trim().Length > 0) table.Add(lines[++i]);
                 Mason.Code.RichTable? parsed = null;
                 try { parsed = Mason.Code.RichTables.Parse(string.Join('\n', table)); } catch (FormatException) { }
-                if (parsed == null) { foreach (var row in table) yield return Inline(row); continue; }
+                if (parsed == null) { foreach (var row in Fence("", table, "", false)) yield return row; yield return Paint(Dim, "  " + Mason.Code.RichReplies.Undrawn); continue; }
                 bool header = true;
                 foreach (var column in parsed.Columns(Ansi, Math.Max(40, Width - 4)))
                 {
@@ -268,25 +279,14 @@ internal static class Term
         if (fence.Language is "chart" or "mermaid")
         {
             bool chart = fence.Language == "chart";
-            string title = chart ? "Chart" : "Diagram", svg = "", slug = "";
-            try
-            {
-                if (chart) { var parsed = Mason.Code.RichCharts.Parse(source); title = parsed.Title; svg = Mason.Code.RichCharts.Svg(parsed); slug = Mason.Code.RichCharts.Slug(title.Length > 0 ? title : "chart"); }
-                else
-                {
-                    var diagram = Mason.Code.Mermaid.Parse(source);
-                    svg = Mason.Code.Mermaid.Svg(Mason.Code.Mermaid.Layout(diagram));
-                    slug = "diagram-" + Mason.Code.RichCharts.Slug(string.Join(" ", diagram.Nodes.Take(3).Select(n => n.Label)));
-                }
-            }
-            catch (FormatException e) { note = (chart ? "Couldn't draw this chart: " : "Couldn't draw this diagram: ") + e.Message; }
-            catch (NotSupportedException) { note = Mason.Code.Mermaid.Unsupported; }
-            if (note == null)
+            var (title, name, svg, why) = Mason.Code.RichReplies.Picture(fence.Language, source);
+            if (svg == null) note = why;
+            else
             {
                 string? saved = null;
                 if (save)
                 {
-                    try { saved = SaveOut(slug, svg); }
+                    try { saved = SaveOut(name, svg); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException) { note = "Couldn't save it: " + e.Message; }
                 }
                 yield return Paint(Accent, "▸ ") + (chart ? "Chart “" + title + "”" : "Diagram") + (saved != null ? " saved to " + saved : "");
@@ -309,9 +309,9 @@ internal static class Term
         foreach (var token in Mason.Code.RichCode.Tokens(code, language))
             line.Append(token.Kind switch
             {
-                Mason.Code.RichTokenKind.Keyword => Paint("\x1b[38;2;197;155;224m", token.Text),
+                Mason.Code.RichTokenKind.Keyword => Paint(Mark + "[38;2;197;155;224m", token.Text),
                 Mason.Code.RichTokenKind.String => Paint(Green, token.Text),
-                Mason.Code.RichTokenKind.Number => Paint("\x1b[38;2;232;160;127m", token.Text),
+                Mason.Code.RichTokenKind.Number => Paint(Mark + "[38;2;232;160;127m", token.Text),
                 Mason.Code.RichTokenKind.Comment => Paint(Dim, token.Text),
                 Mason.Code.RichTokenKind.Function => Paint(Cyan, token.Text),
                 _ => token.Text
@@ -322,12 +322,11 @@ internal static class Term
     /// <summary>Saves an SVG under .mason/out and returns its path as the reader would type it.</summary>
     static string SaveOut(string name, string svg)
     {
-        var folder = OutFolder ?? Path.Combine(Environment.CurrentDirectory, ".mason", "out");
-        Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, (name.Length > 0 ? name : "picture") + ".svg");
+        name = (name.Length > 0 ? name : "picture") + ".svg";
+        var path = Mason.Code.CodePaths.InMason(Project ?? Environment.CurrentDirectory, "out", name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, svg);
-        var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(folder))) ?? folder;
-        return Path.GetRelativePath(root, path).Replace('\\', '/');
+        return ".mason/out/" + name;
     }
 
     static string Inline(string text)
@@ -361,6 +360,21 @@ internal static class Term
         [FieldOffset(16)] public uint Control;
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WriteConsoleInputW(IntPtr handle, KeyRecord[] records, uint length, out uint written);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ReadConsoleInputW(IntPtr handle, [Out] KeyRecord[] records, uint length, out uint read);
+
+    /// <summary>The keys that are waiting. They are read many at a time: one by one, a long pasted text takes many seconds.</summary>
+    public static List<ConsoleKeyInfo> Keys()
+    {
+        var keys = new List<ConsoleKeyInfo>(); var records = new KeyRecord[512];
+        while (!Console.IsInputRedirected && Console.KeyAvailable && ReadConsoleInputW(GetStdHandle(-10), records, (uint)records.Length, out var read))
+            foreach (var key in records.Take((int)read))
+            {
+                // A character made with Alt and the number pad comes as Alt goes up; Shift, Ctrl, Alt and the locks write nothing.
+                bool pressed = key.EventType == 1 && (key.KeyDown != 0 ? key.VirtualKey is not (0x10 or 0x11 or 0x12 or 0x14 or 0x90 or 0x91) : key.VirtualKey == 0x12 && key.Character != 0);
+                if (pressed) keys.AddRange(Enumerable.Repeat(new ConsoleKeyInfo(key.Character, (ConsoleKey)(key.VirtualKey & 0xFF), (key.Control & 0x10) != 0, (key.Control & 0x03) != 0, (key.Control & 0x0C) != 0), Math.Max(1, (int)key.Repeat)));
+            }
+        return keys;
+    }
 
     /// <summary>Puts keys back into the console's input, in order, so the next ReadLine sees them as typed: a prompt's
     /// first key once Esc Esc was ruled out, or your message put back on the prompt line after /rewind.</summary>
@@ -371,10 +385,11 @@ internal static class Term
         foreach (var key in keys)
         {
             uint control = (key.Modifiers.HasFlag(ConsoleModifiers.Shift) ? 0x10u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Control) ? 0x08u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Alt) ? 0x02u : 0);
-            foreach (int down in new[] { 1, 0 })
-                records.Add(new KeyRecord { EventType = 1, KeyDown = down, Repeat = 1, VirtualKey = (ushort)key.Key, Character = key.KeyChar, Control = control });
+            // Only the key going down: going up again, it would part a character that comes in two halves, such as an emoji.
+            records.Add(new KeyRecord { EventType = 1, KeyDown = 1, Repeat = 1, VirtualKey = (ushort)key.Key, Character = key.KeyChar, Control = control });
         }
-        if (records.Count > 0) WriteConsoleInputW(GetStdHandle(-10), records.ToArray(), (uint)records.Count, out _);
+        // The console takes only so many at a time.
+        foreach (var part in records.Chunk(1000)) WriteConsoleInputW(GetStdHandle(-10), part, (uint)part.Length, out _);
     }
     public static void Type(string text) => Type(text.ReplaceLineEndings(" ").Trim().Select(c => new ConsoleKeyInfo(c, 0, false, false, false)));
 

@@ -228,7 +228,8 @@ public static partial class CodeDesign
             FixDifferences = "Fix the differences", LooksRight = "Looks right", Opacity = "Opacity",
             CompareEmpty = "Mason could not open the built page. Set it in Preview, then Compare again.",
             CompareNote = "Mason compared the two pictures region by region", OverlayNote = "the built page over the frame",
-            FrameLabel = "Frame", BuiltLabel = "Built page", Comparing = "Comparing…";
+            FrameLabel = "Frame", BuiltLabel = "Built page", Comparing = "Comparing…",
+            CompareAsks = "Mason asks in the conversation before it starts the project’s server.";
         public static string CompareHeader(string frame, string page) => $"Compare · {frame} with {page}";
         public static string Differences(int n) => n == 1 ? "1 difference" : n + " differences";
         public static string CompareHint(int width) => $"Side by side: both at {width} wide · Overlay and Difference use the same two pictures · Esc closes Compare";
@@ -287,26 +288,30 @@ public static class DesignVersions
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     static readonly object gate = new();
 
-    public static string FolderOf(string workspace, string frame) =>
-        Path.Combine(workspace, ".mason", "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"));
+    static string FolderOf(string workspace, string frame) => CodePaths.InMason(workspace, "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"));
+    static string FileOf(string workspace, string frame, string file) => CodePaths.InMason(workspace, "design-versions", CodeDesign.Normalize(frame).Replace("/", "__"), file);
+    /// <summary>A name Mason gives a version. The list lies in the project, and what else it names is not Mason's to open or to delete.</summary>
+    static bool IsVersion(string? file) => file != null && Regex.IsMatch(file, @"\A[0-9]{8}-[0-9]{6}-[0-9]{3}-(you|mason)\.(html|svg)\z");
 
     /// <summary>Newest first.</summary>
     public static IReadOnlyList<DesignVersion> List(string workspace, string frame)
     {
-        var index = Path.Combine(FolderOf(workspace, frame), "index.json");
         try
         {
+            var index = IndexOf(workspace, frame);
             if (!File.Exists(index)) return [];
-            var all = JsonSerializer.Deserialize<List<DesignVersion>>(File.ReadAllText(index)) ?? [];
-            return all.OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
+            return NewestFirst(JsonSerializer.Deserialize<List<DesignVersion>>(File.ReadAllText(index)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return []; }
     }
 
+    static string IndexOf(string workspace, string frame) => FileOf(workspace, frame, "index.json");
+    static DesignVersion[] NewestFirst(List<DesignVersion>? all) => (all ?? []).Where(v => IsVersion(v?.File)).OrderByDescending(v => v.At).ThenByDescending(v => v.File, StringComparer.Ordinal).ToArray();
+
     public static string Read(string workspace, string frame, string file)
     {
-        if (file.Contains('/') || file.Contains('\\') || file.Contains("..")) throw new ArgumentException("Not a version of " + frame + ".");
-        return File.ReadAllText(Path.Combine(FolderOf(workspace, frame), file));
+        if (!IsVersion(file)) throw new ArgumentException("Not a version of " + frame + ".");
+        return File.ReadAllText(FileOf(workspace, frame, file));
     }
 
     /// <summary>Saves a version (unless it is the same as the newest) and prunes the old ones. Returns it, or null when
@@ -319,7 +324,7 @@ public static class DesignVersions
             try
             {
                 var folder = FolderOf(workspace, frame);
-                var list = List(workspace, frame).ToList();
+                var list = NewestFirst(CodeSavedFile.ReadOrPutAside<List<DesignVersion>>(IndexOf(workspace, frame))).ToList();
                 if (list.Count > 0)
                 {
                     try { if (File.ReadAllText(Path.Combine(folder, list[0].File)) == content) return null; }
@@ -355,7 +360,7 @@ public static class DesignVersions
     }
 
     static void Write(string workspace, string frame, IEnumerable<DesignVersion> list) =>
-        File.WriteAllText(Path.Combine(FolderOf(workspace, frame), "index.json"), JsonSerializer.Serialize(list.OrderBy(v => v.At).Select(v => new Dictionary<string, object?>
+        File.WriteAllText(IndexOf(workspace, frame), JsonSerializer.Serialize(list.OrderBy(v => v.At).Select(v => new Dictionary<string, object?>
         {
             ["file"] = v.File, ["at"] = v.At.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
             ["who"] = v.Who, ["request"] = v.Request, ["name"] = v.Name
@@ -756,7 +761,7 @@ public sealed class DesignProposal
     public static bool Within(string relative) => relative.Equals(File, StringComparison.OrdinalIgnoreCase) || relative.StartsWith(File + "/", StringComparison.OrdinalIgnoreCase);
     public static readonly (string Key, string Heading)[] Groups = [("colours", "Colours"), ("type", "Type"), ("spacing", "Spacing"), ("radius", "Radius and shadow"), ("shadow", "Radius and shadow"), ("components", "Components")];
 
-    public static string PathOf(string workspace) => System.IO.Path.Combine(workspace, ".mason", "design-proposal");
+    static string PathOf(string workspace) => CodePaths.InMason(workspace, "design-proposal");
     // Dropped items per project (the design state is per process; nothing is written until Done).
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> dropped = new(StringComparer.OrdinalIgnoreCase);
 
@@ -883,15 +888,25 @@ public sealed class DesignProposal
 
     /// <summary>Done: writes design/DESIGN.md and design/tokens.css from the kept items and removes the proposal. Returns
     /// the two paths.</summary>
-    public string[] Finish(string workspace)
+    public string[] Finish(string workspace) => Finish(workspace, out _);
+
+    /// <summary>Done, as the user's change: both files are in Changes, and Undo can bring them back.</summary>
+    public string[] Finish(CodeStore store, CodeSession session)
     {
-        var folder = System.IO.Path.Combine(workspace, CodeDesign.Folder);
-        Directory.CreateDirectory(folder);
-        System.IO.File.WriteAllText(System.IO.Path.Combine(folder, "DESIGN.md"), DesignMd());
-        System.IO.File.WriteAllText(System.IO.Path.Combine(folder, "tokens.css"), TokensCss());
+        var written = Finish(session.Workspace, out var before);
+        foreach (var path in written) CodeDesign.Record(store, session, path, before[path], CodeDesign.TextOf(session.Workspace, path), "Kept " + Items.Count(i => i.Kept) + " design-system items");
+        return written;
+    }
+
+    string[] Finish(string workspace, out Dictionary<string, string?> before)
+    {
+        string[] written = ["design/DESIGN.md", "design/tokens.css"];
+        // Unless both can be read, neither is written.
+        before = written.ToDictionary(path => path, path => CodeDesign.TextOf(workspace, path, write: true));
+        CodeDesign.Write(workspace, written[0], DesignMd());
+        CodeDesign.Write(workspace, written[1], TokensCss());
         try { Directory.Delete(PathOf(workspace), recursive: true); } catch (IOException) { }
         dropped.TryRemove(Key(workspace), out _);
-        string[] written = ["design/DESIGN.md", "design/tokens.css"];
         CodeDesign.Raise(workspace, written.Append(CodeDesign.LivePath).ToArray());
         return written;
     }

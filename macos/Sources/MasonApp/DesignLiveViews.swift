@@ -664,17 +664,17 @@ struct DesignStartPanel: View {
         }
     }
 
-    /// Pictures are copied into design/assets/ so the model can read them.
+    /// Pictures from outside the project are copied into design/assets/ so the model can read them.
     func attach() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.png, .jpeg, .gif, .webP, .image]
         guard panel.runModal() == .OK, let workspace = try? Workspace(path: session.workspace) else { return }
         for url in panel.urls {
-            let target = "design/assets/" + url.lastPathComponent
-            guard let data = try? Data(contentsOf: url), let destination = try? workspace.resolve(target) else { continue }
-            try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if (try? data.write(to: destination)) != nil, !design.startChoices.references.contains(target) { design.startChoices.references.append(target) }
+            do {
+                let path = try DesignStart.reference(url, in: workspace)
+                if !design.startChoices.references.contains(path) { design.startChoices.references.append(path) }
+            } catch { model.notice = model.describe(error) }
         }
     }
 

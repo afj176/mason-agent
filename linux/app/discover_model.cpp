@@ -1,8 +1,8 @@
 // One model on Discover and what was made from it (docs/design/discover.md, section 8).
-#include <regex>
 
 #include "discover_page.hpp"
 #include "discover_parts.hpp"
+#include "rx.hpp"
 
 namespace mason::app {
 
@@ -199,8 +199,8 @@ Gtk::Button* back_link(DiscoverState& state) {
 }  // namespace
 
 void DiscoverPage::open_on_hub(const std::string& id) {
-    static const std::regex shaped(R"(^[\w.-]+/[\w.-]+$)");
-    if (std::regex_match(id, shaped)) open_uri(*this, "https://huggingface.co/" + id);
+    static const rx::regex shaped(R"(^[\w.-]+/[\w.-]+$)");
+    if (rx::regex_match(id, shaped)) open_uri(*this, "https://huggingface.co/" + id);
 }
 
 void DiscoverPage::fill_model(Gtk::Box& page, const std::string& id) {

@@ -396,7 +396,7 @@ public enum DesignSystemCheck {
         }
         if let m = Rx.first(#"^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+%?))?\s*\)$"#, in: v) {
             if !m[4].isEmpty { let alpha = m[4].hasSuffix("%") ? (Double(m[4].dropLast()) ?? 100) / 100 : (Double(m[4]) ?? 1); if alpha == 0 { return nil } }
-            let parts = [m[1], m[2], m[3]].map { max(0, min(255, Int((Double($0) ?? 0).rounded()))) }
+            let parts = [m[1], m[2], m[3]].map { max(0, min(255, Int(bounded: (Double($0) ?? 0).rounded()))) }
             return String(format: "#%02x%02x%02x", parts[0], parts[1], parts[2])
         }
         return nil
@@ -506,7 +506,7 @@ public enum DesignLinks {
 
     /// A relative link to a page or picture file, as a project path; nil for anything else.
     public static func resolve(_ href: String, folder: String) -> String? {
-        let bare = href.split(separator: "#").first.map(String.init)?.split(separator: "?").first.map(String.init) ?? ""
+        let bare = String(href.prefix { $0 != "?" && $0 != "#" })
         guard !bare.isEmpty, !bare.contains(":"), !bare.hasPrefix("//"), ["html", "htm", "svg"].contains((bare as NSString).pathExtension.lowercased()) else { return nil }
         let joined = bare.hasPrefix("/") ? String(bare.dropFirst()) : (folder.isEmpty ? bare : folder + "/" + bare)
         var parts: [String] = []
@@ -660,27 +660,34 @@ public enum DesignVersions {
         return format.string(from: date)
     }
 
-    static func url(_ workspace: Workspace, _ frame: String) -> URL { workspace.root.appendingPathComponent(folder(for: frame)) }
+    /// Where a frame's versions are, or one of the files there. A link that came with the project must not lead Mason out of it.
+    static func url(_ workspace: Workspace, _ frame: String, _ file: String = "") throws -> URL {
+        try workspace.resolve(folder(for: frame) + (file.isEmpty ? "" : "/" + file))
+    }
+
+    static func index(_ workspace: Workspace, _ frame: String) throws -> SavedFile<[Entry]> { SavedFile(try url(workspace, frame, "index.json")) }
+
+    /// A name `save` gives. The list lies in the project, and what else it names is not Mason's to open or to delete.
+    static func isVersion(_ file: String) -> Bool {
+        file.range(of: #"\A[0-9]{8}-[0-9]{6}-[0-9]{3}-(you|mason)\.(html|svg)\z"#, options: .regularExpression) != nil
+    }
 
     /// A frame's versions, newest first.
     public static func list(_ workspace: Workspace, frame: String) -> [Entry] {
-        guard let data = try? Data(contentsOf: url(workspace, frame).appendingPathComponent("index.json")),
-              let entries = try? JSONDecoder().decode([Entry].self, from: data) else { return [] }
-        return entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }
+        let entries = (try? index(workspace, frame).read()) ?? []
+        return entries.filter { isVersion($0.file) }.sorted { ($0.at, $0.file) > ($1.at, $1.file) }
     }
 
     static func store(_ workspace: Workspace, frame: String, _ entries: [Entry]) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let folder = url(workspace, frame)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try encoder.encode(entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }).write(to: folder.appendingPathComponent("index.json"), options: .atomic)
+        try index(workspace, frame).write(encoder.encode(entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }))
     }
 
     /// A version's text.
     public static func content(_ workspace: Workspace, frame: String, file: String) -> String? {
-        guard !file.contains("/"), !file.contains("\\"), file != ".." else { return nil }
-        return try? String(contentsOf: url(workspace, frame).appendingPathComponent(file), encoding: .utf8)
+        guard isVersion(file) else { return nil }
+        return try? String(contentsOf: url(workspace, frame, file), encoding: .utf8)
     }
 
     /// Saves a version of a frame; the same text as the newest version is not saved again. Prunes to the 50 newest,
@@ -693,8 +700,8 @@ public enum DesignVersions {
         let ext = (path as NSString).pathExtension.lowercased() == "svg" ? "svg" : "html"
         var moment = at, file = stamp(moment) + "-\(who).\(ext)"
         while entries.contains(where: { $0.file == file }) { moment = moment.addingTimeInterval(0.001); file = stamp(moment) + "-\(who).\(ext)" }
-        let folder = url(workspace, path)
         do {
+            let folder = try url(workspace, path)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try Data(text.utf8).write(to: folder.appendingPathComponent(file), options: .atomic)
             let entry = Entry(file: file, at: moment, who: who, request: String(request.prefix(200)), name: nil)
@@ -710,7 +717,7 @@ public enum DesignVersions {
         let sorted = entries.sorted { ($0.at, $0.file) > ($1.at, $1.file) }
         var keep: [Entry] = []
         for (index, entry) in sorted.enumerated() {
-            if index < kept || entry.name != nil { keep.append(entry) } else { try? FileManager.default.removeItem(at: folder.appendingPathComponent(entry.file)) }
+            if index < kept || entry.name != nil { keep.append(entry) } else { unlink(folder.appendingPathComponent(entry.file).path) }
         }
         return keep
     }
@@ -731,7 +738,7 @@ public enum DesignVersions {
         guard let text = content(workspace, frame: path, file: file), let entry = list(workspace, frame: path).first(where: { $0.file == file }) else {
             throw MasonError("That version is no longer there.")
         }
-        let before = DesignRecord.read(workspace, [path])
+        let before = try DesignRecord.read(workspace, [path])
         try workspace.write(path, text)
         let label = entry.name ?? ((entry.who == "you" ? "You" : "Mason") + " · " + DesignVersions.time(entry.at))
         let note = "Restored \(DesignState.name(of: path)) to the version “\(label)”"
@@ -814,7 +821,7 @@ public struct DesignSelection: Equatable, Sendable {
     }
 
     /// `a.cta · 122×48`
-    public var title: String { "\(label) · \(Int(w.rounded()))×\(Int(h.rounded()))" }
+    public var title: String { "\(label) · \(Int(bounded: w.rounded()))×\(Int(bounded: h.rounded()))" }
 
     /// An adjustment of one property of this element.
     public func adjustment(frame: String, property: String, new: String, token: String? = nil, old: String? = nil) -> DesignAdjustment {
@@ -895,7 +902,7 @@ public enum DesignAdjust {
         for change in list where !frames.contains(change.frame) { frames.append(change.frame) }
         for frame in frames {
             guard var source = try? workspace.read(frame) else { left += list.filter { $0.frame == frame }; continue }
-            let before = DesignRecord.read(workspace, [frame])
+            let before: [String: String?] = [frame: source]
             var told: [String] = []
             var elements: [String] = []
             for change in list where change.frame == frame && !elements.contains(change.selector) { elements.append(change.selector) }
@@ -999,7 +1006,7 @@ public enum DesignSource {
         let href = relative(to, from: folder)
         let opening = String(source[range])
         let changed = tag.lowercased() == "a" ? withAttribute(opening, name: "href", value: href) : withAttribute(opening, name: "onclick", value: "location.href='\(href)'")
-        let before = DesignRecord.read(workspace, [path])
+        let before = try DesignRecord.read(workspace, [path])
         source.replaceSubrange(range, with: changed)
         try workspace.write(path, source)
         if !DesignRecord.record(&session, workspace: workspace, before: before, paths: [path], note: "Linked \(label) on \(DesignState.name(of: path)) to \(DesignState.name(of: to))").isEmpty {
@@ -1109,7 +1116,7 @@ public enum DesignMarks {
     /// One mark in words (§7), named by the frame's elements.
     public static func describe(_ mark: DesignMark, elements: [DesignMarkElement]) -> String {
         let box = mark.bounds
-        let corner = "\(Int(box.x)),\(Int(box.y))"
+        let corner = "\(Int(bounded: box.x)),\(Int(bounded: box.y))"
         switch mark.kind {
         case .arrow:
             let first = mark.points.first ?? [0, 0], last = mark.points.last ?? [0, 0]
@@ -1117,7 +1124,7 @@ public enum DesignMarks {
             let to = element(at: last[0], last.count > 1 ? last[1] : 0, in: elements)
             if let from, let to, from != to { return "arrow from \(named(from)) to \(named(to))" }
             if let to { return "arrow pointing at \(named(to))" }
-            return "arrow to \(Int(last[0])),\(Int(last.count > 1 ? last[1] : 0))"
+            return "arrow to \(Int(bounded: last[0])),\(Int(bounded: last.count > 1 ? last[1] : 0))"
         case .box:
             return enclosed(box, in: elements).map { "box around \(named($0))" } ?? "box at \(corner)"
         case .pen:
@@ -1375,20 +1382,19 @@ public enum DesignProposal {
         let droppedTokens = Set(dropped.compactMap(\.token)), droppedComponents = Set(dropped.filter { $0.group == .components }.map(\.name))
         let root = DesignState.root(workspace)
         let targets = [root + "/DESIGN.md", root + "/tokens.css"]
-        let before = DesignRecord.read(workspace, targets)
+        let design = try? workspace.read(designFile), css = try? workspace.read(tokensFile)
         var written: [String] = []
-        if let design = try? workspace.read(designFile) {
-            try workspace.write(targets[0], keptDesign(design, droppedTokens: droppedTokens, droppedComponents: droppedComponents)); written.append(targets[0])
-        }
-        if let css = try? workspace.read(tokensFile) {
-            try workspace.write(targets[1], keptTokens(css, dropped: droppedTokens)); written.append(targets[1])
-        }
+        if design != nil { written.append(targets[0]) }
+        if css != nil { written.append(targets[1]) }
+        let before = try DesignRecord.read(workspace, written)
+        if let design { try workspace.write(targets[0], keptDesign(design, droppedTokens: droppedTokens, droppedComponents: droppedComponents)) }
+        if let css { try workspace.write(targets[1], keptTokens(css, dropped: droppedTokens)) }
         let keptCount = all.count - dropped.count
         let note = "Kept \(keptCount) of \(all.count) design system items"
         if !DesignRecord.record(&session, workspace: workspace, before: before, paths: written, note: note).isEmpty {
             DesignRecord.tell(&session, note + (dropped.isEmpty ? "" : "; dropped " + dropped.map(\.name).joined(separator: ", ")) + ". They are in " + written.joined(separator: " and "))
         }
-        try? FileManager.default.removeItem(at: workspace.root.appendingPathComponent(folder))
+        if let done = try? workspace.resolve(folder) { try? FileManager.default.removeItem(at: done) }
         var state = session.designState
         state.proposal = [:]
         session.designState = state
@@ -1467,14 +1473,14 @@ public enum DesignCompare {
                 DesignDifference(selector: element.selector, text: element.text, kind: kind, detail: detail, x: other.x, y: other.y, w: other.w, h: other.h)
             }
             if abs(other.w - element.w) > tolerance {
-                found.append(diff(.size, "\(Int(element.w.rounded())) wide in the frame, \(Int(other.w.rounded())) built"))
+                found.append(diff(.size, "\(Int(bounded: element.w.rounded())) wide in the frame, \(Int(bounded: other.w.rounded())) built"))
             } else if abs(other.h - element.h) > tolerance {
-                found.append(diff(.size, "\(Int(element.h.rounded())) high in the frame, \(Int(other.h.rounded())) built"))
+                found.append(diff(.size, "\(Int(bounded: element.h.rounded())) high in the frame, \(Int(bounded: other.h.rounded())) built"))
             } else if abs(other.y - element.y) > tolerance {
-                let by = Int(abs(other.y - element.y).rounded())
+                let by = Int(bounded: abs(other.y - element.y).rounded())
                 found.append(diff(.position, "\(by)px \(other.y > element.y ? "lower" : "higher") than the frame"))
             } else if abs(other.x - element.x) > tolerance {
-                let by = Int(abs(other.x - element.x).rounded())
+                let by = Int(bounded: abs(other.x - element.x).rounded())
                 found.append(diff(.position, "\(by)px further \(other.x > element.x ? "right" : "left") than the frame"))
             } else if let a = DesignSystemCheck.hex(element.background), let b = DesignSystemCheck.hex(other.background), a != b {
                 found.append(diff(.colour, "\(a) in the frame, \(b) built"))
@@ -1686,14 +1692,13 @@ public enum DesignCompare {
         if object["failed"] as? Bool == true || builtElements.isEmpty { result.failed = true; return result }
         let differences = differences(frame: elements("a"), built: builtElements)
         // The pictures, for Side by side, Overlay and Difference.
-        let folder = workspace.root.appendingPathComponent(".mason/design-compare")
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let stem = DesignExport.stem(frame.path)
-        if let data = await DesignRender.screenshot(browser: browser, address: local + encoded(frame.path), width: frame.width, height: frame.height, scale: 1) {
-            if (try? data.write(to: folder.appendingPathComponent(stem + "-frame.png"), options: .atomic)) != nil { result.framePicture = ".mason/design-compare/\(stem)-frame.png" }
-        }
-        if let data = await DesignRender.screenshot(browser: browser, address: built, width: frame.width, height: frame.height, scale: 1) {
-            if (try? data.write(to: folder.appendingPathComponent(stem + "-built.png"), options: .atomic)) != nil { result.builtPicture = ".mason/design-compare/\(stem)-built.png" }
+        if let folder = try? workspace.resolve(".mason/design-compare") {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if let data = await DesignRender.screenshot(browser: browser, address: local + encoded(frame.path), width: frame.width, height: frame.height, scale: 1),
+               (try? data.write(to: folder.appendingPathComponent(stem + "-frame.png"), options: .atomic)) != nil { result.framePicture = ".mason/design-compare/\(stem)-frame.png" }
+            if let data = await DesignRender.screenshot(browser: browser, address: built, width: frame.width, height: frame.height, scale: 1),
+               (try? data.write(to: folder.appendingPathComponent(stem + "-built.png"), options: .atomic)) != nil { result.builtPicture = ".mason/design-compare/\(stem)-built.png" }
         }
         result.differences = Array(differences.prefix(limit))
         return result

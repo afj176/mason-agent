@@ -95,11 +95,12 @@ public static class CodeHelpers
         CodeRunEnding.Question => "asked a question",
         CodeRunEnding.ModelUnavailable => "model unavailable",
         CodeRunEnding.ModelDropped => "model server dropped",
+        CodeRunEnding.EmptyReply => "empty replies",
         CodeRunEnding.Blocked => "blocked",
         _ => "failed"
     };
 
-    internal static List<CodeHelperFile> Files(CodeSession child) => child.Changes.Where(c => !c.Restored && c.AfterHash.Length > 0).Select(c =>
+    internal static List<CodeHelperFile> Files(CodeSession child) => child.Changes.Where(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing)).Select(c =>
     {
         var rows = CodeProtocol.Diff(c.Before, c.After).ToArray();
         return new CodeHelperFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'));
@@ -192,31 +193,30 @@ public sealed partial class CodeEngine
         helper.ContextTokens = Math.Max(1, prompt.Length / 4);
         session.Helpers.Add(helper);
         session.Detail = "Helper · " + helper.Headline; store.Save(session); Changed();
-        // The helper asks through the parent's approval path and never gets more than the parent's permission.
-        var engine = new CodeEngine(store, model, (request, token) => approve(request with { Description = "Helper · " + request.Description }, token), changed, diagnostic)
-            { ModelName = ModelName, Assists = Assists };
+        // The helper asks through the parent's approval path, in the parent's line, and never gets more than the parent's
+        // permission. What "Always allow" would save stays the file or command itself.
+        var engine = new CodeEngine(store, model, (request, token) => approve(request with { Subject = request.RuleSubject, Description = "Helper · " + request.Description }, token), changed, diagnostic)
+            { ModelName = ModelName, Assists = Assists, Answers = Answers, HelperOf = this };
         try { await engine.Run(child, prompt, ct); }
         finally
         {
             helper.Follow(child);
             helper.Report = CodeHelpers.Report(child);
             // What the helper changed is the parent's change too: its diff, undo and ledger include it.
-            foreach (var change in child.Changes.Where(c => c.AfterHash.Length > 0))
-            {
-                var mine = session.Changes.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
-                if (mine == null) session.Changes.Add(change);
-                else { mine.After = change.After; mine.AfterHash = change.AfterHash; }
-            }
+            foreach (var change in child.Changes.Where(c => c.AfterHash.Length > 0 || c.AfterMissing)) OwnVersions(session, scope).Join(change);
             foreach (var edit in child.Turns.Where(t => t.Role == "user").SelectMany(t => t.Edits))
             {
                 int i = parentTurn.Edits.FindIndex(e => e.Path.Equals(edit.Path, StringComparison.OrdinalIgnoreCase));
-                if (i < 0) parentTurn.Edits.Add(edit); else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
+                if (i < 0) parentTurn.Edits.Add(edit);
+                else if (edit.Saved) parentTurn.Edits[i] = edit;
+                else if (edit.AfterHash.Length == 0 && parentTurn.Edits[i].Before == null) parentTurn.Edits.RemoveAt(i);
+                else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
             }
             foreach (var entry in child.Caught) session.Caught.Add(entry with { ActivityId = activity.Id, Detail = "Helper: " + entry.Detail });
             store.Save(session); Changed();
         }
         ct.ThrowIfCancellationRequested();
         var report = helper.Report!;
-        return new(report.Json(), Failed: !report.Done) { HelperChanged = report.FilesChanged.Select(f => f.Path).ToArray() };
+        return new(report.Json(), Failed: !report.Done) { HelperChanged = report.FilesChanged.Select(f => f.Path).ToArray(), HelperCommands = engine.commandsRan };
     }
 }

@@ -38,9 +38,13 @@ public sealed class CodeTurn
     public Guid? SnapshotAfter {get;set;}
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? VerifiedSnapshot { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? CommandPaths { get; set; }
+    /// <summary>What there was to commit when the request began; only with "Also commit after each run".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public CodeCommitStart? CommitStart { get; set; }
     [JsonIgnore] public string CommandSummary => CommandPaths is not { Length: > 0 } paths ? "" :
         "Changed by commands · " + string.Join(", ", paths.Take(5)) + (paths.Length > 5 ? $" and {paths.Length - 5} more" : "");
     public bool Undone {get;set;}
+    /// <summary>Which undo this was, counted up through the session: Redo takes the last one first. Null when an older version undid it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? UndoNumber { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public string Role { get; set; } = "user";
     public string Text { get; set; } = "";
@@ -146,7 +150,9 @@ public sealed record CodeRunEnding(string Code, int Kept)
         StepLimit = "step_limit", TimeLimit = "time_limit", Blocked = "blocked", Stopped = "stopped", ModelUnavailable = "model_unavailable", Failed = "failed";
     /// <summary>harness-parity §2: the model server kept dropping the step after every retry; Continue asks for it again.</summary>
     public const string ModelDropped = "model_dropped";
-    public static readonly string[] Codes = [Done, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, Blocked, Stopped, ModelUnavailable, Failed];
+    /// <summary>docs/design/review-fixes.md §7: the model sent nothing three times in a row; Continue asks again.</summary>
+    public const string EmptyReply = "empty_reply";
+    public static readonly string[] Codes = [Done, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, EmptyReply, Blocked, Stopped, ModelUnavailable, Failed];
     /// <summary>The look for a code, or null for one this version does not know (then surfaces fall back to the state).</summary>
     public static CodeEndingLook? Look(string? code) => code switch
     {
@@ -157,6 +163,7 @@ public sealed record CodeRunEnding(string Code, int Kept)
         StepLimit => new("⏸", CodeEndingTone.Warning, "Paused at the step limit", "Mason limit"),
         TimeLimit => new("⏸", CodeEndingTone.Warning, "Paused at the time limit", "Mason limit"),
         ModelDropped => new("⏸", CodeEndingTone.Warning, "Paused: the model server dropped", "model server"),
+        EmptyReply => new("⏸", CodeEndingTone.Warning, "Paused: the model sent no answer", "model"),
         Blocked => new("⊘", CodeEndingTone.Warning, "Blocked by checks", "project"),
         Stopped => new("■", CodeEndingTone.Neutral, "Stopped by you", "you"),
         ModelUnavailable => new("✗", CodeEndingTone.Danger, "Model unavailable", "model server"),
@@ -176,11 +183,12 @@ public sealed record CodeRunEnding(string Code, int Kept)
         ModelStuck => "This came from the model, not Mason. Try rephrasing, or choose a larger model" + (terminal ? " with /model." : "."),
         StepLimit or TimeLimit => "Send another message to continue from here.",
         ModelDropped => terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.",
+        EmptyReply => terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model.",
         ModelUnavailable => terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.",
         _ => ""
     };
     /// <summary>Endings that get a card at the end of the conversation in the app.</summary>
-    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelDropped or ModelUnavailable or Blocked;
+    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelDropped or EmptyReply or ModelUnavailable or Blocked;
     public string? KeptText => Kept > 0 && Code != Done ? Kept + (Kept == 1 ? " file kept" : " files kept") : null;
 }
 /// <summary>Thrown before the fifth identical call in a row when nobody chose Keep going (harness-like-codex-claude.md §5);
@@ -196,7 +204,18 @@ public sealed class CodeChange
     /// <summary>Mason deleted the file (apply_patch *** Delete File or a move); undo writes <see cref="Before"/> back.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AfterMissing { get; set; }
+    /// <summary>The change is closed: its file was put back or, when the decision is <see cref="CodeChangeDecisions.Kept"/>, a newer change
+    /// of it began at a version of the user's.</summary>
     public bool Restored { get; set; }
+    /// <summary>The file as Mason's own commands and hooks left it after this edit, when it is no text any more (its hash). Empty when
+    /// the last edit was one the user made in the Design tab.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Own { get; set; }
+    /// <summary><see cref="Before"/> is what the user saved while the run that made this change was at work, or the file was deleted then.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromSave { get; set; }
+    /// <summary>A helper's change that goes on with one of the session it works for.</summary>
+    internal bool GoesOn { get; set; }
     /// <summary>The user's decision on this change (docs/design/thread-first.md §4): null while undecided, then
     /// <see cref="CodeChangeDecisions.Kept"/> or <see cref="CodeChangeDecisions.Undone"/>. Saved with the session.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -243,7 +262,7 @@ public sealed class CodeSession : IJsonOnDeserialized
     public List<CodeFollowUp> PendingInput {get;set;}=[];
     public int Version { get; set; } = 1;
     public Guid Id { get; set; } = Guid.NewGuid();
-    public string Title { get; set; } = "New session";
+    public string Title { get; set => field = value ?? "New session"; } = "New session";
     public string Workspace { get; set; } = "";
     public List<Guid> Terminals { get; set; } = [];
     public DeliveryDraft? Delivery {get;set;}
@@ -284,7 +303,11 @@ public sealed class CodeSession : IJsonOnDeserialized
     public CodeRunEnding? Ending { get; set; }
     [JsonIgnore] public string? SaveWarning { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Verification { get; set; }
-    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification }.Where(s => !string.IsNullOrEmpty(s)));
+    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification, CommitSaid }.Where(s => !string.IsNullOrEmpty(s)));
+    /// <summary>What became of "Also commit after each run" in the latest request: how many files the commit holds and what stays out, or
+    /// why there is none. Null when there is nothing to say.</summary>
+    [JsonIgnore] public string? CommitSaid => Turns.LastOrDefault(t => t.Role == "user") is not { } request ? null
+        : Activities.Skip(request.FirstActivity).LastOrDefault(a => a.Tool == CodeCommitStart.Tool && a.State is not ("Pending" or "Running"))?.Result;
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public List<CodeTurn> Turns { get; set; } = [];
     public List<CodeMessage> Messages { get; set; } = [];
@@ -325,6 +348,11 @@ public sealed class CodeSession : IJsonOnDeserialized
     [JsonIgnore] public CodeSession? HelperParent { get; set; }
     [JsonIgnore] public CodeHelperRun? HelperRun { get; set; }
     [JsonIgnore] public string LiveMessage { get; set; } = "";
+    /// <summary>The prompt size below which no summary is asked for: after one the model did not give, or one that freed little.</summary>
+    [JsonIgnore] public int SummaryAgainAt { get; set; }
+    /// <summary>A tool result too long for the context by itself, and how many characters of it are sent (docs/design/review-fixes.md
+    /// §9). Found again after a restart; the session keeps the whole result.</summary>
+    [JsonIgnore] internal (CodeMessage Message, int Characters)? CutResult { get; set; }
     /// <summary>The run in progress, as live rows (live-runs.md). Not saved: a finished turn renders from messages and activities.</summary>
     [JsonIgnore] public CodeLiveTurn? Live { get; set; }
     /// <summary>harness-speed §3: each file's text as the model last saw it in the current request (read, write or edit
@@ -343,6 +371,11 @@ public sealed class CodeSession : IJsonOnDeserialized
         Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
         Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
+    }
+    /// <summary>A copy that shares everything with this session but its messages and summaries.</summary>
+    internal CodeSession WithMessages(List<CodeMessage> messages, List<CodeCheckpoint> checkpoints)
+    {
+        var copy = (CodeSession)MemberwiseClone(); copy.Messages = messages; copy.Checkpoints = checkpoints; return copy;
     }
 }
 
@@ -376,16 +409,17 @@ public sealed partial class CodeStore : IDisposable
         owner = new FileStream(System.IO.Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            if (lazy && UsableIndex() is { } rows)
+            if (lazy && UsableIndex(out var unknown) is { } rows)
             {
                 lock (indexLock) foreach (var row in rows) index[row.Id] = row;
+                foreach (var path in unknown) if (TryLoad(path) is { } found) { sessions.Add(found); Index(found); }
                 // A run that was going when Mason closed is marked interrupted now, as a full load would.
                 foreach (var row in rows.Where(r => r.State is "Running" or "Awaiting review")) _ = Find(row.Id);
                 LoadProjects();
             }
             else
             {
-                foreach (var path in Directory.EnumerateFiles(directory, "*.json")) sessions.Add(LoadFile(path));
+                foreach (var path in Directory.EnumerateFiles(directory, "*.json")) if (TryLoad(path) is { } found) sessions.Add(found);
                 allLoaded = true;
                 IndexAll();
                 LoadProjects();
@@ -393,18 +427,21 @@ public sealed partial class CodeStore : IDisposable
         }
         catch { owner.Dispose(); throw; }
     }
-    /// <summary>The index rows when they can stand in for the sessions: every row knows its home folder and the index file
-    /// is no older than any session file (Mason writes it last when it closes).</summary>
-    IReadOnlyList<CodeSessionSummary>? UsableIndex()
+    /// <summary>The index rows when they can stand in for the sessions: every row knows its home folder and has its file, and
+    /// the index file is no older than any of them (Mason writes it last when it closes). <paramref name="unknown"/>: files
+    /// the index doesn't have, such as one that can't be read.</summary>
+    IReadOnlyList<CodeSessionSummary>? UsableIndex(out List<string> unknown)
     {
-        if (ReadIndex(Root) is not { } rows || rows.Any(r => r.Home == null)) return null;
+        unknown = [];
+        if (ReadIndex(Root, whole: false) is not { } rows || rows.Any(r => r.Home == null || !Path.IsPathFullyQualified(r.Home))) return null;
         try
         {
             var written = File.GetLastWriteTimeUtc(Path.Combine(Root, IndexFile));
             var ids = rows.Select(r => r.Id.ToString("N")).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.json"))
-                if (!ids.Contains(Path.GetFileNameWithoutExtension(file.Name)) || file.LastWriteTimeUtc > written) return null;
-            return rows;
+                if (!ids.Remove(Path.GetFileNameWithoutExtension(file.Name))) unknown.Add(file.FullName);
+                else if (file.LastWriteTimeUtc > written) return null;
+            return ids.Count == 0 ? rows : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -437,16 +474,19 @@ public sealed partial class CodeStore : IDisposable
     }
     CodeSession LoadFile(string path)
     {
-        if (new FileInfo(path).Length > 24 * 1024 * 1024) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
-        var session = Read(File.ReadAllText(path)) ?? throw new InvalidDataException("Empty code session: " + path);
+        if (new FileInfo(path).Length > CodeJournal.Limit) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
+        var session = Read(CodeSavedFile.Text(path) ?? "null") ?? throw new InvalidDataException("Empty code session: " + path);
         if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
         foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
+        _ = ProjectFolder(Home(session)); // it is listed under a folder
         CodePanels.Migrate(session);
         if (session.State is "Running" or "Awaiting review")
         {
             session.State = "Interrupted"; session.Detail = "The previous run was interrupted. Inspect changes and activity before continuing; no command or edit has been replayed.";
             foreach (var activity in session.Activities.Where(a => a.State is "Pending" or "Running")) activity.State = "Outcome unknown";
-            Save(session);
+            try { Save(session); }
+            // It was read all right; what could not be written now is written at its next save.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { session.SaveWarning = "Session save failed · " + e.Message; }
         }
         return session;
     }
@@ -458,11 +498,12 @@ public sealed partial class CodeStore : IDisposable
             if (allLoaded) return;
             var known = sessions.Select(s => s.Id).ToHashSet();
             foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
-                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && !known.Contains(id) && !deleted.Contains(id)) sessions.Add(LoadFile(path));
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && !known.Contains(id) && !deleted.Contains(id) && TryLoad(path) is { } found) sessions.Add(found);
             allLoaded = true;
         }
     }
-    /// <summary>The session with this id, read from disk the first time it is asked for; null when there is none.</summary>
+    /// <summary>The session with this id, read from disk the first time it is asked for; null when there is none or its
+    /// file can't be read (<see cref="Unreadable"/>).</summary>
     public CodeSession? Find(Guid id)
     {
         lock (loading)
@@ -471,7 +512,8 @@ public sealed partial class CodeStore : IDisposable
             if (allLoaded || deleted.Contains(id)) return null;
             var path = Path.Combine(directory, id.ToString("N") + ".json");
             if (!File.Exists(path)) return null;
-            var session = LoadFile(path); sessions.Add(session); return session;
+            if (TryLoad(path) is not { } session) return null;
+            sessions.Add(session); return session;
         }
     }
     /// <summary>A session loaded already, without reading anything.</summary>
@@ -486,7 +528,7 @@ public sealed partial class CodeStore : IDisposable
         var selectedProject = ProjectForWorkspace(scope.Root);
         var shell=selectedProject?.PreferredShell ?? preferred?.Shell ?? CodeShellKind.Recommended;
         var changes = CodeChangesSettings.Read(SettingsRoot);
-        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = selectedProject?.Internet ?? CodeNetworkSettings.Computer(SettingsRoot),
+        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell,scope.Root), Network = selectedProject?.Internet ?? CodeNetworkSettings.Computer(SettingsRoot),
             ChangesMode = changes.Mode, CommitAfterRun = changes.CommitAfterRun };
         Save(session); Adopt(session);
         var project=AddProject(scope.Root); ActivateProject(project.Id,session.Id); return session;
@@ -496,7 +538,7 @@ public sealed partial class CodeStore : IDisposable
         // A helper's session is never a journal of its own: its steps are copied into the parent's helper record.
         if (session.HelperParent is { } parent && session.HelperRun is { } helper) { helper.Follow(session); Save(parent); return; }
         if (deleted.Contains(session.Id)) throw new InvalidOperationException("This session was deleted and cannot be saved again.");
-        var data = new CodeJournal(session, Json);
+        var data = CodeJournal.Of(session, Json);
         var path = System.IO.Path.Combine(directory, session.Id.ToString("N") + ".json");
         Index(session);
         lock (writes)
@@ -597,20 +639,13 @@ public sealed partial class CodeStore : IDisposable
     static void WriteSnapshot(string path, Action<Stream> write, bool durable)
     {
         using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { write(file); file.Flush(durable); }
-        for(int attempt=0;;attempt++)
-        {
-            try { File.Move(path+".tmp",path,true);break; }
-            // Windows readers/AV scanners can briefly omit FILE_SHARE_DELETE. Preserve the old journal
-            // and retry the atomic rename; never fall back to truncating the live snapshot.
-            catch(Exception error)when(attempt<4&&(error is IOException or UnauthorizedAccessException)&&(error.HResult&0xffff) is 5 or 32 or 33)
-            {Thread.Sleep(20*(attempt+1));}
-        }
+        CodeSavedFile.Replace(path + ".tmp", path);
     }
     public bool Delete(Guid id)
     {
         var session = Find(id);
         if (session == null) return false;
-        if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the active session before deleting it.");
+        if (CodeRunInTheWay.Delete(session.State) is { } why) throw new InvalidOperationException(why);
         // Only store-owned journal paths are removed. Workspace paths are never traversed.
         var path = System.IO.Path.Combine(directory, id.ToString("N") + ".json");
         var affected=projectState.Projects.Where(p=>p.LastSessionId==id).ToArray();
@@ -630,6 +665,8 @@ public sealed partial class CodeStore : IDisposable
         File.Delete(path + ".tmp"); File.Delete(path);
         lock (loading) { deleted.Add(id); sessions.Remove(session); }
         Unindex(id);
+        try { if (session.BackgroundTask is { } task) new LocalTasks(SettingsRoot).SessionDeleted(task); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return true;
     }
     public void Dispose() { try { Flush(); RefreshIndex(); } finally { owner.Dispose(); } }
@@ -637,6 +674,9 @@ public sealed partial class CodeStore : IDisposable
 
 public sealed record CodeAction(string Message, string? Tool, JsonElement Arguments)
 {
+    /// <summary>A reply with neither words nor a call; it may hold thinking (docs/design/review-fixes.md §7).</summary>
+    public static readonly CodeAction Empty = new("", null, default);
+    [JsonIgnore] public bool IsEmpty => Tool == null && CodeThinkSplitter.Words(Message).Length == 0;
     public string PerformanceSummary { get; init; } = "";
     public string? ReasoningContent { get; init; }
     /// <summary>The model wrote this call as text and Mason recovered it instead of the native tool format.</summary>
@@ -645,6 +685,8 @@ public sealed record CodeAction(string Message, string? Tool, JsonElement Argume
     public CodeAction[] More { get; init; } = [];
     /// <summary>agent-loop.md §17: a closing answer the model ran out of room for; its text is kept as far as it got.</summary>
     public bool CutShort { get; init; }
+    /// <summary>The reply stopped inside this call (docs/design/review-fixes.md §6). It is not run: its result says so.</summary>
+    public bool Unfinished { get; init; }
 }
 public interface ICodeModel
 {
@@ -658,6 +700,16 @@ public sealed record CodeApproval(string Tool, string Description, string Detail
     /// <summary>What an approval rule matches: the command line, relative path or MCP server/tool. Defaults to the description.</summary>
     public string? Subject {get;init;}
     public string RuleSubject => Subject ?? Description;
+    /// <summary>What exactly was asked, where the subject names only the file or the tool: an edit's text, a call's arguments,
+    /// a command's folder. A "no" holds for this and nothing else in the run (review-fixes.md §8).</summary>
+    [JsonIgnore] public string? Exact {get;init;}
+    /// <summary>A command as its shell reads it, for the saved rules (<see cref="CodeCommandRules"/>).</summary>
+    [JsonIgnore] public CodeRuleCommand? Command {get;init;}
+    /// <summary>The files an edit touches, for the saved rules (<see cref="CodeEditRules"/>).</summary>
+    [JsonIgnore] public IReadOnlyList<string>? Files {get;init;}
+    readonly string? offer; readonly bool judged;
+    /// <summary>What "Always allow…" would save. Null when no rule could answer for this request; then it is not offered.</summary>
+    [JsonIgnore] public string? Offer {get=>judged?offer:Command!=null||Files!=null||CodeCommandRules.IsCommandTool(Tool)||CodeEditRules.IsEditTool(Tool)?null:RuleSubject;init{offer=value;judged=true;}}
     /// <summary>A short headline for a question with choices.</summary>
     public string? Title {get;init;}
     /// <summary>Buttons in order, the last one keeping things as they are. Empty for an ordinary Allow/Decline approval. The host sets
@@ -669,11 +721,16 @@ public sealed class CodeResponseException(string message, string response) : Exc
 {
     public string Response { get; } = response.Length > 8000 ? response[..8000] + " [clipped]" : response;
 }
+/// <summary>The files commands changed in one request, by path: what each was and became (null: no file), and which of them no
+/// edit came after.</summary>
+sealed record CodeCommandFiles(IReadOnlyDictionary<string, (string? From, string? To)> Files, IReadOnlySet<string> Last);
 public sealed record CodeToolResult(string Content, string? ArtifactKind = null, string? ArtifactTarget = null, bool Failed = false)
 {
     internal string? ChangedFile { get; init; }
     /// <summary>Files a helper changed (delegate_task), which count as this run's changes.</summary>
     internal string[]? HelperChanged { get; init; }
+    /// <summary>Files a helper's commands changed.</summary>
+    internal CodeCommandFiles? HelperCommands { get; init; }
     internal bool CreatedDirectory { get; init; }
     /// <summary>What the model reads instead of <see cref="Content"/> when they differ (a command's "exit N" text).</summary>
     internal string? ModelContent { get; init; }
@@ -750,28 +807,33 @@ public static class CodeProtocol
     public const string Instructions = JsonHeader + Rules;
     /// <summary>The most calls one fallback reply may hold (harness-like-codex-claude.md §4).</summary>
     public const int MaxCallsPerReply = 8;
+    public const string NothingSaid = "The agent returned neither an answer nor a tool.";
     /// <summary>Reads a fallback reply: version 2 with tools (1–8 calls, run in order; [] or null is the final answer), or
     /// version 1 with one tool, which is still read.</summary>
     public static CodeAction Parse(string text)
     {
         // A reply is never refused for its length (docs/design/harness-parity.md §5).
-        using var json = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 16 }); var root = json.RootElement;
+        using var json = JsonDocument.Parse(CodeWrittenJson.Mended(text), new JsonDocumentOptions { MaxDepth = 16 }); var root = json.RootElement;
         if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("version", out var version) && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var v) && v == 2)
             return ParseTwo(root);
         Exact(root, "version", "message", "tool");
         if (root.GetProperty("version").GetInt32() != 1) throw new InvalidDataException("Unsupported agent protocol.");
         var message = root.GetProperty("message").GetString() ?? "";
         var tool = root.GetProperty("tool");
-        if (tool.ValueKind == JsonValueKind.Null)
+        if (tool.ValueKind == JsonValueKind.Null || Nameless(tool))
         {
-            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException("The agent returned neither an answer nor a tool.");
+            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         return Call(tool, message);
     }
+    /// <summary>docs/design/review-fixes.md §7: a call without a name is left out, so a reply with no other says its answer.</summary>
+    static bool Nameless(JsonElement tool) => tool.ValueKind == JsonValueKind.Object && tool.TryGetProperty("name", out var name) &&
+        (name.ValueKind == JsonValueKind.Null || name.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(name.GetString()));
     static CodeAction Call(JsonElement tool, string message)
     {
         Exact(tool, "name", "arguments");
+        if (tool.GetProperty("name").ValueKind != JsonValueKind.String) throw new InvalidDataException("A tool's name must be text.");
         if (tool.GetProperty("arguments").ValueKind != JsonValueKind.Object) throw new InvalidDataException("Tool arguments must be an object.");
         if (tool.GetProperty("name").GetString() == "finish")
         {
@@ -781,21 +843,21 @@ public static class CodeProtocol
             if (string.IsNullOrWhiteSpace(summary)) throw new InvalidDataException("finish requires a final summary.");
             return new(summary, null, default);
         }
-        return new(message, tool.GetProperty("name").GetString() ?? "", tool.GetProperty("arguments").Clone());
+        return new(message, tool.GetProperty("name").GetString()!, tool.GetProperty("arguments").Clone());
     }
     static CodeAction ParseTwo(JsonElement root)
     {
         Exact(root, "version", "message", "tools");
         var message = root.GetProperty("message").ValueKind == JsonValueKind.String ? root.GetProperty("message").GetString() ?? "" : throw new InvalidDataException("message must be text.");
         var tools = root.GetProperty("tools");
-        if (tools.ValueKind == JsonValueKind.Null || tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() == 0)
+        if (tools.ValueKind == JsonValueKind.Null || tools.ValueKind == JsonValueKind.Array && tools.EnumerateArray().All(Nameless))
         {
-            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException("The agent returned neither an answer nor a tool.");
+            if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         if (tools.ValueKind != JsonValueKind.Array) throw new InvalidDataException("tools must be a list of {\"name\",\"arguments\"} calls.");
         if (tools.GetArrayLength() > MaxCallsPerReply) throw new InvalidDataException($"tools holds {tools.GetArrayLength()} calls; send at most {MaxCallsPerReply} in one reply, and the rest in the next.");
-        var calls = tools.EnumerateArray().Select((call, i) => Call(call, i == 0 ? message : "")).ToArray();
+        var calls = tools.EnumerateArray().Where(call => !Nameless(call)).Select((call, i) => Call(call, i == 0 ? message : "")).ToArray();
         if (calls.Any(c => c.Tool == null))
         {
             if (calls.Length > 1) throw new InvalidDataException("finish must be the only call in tools, because the run ends with it; send the other calls first.");
@@ -863,7 +925,7 @@ public static class CodeProtocol
         if (failures > 0) parts.Add($"{failures} " + (failures == 1 ? "failed/declined attempt" : "failed/declined attempts"));
         if (items.Count(a => a.State == "Skipped") is > 0 and var skipped) parts.Add($"{skipped} " + (skipped == 1 ? "repeat skipped" : "repeats skipped"));
         if (items.Any(a => a.State == "Outcome unknown")) parts.Add("Unknown outcome · inspect activity");
-        return string.Join(" · ", parts.Count == 0 ? new[] { $"{items.Length} tool calls" } : parts);
+        return string.Join(" · ", parts.Count == 0 ? new[] { $"{items.Length} tool " + (items.Length == 1 ? "call" : "calls") } : parts);
     }
     // LCS on bounded middle regions; large replacements use an explicit coarse hunk.
     public static IEnumerable<CodeDiffLine> Diff(string? before, string after)
@@ -897,8 +959,14 @@ public static class CodeProtocol
         }
         else
         {
-            for (int i = prefix; i < left.Length - suffix; i++) rows.Add(new('-', i + 1, null, left[i]));
-            for (int i = prefix; i < right.Length - suffix; i++) rows.Add(new('+', null, i + 1, right[i]));
+            // Few changes far apart in a long file: what is between them did not change.
+            int x = prefix, y = prefix;
+            foreach (var (i, j) in (CodeEditRows.Shared(left, right, prefix, n, m) ?? []).Append((n, m)))
+            {
+                for (; x < prefix + i; x++) rows.Add(new('-', x + 1, null, left[x]));
+                for (; y < prefix + j; y++) rows.Add(new('+', null, y + 1, right[y]));
+                if (i < n) rows.Add(new(' ', ++x, ++y, left[x - 1]));
+            }
         }
         for (int i = 0; i < suffix; i++) rows.Add(new(' ', left.Length - suffix + i + 1, right.Length - suffix + i + 1, left[left.Length - suffix + i]));
         var visible = new bool[rows.Count];

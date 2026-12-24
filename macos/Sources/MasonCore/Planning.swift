@@ -69,7 +69,7 @@ public enum Review {
     /// line it names; one that does not is dropped rather than shown. The findings come back as comments on those lines.
     public static func findings(_ session: Session, workspace: Workspace, model: ChatModel) async throws -> Findings {
         var paths: [String] = []
-        for turn in session.turns where !turn.undone { for change in turn.changes where !paths.contains(change.path) && !change.isOpaque && !change.deleted { paths.append(change.path) } }
+        for turn in session.turns { for change in turn.listed where !paths.contains(change.path) && !change.isOpaque && !change.deleted { paths.append(change.path) } }
         var sources: [(path: String, lines: [String], data: Data)] = [], size = 0
         for path in paths.prefix(12) {
             guard let data = try? workspace.data(path), let text = String(data: data, encoding: .utf8), size + text.count <= 120_000 else { continue }
@@ -253,15 +253,16 @@ public enum Milestones {
     }
 
     /// Checks one milestone and returns its receipt: the workflow must pass, or (with no workflow) the user records
-    /// what they saw. `runWorkflow` says whether Mason may run the workflow, and whether sandboxed.
-    public static func check(_ workspace: Workspace, item: Milestone, plan: [Milestone], runWorkflow: (allowed: Bool, sandboxed: Bool), observation: String) async throws -> MilestoneReceipt {
+    /// what they saw. `runWorkflow` says whether Mason may run the workflow, and whether sandboxed; `home` is Mason's data
+    /// folder, with the project's sandbox choices.
+    public static func check(_ workspace: Workspace, item: Milestone, plan: [Milestone], runWorkflow: (allowed: Bool, sandboxed: Bool), observation: String, home: URL = DataHome.url) async throws -> MilestoneReceipt {
         func blocked() -> Bool { inspect(workspace, plan: plan).first { $0.item.id == item.id }?.state == .blocked }
         guard !blocked() else { throw MasonError("Complete the prerequisites first.") }
         let before = try revision(workspace, item, plan: plan)
         var detail = observation.trimmingCharacters(in: .whitespacesAndNewlines)
         if !item.workflow.isEmpty {
             guard runWorkflow.allowed else { throw MasonError("Mason runs a milestone's workflow in Auto, or when you have chosen Always Allow for the workflow \(item.workflow).") }
-            let result = try await Shell.run(ProjectWorkflows.commandLine(try workflow(workspace, item.workflow)), in: workspace, sandboxed: runWorkflow.sandboxed)
+            let result = try await Shell.run(ProjectWorkflows.commandLine(try workflow(workspace, item.workflow)), in: workspace, sandboxed: runWorkflow.sandboxed, home: home)
             guard result.exitCode == 0, !result.timedOut else { throw MasonError("The workflow \(item.workflow) exited \(result.exitCode). \(result.output.suffix(1800))") }
             detail = "\(item.workflow) · exit 0\n" + result.output.suffix(2000)
         } else if detail.isEmpty || detail.count > 2000 {

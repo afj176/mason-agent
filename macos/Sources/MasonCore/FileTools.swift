@@ -66,9 +66,13 @@ public enum FileTools {
     }
     static func leadingWhitespace(_ line: Substring) -> Substring { line.prefix { $0 == " " || $0 == "\t" } }
 
-    /// Every non-overlapping place `needle` occurs exactly.
+    /// Every non-overlapping place `needle` occurs exactly. The bytes are compared first: a Mac takes a CRLF for one
+    /// character, so a text search there doesn't find a bare line feed's passage behind a CR. The text search then finds
+    /// a letter that is written in another way (é in one piece or in two).
     static func occurrences(of needle: String, in text: String) -> [Range<String.Index>] {
         guard !needle.isEmpty else { return [] }
+        let written = text.utf8.ranges(of: needle.utf8)
+        if !written.isEmpty { return written }
         var found: [Range<String.Index>] = []
         var from = text.startIndex
         while from < text.endIndex, let range = text.range(of: needle, range: from..<text.endIndex) {
@@ -78,11 +82,22 @@ public enum FileTools {
         return found
     }
 
+    /// A passage that begins with a bare line feed begins at the CR when the file has one there, so the two are never parted.
+    static func fromCR(_ range: Range<String.Index>, in text: String) -> Range<String.Index> {
+        let scalars = text.unicodeScalars
+        guard range.lowerBound > scalars.startIndex, scalars[range.lowerBound] == "\n" else { return range }
+        let before = scalars.index(before: range.lowerBound)
+        return scalars[before] == "\r" ? before..<range.upperBound : range
+    }
+
     /// Tries old_text exactly, then with CRLF/LF normalised, then ignoring trailing whitespace per line, then ignoring
     /// leading indentation too. The first pass that matches decides.
     public static func locate(_ old: String, in text: String) -> Located? {
         let exact = occurrences(of: old, in: text)
-        if !exact.isEmpty { return Located(ranges: exact, loose: false) }
+        if !exact.isEmpty {
+            let whole = exact.map { fromCR($0, in: text) }
+            return Located(ranges: whole, loose: whole != exact)
+        }
         // Line endings as the file writes them.
         let crlf = text.contains("\r\n")
         let unified = old.replacingOccurrences(of: "\r\n", with: "\n")

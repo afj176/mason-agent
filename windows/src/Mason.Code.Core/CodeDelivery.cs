@@ -15,17 +15,25 @@ public static class CodeDelivery
             throw new ArgumentException("Use the target branch name, such as main.");
     }
     static bool Oid(string value)=>Regex.IsMatch(value,@"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z");
+    /// <summary>The checkout a pull request is made from, and the project's folder in it as Git begins the names of its files: "apps/web/", or
+    /// "" when the project is the checkout itself.</summary>
+    static Task<(CodeWorkspace Checkout,string Folder)> Place(CodeWorkspace project,CancellationToken ct)=>
+        Task.Run(()=>CodeOwnGit.Place(project.Root,ct) is (var top,{Length:>0} folder)?(new CodeWorkspace(top),folder):(project,""),ct);
+    /// <summary>Everything the project has that the branch does not, a hunk at a time. When it is a folder inside the checkout, what is beside
+    /// it stays out; the files are named from the checkout's top, as in a pull request.</summary>
     public static async Task<(string Revision,ReviewedPatch[] Patches)> Review(CodeWorkspace workspace,string branch,CancellationToken ct)
     {
         BranchName(branch);
+        (workspace,var folder)=await Place(workspace,ct);
         string oid;
         try{oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/remotes/origin/"+branch+"^{commit}"],ct);}
         catch(InvalidDataException){oid=await CodeExperiment.Git(workspace,["rev-parse","--verify","refs/heads/"+branch+"^{commit}"],ct);}
         if(!Oid(oid))throw new InvalidDataException("Cannot resolve target branch.");
         var origin=new ExperimentOrigin(workspace.Root,Guid.Empty,null,oid);var patches=new List<ReviewedPatch>();
-        foreach(var path in await CodeExperiment.Changed(workspace,origin,ct)){
-            foreach(var h in await CodeExperiment.Hunks(workspace,origin,path,ct))patches.Add(new(path,h));
-            if(patches.Count>128 || patches.Sum(p=>p.Hunk.Patch.Length)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
+        var changes=await CodeExperiment.Look(workspace,origin,ct,forCommit:true);
+        foreach(var path in changes.Files.Select(f=>f.Path).Where(p=>p.StartsWith(folder,StringComparison.Ordinal))){
+            foreach(var h in await CodeExperiment.Hunks(workspace,origin,changes.Tree,path,ct))patches.Add(new(path,h));
+            if(patches.Count>128 || patches.Sum(p=>p.Hunk.Bytes.LongLength)>1500000)throw new InvalidDataException("Narrow the delivery to a smaller branch.");
         }
         return(oid,patches.ToArray());
     }
@@ -42,21 +50,23 @@ public static class CodeDelivery
         if(review.Revision!=pinned)throw new IOException("The base moved. Review again.");
         var patches=review.Patches.Where(p=>selected.Contains(p.Hunk.Id)).ToArray();
         if(patches.Length!=selected.Distinct().Count())throw new IOException("A selected hunk changed. Review it again.");
+        (scope,_)=await Place(scope,ct);
         string index=Path.Combine(Path.GetTempPath(),"mason-delivery-"+Guid.NewGuid().ToString("N"));
         string tree;
         try {
             await CodeExperiment.Git(scope,["read-tree",pinned],ct,index:index);
             // Hunks for a file share a header. Git applies the combined patch against the same starting index.
-            var patch=new System.Text.StringBuilder();
+            var patch=new MemoryStream();
             foreach(var group in patches.GroupBy(p=>p.Path)){
-                bool first=true;
+                bool first=true;int moved=0;
                 foreach(var h in group){
-                    string text=h.Hunk.Patch;
-                    if(!first){int at=text.IndexOf("\n@@ ",StringComparison.Ordinal);if(at<0)throw new InvalidDataException("Invalid hunk group.");text=text[(at+1)..];}
-                    patch.Append(text);first=false;
+                    var bytes=h.Hunk.Bytes;
+                    if(CodePatchPlaces.OnePiece(bytes)){patch.Write(bytes);continue;}
+                    if(first)patch.Write(bytes.AsSpan(0,CodePatchPlaces.Starts(bytes)[0]));
+                    patch.Write(CodePatchPlaces.Placed(bytes,ref moved));first=false;
                 }
             }
-            await CodeExperiment.Git(scope,["apply","--cached","--whitespace=nowarn","-"],ct,patch.ToString(),index);
+            await CodeOwnGit.Ask(scope.Root,["apply","--cached","--whitespace=nowarn","-"],patch.ToArray(),ct,index,seconds:90);
             tree=await CodeExperiment.Git(scope,["write-tree"],ct,index:index);
         } finally {if(File.Exists(index))File.Delete(index);if(File.Exists(index+".lock"))File.Delete(index+".lock");}
         string commit=await CodeExperiment.Git(scope,["-c","commit.gpgsign=false","commit-tree",tree,"-p",pinned,"-m",title.Trim()],ct,snapshotIdentity:false);
@@ -67,7 +77,7 @@ public static class CodeDelivery
         string body="## Changes\n\n"+string.Join("\n",paths.Select(p=>"- "+p));
         return new(id,branch,pinned,commit,title.Trim(),body,remote,"mason/review-"+id.ToString("N")[..12],paths);
     }
-    static Task<string> Gh(CodeWorkspace scope,string[] args,CancellationToken ct)=>CodeOwnedHelper.Run(CodeCommand.ResolveExecutable("gh",scope.Root),args,"",scope.Root,ct,60);
+    static Task<string> Gh(CodeWorkspace scope,string[] args,CancellationToken ct)=>CodeOwnedHelper.Run(CodePrograms.Find("gh.exe",scope.Root)??throw new FileNotFoundException("The GitHub command line (gh) is not installed, or not on PATH."),args,"",scope.Root,ct,60);
     public static async Task<string> Publish(CodeWorkspace workspace,DeliveryDraft draft,CancellationToken ct)
     {
         BranchName(draft.Base);BranchName(draft.Branch);
@@ -76,7 +86,7 @@ public static class CodeDelivery
         string tip=await Gh(workspace,["api","repos/"+draft.Repository+"/commits/"+Uri.EscapeDataString(draft.Base),"--jq",".sha"],ct);
         if(tip!=draft.BaseCommit)throw new IOException("The remote base moved. Refresh it and review again.");
         // No force option. Retry can only publish the same immutable commit or fast-forward it.
-        await CodeExperiment.Git(workspace,["push","https://github.com/"+draft.Repository+".git",draft.Commit+":refs/heads/"+draft.Branch],ct);
+        await CodeExperiment.Git(workspace,["push","https://github.com/"+draft.Repository+".git",draft.Commit+":refs/heads/"+draft.Branch],ct,use:GitUse.Push);
         var prior=await Gh(workspace,["pr","list","--repo",draft.Repository,"--head",draft.Branch,"--base",draft.Base,"--state","all","--json","url,headRefOid"],ct);
         using(var list=JsonDocument.Parse(prior))foreach(var pr in list.RootElement.EnumerateArray()){
             if(pr.GetProperty("headRefOid").GetString()!=draft.Commit)throw new IOException("A pull request already uses this branch with other content.");

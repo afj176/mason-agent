@@ -20,7 +20,7 @@ public sealed partial class CodeEngine
             return new(CodeDocuments.ImageAttached(path, size)) { Image = CodeDocuments.DataUrl(path, await File.ReadAllBytesAsync(full, ct)), ImagePath = path };
         }
         if (size > 64 * 1024 * 1024) throw new InvalidDataException(path + " is larger than 64 MiB, too large to read.");
-        var text = kind == "pdf" ? await CodeDocuments.PdfText(full, ct) : CodeDocuments.NotebookText(await File.ReadAllBytesAsync(full, ct));
+        var text = kind == "pdf" ? await CodeDocuments.PdfText(full, scope.Root, ct) : CodeDocuments.NotebookText(await File.ReadAllBytesAsync(full, ct));
         return new(CodeDocuments.Numbered(text, offset, limit));
     }
 }

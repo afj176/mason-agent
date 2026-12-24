@@ -128,25 +128,39 @@ public enum ContextSizes {
         public var fits: Bool
         /// It is enough for coding sessions.
         public var enough: Bool
+        /// No larger size fits.
+        public var largest = true
     }
 
     /// Best fit: the largest size that is enough for coding and fits; with none, the largest size that fits; with none
     /// of those either, the coding floor (or the most the model holds, when that is less). It has no ceiling of its own.
     public static func bestFit(_ sizes: [Int], floor: Int, fits: (Int) -> Bool, enough: (Int) -> Bool) -> Best {
         let fitting = sizes.sorted().filter(fits)
-        if let size = fitting.last(where: enough) { return Best(tokens: size, fits: true, enough: true) }
+        if let size = fitting.last(where: enough) { return Best(tokens: size, fits: true, enough: true, largest: size == fitting.last) }
         if let size = fitting.last { return Best(tokens: size, fits: true, enough: false) }
         let top = sizes.max() ?? floor
         let size = min(floor, top)
         return Best(tokens: size, fits: false, enough: enough(size))
     }
 
+    /// Best fit among `sizes` against the memory free now. The prompts llama-server keeps make no size too big, but one that
+    /// is enough for coding and leaves them room comes before a larger one that doesn't (docs/design/review-fixes.md §21).
+    static func bestFit(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Best {
+        func best(_ memory: MemoryReading?) -> Best {
+            bestFit(sizes, floor: codingFloor(sizes, record: record),
+                    fits: { ContextAdvice.fits($0, profile: profile, memory: memory, record: record) },
+                    enough: { enoughForCoding($0, record: record) })
+        }
+        let all = best(memory)
+        guard let less = memory?.leavingPrompts(profile) else { return all }
+        let roomy = best(less)
+        guard roomy.fits, roomy.enough, roomy.tokens < all.tokens else { return all }
+        return Best(tokens: roomy.tokens, fits: true, enough: true, largest: false)
+    }
+
     /// Best fit for a model against the memory free now and Mason's record of it.
     public static func bestFit(_ profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Best {
-        let sizes = ladder(profile)
-        let best = bestFit(sizes, floor: codingFloor(sizes, record: record),
-                           fits: { ContextAdvice.fits($0, profile: profile, memory: memory, record: record) },
-                           enough: { enoughForCoding($0, record: record) })
+        let sizes = ladder(profile), best = bestFit(sizes, profile: profile, memory: memory, record: record)
         // The coding floor is too big for this Mac, even packed, but a smaller size isn't: that one, for short chats.
         func tooBig(_ tokens: Int, _ kv: String = CachePlan().kv) -> Bool {
             ModelMemory.assess(CachePlan(kv: kv).configured(profile), memory: memory, context: tokens).state == .tooLarge

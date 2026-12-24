@@ -142,6 +142,7 @@ std::string stopped_because(const std::string& code) {
     if (code == "model_stuck") return "stuck";
     if (code == "model_unavailable") return "model unavailable";
     if (code == "model_dropped") return "model server dropped";
+    if (code == "empty_reply") return "empty replies";
     if (code == "blocked") return "blocked";
     if (code == "question") return "question";
     if (code == "stopped") return "stopped";
@@ -168,7 +169,7 @@ Report report_of(const Session& helper) {
     if (summary.empty()) summary = trim(helper.detail);
     report.summary = clip(summary, kSummaryLimit);
     for (const FileChange& change : turn.changes) {
-        const DiffCounts counts = change.opaque() ? DiffCounts{} : diff_counts(change.before, change.deleted() ? "" : change.after);
+        const DiffCounts counts = change.opaque() ? DiffCounts{} : diff_counts(change.from(), change.deleted() ? "" : change.after);
         report.files_changed.push_back({change.path, counts.added, counts.removed});
     }
     for (size_t i = turn.first_activity; i < helper.activities.size(); i++) {

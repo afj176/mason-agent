@@ -12,11 +12,11 @@ A dropped connection, an incomplete stream, a 5xx or a 429 retries the same step
 
 ## 3. Tool calls written as text
 
-When the server returns a call as text, Mason reads it in whatever format the model's chat template uses. The markers come from the template itself (llama.cpp `/props`, Ollama's template, the GGUF `tokenizer.chat_template`), and bodies may be JSON or `<parameter=name>` blocks. Several calls per response are accepted. Almost-JSON arguments are repaired. A response that can't be read goes back to the model with the reason, at least twice, before the step fails.
+When the server returns a call as text, Mason reads it in whatever format the model's chat template uses. The markers come from the template itself (llama.cpp `/props`, Ollama's template, the GGUF `tokenizer.chat_template`), and bodies may be JSON or `<parameter=name>` blocks. Several calls per response are accepted. Almost-JSON arguments are repaired, but only between the values: what stands in quotes stays as the model wrote it, and a text that never ends is never closed (`review-fixes.md`, sections 6 and 11). A response that can't be read goes back to the model with the reason, at least twice, before the step fails.
 
 ## 4. Project instructions
 
-Layered, as in Codex and Claude Code: the user file (`~/.mason/AGENTS.md`, also `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`), then the repository root, then each folder down to the file being worked on. `AGENTS.md` and `CLAUDE.md` count the same, and `CLAUDE.local.md` is read too. `@path` imports are followed one level. Too long is clipped with a note, never an error.
+Layered, as in Codex and Claude Code: the user file (`~/.mason/AGENTS.md`, also `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`), then the repository root, then each folder down to the file being worked on. `AGENTS.md` and `CLAUDE.md` count the same, and `CLAUDE.local.md` is read too. `@path` imports are followed one level, and a project's file can import only files inside the project (`review-fixes.md`, section 4). Too long is clipped with a note, never an error.
 
 ## 5. Sizes
 
@@ -24,7 +24,7 @@ Reading and editing work on text files up to 2 MiB on every platform; `read_file
 
 ## 6. apply_patch
 
-`apply_patch` takes the Codex patch format (add, update with context hunks, delete, move). It goes through the same staleness check, review and undo as `edit_file`. It is offered with the other file tools.
+`apply_patch` takes the Codex patch format (add, update with context hunks, delete, move). It goes through the same staleness check, review and undo as `edit_file`. It is offered with the other file tools. Where a hunk without context goes, and several sections for one file: [review-fixes.md](review-fixes.md), section 24.
 
 ## 7. Search
 
@@ -45,9 +45,11 @@ The summary is made from the whole history: in chunks sized to the context, each
 ## 11. MCP
 
 - **Native tools:** each allowed MCP tool is a native function, `mcp__<server>__<tool>`, with the server's own input schema.
-- **Servers:** stdio servers stay running for the session. HTTPS servers with headers and OAuth (PKCE) can be added, and each new host still asks first.
+- **Servers:** stdio servers stay running for the session, and one that ended is started once more for the next call. HTTPS servers with headers and OAuth (PKCE) can be added, and each new host still asks first.
+- **Environment:** a program can get variables of its own (`--env NAME=VALUE` in `mason`, one a line in the form). `${NAME}` is read from yours when the server starts. Lists and questions show the names, never the values.
+- **Versions:** Mason offers the newest protocol version it knows (2025-11-25) and goes on with any it knows back to 2024-11-05.
 - **Limits:** the timeout is set per server.
-- **Import:** `.mcp.json` from the project is offered when found.
+- **Import:** `.mcp.json` from the project is offered when found, with each server's program, arguments and environment ([review-fixes.md](review-fixes.md), section 20).
 
 ## 12. Hooks
 
@@ -62,6 +64,8 @@ These events can each run a command:
 
 The command gets the event as JSON on stdin. It may answer with JSON that allows, denies or adds context. Hooks work at every access level and are configured in `.mason/hooks.json`. They also read the same events from `.claude/settings.json`.
 
+A hook ends at its limit (60 seconds, or its `timeout`) and when you press Stop, with everything it started. What a hook makes of a file that was just edited belongs to the request, like the edit itself.
+
 ## 13. Images and documents
 
 `read_file` returns an image as an image when the model declares vision, and a short text note otherwise. PDFs and notebooks come back as text. Requests in the app and in `mason` (`@image.png`, `-i FILE` for `mason exec`) can carry images.
@@ -71,10 +75,13 @@ The command gets the event as JSON on stdin. It may answer with JSON that allows
 `mason exec` uses the same model as interactive `mason` when `--endpoint` and `--model` are left out. It takes:
 
 - `--plan`, `--edits` or `--auto` for the access level
+- `--trust` to trust the folder first. In a folder that isn't trusted, the project's own workflows, hooks, MCP servers and imports are left out, and `leftOut` in the `run.checks` event says so
 - `--output-schema FILE` for a final answer that follows the schema
 - `-o FILE` to write the final message to a file
 - a prompt from stdin
 
+It uses the tools, MCP servers, skills, notes and rules you set up in Mason.
+
 ## 15. Model servers on another computer
 
-A model server on the local network can be used when the user adds it explicitly. Settings and `mason` mark it as remote, and API keys are sent only to the host they were entered for.
+A model server on the local network can be used when the user adds it explicitly. Settings and `mason` mark it as remote, and API keys are sent only to the host they were entered for: with every request to it, and never on to another address that server points to.

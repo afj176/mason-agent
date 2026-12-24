@@ -11,6 +11,8 @@ public struct ToolSpec {
 }
 
 public struct ModelReply {
+    /// The most calls of one reply that run (docs/design/review-fixes.md §7).
+    static let mostCalls = 32
     public var text = ""
     public var toolCalls: [ToolCall] = []
     public var promptTokens: Int?
@@ -102,8 +104,8 @@ public struct ModelEndpoint: Codable, Equatable {
         return bare.hasSuffix(".local") || (!bare.isEmpty && !bare.contains(".") && bare.range(of: #"^[a-z0-9-]+$"#, options: .regularExpression) != nil)
     }
 
-    /// Mason talks to models on this computer, and to a server on the local network the user added (Engines ›
-    /// Add server…, or mason --endpoint): http(s) on localhost, a literal loopback address, or an added address.
+    /// Mason talks to models on this computer, and to a server on the local network the user added (Engine ›
+    /// Add a server…, or mason --endpoint): http(s) on localhost, a literal loopback address, or an added address.
     public static func validated(_ text: String, added: [String]? = nil) throws -> URL {
         guard var parts = URLComponents(string: text.trimmingCharacters(in: .whitespaces)), let scheme = parts.scheme, scheme == "http" || scheme == "https",
               let host = parts.host, parts.user == nil, parts.query == nil, parts.fragment == nil else {
@@ -114,7 +116,7 @@ public struct ModelEndpoint: Codable, Equatable {
             guard isLocalNetwork(bare) else { throw MasonError("Model servers must be on this computer or the local network.") }
             let known = (added ?? Connections.load()).compactMap { hostPort($0) }
             guard let here = hostPort(text), known.contains(here) else {
-                throw MasonError("\(host) is on another computer. Add it first (Models › Engines › Add server…, or mason --endpoint) to use it.")
+                throw MasonError("\(host) is on another computer. Add it first (Models › Engine › Add a server…, or mason --endpoint) to use it.")
             }
         }
         guard ["", "/", "/v1", "/v1/"].contains(parts.path) else { throw MasonError("Use the server's root URL or its /v1 base URL.") }
@@ -128,13 +130,17 @@ public struct ModelEndpoint: Codable, Equatable {
 /// Assembles a streamed chat completion from server-sent events. Kept separate from the network so it can be tested with recorded lines.
 public struct StreamAssembler {
     public private(set) var reply = ModelReply()
-    var partial: [Int: ToolCall] = [:]
-    /// Tool calls whose name has been reported.
-    var announced: Set<Int> = []
-    /// The running size of each tool call's arguments, counted as they arrive rather than read again each time.
-    var meters: [Int: ArgumentsMeter] = [:]
-    /// For a frame being written: the size of the arguments when its text was last sent.
-    var drafted: [Int: Int] = [:]
+    /// A tool call as it arrives.
+    struct Streamed {
+        /// The number the server gave it, if it gave one.
+        var number: Int?
+        var call = ToolCall(id: "", name: "", arguments: "")
+        /// The running size of the arguments, counted as they arrive rather than read again each time.
+        var meter = ArgumentsMeter()
+        /// For a frame being written: the size of the arguments when its text was last sent.
+        var drafted: Int?
+    }
+    var calls: [Streamed] = []
     /// Splits `<think>` blocks out of the answer text.
     var thinkTags = ThinkSplitter()
     /// The stream said it was done: `[DONE]` or a finish reason. A stream that stops without either was cut off.
@@ -151,22 +157,34 @@ public struct StreamAssembler {
 
     /// Feeds one line of the event stream. Returns what it brought: text, thinking, tool calls starting and growing.
     public mutating func deltas(line: String) throws -> [ModelDelta] {
-        guard line.hasPrefix("data:") else { return [] }
+        guard line.hasPrefix("data:") else {
+            if let error = ServerWords.error(on: line) { throw error }
+            return []
+        }
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         received = true
         if payload == "[DONE]" { ended = true }
-        guard payload != "[DONE]", let data = payload.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        if let error = object["error"] as? [String: Any] { throw MasonError("The model server reported: \(error["message"] as? String ?? "an error")") }
+        // Anything but an object is a sign of life, not a part of the reply.
+        guard payload.hasPrefix("{") else { return [] }
+        guard let object = WrittenJSON.object(payload) else {
+            if ended { return [] }
+            // Half a call must not pass for a whole one, so the reply counts as one that was cut off: it is asked for again.
+            var unread = MasonError.unavailable("A part of the model server's reply could not be read.")
+            unread.incomplete = true
+            throw unread
+        }
+        if let error = ServerWords.error(in: object) { throw error }
         if let usage = object["usage"] as? [String: Any] {
-            if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
+            // Some servers fill in a zero for what they do not count.
+            if let prompt = usage["prompt_tokens"] as? Int, prompt > 0 { reply.promptTokens = prompt }
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
         }
         if let timings = object["timings"] as? [String: Any], let rate = timings["predicted_per_second"] as? Double, rate.isFinite, rate > 0 {
             reply.tokensPerSecond = rate
         }
         guard let choice = (object["choices"] as? [[String: Any]])?.first else { return [] }
-        if let finish = choice["finish_reason"] as? String { reply.finishReason = finish; ended = true }
+        // An empty word says nothing, and more may follow.
+        if let finish = choice["finish_reason"] as? String, !finish.isEmpty { reply.finishReason = finish; ended = true }
         guard let delta = choice["delta"] as? [String: Any] else { return [] }
         var out: [ModelDelta] = []
         for key in ["reasoning_content", "reasoning"] {
@@ -182,37 +200,60 @@ public struct StreamAssembler {
                 out.append(piece)
             }
         }
-        for call in delta["tool_calls"] as? [[String: Any]] ?? [] {
-            let index = call["index"] as? Int ?? 0
-            // Changed in place: a large file's arguments are not copied with every piece.
-            if partial[index] == nil { partial[index] = ToolCall(id: "", name: "", arguments: "") }
-            if let id = call["id"] as? String, !id.isEmpty { partial[index]!.id = id }
-            let function = call["function"] as? [String: Any]
-            if let name = function?["name"] as? String { partial[index]!.name += name }
-            let arguments = function?["arguments"] as? String ?? ""
-            if !arguments.isEmpty {
-                partial[index]!.arguments += arguments
-                meters[index, default: ArgumentsMeter()].add(arguments)
-            }
-            if !announced.contains(index), let name = partial[index]?.name, !name.isEmpty {
-                announced.insert(index)
-                out.append(.toolCallStarted(index: index, name: name))
-            }
-            if announced.contains(index), !arguments.isEmpty, let meter = meters[index] {
-                // A frame under design/ being written comes with its text so far, every kilobyte or so, so the Design
-                // tab draws it as it streams (design-tools.md §4.1).
-                var draft: String?
-                // The first piece of a frame's text goes at once, so the Design tab opens on the first streamed bytes
-                // (design-live.md §0); then every half kilobyte, which the tab redraws at most every 250 ms.
-                if DesignDraft.wanted(tool: partial[index]?.name ?? "", path: meter.subject),
-                   drafted[index] == nil ? (DesignDraft.partialContent(partial[index]?.arguments ?? "")?.isEmpty == false) : meter.bytes - (drafted[index] ?? 0) >= 512 {
-                    drafted[index] = meter.bytes
-                    draft = DesignDraft.partialContent(partial[index]?.arguments ?? "")
-                }
-                out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject, draft: draft))
-            }
+        for piece in delta["tool_calls"] as? [Any] ?? [] {
+            if let piece = piece as? [String: Any] { out += add(piece) }
         }
         return out
+    }
+
+    /// Takes one piece of a tool call. Returns what it brought: the call starting, its arguments growing.
+    private mutating func add(_ piece: [String: Any]) -> [ModelDelta] {
+        let function = piece["function"] as? [String: Any], number = piece["index"] as? Int
+        let id = piece["id"] as? String ?? "", name = function?["name"] as? String ?? ""
+        var arguments = function?["arguments"] as? String ?? ""
+        // Some servers send the arguments as an object instead of its text.
+        if let object = function?["arguments"] as? [String: Any] { arguments = ToolCallRecovery.encoded(object) }
+        // Most servers number the calls. Some give every call the same number or none, some a new id with every piece, some no
+        // id, and all of that can still be read (docs/design/review-fixes.md §7).
+        var index = calls.count
+        if let last = calls.lastIndex(where: { number == nil || $0.number == number }), goesOn(last, number: number, id: id, name: name, arguments: arguments) { index = last }
+        else { calls.append(Streamed(number: number)) }
+        // What no longer runs is not shown either.
+        let shown = index < ModelReply.mostCalls
+        var out: [ModelDelta] = []
+        // Changed in place: a large file's arguments are not copied with every piece.
+        if calls[index].call.id.isEmpty { calls[index].call.id = id }
+        if !name.isEmpty, name != calls[index].call.name {
+            if shown, calls[index].call.name.isEmpty { out.append(.toolCallStarted(index: index, name: name)) }
+            calls[index].call.name += name
+        }
+        guard !arguments.isEmpty else { return out }
+        calls[index].call.arguments += arguments
+        calls[index].meter.add(arguments)
+        guard shown, !calls[index].call.name.isEmpty else { return out }
+        // A frame under design/ being written comes with its text so far, every kilobyte or so, so the Design tab draws it as
+        // it streams (design-tools.md §4.1).
+        let meter = calls[index].meter, last = calls[index].drafted
+        var draft: String?
+        if DesignDraft.wanted(tool: calls[index].call.name, path: meter.subject), last == nil || meter.bytes - (last ?? 0) >= 512 {
+            draft = DesignDraft.partialContent(calls[index].call.arguments)
+            // The first piece of a frame's text goes at once, so the Design tab opens on the first streamed bytes
+            // (design-live.md §0); then every half kilobyte, which the tab redraws at most every 250 ms.
+            if last == nil, draft?.isEmpty != false { draft = nil } else { calls[index].drafted = meter.bytes }
+        }
+        out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject, draft: draft))
+        return out
+    }
+
+    /// Whether a piece belongs to the call at a place. One without a name does, whatever id it has. A name begins a new call,
+    /// unless it is said again with every piece or comes in pieces itself.
+    private func goesOn(_ index: Int, number: Int?, id: String, name: String, arguments: String) -> Bool {
+        let known = calls[index].call
+        if name.isEmpty || known.name.isEmpty { return true }
+        if !id.isEmpty, !known.id.isEmpty { return id == known.id }
+        guard number != nil, name == known.name || known.arguments.isEmpty else { return false }
+        // Both whole: the same tool twice.
+        return !arguments.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") || !WrittenJSON.parses(known.arguments)
     }
 
     /// At the end of the stream: text held back in case it began a `<think>` tag, as what it turned out to be.
@@ -229,10 +270,10 @@ public struct StreamAssembler {
         for piece in thinkTags.flush() {
             if case .text(let answer) = piece { reply.text += answer } else if case .reasoning(let thought) = piece { reply.reasoning += thought }
         }
-        reply.toolCalls = partial.keys.sorted().compactMap { index in
-            guard var call = partial[index], !call.name.isEmpty else { return nil }
+        let named = calls.enumerated().filter { !$0.element.call.name.allSatisfy(\.isWhitespace) }
+        reply.toolCalls = named.prefix(ModelReply.mostCalls).map { index, streamed in
+            var call = streamed.call
             if call.id.isEmpty { call.id = "call_\(index)" }
-            if call.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { call.arguments = "{}" }
             return call
         }
         return reply
@@ -336,7 +377,7 @@ public final class OpenAIClient: ChatModel {
     /// Whether an error is the server refusing the `tools` field, not something else wrong with the request.
     static func rejectsTools(_ error: MasonError) -> Bool {
         guard let status = error.httpStatus, [400, 422, 500, 501].contains(status) else { return false }
-        let said = error.description.lowercased()
+        let said = (error.answer ?? error.description).lowercased()
         return said.contains("tool") || said.contains("function")
     }
 
@@ -400,41 +441,21 @@ public final class OpenAIClient: ChatModel {
     public func toolCallMarkers() async -> [CallMarkers] {
         let key = base.absoluteString + " " + endpoint.model
         if let known = OpenAIClient.windows.withLock({ OpenAIClient.knownMarkers[key] }) { return known }
-        var template = await fetchJSON(base.appendingPathComponent("props"))?["chat_template"] as? String
+        var template = await ask("props")?["chat_template"] as? String
         if template == nil {
-            template = await fetchJSON(base.appendingPathComponent("api/show"), body: ["model": endpoint.model, "name": endpoint.model])?["template"] as? String
+            template = await ask("api/show", body: ["model": endpoint.model, "name": endpoint.model])?["template"] as? String
         }
         let markers = template.map(ToolCallRecovery.markers(fromTemplate:)) ?? []
         OpenAIClient.windows.withLock { OpenAIClient.knownMarkers[key] = markers }
         return markers
     }
 
-    private func fetchJSON(_ url: URL, body: [String: Any]? = nil) async -> [String: Any]? {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
-        if let body {
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        }
-        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        return fetched.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    private func ask(_ path: String, body: [String: Any]? = nil) async -> [String: Any]? {
+        await ModelWeb.answer(endpoint, path, body: body).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     private func askContextWindow() async -> Int? {
-        var request = URLRequest(url: base.appendingPathComponent("props"))
-        request.timeoutInterval = 3
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        guard let fetched, let object = try? JSONSerialization.jsonObject(with: fetched) as? [String: Any] else { return nil }
+        guard let object = await ask("props") else { return nil }
         let settings = object["default_generation_settings"] as? [String: Any]
         let size = (settings?["n_ctx"] as? Int) ?? (object["n_ctx"] as? Int)
         return size.flatMap { $0 > 0 ? $0 : nil }
@@ -478,7 +499,7 @@ public final class OpenAIClient: ChatModel {
     func chatRequest(messages: [ChatMessage], tools: [ToolSpec]) throws -> URLRequest {
         var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
         request.httpMethod = "POST"
-        request.timeoutInterval = 600
+        request.timeoutInterval = OpenAIClient.silence
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(ModelPurpose.current, forHTTPHeaderField: ModelPurpose.header)
         if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
@@ -527,6 +548,10 @@ public final class OpenAIClient: ChatModel {
     /// The waits between tries after a drop: 1, 2, 4, 8 and 16 seconds. Tests shorten them.
     static var backoff: [TimeInterval] = [1, 2, 4, 8, 16]
 
+    /// How long the server may send nothing before Mason stops waiting. Its silence counts, not how long a reply takes
+    /// (docs/design/review-fixes.md §25). Tests shorten it.
+    static var silence: TimeInterval = 600
+
     /// A failure worth asking again: the connection dropped or the stream was cut off, a 5xx or a 429.
     static func isDrop(_ error: MasonError) -> Bool {
         if error.incomplete { return true }
@@ -542,16 +567,8 @@ public final class OpenAIClient: ChatModel {
 
     /// Model IDs the server lists, or nil when nothing answers there.
     public static func models(at url: String, key: String = "", timeout: TimeInterval = 2) async -> [String]? {
-        guard let base = try? ModelEndpoint.validated(url) else { return nil }
-        var request = URLRequest(url: base.appendingPathComponent("v1/models"))
-        request.timeoutInterval = timeout
-        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        let fetched: Data? = await withCheckedContinuation { continuation in
-            URLSession.shared.dataTask(with: request) { data, response, _ in
-                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
-            }.resume()
-        }
-        guard let data = fetched, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let data = await ModelWeb.answer(ModelEndpoint(url: url, model: "", key: key), "v1/models", timeout: timeout),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return (object["data"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
     }
 }
@@ -565,7 +582,7 @@ final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 600
+        configuration.timeoutIntervalForRequest = OpenAIClient.silence
         return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
     }()
 
@@ -575,6 +592,9 @@ final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         return remove ? streams.removeValue(forKey: task.taskIdentifier) : streams[task.taskIdentifier]
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(ModelWeb.redirected(request, from: task.originalRequest))
+    }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let stream = stream(dataTask) else { completionHandler(.cancel); return }
         stream.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
@@ -594,9 +614,12 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let onDelta: (ModelDelta) -> Void
     var assembler = StreamAssembler()
     var buffer = Data()
+    /// The beginning of what came in place of a reply.
     var errorBody = Data()
     var status = 0
     var retryAfter: TimeInterval?
+    /// When the server last sent something, or was asked.
+    var heard = Date()
     var failure: Error?
     var continuation: CheckedContinuation<ModelReply, Error>?
     var task: URLSessionDataTask?
@@ -614,6 +637,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 self.continuation = continuation
                 let task = session.dataTask(with: request)
                 self.task = task
+                heard = Date()
                 lock.unlock()
                 StreamRouter.shared.register(task, self)
                 if Task.isCancelled { task.cancel() }
@@ -627,45 +651,70 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        heard = Date()
         retryAfter = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap { TimeInterval($0.trimmingCharacters(in: .whitespaces)) }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard status == 200 else { if errorBody.count < 4000 { errorBody.append(data) }; return }
+        heard = Date()
+        if !assembler.received, errorBody.count < 4000 { errorBody.append(data) }
+        guard status == 200 else { return }
         buffer.append(data)
         // Lines are read with an index and the consumed part removed once, not shifted after every line.
         var start = buffer.startIndex
         defer { if start > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<start) } }
         while start < buffer.endIndex, let newline = buffer[start...].firstIndex(of: 0x0A) {
-            let line = String(decoding: buffer[start..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let line = buffer[start..<newline]
             start = buffer.index(after: newline)
-            do { for delta in try assembler.deltas(line: line) { onDelta(delta) } }
-            catch { failure = error; dataTask.cancel(); return }
+            do { try take(line) } catch { failure = error; dataTask.cancel(); return }
         }
+    }
+
+    /// Takes in one line of the stream, without its line break.
+    private func take(_ line: Data) throws {
+        let text = String(decoding: line, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        for delta in try assembler.deltas(line: text) { onDelta(delta) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let pending = continuation; continuation = nil; lock.unlock()
         guard let pending else { return }
         if let failure { pending.resume(throwing: failure); return }
-        if let error {
-            let code = (error as NSError).code
-            if code == NSURLErrorCancelled { pending.resume(throwing: CancellationError()); return }
+        let code = error.map { ($0 as NSError).code }
+        if code == NSURLErrorCancelled { pending.resume(throwing: CancellationError()); return }
+        do {
+            // The last line may lack only its line break: the reason why the server stopped, or the end of its reply.
+            if !buffer.isEmpty { try take(buffer) }
+            // A reason in place of the whole reply may stand on several lines.
+            if status == 200, !assembler.received, let reason = ServerWords.error(on: String(decoding: errorBody, as: UTF8.self)) { throw reason }
+        } catch let cut as MasonError where cut.incomplete {
+            // It stopped in the middle, which is said below.
+        } catch { pending.resume(throwing: error); return }
+        // A reply that has said it is over is whole, however the connection ended.
+        if let error, !assembler.ended {
+            // Silence is not a dropped connection: asking again would only wait as long once more.
+            if code == NSURLErrorTimedOut, Date().timeIntervalSince(heard) >= OpenAIClient.silence * 0.9 {
+                let minutes = max(1, Int((OpenAIClient.silence / 60).rounded()))
+                pending.resume(throwing: MasonError.unavailable("The model server sent nothing for \(minutes) minute\(minutes == 1 ? "" : "s"), so Mason stopped waiting. Partial output is incomplete."))
+                return
+            }
             var failed = MasonError.unavailable("The model server did not answer: \(error.localizedDescription)")
             // A connection that was there and went away, as opposed to no server at all.
             failed.connectionLost = [NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut].contains(code) || (status == 200 && assembler.received)
             pending.resume(throwing: failed)
             return
         }
+        // An answer that points to another computer isn't followed; it is the answer.
+        if status == 0 { status = (task.response as? HTTPURLResponse)?.statusCode ?? 0 }
         guard status == 200 else {
-            let detail = String(decoding: errorBody, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (detail.isEmpty ? "" : " " + String(detail.prefix(600))))
+            let answer = String(decoding: errorBody, as: UTF8.self), said = ServerWords.of(answer)
+            var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (said.isEmpty ? "" : " " + said))
+            failed.answer = answer
             failed.retryAfter = retryAfter
             pending.resume(throwing: failed)
             return
         }
-        if !buffer.isEmpty, let last = try? assembler.deltas(line: String(decoding: buffer, as: UTF8.self)) { last.forEach(onDelta) }
         if assembler.received, !assembler.ended {
             var cut = MasonError.unavailable("The model server's reply stopped before it ended.")
             cut.incomplete = true

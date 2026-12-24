@@ -1,8 +1,8 @@
 #include "bundles.hpp"
+#include "rx.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 #include <set>
 
 namespace mason::bundles {
@@ -10,7 +10,7 @@ namespace mason::bundles {
 namespace {
 
 constexpr size_t kMaxFiles = 200, kMaxBytes = 8 * 1024 * 1024;
-const std::regex kName("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
+const rx::regex kName("^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$");
 
 fs::path root(const fs::path& home) { return home / "bundles"; }
 
@@ -28,10 +28,10 @@ std::optional<InstalledBundle> manifest(const fs::path& folder) {
     std::error_code failure;
     const fs::path file = folder / "bundle.json";
     if (!fs::is_regular_file(file, failure) || fs::file_size(file, failure) > 64 * 1024) return std::nullopt;
-    const json value = json::parse(read_file(file), nullptr, false);
+    const json value = outside_json(read_file(file));
     if (!value.is_object()) return std::nullopt;
     InstalledBundle found{value.value("name", ""), value.value("version", ""), value.value("description", ""), folder};
-    if (!std::regex_match(found.name, kName) || !std::regex_match(found.version, std::regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$"))) return std::nullopt;
+    if (!rx::regex_match(found.name, kName) || !rx::regex_match(found.version, rx::regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$"))) return std::nullopt;
     if (utf8_length(found.description) > 300) found.description = utf8_prefix(found.description, 300);
     return found;
 }
@@ -41,10 +41,10 @@ std::vector<std::string> files_in(const fs::path& folder) {
     std::vector<std::string> found = {"bundle.json"};
     if (fs::exists(folder / "mcp.json")) found.push_back("mcp.json");
     for (const std::string& skill : names_in(folder / "skills")) {
-        if (std::regex_match(skill, kName) && fs::exists(folder / "skills" / skill / "SKILL.md")) found.push_back("skills/" + skill + "/SKILL.md");
+        if (rx::regex_match(skill, kName) && fs::exists(folder / "skills" / skill / "SKILL.md")) found.push_back("skills/" + skill + "/SKILL.md");
     }
     for (const std::string& document : names_in(folder / "docs")) {
-        if (markdown(document) && std::regex_match(document, std::regex("^[A-Za-z0-9][A-Za-z0-9 ._-]{0,80}$"))) found.push_back("docs/" + document);
+        if (markdown(document) && rx::regex_match(document, rx::regex("^[A-Za-z0-9][A-Za-z0-9 ._-]{0,80}$"))) found.push_back("docs/" + document);
     }
     size_t total = 0;
     for (const std::string& path : found) {
@@ -146,7 +146,7 @@ std::vector<McpServer> servers(const InstalledBundle& bundle) {
 }
 
 std::vector<std::string> add_servers(const InstalledBundle& bundle, const fs::path& home) {
-    std::vector<McpServer> registered = mcp::all(home);
+    std::vector<McpServer> registered = mcp::to_change(home);
     std::vector<std::string> added;
     for (McpServer server : servers(bundle)) {
         if (std::any_of(registered.begin(), registered.end(), [&](const McpServer& existing) { return existing.name == server.name; })) continue;
@@ -165,7 +165,7 @@ std::vector<Definition> skills(const fs::path& home) {
         for (const std::string& skill : names_in(bundle.folder / "skills")) {
             std::error_code failure;
             const fs::path file = bundle.folder / "skills" / skill / "SKILL.md";
-            if (!std::regex_match(skill, kName) || !fs::is_regular_file(file, failure) || fs::file_size(file, failure) > 256 * 1024) continue;
+            if (!rx::regex_match(skill, kName) || !fs::is_regular_file(file, failure) || fs::file_size(file, failure) > 256 * 1024) continue;
             found.push_back(customization::parse(skill, read_file(file), "bundle " + bundle.name + " " + bundle.version));
         }
     }

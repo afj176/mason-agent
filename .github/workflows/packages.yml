@@ -21,7 +21,11 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    # GitHub is short of Apple silicon Macs, and a job that gets none is given up after 15 minutes. try-again.yml starts
+    # it again; from the third try on it asks for an Intel Mac, a separate and less busy pool. Both build the same
+    # universal app.
+    runs-on: ${{ github.run_attempt > 2 && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 60
     env:
       REQUESTED: ${{ inputs.version }}
     steps:
@@ -56,6 +60,7 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       REQUESTED: ${{ inputs.version }}
     steps:

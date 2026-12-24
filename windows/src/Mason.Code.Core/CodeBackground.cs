@@ -38,8 +38,8 @@ public static partial class CodeBackground
         return (stem.Length == 0 ? "run" : stem) + "-" + Guid.NewGuid().ToString("N")[..4];
     }
 
-    static async Task<string> Git(string folder, IEnumerable<string> args, CancellationToken ct, int seconds = 60) =>
-        await CodeOwnedHelper.Run(CodeCommand.ResolveExecutable("git", folder), args, "", folder, ct, seconds);
+    static Task<string> Git(string folder, IEnumerable<string> args, CancellationToken ct, int seconds = 60, GitUse use = GitUse.Look) =>
+        CodeOwnGit.Ask(folder, args, ct, seconds: seconds, use: use);
 
     /// <summary>Whether the folder is a Git checkout with at least one commit, which a worktree needs.</summary>
     public static async Task<bool> IsRepository(string project, CancellationToken ct)
@@ -57,7 +57,7 @@ public static partial class CodeBackground
     {
         var root = new CodeWorkspace(project).Root;
         if (!Directory.Exists(Path.Combine(root, ".git"))) await Git(root, ["init", "--quiet"], ct);
-        await Git(root, ["add", "--all"], ct, 120);
+        await Git(root, ["add", "--all"], ct, 120, GitUse.Add);
         await Git(root, ["-c", "user.name=Mason", "-c", "user.email=mason@localhost", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "Starting point for Mason background runs"], ct, 120);
     }
 
@@ -101,7 +101,7 @@ public static partial class CodeBackground
         {
             Running when status.WaitingFor is { Length: > 0 } model => "Waiting for " + model + " to be free",
             Running or WaitingForGpu => state + " · step " + status.Step + " · Mason caught " + status.Caught,
-            NeedsOk => NeedsOk + (status.Decision is { } waiting ? " · " + waiting.Approval.Description.ReplaceLineEndings(" ") : ""),
+            NeedsOk => NeedsOk + (status.Decision is { } waiting ? " · " + CodeVisible.Line(waiting.Approval.Description) : ""),
             Done => Done + " · " + FilesChanged(),
             _ => state + (CodeRunEnding.Look(status.Ending)?.Headline is { } headline ? " · " + headline : "") + (status.Detail.Length > 0 ? " · " + status.Detail.ReplaceLineEndings(" ") : "")
         };
@@ -113,7 +113,7 @@ public static partial class CodeBackground
         return status with
         {
             Step = session.Turns.Skip(firstTurn).Count(t => t.Role == "assistant"), Caught = session.Caught.Count,
-            Files = session.Changes.Count(c => !c.Restored && c.AfterHash.Length > 0)
+            Files = session.Changes.Count(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing))
         };
     }
 
@@ -155,6 +155,9 @@ public static partial class CodeBackground
     /// Returns the sessions that were added or changed.</summary>
     public static IReadOnlyList<CodeSession> Sync(CodeStore store, LocalTasks tasks, string? project = null) => Apply(store, ReadUpdates(store, tasks, project));
 
+    /// <summary>Said when a run is opened whose session is gone.</summary>
+    public const string SessionDeleted = "You deleted this run's session.";
+
     /// <summary>One background run's newest journal, read by <see cref="ReadUpdates"/> and copied by <see cref="Apply"/>.</summary>
     public sealed record Update(Guid Task, Guid Session, LocalTaskSpec Spec, LocalTaskStatus Status, CodeSession Journal, (DateTime, long)? Stamp, bool HomeExists);
 
@@ -176,7 +179,7 @@ public static partial class CodeBackground
                 if (status.Session is not { } sessionId) continue;
                 // A settled mirror is an ordinary session: its index row says so without reading it.
                 var row = store.IndexRow(sessionId);
-                if (row is { BackgroundSettled: true }) continue;
+                if (row is { BackgroundSettled: true } || tasks.IsSessionDeleted(id)) continue;
                 // harness-speed §9: a running worker whose journal file has not changed since the last copy is skipped
                 // without reading it (the file's write time and length, not its contents).
                 var stamp = Stamp(tasks, sessionId, id);
@@ -234,6 +237,13 @@ public static partial class CodeBackground
         return touched;
     }
 
+    /// <summary>How many background runs work or wait for an OK now, in any project. An open terminal is no run.</summary>
+    public static int AtWork(LocalTasks tasks) => tasks.Everything().Count(id =>
+    {
+        try { return tasks.Spec(id).Terminal == null && tasks.Status(id).Active; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
+    });
+
     /// <summary>B5: tells the user when a background run needs an OK or is done, once per change. The first poll only
     /// learns the current states, so opening Mason does not repeat old news.</summary>
     public sealed class Watcher(LocalTasks tasks, Action<Guid, string> notify)
@@ -269,46 +279,22 @@ public static partial class CodeBackground
     public static async Task<BackgroundFile[]> Files(LocalTaskSpec spec, CodeSession? session, CancellationToken ct)
     {
         if (spec.Origin is not { } origin || spec.Branch == null)
-            return (session?.Changes ?? []).Where(c => !c.Restored && c.AfterHash.Length > 0).Select(c =>
+            return (session?.Changes ?? []).Where(c => !c.Restored && (c.AfterHash.Length > 0 || c.AfterMissing)).Select(c =>
             {
                 var rows = CodeProtocol.Diff(c.Before, c.After).ToArray();
                 return new BackgroundFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'), 0);
             }).ToArray();
-        var fork = new CodeWorkspace(spec.Workspace);
-        var files = new List<BackgroundFile>();
-        foreach (var path in await CodeExperiment.Changed(fork, origin, ct))
-        {
-            var hunks = await CodeExperiment.Hunks(fork, origin, path, ct);
-            int added = 0, removed = 0;
-            foreach (var hunk in hunks)
-                foreach (var line in hunk.Patch.ReplaceLineEndings("\n").Split('\n').SkipWhile(l => !l.StartsWith("@@", StringComparison.Ordinal) && !hunk.Title.StartsWith("Whole", StringComparison.Ordinal)))
-                {
-                    if (line.StartsWith("+++", StringComparison.Ordinal) || line.StartsWith("---", StringComparison.Ordinal)) continue;
-                    if (line.StartsWith('+')) added++; else if (line.StartsWith('-')) removed++;
-                }
-            files.Add(new(path, added, removed, hunks.Length));
-        }
-        return files.ToArray();
+        return await CodeExperiment.Counted(new CodeWorkspace(spec.Workspace), origin, ct);
     }
 
-    /// <summary>B5: copies the chosen files' changes from the worktree into the project, hunk by hunk. Returns one line per
-    /// file: "Applied PATH" or "Not applied: PATH · why".</summary>
+    /// <summary>B5: copies the chosen files' changes from the worktree into the project. A file is written only when all its
+    /// changes fit (review-fixes.md §24). Returns one line per file: "Applied PATH" or "Not applied: PATH · why".</summary>
     public static async Task<string[]> Apply(LocalTaskSpec spec, IEnumerable<string> paths, CancellationToken ct)
     {
         if (spec.Origin is not { } origin || spec.Branch == null) throw new InvalidOperationException("This run edited the project folder directly, so there is nothing to apply.");
-        var fork = new CodeWorkspace(spec.Workspace);
-        var results = new List<string>();
-        foreach (var path in paths)
-        {
-            try
-            {
-                var hunks = await CodeExperiment.Hunks(fork, origin, path, ct);
-                foreach (var hunk in hunks) await CodeExperiment.Apply(fork, origin, path, hunk.Id, ct);
-                results.Add("Applied " + path);
-            }
-            catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException) { results.Add("Not applied: " + path + " · " + e.Message.Split('\n')[0]); }
-        }
-        return results.ToArray();
+        var chosen = paths.ToArray();
+        var left = await CodeExperiment.ApplyFiles(new CodeWorkspace(spec.Workspace), origin, chosen, ct);
+        return chosen.Select((path, i) => left[i] is { } why ? "Not applied: " + why.Message : "Applied " + path).ToArray();
     }
 
     /// <summary>B5: removes the run's worktree, its branch and the worktree's undo snapshots (the user confirmed first),
@@ -340,13 +326,9 @@ public static partial class CodeBackground
     }
     public static void RememberRunsInFolder(string dataHome, string project)
     {
-        string[] known = [];
-        try { if (File.Exists(Choices(dataHome))) known = JsonSerializer.Deserialize<string[]>(File.ReadAllText(Choices(dataHome))) ?? []; } catch (JsonException) { }
+        var known = CodeSavedFile.ReadOrPutAside<string[]>(Choices(dataHome)) ?? [];
         if (known.Contains(project, StringComparer.OrdinalIgnoreCase)) return;
-        Directory.CreateDirectory(dataHome);
-        var temp = Choices(dataHome) + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(known.Append(project).TakeLast(256).ToArray()));
-        File.Move(temp, Choices(dataHome), true);
+        ModelRecords.WriteAtomic(Choices(dataHome), JsonSerializer.Serialize(known.Append(project).TakeLast(256).ToArray()));
     }
 
     /// <summary>/bg apply's answer: "a" (or "all") is every file, numbers pick files, anything else applies nothing.</summary>
@@ -376,13 +358,14 @@ public static partial class CodeBackground
         "/bg                  This project's background runs, newest first\n" +
         "/bg REQUEST          Run a request in the background, in its own worktree\n" +
         "/bg --same-folder REQUEST   The same, editing the project folder directly\n" +
-        "/bg allow N [C]      Allow what run N is waiting on, or pick choice C of its question (deny: /bg deny N)\n" +
+        "/bg allow N          Allow what run N is waiting on; /bg allow 1 2 answers both (deny: /bg deny N)\n" +
+        "/bg pick N C         Pick choice C of the question run N asks\n" +
         "/bg open N           Watch run N, or see what it did\n" +
         "/bg apply N          Review run N's files and apply all or some of them\n" +
         "/bg discard N        Remove run N's worktree and branch\n" +
-        "/bg stop N           Stop run N";
+        "/bg stop N           Stop run N, or an open terminal";
 
-    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices needs the
+    /// <summary>/bg allow, deny and pick, and /task allow|deny: answers a waiting approval. A question with choices needs the
     /// choice's number to allow; deny picks its last choice, which keeps things as they are. Returns what was answered.</summary>
     public static string Answer(LocalTasks tasks, Guid id, TaskDecision waiting, bool allow, string? choice, string example)
     {
@@ -409,15 +392,22 @@ public static partial class CodeBackground
     public static string ListText(LocalTasks tasks, string project)
     {
         var runs = List(tasks, project);
-        if (runs.Length == 0) return "No background runs in this project. /bg REQUEST starts one.";
+        var terminals = OpenTerminals(tasks, project);
+        if (runs.Length + terminals.Length == 0) return "No background runs in this project. /bg REQUEST starts one.";
         var lines = new List<string>();
         for (int i = 0; i < runs.Length; i++)
         {
             var spec = tasks.Spec(runs[i]); var status = tasks.Status(runs[i]);
             lines.Add($"{i + 1,2}  {spec.Name}");
             lines.Add("    " + Line(status) + (spec.Branch != null ? " · in worktree " + spec.Branch : spec.Warning != null ? " · " + spec.Warning : ""));
-            if (State(status) == NeedsOk) lines.Add($"    /bg allow {i + 1} or /bg deny {i + 1}");
+            if (State(status) == NeedsOk) lines.Add("    " + HowToAnswer(i + 1, status));
             else if (State(status) == Done && spec.Branch != null) lines.Add($"    /bg apply {i + 1} reviews and applies its files · /bg discard {i + 1} removes it");
+        }
+        for (int i = 0; i < terminals.Length; i++)
+        {
+            int n = runs.Length + i + 1;
+            lines.Add($"{n,2}  {ListName(tasks.Spec(terminals[i]))}");
+            lines.Add($"    Open terminal · {Running} · /bg stop {n} stops it");
         }
         return string.Join("\n", lines);
     }

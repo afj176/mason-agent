@@ -65,7 +65,7 @@ internal sealed partial class Interactive
                     var folder = Path.GetFullPath(value);
                     if (!Directory.Exists(folder)) throw new ArgumentException("Choose an existing folder.");
                     HubFormat.NoLinks(folder);
-                    Store.Write("model-download-settings.json", Downloads() with { Folder = folder });
+                    Store.Write("model-download-settings.json", (Store.ToChange<DownloadSettings>("model-download-settings.json") ?? Downloads()) with { Folder = folder });
                     break;
                 default: throw new ArgumentException("Use /models folders [add PATH | remove PATH | downloads PATH | common on|off].");
             }
@@ -99,7 +99,7 @@ internal sealed partial class Interactive
             var task = Task.Run(() => work(stop.Token, text => detail = text));
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Term.Clip(detail.ReplaceLineEndings(" "), Math.Max(20, Term.Width - 34))}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to cancel");
                 await Task.Delay(80);
             }
@@ -195,13 +195,8 @@ internal sealed partial class Interactive
     }
     IEnumerable<ModelLocation> ReadyDownloads()
     {
-        try
-        {
-            var path = Path.Combine(host, "model-downloads.json");
-            if (!File.Exists(path)) return [];
-            return (JsonSerializer.Deserialize<List<ModelDownload>>(File.ReadAllText(path)) ?? []).Where(j => j.State == "Ready in library").Select(j => new ModelLocation("Downloaded · " + j.Repository, j.Folder)).ToArray();
-        }
-        catch (Exception e) when (e is JsonException or IOException or ArgumentException) { return []; }
+        try { return (CodeSavedFile.Read<List<ModelDownload>>(Path.Combine(host, "model-downloads.json"), "The downloads") ?? []).Where(j => j.State == "Ready in library").Select(j => new ModelLocation("Downloaded · " + j.Repository, j.Folder)).ToArray(); }
+        catch (Exception e) when (e is IOException or ArgumentException) { return []; }
     }
 
     /// <summary>"/models start NUMBER|NAME [16k|1m] [cpu|gpu] [--alongside]". Without a size the picker opens; a typed size that is too big for the card asks how it should fit.</summary>
@@ -243,14 +238,14 @@ internal sealed partial class Interactive
         if (gpu == false && advanced) throw new ArgumentException("GPU cache and layer settings require GPU compute.");
         // Placed by hand (--kv, --gpu-layers or cpu), else by Mason: the size typed, the one that loaded last time, or the best fit.
         bool byHand = advanced || gpu == false;
-        var record = RecordOf(model); int best = ModelsCard.Best(Tiles(model, reading, record), record).Tokens;
+        var record = RecordOf(model); var tiles = Tiles(model, reading, record); int best = ModelsCard.Best(tiles, record).Tokens;
         var start = StartSetup(model, reading, context, fresh: gpu == true);
         if (byHand) start = new LaunchPreset(context ?? start.Context, gpu != false, CachePlan.Parse(kv, layers, null, raw?.Blocks ?? 0)) { ByHand = true };
         if (gguf && !start.ByHand && ModelsCard.Problem(reading.Sample, raw, start.Context) is { } problem)
             Term.Line("  " + Term.Paint(Term.Yellow, "▲ " + problem.Title + ". " + problem.Text) + (problem.Backend != null ? Term.Paint(Term.Dim, " /models runtime gets it.") : ""));
         if (setup || preview || advanced)
         {
-            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), reading.Sample?.SystemFreeGiB)) Term.Line("  " + line);
+            foreach (var line in ModelsCard.Plan(name, start, best, raw, reading.Sample, record, gguf, HistoryOf(model, start, reading), reading.Sample?.SystemFreeGiB, tiles.FirstOrDefault(t => t.Tokens == best)?.LargerFits != true)) Term.Line("  " + line);
             if (start is { Gpu: true, ByHand: true } && raw != null) Term.Line(Term.Paint(Term.Dim, "  " + (start.Cache ?? new()).Explain(raw)));
             if (preview || (setup && !Term.Interactive)) return;
             var stops = Stops(model, alongside);
@@ -367,12 +362,8 @@ internal sealed partial class Interactive
         if (takesOver)
         {
             Use(live);
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(LastModelFile)!);
-                File.WriteAllText(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, ran.Gpu, ran.Context, ran.Gpu ? ran.Cache : null)));
-            }
-            catch (IOException) { /* Remembering the choice is a convenience; the model is already running. */ }
+            try { ModelRecords.WriteAtomic(LastModelFile, JsonSerializer.Serialize(new LastModel(model.Path, ran.Gpu, ran.Context, ran.Gpu ? ran.Cache : null))); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* Remembering the choice is a convenience; the model is already running. */ }
         }
         Term.Line("  " + Term.Paint(Term.Green, "✓ Ready") + Term.Paint(Term.Dim, " · " + live.Profile.Endpoint.Replace("http://", "").TrimEnd('/') + " · ")
             + (takesOver ? (conversation == null ? "this session now codes with " : "this chat now uses ") + name : name + " is loaded beside " + NameOf(profile!) + ". /model " + name + " uses it") + Term.Paint(Term.Dim, " · stops when you leave mason"));
@@ -399,7 +390,7 @@ internal sealed partial class Interactive
             var task = Task.Run(() => work(stop.Token, _ => { }, phase => stage = (int)phase));
             while (!task.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
+                if (EscapePressed()) stop.Cancel();
                 frame++;
                 Term.Status(Line(false) + $"      {clock.Elapsed:m\\:ss} · esc cancels");
                 await Task.Delay(80);
@@ -593,7 +584,7 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, ModelsPage.PicksFootnote));
         if (!Term.Interactive) return;
         Term.Write("  Download which? Type a number, or press Enter to skip: ");
-        var answer = Console.ReadLine()?.Trim();
+        var answer = AnswerLine()?.Trim();
         if (!int.TryParse(answer, out var number) || number < 1 || number > picks.Length) return;
         var choice = picks[number - 1];
         await DownloadVariant(hub, options.First(o => o.Option == choice).Repository, choice.Variant);
@@ -616,9 +607,10 @@ internal sealed partial class Interactive
     /// installer runs once this session has ended, so the session ends here and mason is started again after.</summary>
     async Task<bool> UpdateCommand(string rest)
     {
+        var zipFolder = CodeUpdates.ZipCopy(AppContext.BaseDirectory) ? AppContext.BaseDirectory : null;
         if (!rest.Trim().Equals("install", StringComparison.OrdinalIgnoreCase))
         {
-            Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion(), canInstall: true));
+            Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion(), canInstall: true, zipFolder: zipFolder));
             return true;
         }
         var current = CodeUpdates.CurrentVersion();
@@ -629,14 +621,10 @@ internal sealed partial class Interactive
             Term.Line(state.Latest == null ? "  Could not reach GitHub to check for updates. This is Mason " + current + "." : "  Mason " + current + " is the latest release.");
             return true;
         }
-        var program = AppContext.BaseDirectory;
-        if (CodeUpdates.Portable(program) || CodeUpdates.Portable(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(program)) ?? program))
-        {
-            Term.Line($"  This is a portable copy, so it has no installer. Mason {latest} is on its release page: {state.Url}");
-            return true;
-        }
+        if (zipFolder != null) { Lines($"Mason {latest} is available: {state.Url}\n" + CodeUpdates.ZipSteps(latest, zipFolder)); return true; }
         if (CodeUpdates.SetupAsset(state) is not { } setup) { Term.Line(Term.Paint(Term.Yellow, $"  Mason {latest} has no Windows installer yet. Its release page: {state.Url}")); return true; }
         if (Mutex.TryOpenExisting(@"Local\MasonAgent.Desktop.App", out var open)) { open.Dispose(); Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open. Close it first (or update from its sidebar card), then run /update install again.")); return true; }
+        if (CodeUpdateWait.InTheWay(CodeBackground.AtWork(new LocalTasks(host))) is { } works) { Term.Line(Term.Paint(Term.Yellow, "  " + works)); return true; }
         Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", checked against the release"));
         if (!Confirm("Download and install it? This session ends while it installs.")) return true;
         string path;
@@ -672,8 +660,8 @@ internal sealed partial class Interactive
         try
         {
             LastModel? last = null;
-            try { if (File.Exists(LastModelFile)) last = JsonSerializer.Deserialize<LastModel>(File.ReadAllText(LastModelFile)); }
-            catch (Exception e) when (e is JsonException or IOException) { }
+            try { last = CodeSavedFile.Read<LastModel>(LastModelFile, "The model used last"); }
+            catch (IOException) { }
             if (last != null && File.Exists(last.Path))
             {
                 var again = (await Task.Run(() => ModelDiscovery.Scan([new ModelLocation("Last used", Path.GetDirectoryName(last.Path)!)], CancellationToken.None))).Models
@@ -697,7 +685,7 @@ internal sealed partial class Interactive
             Term.Line("  No model is running. Models on this computer:");
             for (int i = 0; i < choices.Length; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, Term.Clip(choices[i].Name, 60))}" + Term.Paint(Term.Dim, $"  {choices[i].Size}"));
             Term.Write("  Start which? Type a number, or press Enter to skip: ");
-            var answer = Console.ReadLine()?.Trim();
+            var answer = AnswerLine()?.Trim();
             if (int.TryParse(answer, out var number) && number >= 1 && number <= choices.Length) { var chosen = choices[number - 1]; var reading = await ReadMemory([chosen]); if (Picker(chosen, reading, StartSetup(chosen, reading)) is { } pick) await StartModel(chosen, pick, reading); }
             else Term.Line(Term.Paint(Term.Dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server."));
         }

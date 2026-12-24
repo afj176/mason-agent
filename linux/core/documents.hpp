@@ -10,7 +10,7 @@ std::string kind_of(const std::string& path);
 /// An image as a data: address.
 std::string data_url(const std::string& path, const std::string& bytes);
 /// A PDF's text, from pdftotext when it is installed. Throws Error saying what to install otherwise.
-std::string pdf_text(const std::string& file, const CancelToken& cancel);
+std::string pdf_text(const std::string& file, const std::string& project, const CancelToken& cancel);
 /// A notebook's cells as text: each cell's kind, its source, and the text of its outputs.
 std::string notebook_text(const std::string& bytes);
 

@@ -64,18 +64,26 @@ internal static class CodeIsolatedBrowser
         return await Visit(browser,scope,path,1280,act,deadline.Token,live,scriptErrors,console);
     }
 
-    internal static Task<IBrowser> Launch(IPlaywright driver)
+    /// <summary>What a visit says when the page went to another site: only the project's own pages are read.</summary>
+    internal const string Left = "The page navigated away from the project.";
+
+    /// <summary>Checks put another program in Edge's place.</summary>
+    internal static string? Program { get; set; }
+    internal static async Task<IBrowser> Launch(IPlaywright driver)
     {
-        var edge = new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles }
+        var edge = Program ?? new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles }
             .Select(folder => Path.Combine(Environment.GetFolderPath(folder), "Microsoft", "Edge", "Application", "msedge.exe")).FirstOrDefault(File.Exists)
             ?? throw new FileNotFoundException("Microsoft Edge is required to open a page in the isolated browser.");
-        return driver.Chromium.LaunchAsync(new() { ExecutablePath = edge, Headless = true, ChromiumSandbox = true, Timeout = 15000,
+        var options = new BrowserTypeLaunchOptions { ExecutablePath = edge, Headless = true, ChromiumSandbox = true, Timeout = 15000,
             Args = ["--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-quic", "--disable-features=ExternalProtocolDialogShowAlwaysOpenCheckbox",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--proxy-server=http://discard.invalid:9", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND",
                 // WebGL draws in software, the same on every computer. Without a GPU (a VM, a CI runner) Edge otherwise
                 // falls back to Windows' WARP renderer, which leaves a WebGL canvas one colour, so a page that draws
                 // would be reported as blank. Only the project's own pages are opened here, offline.
-                "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+                "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] };
+        try { return await driver.Chromium.LaunchAsync(options); }
+        // Its own words are about a closed page, with the whole command line under them.
+        catch (Exception e) when (e is PlaywrightException or TimeoutException) { throw new IOException("Microsoft Edge could not be started, so the page was not opened.", e); }
     }
 
     /// <summary>One visit of a page in a fresh offline context at the given width.</summary>
@@ -158,21 +166,27 @@ internal static class CodeIsolatedBrowser
         if(console!=null)page.Console+=(_,message)=>{if(message.Type=="warning" && message.Text.Contains("sandbox attribute",StringComparison.Ordinal))return;lock(console)if(console.Count<40)console.Add(message.Type+": "+(message.Text.Length>300?message.Text[..300]+"…":message.Text));};
         page.Popup += (_, _) => Record("Unexpected popup in the isolated browser.");
         page.SetDefaultTimeout(2200);
+        string? stuck=null;
+        await using var watch=new CodePageWatch(page,runtime,said=>stuck=said);
         try { await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.Load, Timeout = 15000 }); }
         catch(PlaywrightException e) when(errors.TryPeek(out var cause)) {
             throw new InvalidDataException("Page load failed: "+cause,e);
         }
         void ThrowPageErrors()
         {
+            if(stuck!=null)throw new InvalidDataException(stuck);
             if(scriptFailure!=null)throw new InvalidDataException(scriptFailure);
             if (errors.TryPeek(out var error)) throw new InvalidDataException(error);
         }
         if(scriptErrors==null)ThrowPageErrors();
         string observed;
         try { observed=await act(page,ct); }
-        catch(Exception) when(scriptErrors==null && !ct.IsCancellationRequested && scriptFailure!=null) { throw new InvalidDataException(scriptFailure); }
-        if (page.Url != url && (!Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin)) throw new InvalidDataException("The page navigated away from the project.");
+        catch(Exception) when(scriptErrors==null && !ct.IsCancellationRequested && (stuck??scriptFailure)!=null) { throw new InvalidDataException(stuck??scriptFailure); }
+        bool away = page.Url != url && (!Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin);
+        if (away && scriptErrors == null) throw new InvalidDataException(Left);
+        if (away) scriptErrors!.Add(Left);
         if(scriptErrors!=null){
+            if(stuck!=null)scriptErrors.Add(stuck);
             scriptErrors.AddRange(allScript.Distinct().Take(20));
             scriptErrors.AddRange(errors.Where(e=>allScript.IsEmpty || !e.StartsWith("JavaScript error",StringComparison.Ordinal)));
         }

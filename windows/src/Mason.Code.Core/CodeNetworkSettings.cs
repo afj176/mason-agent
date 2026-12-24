@@ -15,29 +15,30 @@ public static class CodeNetworkSettings
     public const string Notice = "Web pages are read over HTTPS from public hosts only. Every new host asks first.";
 
     static string File_(string root) => Path.Combine(root, "network.json");
+    const string ComputerWhat = "The internet setting of this computer";
+    sealed record Saved(string? Mode);
+    static readonly JsonSerializerOptions AsSaved = new(JsonSerializerDefaults.Web);
     static string ChatFile(string root) => Path.Combine(root, "chat-hosts.json");
+    const string ChatWhat = "The sites always allowed in Chat";
 
+    /// <summary>The computer's setting. While its file can't be read it counts as off, because "off" may be what it says
+    /// (docs/design/review-fixes.md §26).</summary>
     public static CodeNetworkMode Computer(string root)
     {
-        try
-        {
-            var path = File_(root);
-            if (!File.Exists(path) || new FileInfo(path).Length > 4096) return CodeNetworkMode.Default;
-            using var json = JsonDocument.Parse(File.ReadAllText(path));
-            return (json.RootElement.TryGetProperty("mode", out var mode) ? mode.GetString() : null) == "offline" ? CodeNetworkMode.Off : CodeNetworkMode.Default;
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { return CodeNetworkMode.Default; }
+        try { return CodeSavedFile.Read<Saved>(File_(root), ComputerWhat, AsSaved)?.Mode is "offline" or "off" ? CodeNetworkMode.Off : CodeNetworkMode.Default; }
+        catch (IOException) { return CodeNetworkMode.Off; }
     }
+
+    /// <summary>Why the internet counts as off although nobody may have chosen that, or null.</summary>
+    public static string? ComputerProblem(string root) => CodeSavedFile.Problem<Saved>(File_(root), ComputerWhat, AsSaved);
 
     /// <summary>Saves the computer's setting; Default removes it, so the computer is back to the default.</summary>
     public static void SetComputer(string root, CodeNetworkMode mode)
     {
         var path = File_(root);
+        CodeSavedFile.ToChange<Saved>(path, ComputerWhat, AsSaved);
         if (mode != CodeNetworkMode.Off) { if (File.Exists(path)) File.Delete(path); return; }
-        Directory.CreateDirectory(root);
-        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new { mode = "offline" }));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(path, JsonSerializer.Serialize(new { mode = "offline" }));
     }
 
     /// <summary>The settings in the order the app lists them.</summary>
@@ -64,7 +65,7 @@ public static class CodeNetworkSettings
         CodeApprovalRules.Add(root, workspace, new("network", CodeNetworkPolicy.Host(host, 443), true, DateTimeOffset.UtcNow));
 
     public static void Forget(string root, string workspace, string host) =>
-        CodeApprovalRules.Save(root, workspace, CodeApprovalRules.Load(root, workspace).Where(r => !(r.Tool == "network" && r.Subject.Equals(host, StringComparison.OrdinalIgnoreCase))));
+        CodeApprovalRules.Save(root, workspace, CodeApprovalRules.ToChange(root, workspace).Where(r => !(r.Tool == "network" && r.Subject.Equals(host, StringComparison.OrdinalIgnoreCase))));
 
     /// <summary>Chat's computer-wide always-allowed hosts.</summary>
     public static SortedSet<string> ChatHosts(string root)
@@ -78,15 +79,15 @@ public static class CodeNetworkSettings
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(StringComparer.Ordinal); }
     }
 
+    /// <summary>Why Chat's list is empty although something is saved, or null.</summary>
+    public static string? ChatHostsProblem(string root) => CodeSavedFile.Problem<string[]>(ChatFile(root), ChatWhat);
+
     public static void SetChatHost(string root, string host, bool allowed)
     {
-        var hosts = ChatHosts(root);
+        var hosts = new SortedSet<string>((CodeSavedFile.ToChange<string[]>(ChatFile(root), ChatWhat) ?? []).OfType<string>().Select(h => h.ToLowerInvariant()), StringComparer.Ordinal);
         if (allowed) { if (hosts.Count >= 200) throw new InvalidOperationException("Chat can always allow up to 200 hosts."); hosts.Add(CodeNetworkPolicy.Host(host, 443)); }
         else hosts.Remove(host.ToLowerInvariant());
-        Directory.CreateDirectory(root);
-        var path = ChatFile(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(hosts.ToArray()));
-        File.Move(temp, path, true);
+        ModelRecords.WriteAtomic(ChatFile(root), JsonSerializer.Serialize(hosts.ToArray()));
     }
 
     static string Name(CodeNetworkMode mode) => mode == CodeNetworkMode.Off ? "off" : "ask";
@@ -113,9 +114,10 @@ public static class CodeNetworkSettings
         }
         var said = "This session: " + Describe(session.Network);
         if (session.Network != CodeNetworkMode.Off) said += " An answer lasts for that request; Always keeps a host for this project.";
-        said += "\nThe computer's setting is " + Name(Computer(root)) + ".";
-        var allowed = AlwaysAllowed(root, session.Workspace);
+        said += "\n" + (ComputerProblem(root) is { } unread ? unread + " It counts as off." : "The computer's setting is " + Name(Computer(root)) + ".");
+        var allowed = AlwaysAllowed(root, CodeApprovalRules.Home(session));
         if (allowed.Count > 0) said += "\nAlways allowed in this project: " + string.Join(", ", allowed);
+        if (CodeApprovalRules.Read(root, CodeApprovalRules.Home(session)).Problem is { } problem) said += "\n" + problem;
         return said;
     }
 
@@ -125,7 +127,8 @@ public static class CodeNetworkSettings
         var word = rest.Trim().ToLowerInvariant();
         if (word is "ask" or "web" or "off" or "default") SetComputer(root, word == "off" ? CodeNetworkMode.Off : CodeNetworkMode.Default);
         else if (word.Length > 0) return "/network computer ask       New sessions and Chat: web tools ask (the default)\n/network computer off       New sessions and Chat have no web tools\n/network computer default   Back to ask";
-        return "On this computer, new sessions start with: " + Describe(Computer(root)) + (Computer(root) == CodeNetworkMode.Off ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+        return (ComputerProblem(root) is { } unread ? unread + " It counts as off, so new sessions and Chat have no web tools."
+            : "On this computer, new sessions start with: " + Describe(Computer(root)) + (Computer(root) == CodeNetworkMode.Off ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.")) +
             "\nThe web tools reach only HTTPS on public hosts: not this computer, not your local network, not plain HTTP.";
     }
 }

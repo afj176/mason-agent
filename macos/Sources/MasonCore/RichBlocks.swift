@@ -34,7 +34,7 @@ public struct ChartSpec: Codable, Equatable, Sendable {
         title = (try? box.decode(String.self, forKey: .title)) ?? ""
         // x may be strings or numbers.
         if let strings = try? box.decode([String].self, forKey: .x) { x = strings }
-        else if let numbers = try? box.decode([Double].self, forKey: .x) { x = numbers.map { $0 == $0.rounded() ? String(Int($0)) : String($0) } }
+        else if let numbers = try? box.decode([Double].self, forKey: .x) { x = numbers.map { number in number == number.rounded() ? Int(given: number).map { String($0) } ?? String(number) : String(number) } }
         else { x = [] }
         series = (try? box.decode([Series].self, forKey: .series)) ?? []
         unit = try? box.decode(String.self, forKey: .unit)
@@ -46,7 +46,13 @@ public struct ChartSpec: Codable, Equatable, Sendable {
         try box.encode(series, forKey: .series); try box.encodeIfPresent(unit, forKey: .unit)
     }
 
-    /// The block's text as a chart, or why it cannot be drawn: "Couldn't draw this chart: <reason>".
+    /// The most labels and series a chart is drawn with, as on Windows; past them nothing in it can be read.
+    static let mostLabels = 500, mostSeries = 12
+
+    /// A number that can be drawn: finite, and within ±1e15 (docs/design/review-fixes.md §10).
+    static func drawable(_ value: Double) -> Bool { value.isFinite && abs(value) <= 1e15 }
+
+    /// The block's text as a chart, or why it cannot be drawn.
     public static func parse(_ text: String) -> Result<ChartSpec, ChartProblem> {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(ChartProblem("the block is empty")) }
@@ -60,6 +66,13 @@ public struct ChartSpec: Codable, Equatable, Sendable {
             if let bad = spec.series.first(where: { $0.values.count != spec.x.count }) {
                 return .failure(ChartProblem("“\(bad.name)” has \(bad.values.count) values for \(spec.x.count) labels"))
             }
+            guard spec.x.count <= mostLabels else { return .failure(ChartProblem("it has more than \(mostLabels) labels")) }
+            guard spec.series.count <= mostSeries else { return .failure(ChartProblem("it has more than \(mostSeries) series")) }
+        }
+        guard spec.series.allSatisfy({ $0.values.allSatisfy(drawable) }) else { return .failure(ChartProblem("a number in it is too large")) }
+        if spec.kind == .donut, let first = spec.series.first {
+            guard !first.values.contains(where: { $0 < 0 }) else { return .failure(ChartProblem("a donut can't show negative values")) }
+            guard first.values.contains(where: { $0 > 0 }) else { return .failure(ChartProblem("it has nothing to show")) }
         }
         return .success(spec)
     }
@@ -83,7 +96,7 @@ public struct ChartSpec: Codable, Equatable, Sendable {
 
     static func trim(_ value: Double) -> String {
         let rounded = (value * 10).rounded() / 10
-        return rounded == rounded.rounded() ? String(Int(rounded)) : String(format: "%.1f", rounded)
+        return rounded == rounded.rounded() ? String(Int(bounded: rounded)) : String(format: "%.1f", rounded)
     }
 
     /// Up to five round steps from 0 to above the maximum: 0, 2k, 4k, 6k.
@@ -117,9 +130,9 @@ public struct ChartSpec: Codable, Equatable, Sendable {
     }
 
     /// A chart from a table (Chart it): bars for number columns against the first, a line when the first column looks
-    /// like dates. nil when the table has no number column.
+    /// like dates. nil when the table has no number column, or a number in it that cannot be drawn.
     public static func from(_ table: TableData) -> ChartSpec? {
-        guard !table.series.isEmpty else { return nil }
+        guard !table.series.isEmpty, table.series.allSatisfy({ $0.values.allSatisfy(drawable) }) else { return nil }
         let labels = table.labels.map { $0.replacingOccurrences(of: "*", with: "") }
         let dated = looksLikeDates(labels)
         let series = table.series.map { Series(name: $0.name, values: $0.values) }
@@ -152,22 +165,36 @@ public struct ChartSpec: Codable, Equatable, Sendable {
 public struct ChartProblem: Error, Equatable, Sendable {
     public let reason: String
     public init(_ reason: String) { self.reason = reason }
-    public var message: String { "Couldn't draw this chart: " + reason }
 }
 
 // MARK: - Diagrams
 
-/// A ```mermaid``` block that can be drawn: a flowchart or a sequence diagram, or a kind that is not drawn yet.
+/// A ```mermaid``` block: a flowchart or a sequence diagram, or a kind that is not drawn yet.
 public enum Diagram: Equatable, Sendable {
     case flowchart(Flowchart)
     case sequence(SequenceDiagram)
     case unsupported(kind: String)
 
-    public static let notDrawn = "This kind of diagram isn't drawn yet"
+    /// Under the source of a kind Mason doesn't draw: nothing is wrong with the block.
+    public static let notDrawnYet = "This kind of diagram isn't drawn yet"
+
+    /// The most boxes, participants and messages a diagram is drawn with, as on Windows: past them it is a picture
+    /// too large to hold in memory, let alone to read.
+    static let mostBoxes = 60, mostParticipants = 12, mostMessages = 80
+
+    /// True when there is something to draw and it is not too large (docs/design/review-fixes.md §10).
+    public var drawable: Bool {
+        switch self {
+        case .flowchart(let chart): return (1...Diagram.mostBoxes).contains(chart.nodes.count)
+        case .sequence(let sequence): return (1...Diagram.mostParticipants).contains(sequence.participants.count) && sequence.messages.count <= Diagram.mostMessages
+        case .unsupported: return false
+        }
+    }
 
     public static func parse(_ source: String) -> Diagram {
+        // Spaces count as one, as Mermaid shows them; a long run of them would keep the patterns below busy for seconds.
         let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
             .filter { !$0.isEmpty && !$0.hasPrefix("%%") }
         guard let header = lines.first else { return .unsupported(kind: "") }
         let words = header.split(separator: " ").map(String.init)
@@ -209,10 +236,16 @@ public struct Flowchart: Equatable, Sendable {
     public var nodes: [Node]
     public var edges: [Edge]
 
-    // `A`, `A[Label]`, `A(Label)`, `A{Label}`, `A((Label))`, `A([Label])`, `A>Label]`, `A[[Label]]`.
-    static let nodePattern = try! NSRegularExpression(pattern: #"^([A-Za-z0-9_][\w.-]*)\s*(\(\(.*?\)\)|\(\[.*?\]\)|\[\[.*?\]\]|\[.*?\]|\(.*?\)|\{.*?\}|>.*?\])?"#)
-    // `-->`, `---`, `-.->`, `==>`, `--x`, `--o`, with an optional `|label|` after, or `-- label -->` in between.
-    static let edgePattern = try! NSRegularExpression(pattern: #"^\s*(?:(--|==|-\.)\s+([^-=>|][^>]*?)\s+)?(-->|---|-\.->|-\.-|==>|===|--x|--o|<-->)\s*(?:\|([^|]*)\|)?\s*"#)
+    // `A`, `A[Label]`, `A(Label)`, `A{Label}`, `A((Label))`, `A([Label])`, `A>Label]`, `A[[Label]]`. A hyphen is part of a
+    // name only in front of a letter or a number, so `A-->B` is two boxes and an arrow.
+    static let nodePattern = try! NSRegularExpression(pattern: #"^([\p{L}\p{N}_][\w.]*(?:-(?=\w)[\w.]*)*)\s*(\(\(.*?\)\)|\(\[.*?\]\)|\[\[.*?\]\]|\[.*?\]|\(.*?\)|\{.*?\}|>.*?\])?"#)
+    // `-->`, `---`, `-.->`, `==>`, `--x`, `--o`, with an optional `|label|` after, or `-- label -->`, `-. label .->` in between.
+    static let edgePattern = try! NSRegularExpression(pattern: #"^\s*(?:(--|==|-\.)\s+([^-=>|][^>]*?)\s+)?(-->|---|-\.->|\.->|-\.-|==>|===|--x|--o|<-->)\s*(?:\|([^|]*)\|)?\s*"#)
+
+    /// What follows a match: nothing when an accent stands right after the box or arrow, since it is one letter with its end.
+    private static func after(_ match: NSTextCheckingResult, in text: String) -> Substring {
+        Range(match.range, in: text).map { text[$0.upperBound...] } ?? ""
+    }
 
     public static func parse(_ lines: [String], direction: Direction) -> Flowchart {
         var chart = Flowchart(direction: direction, nodes: [], edges: [])
@@ -249,7 +282,7 @@ public struct Flowchart: Equatable, Sendable {
                         let shape = Range(match.range(at: 2), in: text).map { String(text[$0]) }
                         node(id, shape)
                         group.append(id)
-                        rest = Substring(text[Range(match.range, in: text)!.upperBound...]).drop { $0 == " " }
+                        rest = after(match, in: text).drop { $0 == " " }
                         if rest.hasPrefix("&") { rest = rest.dropFirst().drop { $0 == " " } } else { break }
                     } while !rest.isEmpty
                     if let edge = pending { for from in previous { for to in group { chart.edges.append(Edge(from: from, to: to, label: edge.label, dashed: edge.dashed, arrow: edge.arrow)) } } }
@@ -263,7 +296,7 @@ public struct Flowchart: Equatable, Sendable {
                     let piped = Range(match.range(at: 4), in: text).map { String(text[$0]) }
                     let label = (piped ?? inner ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
                     pending = (label, op.contains("."), op.hasSuffix(">") || op.hasSuffix("x") || op.hasSuffix("o"))
-                    rest = Substring(text[Range(match.range, in: text)!.upperBound...])
+                    rest = after(match, in: text)
                 }
             }
         }
@@ -410,6 +443,8 @@ public struct CodeHeader: Equatable, Sendable {
     }
 
     static func apply(_ text: String, to header: inout CodeHeader, search: Bool = false) {
+        // No path is this long, and looking for one in a long run of one letter takes seconds.
+        guard text.utf8.count <= 1024 else { return }
         guard let match = pathPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let pathRange = Range(match.range(at: 1), in: text) else { return }
         let path = String(text[pathRange])
@@ -417,7 +452,7 @@ public struct CodeHeader: Equatable, Sendable {
         // A version number or a sentence's end is not a path.
         if search, path.range(of: #"^\d+(\.\d+)+$"#, options: .regularExpression) != nil { return }
         header.path = ActivityScenes.normalize(path)
-        func number(_ group: Int) -> Int? { Range(match.range(at: group), in: text).flatMap { Int(text[$0]) } }
+        func number(_ group: Int) -> Int? { Range(match.range(at: group), in: text).flatMap { Int(text[$0]) }.map { Int(bounded: $0) } }
         if let start = number(2) ?? number(4) {
             let end = number(3) ?? number(5) ?? start
             header.lines = start...max(start, end)
@@ -463,7 +498,7 @@ public enum Syntax {
         while i < chars.count {
             let c = chars[i]
             let next = i + 1 < chars.count ? chars[i + 1] : "\0"
-            if (!hash && !html && c == "/" && next == "/") || (hash && c == "#") || (lang == "sql" && c == "-" && next == "-") || (html && c == "<" && line.dropFirst(i).hasPrefix("<!--")) {
+            if (!hash && !html && c == "/" && next == "/") || (hash && c == "#") || (lang == "sql" && c == "-" && next == "-") || (html && c == "<" && chars[i...].starts(with: "<!--")) {
                 flush(); tokens.append(Token(text: String(chars[i...]), kind: .comment)); return tokens
             }
             if !hash, !html, c == "/", next == "*" {
@@ -590,7 +625,7 @@ public struct PreviewItem: Equatable, Identifiable, Sendable {
                     items.append(PreviewItem(kind: .chart, title: spec.title.isEmpty ? "Chart" : spec.title, source: block.text, fromConversation: true))
                 } else if language == "mermaid" {
                     let diagram = Diagram.parse(block.text)
-                    if case .unsupported = diagram { continue }
+                    guard diagram.drawable else { continue }
                     items.append(PreviewItem(kind: .diagram, title: diagramTitle(diagram), source: block.text, fromConversation: true))
                 }
             case .table:
@@ -631,6 +666,37 @@ public struct PreviewItem: Equatable, Identifiable, Sendable {
 extension MarkdownBlock {
     /// The fence's first word, lowercased: "chart", "mermaid", "swift".
     public var fenceLanguage: String { language.split(separator: " ").first.map { $0.lowercased() } ?? "" }
+
+    /// How a finished block is shown: drawn, as its source with `undrawn` under it when it was meant to be drawn and
+    /// cannot be, or as the code or text it is.
+    public enum Shown: Equatable { case chart(ChartSpec), diagram(Diagram), table(TableData), notDrawn, code, text }
+
+    public var shown: Shown {
+        switch kind {
+        case .code:
+            if fenceLanguage == "chart" {
+                guard case .success(let spec) = ChartSpec.parse(text) else { return .notDrawn }
+                return .chart(spec)
+            }
+            if fenceLanguage == "mermaid" {
+                let diagram = Diagram.parse(text)
+                return diagram.drawable ? .diagram(diagram) : .notDrawn
+            }
+            return .code
+        case .table:
+            if let table = Tables.find(in: text).first { return .table(table) }
+            // A row of dashes says a table was meant; without one these are lines that begin with a bar.
+            let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            return lines.contains { $0.contains("-") && $0.allSatisfy { "|-: ".contains($0) } } ? .notDrawn : .text
+        case .prose: return .text
+        }
+    }
+
+    /// The line under the source of a block that is not drawn.
+    public var undrawn: String {
+        if fenceLanguage == "mermaid", case .unsupported(let kind) = Diagram.parse(text), !kind.isEmpty { return Diagram.notDrawnYet }
+        return RichBlocks.notDrawn
+    }
 }
 
 extension TableData {
@@ -711,6 +777,9 @@ extension Tables {
 }
 
 public enum RichBlocks {
+    /// Under the source of a block that cannot be read or drawn (docs/design/review-fixes.md §10).
+    public static let notDrawn = "This block could not be drawn."
+
     /// Taught to the model in the chat and Ask system prompts (rich-replies.md §3).
     public static let promptLine = """
         To show numbers as a chart, write a fenced block with the language chart holding JSON, for example:

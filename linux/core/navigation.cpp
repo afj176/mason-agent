@@ -5,14 +5,15 @@
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
-#include <regex>
 #include <set>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 #include "models.hpp"
+#include "programs.hpp"
 #include "shell.hpp"
+#include "rx.hpp"
 
 namespace mason {
 
@@ -29,8 +30,8 @@ bool source_file(const std::string& path) {
 }
 
 bool is_test(const std::string& path) {
-    static const std::regex pattern(R"((?:^|[/._-])tests?(?:[/._-]|$)|(?:Tests?|Checks|_test|\.spec|\.test)\.\w+$)", std::regex::icase);
-    return std::regex_search(path, pattern);
+    static const rx::regex pattern(R"((?:^|[/._-])tests?(?:[/._-]|$)|(?:Tests?|Checks|_test|\.spec|\.test)\.\w+$)", rx::regex::icase);
+    return rx::regex_search(path, pattern);
 }
 
 bool word_char(unsigned char c) { return std::isalnum(c) || c == '_' || c >= 0x80; }
@@ -52,7 +53,7 @@ NavigationResult query(const Workspace& workspace, const std::string& directory,
                             std::all_of(symbol.begin(), symbol.end(), [](unsigned char c) { return word_char(c); });
     if (!(mode == "definitions" || mode == "references" || mode == "tests") || !identifier) throw Error("Choose definitions, references or tests, and a single identifier.");
     // The symbol is only letters, digits and underscores, so it can go into the pattern as it is.
-    const std::regex declaration("\\b(?:class|interface|enum|def|func|function|fn|type|typealias|const|let|var|val|struct|protocol|trait|impl|module|namespace|record)\\s+" + symbol + "(?![A-Za-z0-9_])"
+    const rx::regex declaration("\\b(?:class|interface|enum|def|func|function|fn|type|typealias|const|let|var|val|struct|protocol|trait|impl|module|namespace|record)\\s+" + symbol + "(?![A-Za-z0-9_])"
                                  "|^[\\w:<>,*&\\s\\[\\]]+[\\s*&]" + symbol + "\\s*\\([^;]*\\)\\s*(?:const\\s*)?\\{?\\s*$");
     const FileListing listing = workspace.files(directory.empty() ? "." : directory, 4000);
     NavigationResult result;
@@ -77,7 +78,7 @@ NavigationResult query(const Workspace& workspace, const std::string& directory,
             if (!has_word(lines[i], symbol)) continue;
             const std::string trimmed = trim(lines[i]);
             if (starts_with(trimmed, "//") || starts_with(trimmed, "#") || starts_with(trimmed, "*")) continue;
-            const bool declared = std::regex_search(lines[i], declaration);
+            const bool declared = rx::regex_search(lines[i], declaration);
             if (mode == "definitions" ? !declared : mode == "tests" ? !test : declared) continue;
             result.hits.push_back({path, static_cast<int>(i) + 1, mode == "definitions" ? "definition candidate" : test ? "test reference candidate" : "reference candidate", utf8_prefix(trimmed, 320)});
         }
@@ -112,11 +113,11 @@ MapResult query(const Workspace& workspace, const std::string& query, const std:
     const std::string qualifier = parts.size() > 1 ? to_lower(parts[parts.size() - 2]) : "";
     const NavigationResult definitions = navigation::query(workspace, directory, name, "definitions", cancel);
     const NavigationResult references = navigation::query(workspace, directory, name, "references", cancel);
-    static const std::regex import_line(R"RX(^\s*(?:import|from|using|use|#\s*include|export\b.*\bfrom)\b|\brequire\s*\()RX");
+    static const rx::regex import_line(R"RX(^\s*(?:import|from|using|use|#\s*include|export\b.*\bfrom)\b|\brequire\s*\()RX");
     std::vector<MapMatch> groups[4];
     for (const NavigationHit& hit : definitions.hits) groups[0].push_back({hit.path, hit.line, hit.kind, name, hit.text});
     for (const NavigationHit& hit : references.hits) {
-        const bool imported = std::regex_search(hit.text, import_line);
+        const bool imported = rx::regex_search(hit.text, import_line);
         groups[imported ? 1 : hit.kind.rfind("test", 0) == 0 ? 3 : 2].push_back({hit.path, hit.line, imported ? "import candidate" : hit.kind, name, hit.text});
     }
     if (!qualifier.empty()) {
@@ -168,29 +169,19 @@ namespace {
 const std::set<std::string> kPython = {".py", ".pyi"};
 const std::set<std::string> kScript = {".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"};
 
-std::string on_path(const std::string& name) {
-    const char* path = std::getenv("PATH");
-    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        std::error_code failure;
-        if (access(candidate.c_str(), X_OK) == 0 && !fs::is_directory(candidate, failure)) return candidate;
-    }
-    return "";
-}
-
 /// The program and arguments that answer for a file of this kind, or nothing when what it needs is not on this computer.
-std::vector<std::string> helper(const std::string& extension) {
+std::vector<std::string> helper(const std::string& extension, const std::string& project) {
     const fs::path tools = folder();
     std::error_code failure;
     if (tools.empty()) return {};
     if (kPython.count(extension)) {
         // Jedi ships beside the helper; without it there is nothing to ask.
-        const std::string program = transformers::python();
+        const std::string program = transformers::python(project);
         if (program.empty() || !fs::exists(tools / "python" / "jedi", failure)) return {};
         return {program, "-I", "-B", (tools / "python-symbols.py").string()};
     }
     if (kScript.count(extension)) {
-        const std::string node = on_path("node");
+        const std::string node = programs::find("node", project, {"/usr/local/bin", "/usr/bin"});
         if (node.empty() || !fs::exists(tools / "typescript" / "typescript.js", failure)) return {};
         return {node, (tools / "typescript-symbols.cjs").string()};
     }
@@ -274,7 +265,7 @@ fs::path folder() {
     return {};
 }
 
-bool available() { return !helper(".py").empty() || !helper(".ts").empty(); }
+bool available(const std::string& project) { return !helper(".py", project).empty() || !helper(".ts", project).empty(); }
 
 std::string query(const Workspace& workspace, const std::string& path, int line, int column, const std::string& mode, const CancelToken& cancel) {
     if (!(mode == "definitions" || mode == "references" || mode == "diagnostics") || line < 1 || column < 1) throw Error("Use definitions, references or diagnostics and a 1-based line and column.");
@@ -282,7 +273,7 @@ std::string query(const Workspace& workspace, const std::string& path, int line,
     const bool python = kPython.count(extension) > 0;
     if (!python && !kScript.count(extension)) throw Error("inspect_symbol answers for Python, JavaScript and TypeScript files.");
     const std::set<std::string>& family = python ? kPython : kScript;
-    const std::vector<std::string> command = helper(extension);
+    const std::vector<std::string> command = helper(extension, workspace.root());
     if (command.empty()) {
         throw Error(python ? "The Python language service is not available on this computer: it needs python3 and the Jedi that ships with Mason."
                            : "The TypeScript language service is not available on this computer: it needs Node.js (node on the PATH) and the TypeScript that ships with Mason.");

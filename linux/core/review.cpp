@@ -11,10 +11,9 @@ ReviewFindings findings(const Session& session, const Workspace& workspace, Chat
     std::vector<std::string> paths;
     std::string request;
     for (const Turn& turn : session.turns) {
-        if (turn.undone) continue;
-        if (!turn.changes.empty()) request = turn.request;
-        for (const FileChange& change : turn.changes) {
-            if (!change.opaque() && !change.deleted() && std::find(paths.begin(), paths.end(), change.path) == paths.end()) paths.push_back(change.path);
+        if (!turn.undone && !turn.changes.empty()) request = turn.request;
+        for (const FileChange* change : turn.listed()) {
+            if (!change->opaque() && !change->deleted() && std::find(paths.begin(), paths.end(), change->path) == paths.end()) paths.push_back(change->path);
         }
     }
     struct Source {
@@ -50,11 +49,11 @@ ReviewFindings findings(const Session& session, const Workspace& workspace, Chat
     const ModelReply reply = model.complete({{"system", system, {}, ""}, {"user", "The request was: " + utf8_prefix(request, 2000) + "\n\nThe changed files as they are now, with line numbers:\n\n" + listing, {}, ""}},
                                             {}, [](const std::string&) {}, cancel);
     const size_t start = reply.text.find('['), end = reply.text.rfind(']');
-    const json items = start == std::string::npos || end == std::string::npos || start > end ? json() : json::parse(reply.text.substr(start, end - start + 1), nullptr, false);
+    const json items = start == std::string::npos || end == std::string::npos || start > end ? json() : outside_json(reply.text.substr(start, end - start + 1));
     if (!items.is_array()) throw Error("The model did not answer with a list of findings.");
     for (const json& item : items) {
         if (found.comments.size() >= kLimit) break;
-        const std::string path = item.is_object() ? item.value("path", "") : "";
+        const std::string path = item.is_object() && item.contains("path") && item["path"].is_string() ? item["path"].get<std::string>() : "";
         const std::string evidence = item.is_object() && item.contains("evidence") && item["evidence"].is_string() ? trim(item["evidence"].get<std::string>()) : "";
         const std::string problem = item.is_object() && item.contains("problem") && item["problem"].is_string() ? trim(item["problem"].get<std::string>()) : "";
         int line = 0;

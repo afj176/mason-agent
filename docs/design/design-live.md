@@ -89,8 +89,8 @@ After Build it ends with changes, Mason opens **Compare**: the approved frame an
 **The built page.**
 - It comes from the project's preview (the existing Preview target, or a launch file such as `.mason/launch.json`,
   formerly `.claude/launch.json`).
-- Mason starts the preview and opens the page the model named. If none was named, it opens the page whose path
-  matches the frame's name.
+- Mason shows the command that starts the preview and asks, except at Full access. Then it opens the page the model named. If
+  none was named, it opens the page whose path matches the frame's name.
 
 **Compare view.** This is a mode in the Design tab, with a segmented control:
 - `Side by side`: the two at the same width.
@@ -131,7 +131,8 @@ and a token reads as `--color-accent`.
   cropped picture of the element before and after. Mason then makes the change in the source, using tokens where they
   exist.
 - If no run is going, `Apply myself` writes simple cases straight to the frame: an inline style, or a token value.
-  This counts as a user change, so it goes into Changes and Undo and the model is told about it, as with Edit text.
+  This counts as a user change, as with Edit text: it is listed in Changes and the model is told about it. `Undo file` and
+  `Undo all` take it back; `Undo run` and Rewind leave it (`review-fixes.md`, section 2).
 
 ## 4. A design system read from your code, kept item by item (board J)
 
@@ -166,7 +167,7 @@ and a token reads as `--color-accent`.
 **History strip.** A focused frame has a `History` button. It opens a strip of small pictures under the frame,
 newest first. Clicking one shows it, with:
 - `Before/After` against the current version;
-- `Restore`, which writes it back as a user change (Undo and the model are told, as above);
+- `Restore`, which writes it back as a user change (listed in Changes, and the model is told, as above);
 - `Name this version`.
 
 Named versions are never pruned.
@@ -181,7 +182,8 @@ Named versions are never pruned.
 - **Look:** `Sketch` (rough wireframe, greys) · `Finished`.
 - **Design system:** the systems in the project, or `None yet`. If there are none: `Make one first`.
 - **References:** `Attach pictures` (images, PDFs) · `Capture a page…`, which runs `browse_page` with `capture` on a
-  URL and saves it to `design/assets/`.
+  URL and saves it to `design/assets/`. A picture from outside the project is copied there too, under a name that is still
+  free; one in the project is used where it is.
 - **Describe it:** the message box, with placeholder `What should it be for, and who will use it?`
 
 Send passes the choices as part of the request. The skill already asks its questions (2.30.0); it skips the ones the

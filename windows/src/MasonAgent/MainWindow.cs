@@ -25,7 +25,7 @@ public sealed partial class MainWindow : Window
     readonly Border shellDivider = new();
     readonly InfoBar feedback = new() { IsOpen = false, IsClosable = true };
     readonly Dictionary<string, FrameworkElement> pages = [];
-    bool dialogOpen;
+    readonly WindowMessages windowMessages;
     AppPreferences preferences = new();
 
     /// <summary>Body text on the Windows type ramp. Requested sizes snap to Caption 12, Body 14, Body Strong, Body Large 18,
@@ -42,14 +42,19 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         Title = "Mason Agent";
-        SystemBackdrop = backdrop; Content = root;
-        try { preferences = Store.Read<AppPreferences>("appearance.json") ?? new(); }
-        catch (Exception error) { status.Text = "Appearance could not be read: " + error.Message; }
+        SystemBackdrop = backdrop; Content = root; SayWhatWasNotCopied();
+        try
+        {
+            preferences = Mason.Code.CodeSavedFile.ReadOrPutAside<AppPreferences>(Path.Combine(Store.Root, "appearance.json"), out var damaged) ?? new();
+            if (damaged != null) appearanceLost = "The settings you had here could not be read. They are kept as " + damaged + ".";
+        }
+        catch (Exception error) { appearanceLost = "The settings you had here could not be read: " + error.Message; }
         // Enum.TryParse also accepts numbers, so only a defined theme name is honoured; anything else means Auto.
         root.RequestedTheme = Enum.TryParse<ElementTheme>(preferences.Theme, out var theme) && Enum.IsDefined(theme) ? theme : ElementTheme.Default;
         // Every animation checks the Windows animation setting and this app preference (MainWindow.Chrome.cs, Fluent.cs).
         Fluent.ReducedMotion = () => preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement();
+        windowMessages = new WindowMessages(WinRT.Interop.WindowNative.GetWindowHandle(this));
         WatchComputerUse(); extraCaptures.Add(("settings-computer-use", OpenComputerSettings));
 
         // docs/design/thread-first.md §1: a 40 px title bar, then the sidebar beside the page in the centre.
@@ -60,7 +65,7 @@ public sealed partial class MainWindow : Window
         root.Children.Add(BuildTitleBar(BrandHeader()));
         var titleLine = new Border { Style = Token("MasonTitleBarLine") }; root.Children.Add(titleLine);
         ApplyWindowTheme(); root.ActualThemeChanged += (_, _) => ApplyWindowTheme();
-        brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(ApplyWindowTheme);
+        brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.Later(ApplyWindowTheme);
         Fluent.FollowContrast(root, ApplyWindowTheme);
         var body = new Grid();
         body.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -70,7 +75,7 @@ public sealed partial class MainWindow : Window
         // The update check still runs once a day; the update card at the foot of the sidebar shows what it finds.
         _ = CheckForUpdates();
         pages["Code"] = BuildCodeWorkspace();
-        pages["Chat"] = BuildChatWorkspace();
+        pages["Chat"] = BuildChatPage();
         var endpoints = BuildAiConnections();
         pages["Models and connections"] = BuildModels(endpoints);
         pages["Settings"] = BuildSettingsPage();
@@ -87,27 +92,16 @@ public sealed partial class MainWindow : Window
         Navigate("Code");
         StartScheduler();
 
-        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () => { codeOperation?.Cancel(); aiOperation?.Cancel(); }));
+        // Escape stops the run on screen. It never stops one in another session, which would answer its question too (review-fixes.md §5).
+        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () =>
+        {
+            if (aiOperation != codeOperation) aiOperation?.Cancel();
+            if (codeRunOnScreen?.Invoke() == true) codeOperation?.Cancel();
+        }));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.K, VirtualKeyModifiers.Control, FocusTitleSearch));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.N, VirtualKeyModifiers.Control, () => newCodeSession?.Invoke(null)));
-        AppWindow.Closing += async (_, e) =>
-        {
-            if(codeOperation != null || aiOperation != null || modelScanBusy?.Invoke() == true)
-            {
-                codeOperation?.Cancel(); aiOperation?.Cancel(); modelScanCancel?.Invoke();
-                e.Cancel = true; status.Text = "Stopping active work. Close again when it finishes."; return;
-            }
-            if(!downloadsClosed && modelDownloads != null)
-            {
-                e.Cancel = true; if(downloadsClosing) return; downloadsClosing = true;
-                try { await modelDownloads.DisposeAsync(); }
-                catch(Exception error) { await Notice("Downloads paused", error.Message); }
-                finally { downloadsClosed = true; }
-                Close(); return;
-            }
-            modelServing.Dispose();
-        };
+        WatchClosing();
     }
 
     /// <summary>Content area above a slim status strip: window status on the left, page context on the right. The session
@@ -168,9 +162,9 @@ public sealed partial class MainWindow : Window
         if(!pages.ContainsKey(name)) return;
         bool changed = currentRoute != name;
         string from = currentRoute;
-        currentRoute = name;
-        if(name == "Chat") refreshNativeChatProfiles?.Invoke();
-        if(name == "Settings" && changed) refreshWebSearch?.Invoke();
+        currentRoute = name; if (changed) pageShown = Environment.TickCount64;
+        if(name == "Chat") { if(changed) openChatLibrary?.Invoke(); refreshNativeChatProfiles?.Invoke(); }
+        if(name == "Settings" && changed) { refreshChanges?.Invoke(); refreshWebSearch?.Invoke(); refreshComputerSection?.Invoke(); refreshUpdates?.Invoke(); }
         if(name == "Models and connections") ModelsChanged?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;

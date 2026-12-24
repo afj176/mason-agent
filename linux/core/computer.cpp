@@ -1,10 +1,11 @@
 #include "computer.hpp"
+#include "numbers.hpp"
+#include "saved_file.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <map>
-#include <sstream>
 #include <thread>
 #include <unistd.h>
 
@@ -23,6 +24,8 @@ std::string click_only(const std::string& app) { return app + " is click only: M
 std::string elevated(const std::string& app) { return app + " can't be used: it runs with administrator rights."; }
 std::string screen_changed(int x, int y) { return "The screen changed under (" + std::to_string(x) + ", " + std::to_string(y) + "). Take a new screenshot."; }
 std::string outside(int x, int y) { return "(" + std::to_string(x) + ", " + std::to_string(y) + ") is outside the screenshot."; }
+std::string in_front_instead(const std::string& app, const std::string& now) { return (now.empty() ? app + " is no longer in front." : now + " is in front now, not " + app + ".") + " Take a new screenshot."; }
+std::string stopped_after(size_t done, size_t all, const std::string& what) { return done ? " Mason stopped after " + std::to_string(done) + " of " + std::to_string(all) + " " + what + "." : ""; }
 std::string ask_title(const std::string& app) { return "Let Mason use " + app + "?"; }
 std::string limit_line(const App& app) {
     if (app.level == Level::View) return "View only: Mason can see " + app.name + " but not click or type.";
@@ -65,32 +68,37 @@ void classify(App& app, const std::string& categories, const std::string& mime_t
 
 // ---- settings ----
 
-Settings Settings::load(const fs::path& home) {
+namespace {
+constexpr const char* kSettings = "The settings for computer use";
+
+Settings settings_from(const json& saved) {
     Settings settings;
-    std::error_code failure;
-    if (home.empty() || !fs::exists(home / "computer-use.json", failure)) return settings;
-    const json value = json::parse(read_file(home / "computer-use.json"), nullptr, false);
-    if (!value.is_object()) return settings;
+    const json value = saved_file::object(saved);
     settings.enabled = value.value("enabled", false);
     settings.show_hidden_after = value.value("showHiddenAppsAfter", true);
-    const auto entries = [&](const char* key, std::vector<Entry>& into) {
-        if (!value.contains(key) || !value[key].is_array()) return;
-        for (const json& item : value[key]) {
-            if (item.is_object() && item.contains("id") && item["id"].is_string() && !item["id"].get<std::string>().empty()) into.push_back({item["id"].get<std::string>(), item.value("name", item["id"].get<std::string>())});
+    const auto entries = [&](const char* key, std::vector<Settings::Entry>& into) {
+        for (const json& item : saved_file::list(value.contains(key) ? value[key] : json())) {
+            const std::string id = item.at("id").get<std::string>();
+            if (!id.empty()) into.push_back({id, item.value("name", id)});
         }
     };
     entries("alwaysAllowed", settings.always_allowed);
     entries("denied", settings.denied);
     return settings;
 }
+}  // namespace
+
+Settings Settings::load(const fs::path& home) { return home.empty() ? Settings() : saved_file::read_or_nothing(home / "computer-use.json", settings_from); }
+
+Settings Settings::to_change(const fs::path& home) { return saved_file::to_change(home / "computer-use.json", kSettings, settings_from); }
+
+std::string Settings::problem(const fs::path& home) { return saved_file::problem(home / "computer-use.json", kSettings, settings_from); }
 
 void Settings::save(const fs::path& home) const {
     json value = {{"enabled", enabled}, {"alwaysAllowed", json::array()}, {"denied", json::array()}, {"showHiddenAppsAfter", show_hidden_after}};
     for (const Entry& entry : always_allowed) value["alwaysAllowed"].push_back({{"id", entry.id}, {"name", entry.name}});
     for (const Entry& entry : denied) value["denied"].push_back({{"id", entry.id}, {"name", entry.name}});
-    std::error_code failure;
-    fs::create_directories(home, failure);
-    write_file_atomic(home / "computer-use.json", value.dump(2) + "\n");
+    saved_file::write(home / "computer-use.json", value.dump(2) + "\n", kSettings, settings_from);
 }
 
 bool Settings::is_always(const std::string& id) const { return std::any_of(always_allowed.begin(), always_allowed.end(), [&](const Entry& e) { return e.id == id; }); }
@@ -318,6 +326,25 @@ std::string key_label(const std::string& chord) {
     return join(out, "+");
 }
 
+std::vector<std::string> typed_pieces(const std::string& text) {
+    std::vector<std::string> pieces;
+    size_t begin = 0, characters = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        // The bytes after the first of a character belong to it.
+        if (i + 1 < text.size() && (static_cast<unsigned char>(text[i + 1]) & 0xC0) == 0x80) continue;
+        if (++characters < 16 && text[i] != '\t' && text[i] != '\n') continue;
+        pieces.push_back(text.substr(begin, i + 1 - begin));
+        begin = i + 1;
+        characters = 0;
+    }
+    if (begin < text.size()) pieces.push_back(text.substr(begin));
+    return pieces;
+}
+
+bool leaves_password_box(const std::vector<std::string>& keys) {
+    return !keys.empty() && (keys.back() == "Return" || keys.back() == "KP_Enter" || keys.back() == "Tab" || keys.back() == "Escape");
+}
+
 // ---- tools ----
 
 std::vector<ToolSpec> tools(bool enabled, bool plan) {
@@ -364,16 +391,26 @@ bool alive(int pid) { return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
 std::optional<Lock> lock_holder(const fs::path& home) {
     std::error_code failure;
     if (!fs::exists(home / "computer-use.lock", failure)) return std::nullopt;
-    const json value = json::parse(read_file(home / "computer-use.lock"), nullptr, false);
-    if (!value.is_object()) return std::nullopt;
-    Lock lock{value.value("pid", 0), value.value("session", "")};
+    Lock lock;
+    try {
+        const json value = json::parse(read_file(home / "computer-use.lock"));
+        lock = {value.value("pid", 0), value.value("session", "")};
+    } catch (const std::exception&) {
+        return std::nullopt;  // Let go of just now, or not a lock.
+    }
     // A crash frees it: a lock whose process is gone is no one's.
     if (!alive(lock.pid)) return std::nullopt;
     return lock;
 }
 
-bool take_lock(const fs::path& home, const std::string& session) {
-    if (const std::optional<Lock> held = lock_holder(home); held && !(held->pid == static_cast<int>(getpid()) && held->session == session)) return false;
+bool holds_lock(const fs::path& home, const std::string& session) {
+    const std::optional<Lock> held = lock_holder(home);
+    return held && held->pid == static_cast<int>(getpid()) && held->session == session;
+}
+
+bool take_lock(const fs::path& home, const std::string& session, bool force) {
+    if (holds_lock(home, session)) return true;
+    if (!force && lock_holder(home)) return false;
     std::error_code failure;
     fs::create_directories(home, failure);
     write_file_atomic(home / "computer-use.lock", json{{"pid", static_cast<int>(getpid())}, {"session", session}}.dump() + "\n");
@@ -381,22 +418,8 @@ bool take_lock(const fs::path& home, const std::string& session) {
 }
 
 void release_lock(const fs::path& home, const std::string& session) {
-    if (const std::optional<Lock> held = lock_holder(home); held && held->pid == static_cast<int>(getpid()) && held->session == session) {
-        std::error_code failure;
-        fs::remove(home / "computer-use.lock", failure);
-    }
-}
-
-void ask_holder_to_stop(const fs::path& home) {
-    if (const std::optional<Lock> held = lock_holder(home)) write_file_atomic(home / "computer-use.stop", held->session + "\n");
-}
-
-bool stop_asked(const fs::path& home, const std::string& session) {
     std::error_code failure;
-    if (!fs::exists(home / "computer-use.stop", failure)) return false;
-    if (trim(read_file(home / "computer-use.stop")) != session) return false;
-    fs::remove(home / "computer-use.stop", failure);
-    return true;
+    if (holds_lock(home, session)) fs::remove(home / "computer-use.lock", failure);
 }
 
 // ---- the run ----
@@ -422,6 +445,9 @@ int whole(const json& action, const char* key, int fallback) {
 
 const std::set<std::string> kLooking = {"screenshot", "zoom", "cursor_position", "switch_display"};
 const std::set<std::string> kClicks = {"left_click", "right_click", "middle_click", "double_click", "triple_click"};
+
+/// The sessions of one Mason share its driver, so they take it and let go of it one after the other.
+std::mutex handing_over;
 
 }  // namespace
 
@@ -451,8 +477,26 @@ void Run::tell(const std::string& app) {
     if (using_) using_(app);
 }
 
+bool Run::take_turn(const CancelToken& cancel) {
+    if (holds_lock(home_, session_)) return true;
+    if (!take_lock(home_, session_)) {
+        // Esc and closing the question are the last answer: only the button that says so stops the other session.
+        const int choice = ask_ ? ask_(kBusy, "", {kTakeOver, kWait}) : -1;
+        if (choice != 0 && choice != 1) return false;
+        if (choice == 0) take_lock(home_, session_, true);
+        else if (on_status) on_status("Waiting for the computer");
+        while (!take_lock(home_, session_)) {
+            if (cancel && cancel->load()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        if (on_status) on_status("Using the computer");
+    }
+    start();
+    return true;
+}
+
 void Run::start() {
-    if (started_) return;
+    const std::lock_guard<std::mutex> guard(handing_over);
     started_ = true;
     settings_ = Settings::load(home_);
     // Only allowed apps show (§3): the others are minimised now and shown again when the request ends.
@@ -468,10 +512,17 @@ void Run::start() {
 void Run::finish() {
     if (!started_) return;
     started_ = false;
-    if (watching_) driver_->unwatch_escape();
-    watching_ = false;
-    if (hidden_ && Settings::load(home_).show_hidden_after) driver_->restore();
-    hidden_ = false;
+    {
+        const std::lock_guard<std::mutex> guard(handing_over);
+        // When another session of this Mason has taken over, it listens for Esc now, and the hidden apps are its own.
+        const std::optional<Lock> user = lock_holder(home_);
+        if (!user || user->session == session_ || user->pid != static_cast<int>(getpid())) {
+            if (watching_) driver_->unwatch_escape();
+            if (hidden_ && Settings::load(home_).show_hidden_after) driver_->restore();
+            release_lock(home_, session_);
+        }
+    }
+    watching_ = hidden_ = false;
     if (!strip_app_.empty() && using_) using_("");
     strip_app_.clear();
 }
@@ -528,25 +579,13 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
     }
     if (const std::string problem = driver_->unavailable(); !problem.empty()) throw Error(problem);
     // One session at a time (§4.5).
-    if (!take_lock(home_, session_)) {
-        const int choice = ask_ ? ask_(kBusy, "", {"Wait", "Stop it and continue"}) : -1;
-        if (choice == 1) ask_holder_to_stop(home_);
-        bool got = false;
-        if (choice == 0 || choice == 1) {
-            for (int tries = 0; tries < 600 && !(cancel && cancel->load()); tries++) {
-                if ((got = take_lock(home_, session_))) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            }
-        }
-        if (!got) {
-            out.text = kBusy;
-            out.steps.push_back(std::string("✕ ") + kBusy);
-            out.busy = true;
-            out.failed = 1;
-            return out;
-        }
+    if (!take_turn(cancel)) {
+        out.text = kBusy;
+        out.steps.push_back(std::string("✕ ") + kBusy);
+        out.busy = true;
+        out.failed = 1;
+        return out;
     }
-    start();
     const json& actions = arguments["actions"];
     std::vector<std::string> lines;
     bool stop = false;
@@ -561,7 +600,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             lines.push_back(head + ": not run (an earlier action failed)");
             continue;
         }
-        if (escaped_->load() || stop_asked(home_, session_) || (cancel && cancel->load())) {
+        if (escaped_->load() || (cancel && cancel->load())) {
             escaped_->store(true);
             out.stopped = true;
             lines.push_back(head + ": failed — " + kStopped);
@@ -572,6 +611,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
         }
         std::string where;
         try {
+            if (!holds_lock(home_, session_)) throw Refused(kBusy);
             if (name.empty()) throw Refused("Each action needs an action name.");
             if (plan && !kLooking.count(name)) throw Refused("At Plan Mason can look but not act. Ask the user for an access level that can change things.");
             // A point the model names: a coordinate of the latest screenshot.
@@ -582,18 +622,21 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 if (at->first < 0 || at->second < 0 || at->first >= frame_.width || at->second >= frame_.height) throw Refused(outside(at->first, at->second));
                 return *at;
             };
+            const auto check_app = [&](const App& app, bool needs_full) {
+                if (app.mason) throw Refused(kMasonItself);
+                where = app.name;  // a refusal names the app too: "1. left_click in Terminal: failed — …"
+                if (app.elevated) throw Refused(elevated(app.name));
+                if (settings_.is_denied(app.id)) throw Refused(denied(app.name));
+                if (!allowed(app)) throw Refused(not_allowed(app.name));
+                if (app.level == Level::View && name != "mouse_move") throw Refused(view_only(app.name));
+                if (app.level == Level::Click && needs_full) throw Refused(click_only(app.name));
+            };
             // The checks before acting at a point (§11.5): the app there, its level, the patch.
             const auto check_point = [&](int x, int y, bool needs_full, bool patch) -> App {
                 const auto [sx, sy] = to_screen(x, y);
                 const std::optional<App> app = driver_->app_at(sx, sy);
                 if (!app) throw Refused("No app is at (" + std::to_string(x) + ", " + std::to_string(y) + ").");
-                if (app->mason) throw Refused(kMasonItself);
-                where = app->name;  // a refusal names the app too: "1. left_click in Terminal: failed — …"
-                if (app->elevated) throw Refused(elevated(app->name));
-                if (settings_.is_denied(app->id)) throw Refused(denied(app->name));
-                if (!allowed(*app)) throw Refused(not_allowed(app->name));
-                if (app->level == Level::View && name != "mouse_move") throw Refused(view_only(app->name));
-                if (app->level == Level::Click && needs_full) throw Refused(click_only(app->name));
+                check_app(*app, needs_full);
                 if (patch) {
                     const Image now = capture_frame();
                     if (patch_difference(frame_, now, x, y) > 12.0) throw Refused(screen_changed(x, y));
@@ -605,29 +648,44 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             const auto check_focus = [&](bool typing) -> App {
                 const std::optional<App> app = driver_->focused();
                 if (!app) throw Refused("No app has the keyboard focus. Click into the app first.");
-                if (app->mason) throw Refused(kMasonItself);
-                where = app->name;  // a refusal names the app too: "1. left_click in Terminal: failed — …"
-                if (app->elevated) throw Refused(elevated(app->name));
-                if (settings_.is_denied(app->id)) throw Refused(denied(app->name));
-                if (!allowed(*app)) throw Refused(not_allowed(app->name));
-                if (app->level == Level::View) throw Refused(view_only(app->name));
-                if (app->level == Level::Click) throw Refused(click_only(app->name));
+                check_app(*app, true);
                 if (typing && driver_->focus_is_password()) throw Refused(kPassword);
-                where = app->name;
                 tell(app->name);
                 return *app;
             };
-            const auto with_modifiers = [&](const std::function<void()>& work) {
-                const std::string modifiers = text_of(action, "modifiers");
-                const std::vector<std::string> held = modifiers.empty() ? std::vector<std::string>{} : keysyms(modifiers);
-                for (const std::string& key : held) driver_->key(key, true);
+            // Keys, text and clicks reach whatever is in front at that moment, and the checks above can take a while. So
+            // right before each piece of input: not stopped, still Mason's turn, and the same app in front
+            // (docs/design/review-fixes.md §23).
+            const auto still = [&](const App& app, const std::optional<App>& now, const std::string& so_far = "") {
+                if (escaped_->load() || (cancel && cancel->load())) {
+                    escaped_->store(true);
+                    out.stopped = true;
+                    throw Refused(kStopped);
+                }
+                if (!holds_lock(home_, session_)) throw Refused(kBusy);
+                if (!now || now->id != app.id) throw Refused(in_front_instead(app.name, now ? now->name : "") + so_far);
+            };
+            // Holds keys down while `work` runs; whatever happens they are let go.
+            const auto holding = [&](const std::vector<std::string>& keys, const std::function<void()>& work) {
+                std::vector<std::string> down;
+                const auto let_go = [&] {
+                    for (auto it = down.rbegin(); it != down.rend(); ++it) driver_->key(*it, false);
+                };
                 try {
+                    for (const std::string& key : keys) {
+                        driver_->key(key, true);
+                        down.push_back(key);
+                    }
                     work();
                 } catch (...) {
-                    for (auto it = held.rbegin(); it != held.rend(); ++it) driver_->key(*it, false);
+                    let_go();
                     throw;
                 }
-                for (auto it = held.rbegin(); it != held.rend(); ++it) driver_->key(*it, false);
+                let_go();
+            };
+            const auto modifiers_of = [&] {
+                const std::string modifiers = text_of(action, "modifiers");
+                return modifiers.empty() ? std::vector<std::string>{} : keysyms(modifiers);
             };
             const auto clicked_name = [&](int x, int y) {
                 const auto [sx, sy] = to_screen(x, y);
@@ -658,15 +716,19 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             } else if (kClicks.count(name)) {
                 const auto [x, y] = point("coordinate");
                 const bool needs_full = name == "right_click" || name == "middle_click" || !text_of(action, "modifiers").empty();
-                check_point(x, y, needs_full, true);
+                check_point(x, y, needs_full, false);
                 const auto [sx, sy] = to_screen(x, y);
+                // Reading what is there can take a while in a busy app, so the screen is compared after it.
                 const std::string named = clicked_name(x, y);
+                const App app = check_point(x, y, needs_full, true);
                 const int button = name == "right_click" ? 3 : name == "middle_click" ? 2 : 1;
                 const int times = name == "double_click" ? 2 : name == "triple_click" ? 3 : 1;
-                with_modifiers([&] {
+                still(app, driver_->app_at(sx, sy));
+                holding(modifiers_of(), [&] {
                     driver_->move(sx, sy);
                     std::this_thread::sleep_for(std::chrono::milliseconds(30));
                     for (int t = 0; t < times; t++) {
+                        still(app, driver_->app_at(sx, sy));
                         driver_->button(button, true);
                         driver_->button(button, false);
                         std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -680,7 +742,13 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 const App app = check_point(start_at.first, start_at.second, true, true);
                 const auto [sx, sy] = to_screen(start_at.first, start_at.second);
                 const auto [ex, ey] = to_screen(end_at.first, end_at.second);
+                // What is dragged lands at the end, so the app there is checked as well.
+                const std::optional<App> target = driver_->app_at(ex, ey);
+                if (target && target->id != app.id) check_app(*target, true);
+                where = app.name;
                 driver_->move(sx, sy);
+                still(app, driver_->app_at(sx, sy));
+                if (target) still(*target, driver_->app_at(ex, ey));
                 driver_->button(1, true);
                 for (int k = 1; k <= 10; k++) {
                     driver_->move(sx + (ex - sx) * k / 10, sy + (ey - sy) * k / 10);
@@ -704,9 +772,10 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 }
                 if (frame_.width == 0) throw Refused("Take a screenshot first; coordinates are pixels of the latest screenshot.");
                 if (at->first < 0 || at->second < 0 || at->first >= frame_.width || at->second >= frame_.height) throw Refused(outside(at->first, at->second));
-                check_point(at->first, at->second, true, name == "left_mouse_down");
+                const App app = check_point(at->first, at->second, true, name == "left_mouse_down");
                 const auto [sx, sy] = to_screen(at->first, at->second);
                 driver_->move(sx, sy);
+                still(app, driver_->app_at(sx, sy));
                 driver_->button(1, name == "left_mouse_down");
                 step = name == "left_mouse_down" ? "Pressed the mouse button" : "Released the mouse button";
             } else if (name == "scroll") {
@@ -714,10 +783,12 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 const std::string direction = text_of(action, "scroll_direction");
                 if (direction != "up" && direction != "down" && direction != "left" && direction != "right") throw Refused("scroll needs scroll_direction: up, down, left or right.");
                 const int amount = std::clamp(whole(action, "scroll_amount", 3), 1, 20);
-                check_point(x, y, !text_of(action, "modifiers").empty(), true);
+                const App app = check_point(x, y, !text_of(action, "modifiers").empty(), true);
                 const auto [sx, sy] = to_screen(x, y);
-                with_modifiers([&] {
+                still(app, driver_->app_at(sx, sy));
+                holding(modifiers_of(), [&] {
                     driver_->move(sx, sy);
+                    still(app, driver_->app_at(sx, sy));
                     driver_->wheel(direction, amount);
                 });
                 head += " " + direction + " (" + std::to_string(x) + ", " + std::to_string(y) + ")";
@@ -725,27 +796,46 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             } else if (name == "type") {
                 const std::string text = text_of(action, "text");
                 if (text.empty() || utf8_length(text) > 4000) throw Refused("type needs text of up to 4,000 characters.");
-                check_focus(true);
-                driver_->type(text);
+                const App app = check_focus(true);
+                const size_t length = utf8_length(text);
+                size_t typed = 0;
+                bool next_field = false;
+                for (const std::string& piece : typed_pieces(text)) {
+                    if (next_field) {
+                        // A Tab went to the next field, which can be a password box.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (driver_->focus_is_password()) throw Refused(kPassword + stopped_after(typed, length, "characters"));
+                    }
+                    still(app, driver_->focused(), stopped_after(typed, length, "characters"));
+                    driver_->type(piece);
+                    typed += utf8_length(piece);
+                    next_field = piece.back() == '\t';
+                }
                 step = "Typed " + (utf8_length(text) > 40 ? utf8_prefix(text, 40) + "…" : text);
                 step = replace_all(step, "\n", "⏎");
             } else if (name == "key" || name == "hold_key") {
                 const std::string chord = text_of(action, "text");
                 const std::vector<std::string> keys = keysyms(chord);
                 head += " " + chord;
-                check_focus(false);
+                const App app = check_focus(!leaves_password_box(keys));
                 if (name == "key") {
                     const int repeat = std::clamp(whole(action, "repeat", 1), 1, 100);
                     for (int r = 0; r < repeat; r++) {
-                        for (const std::string& key : keys) driver_->key(key, true);
-                        for (auto it = keys.rbegin(); it != keys.rend(); ++it) driver_->key(*it, false);
+                        still(app, driver_->focused(), stopped_after(static_cast<size_t>(r), static_cast<size_t>(repeat), "presses"));
+                        holding(keys, [] {});
                     }
                     step = "Pressed " + key_label(chord) + (repeat > 1 ? " ×" + std::to_string(repeat) : "");
                 } else {
                     const double seconds = action.contains("duration") && action["duration"].is_number() ? std::clamp(action["duration"].get<double>(), 0.0, 10.0) : 1.0;
-                    for (const std::string& key : keys) driver_->key(key, true);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(seconds * 1000)));
-                    for (auto it = keys.rbegin(); it != keys.rend(); ++it) driver_->key(*it, false);
+                    still(app, driver_->focused());
+                    holding(keys, [&] {
+                        // A held key repeats in whatever is in front, so it is let go as soon as that is another app.
+                        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(seconds * 1000));
+                        for (auto now = std::chrono::steady_clock::now(); now < until; now = std::chrono::steady_clock::now()) {
+                            std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(until - now, std::chrono::milliseconds(100)));
+                            still(app, driver_->focused());
+                        }
+                    });
                     step = "Held " + key_label(chord);
                 }
             } else if (name == "wait") {
@@ -753,9 +843,7 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
                 for (int waited = 0; waited < static_cast<int>(seconds * 10) && !escaped_->load() && !(cancel && cancel->load()); waited++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 frame_ = capture_frame();
                 picture = frame_;
-                std::ostringstream shown;
-                shown << seconds;
-                step = "Waited " + shown.str() + " s";
+                step = "Waited " + decimal_text(seconds, 2) + " s";
             } else if (name == "cursor_position") {
                 if (frame_.width == 0) frame_ = capture_frame();
                 const auto [px, py] = driver_->pointer();
@@ -801,6 +889,8 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             if (!where.empty()) out.app = where;
             // Give the app a moment to draw what the action did before the next action or picture.
             if (!kLooking.count(name) && name != "wait") std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        } catch (const Cancelled&) {
+            throw;
         } catch (const std::exception& error) {
             lines.push_back(head + (where.empty() ? "" : " in " + where) + ": failed — " + error.what());
             out.steps.push_back(std::string("✕ ") + error.what());
@@ -823,7 +913,6 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
     } catch (const std::exception& error) {
         lines.push_back(std::string("The screenshot could not be taken: ") + error.what());
     }
-    release_lock(home_, session_);
     if (out.app.empty()) out.app = !strip_app_.empty() ? strip_app_ : front;
     if (out.app.empty()) {
         // Mason's own window in front: the step still belongs to the app this session was last allowed.
@@ -892,7 +981,7 @@ std::string Run::find(const json& arguments, const std::string&) {
     return text;
 }
 
-std::string Run::act(const json& arguments, bool plan, std::string& step) {
+std::string Run::act(const json& arguments, bool plan, std::string& step, const CancelToken& cancel) {
     settings_ = Settings::load(home_);
     if (!settings_.enabled) throw Error(kOff);
     if (plan) throw Error("At Plan Mason can look but not act. Ask the user for an access level that can change things.");
@@ -907,6 +996,9 @@ std::string Run::act(const json& arguments, bool plan, std::string& step) {
     if (operation == "set" && control->password) throw Error(kPassword);
     if (operation == "press" ? !control->can_press : !control->can_set) throw Error(id + " does not accept " + operation + ".");
     if (utf8_length(value) > 4000) throw Error("A value can be up to 4,000 characters.");
+    // It takes the computer like every other action.
+    if (!take_turn(cancel)) throw Error(kBusy);
+    if (escaped_->load() || (cancel && cancel->load())) throw Error(kStopped);
     driver_->act(app, *control, operation, value);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const std::string named = control->name.empty() ? control->role : control->name;
@@ -952,16 +1044,23 @@ std::string Run::request(const json& arguments, bool unattended, std::string& st
     asking_icon.clear();
     if (choice == 0 || choice == 1) {
         allow_for_session(session_, *app);
+        // An "Always" that can't be saved counts for this session (docs/design/review-fixes.md §26).
+        std::string unsaved;
         if (choice == 1) {
-            Settings saved = Settings::load(home_);
-            if (!saved.is_always(app->id)) saved.always_allowed.push_back({app->id, app->name});
-            saved.save(home_);
-            settings_ = saved;
+            try {
+                Settings saved = Settings::to_change(home_);
+                if (!saved.is_always(app->id)) saved.always_allowed.push_back({app->id, app->name});
+                saved.save(home_);
+                settings_ = saved;
+            } catch (const std::exception& error) {
+                unsaved = saved_file::always_unsaved(error);
+            }
         }
         // Its windows come back if they were hidden before it was allowed.
         driver_->unhide(app->id);
-        step = choice == 1 ? "Allowed " + app->name + " always" : "Allowed " + app->name + " for this session";
-        return "Allowed " + std::string(choice == 1 ? "always" : "for this session") + ". " + level + " Take a screenshot to see it.";
+        const bool always = choice == 1 && unsaved.empty();
+        step = "Allowed " + app->name + (always ? " always" : " for this session") + (unsaved.empty() ? "" : " · " + unsaved);
+        return "Allowed " + std::string(always ? "always" : "for this session") + ". " + level + " Take a screenshot to see it.";
     }
     step = "✕ Denied " + app->name;
     return "Refused: the user denied " + app->name + ". Don't ask for it again in this request; do the work another way or ask the user.";
@@ -973,7 +1072,8 @@ std::string command(const std::string& rest, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
     const std::string verb = words.empty() ? "" : to_lower(words[0]);
     const std::string name = words.size() > 1 ? trim(rest.substr(rest.find(words[0]) + words[0].size())) : "";
-    Settings settings = Settings::load(home);
+    const bool changes = verb == "on" || verb == "off" || ((verb == "forget" || verb == "deny") && !name.empty());
+    Settings settings = changes ? Settings::to_change(home) : Settings::load(home);
     if (verb == "on" || verb == "off") {
         settings.enabled = verb == "on";
         settings.save(home);
@@ -1003,6 +1103,7 @@ std::string command(const std::string& rest, const fs::path& home) {
         return "Denied " + entry.name + ". Mason never asks for it.";
     }
     if (!verb.empty() && verb != "list") return "/computer              Computer use on or off, and the apps\n/computer on|off       Let Mason use apps on this computer\n/computer forget NAME  Remove an app from Always allowed or Denied\n/computer deny NAME    Never ask for an app";
+    if (const std::string problem = Settings::problem(home); !problem.empty()) throw Error(problem);
     std::vector<std::string> always, never;
     for (const Settings::Entry& entry : settings.always_allowed) always.push_back(entry.name);
     for (const Settings::Entry& entry : settings.denied) never.push_back(entry.name);

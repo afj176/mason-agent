@@ -359,8 +359,13 @@ final class HarnessSpeedTests: XCTestCase {
         // Another start: what the list says about an unchanged file is taken as it is, and a changed one is read.
         let other = folder.appendingPathComponent("kept-other")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
-        let text = try String(contentsOf: list, encoding: .utf8).replacingOccurrences(of: "tiny-Q4_K_M\",", with: "from the list\",").replacingOccurrences(of: "|Test", with: "|Again")
-        try Data(text.utf8).write(to: other.appendingPathComponent(ModelLibrary.listFile))
+        // Changed by its fields: which of them comes last in the text differs from run to run.
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: list)) as? [String: Any])
+        let kept = try XCTUnwrap(saved["models"] as? [String: [String: Any]])
+        saved["models"] = Dictionary(uniqueKeysWithValues: kept.map { key, model in
+            (key.replacingOccurrences(of: "|Test", with: "|Again"), model.merging(["name": "from the list"]) { $1 })
+        })
+        try JSONSerialization.data(withJSONObject: saved).write(to: other.appendingPathComponent(ModelLibrary.listFile))
         let again = [(name: "Again", url: models)]
         XCTAssertEqual(ModelLibrary.look(home: other, folders: again).map(\.name), ["from the list"], "an unchanged file isn't opened again")
         try Data(count: 3_000_000).write(to: file)

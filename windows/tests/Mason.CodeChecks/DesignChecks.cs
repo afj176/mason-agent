@@ -329,7 +329,7 @@ static class DesignChecks
         var latest = session.Turns.Last(t => t.Role == "user");
         int editsBefore = latest.Edits.Count;
         CodeDesign.Record(store, session, "design/home.html", beforeAmbiguous.Replace("Welcome back", "Welcome home"), File.ReadAllText(D("home.html")), "Changed text in design/home.html");
-        CodeDesign.Record(store, session, "design/home.html", "ignored: the first before stays", File.ReadAllText(D("home.html")), "Changed text in design/home.html");
+        CodeDesign.Record(store, session, "design/home.html", File.ReadAllText(D("home.html")), File.ReadAllText(D("home.html")), "Changed text in design/home.html");
         var merged = latest.Edits.Where(e => e.Path == "design/home.html").ToArray();
         check(latest.Edits.Count == editsBefore + 1 && merged.Length == 1 && merged[0].Before!.Contains("Welcome home") && merged[0].AfterHash.Length > 0 && session.Changes.Any(c => c.Path == "design/home.html"),
             "a Design tab change joins the latest request's changes, merged per file like a model write");

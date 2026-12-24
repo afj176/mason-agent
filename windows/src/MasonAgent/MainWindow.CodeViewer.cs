@@ -156,14 +156,12 @@ public sealed partial class MainWindow
                         var restore = CodeLink("Restore original", async (_, _) =>
                         {
                             if (codeOperation != null || dialogOpen) { caption.Text = "Stop the coding run before restoring files."; return; }
-                            dialogOpen = true;
                             try
                             {
-                                if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Restore the session's original file?", Content = path + " will be restored only if its bytes still match this session's last edit. Later edits are protected.", PrimaryButtonText = "Restore", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() != ContentDialogResult.Primary) return;
+                                if (await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Restore the session's original file?", Content = path + " will be restored only if its bytes still match this session's last edit. Later edits are protected.", PrimaryButtonText = "Restore", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }) != ContentDialogResult.Primary) return;
                                 scope.Restore(change); restoredAt = DateTimeOffset.Now; refreshStatusPose?.Invoke(); revision = ""; entry.Refresh?.Invoke(); refresh(); // refresh also updates the toolbar's change count
                             }
                             catch (Exception error) { caption.Text = error.Message; }
-                            finally { dialogOpen = false; }
                         });
                         restore.IsEnabled = current && change.Before != null;
                         content.Content = Vertical(Stack(Toolbar(Text(path, 14), Row(mode, external, restore)), caption), rows);

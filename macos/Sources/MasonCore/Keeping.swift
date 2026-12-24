@@ -2,7 +2,7 @@ import Foundation
 
 // Keeping and undoing (docs/design/thread-first.md §4–5): what happens to the files a session changed. A change is
 // kept or undone a file at a time, a part of a file at a time, or a whole run at a time. Nothing on disk changes when a
-// file is kept; undoing puts the file back as it was before this session. A file edited by someone else after Mason
+// file is kept; undoing puts the file back as you last had it. A file edited by someone else after Mason
 // changed it is a conflict: it is left alone, and the result says so in plain words.
 
 /// What happens to changed files when a run is done: the access menu's "Review changes when done" switch (on is review,
@@ -80,13 +80,11 @@ public struct ChangesDefaults: Codable, Equatable, Sendable {
     }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("changes-mode.json") }
-    public static func load(home: URL = DataHome.url) -> ChangesDefaults {
-        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode(ChangesDefaults.self, from: $0) } ?? ChangesDefaults()
-    }
-    public func save(home: URL = DataHome.url) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: ChangesDefaults.file(home), options: .atomic)
-    }
+    static func saved(_ home: URL) -> SavedFile<ChangesDefaults> { SavedFile(file(home), "The settings for reviewing changes") }
+    public static func load(home: URL = DataHome.url) -> ChangesDefaults { (try? saved(home).read()) ?? ChangesDefaults() }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
+    public func save(home: URL = DataHome.url) throws { try ChangesDefaults.saved(home).write(JSONEncoder().encode(self)) }
     /// A new session takes the review switch and the commit switch; its access level is left as it is.
     public func apply(to session: inout Session) {
         session.changesMode = reviewsWhenDone ? .review : .keep
@@ -173,7 +171,7 @@ public enum Keeping {
             if let name = first(lines, #"<h[1-6][^>]*>([^<]{1,60})"#) { return "Heading “" + clip(name, 40) + "”" }
             if let name = first(lines, #"<(section|nav|header|footer|main|form|canvas|script|style|table)\b"#) { return "The <" + name + "> element" }
             if let name = first(lines, #"\bid="([^"]{1,40})""#) { return "#" + name }
-            if let name = first(lines, #"^\s*([.#]?[A-Za-z][\w-]*(?:[\s>+~:.#-]+[\w-]+)*)\s*\{\s*$"#) { return "Style " + clip(name, 40) }
+            if let name = lines.lazy.compactMap(styleRule).first { return "Style " + clip(name, 40) }
             if let name = first(lines, #"(?:const|let|var)\s+([A-Za-z_$][\w$]*)"#) { return clip(name, 40) }
         }
         if !added.isEmpty, removed.isEmpty { return "New lines" }
@@ -181,11 +179,36 @@ public enum Keeping {
         return "Changed lines"
     }
 
+    /// The selector on a line that opens a style rule: `  .nav a {` → ".nav a"; nil for any other line. Read in one pass:
+    /// a line can be all dashes, and a pattern that lets a dash belong to a name or stand between two tries every way of
+    /// sharing them out.
+    static func styleRule(_ line: String) -> String? {
+        var text = line.unicodeScalars[...]
+        func trimEnd() { while let last = text.last, last.properties.isWhitespace { text.removeLast() } }
+        trimEnd()
+        guard text.last == "{" else { return nil }
+        text.removeLast(); trimEnd()
+        text = text.drop { $0.properties.isWhitespace }
+        func word(_ scalar: Unicode.Scalar) -> Bool {
+            if scalar == "-" || scalar == "_" || scalar.properties.isAlphabetic { return true }
+            switch scalar.properties.generalCategory {
+            case .decimalNumber, .connectorPunctuation, .nonspacingMark, .spacingMark, .enclosingMark: return true
+            default: return false
+            }
+        }
+        let name = text.first == "." || text.first == "#" ? text.dropFirst() : text
+        guard let first = name.first, first.isASCII, first.properties.isAlphabetic, let last = name.last, word(last),
+              name.allSatisfy({ word($0) || $0.properties.isWhitespace || ">+~:.#".unicodeScalars.contains($0) }) else { return nil }
+        return String(String.UnicodeScalarView(text))
+    }
+
     /// What an operation did. `message` is the sentence to show; conflicts are named there in plain words.
     public struct Outcome: Equatable, Sendable {
         public var done: [String] = []
         public var conflicts: [String] = []
         public var message: String = ""
+        /// Of `done`, the files that are now as you saved them while a request worked. The message names them.
+        public var saved: [String] = []
     }
 
     public static let notFinal = "Nothing is final until you commit."
@@ -196,24 +219,33 @@ public enum Keeping {
             : named + " changed after Mason edited them, so they were left as they are."
     }
 
+    /// For files that went back to a version of yours, not to how they were before the request (docs/design/review-fixes.md §2).
+    public static func savedWords(_ paths: [String]) -> String {
+        guard paths.count > 1 else { return paths.first.map { $0 + " went back to the version you saved during the run." } ?? "" }
+        let named = Array(paths.prefix(3)) + (paths.count > 3 ? ["\(paths.count - 3) more"] : [])
+        return named.dropLast().joined(separator: ", ") + " and " + named[named.count - 1] + " went back to the versions you saved during the run."
+    }
+
     // MARK: reading
 
     static func blobs(_ store: SessionStore) -> BlobStore { BlobStore(home: store.folder.deletingLastPathComponent()) }
 
     /// Each path the session changed in requests that were not undone: the first "before", the latest "after" and the
-    /// latest request that touched it, in the order the files were first changed.
-    static func merged(_ session: Session) -> [(change: FileChange, turn: UUID)] {
-        var merged: [String: (FileChange, UUID)] = [:], order: [String] = []
-        for turn in session.turns where !turn.undone {
-            for change in turn.changes {
-                if var existing = merged[change.path] {
-                    existing.0.after = change.after; existing.0.afterBlob = change.afterBlob; existing.0.afterMissing = change.afterMissing
-                    existing.1 = turn.id
-                    merged[change.path] = existing
-                } else { merged[change.path] = (change, turn.id); order.append(change.path) }
+    /// latest request that touched it, in the order the files were first changed. `started` is when the request began
+    /// that the file's "before" is from. What you did to a file between two requests is yours, so its change begins after
+    /// that (docs/design/review-fixes.md §2).
+    static func merged(_ session: Session) -> [(change: FileChange, turn: UUID, started: Date?)] {
+        var merged: [String: (change: FileChange, turn: UUID, started: Date?)] = [:], order: [String] = []
+        for turn in session.turns {
+            for change in turn.listed {
+                let earlier = merged[change.path]
+                if earlier == nil { order.append(change.path) }
+                if let earlier, change.goesOn(from: earlier.change) {
+                    merged[change.path] = (earlier.change.then(change), turn.id, change.created ? turn.started : earlier.started)
+                } else { merged[change.path] = (change, turn.id, turn.started) }
             }
         }
-        return order.compactMap { merged[$0] }.map { (change: $0.0, turn: $0.1) }
+        return order.compactMap { merged[$0] }
     }
 
     /// The decision that still holds for a path: made against the request that last changed it.
@@ -291,26 +323,30 @@ public enum Keeping {
         return hunks
     }
 
-    /// The text with one part of its diff put back as it was.
+    /// The text with one part of its diff put back as it was. Every other line keeps its own ending.
     public static func revert(before: String?, current: String, hunk: Int) -> String {
         let rows = Diff.lines(before: before, after: current)
-        var output: [String] = [], part = -1, inChange = false
+        let now = Diff.split(current).ends, was = Diff.split(before ?? "").ends
+        // A line that comes back takes the ending the whole file has now, or its own when the file has both kinds.
+        let kinds = Set(now).subtracting([""]), only = kinds.count == 1 ? kinds.first : nil
+        var output: [(text: String, end: String)] = [], part = -1, inChange = false
         for row in rows {
-            if row.kind == .same { inChange = false; output.append(row.text); continue }
+            if row.kind == .same { inChange = false; output.append((row.text, now[row.number - 1])); continue }
             if !inChange { part += 1; inChange = true }
             let undoing = part == hunk
             switch row.kind {
-            case .added: if !undoing { output.append(row.text) }
-            case .removed: if undoing { output.append(row.text) }
+            case .added: if !undoing { output.append((row.text, now[row.number - 1])) }
+            case .removed: if undoing { output.append((row.text, only ?? was[row.number - 1])) }
             case .same: break
             }
         }
-        // Compared as bytes: "\r\n" is one Character, so a Character search would miss it.
-        let crlf = current.utf8.contains(13)
-        let newline = crlf ? "\r\n" : "\n"
+        let usual = only ?? Diff.usual(kinds.isEmpty ? was : now)
         let endsWithNewline = current.utf8.last == 10 || (current.isEmpty && before?.utf8.last == 10)
-        var text = output.joined(separator: newline)
-        if endsWithNewline, !output.isEmpty { text += newline }
+        var text = ""
+        for (index, line) in output.enumerated() {
+            text += line.text
+            if index < output.count - 1 || endsWithNewline { text += line.end.isEmpty ? usual : line.end }
+        }
         return text
     }
 
@@ -342,55 +378,70 @@ public enum Keeping {
         return Outcome(done: open.map(\.change.path), message: count == 0 ? "Every file is already decided." : "Kept \(count) \(count == 1 ? "file" : "files"). " + notFinal)
     }
 
-    /// Undo(file): the file goes back to how it was before this session; a file Mason created is deleted. A file that
-    /// changed after Mason's last edit is left alone.
+    /// Undo(file): the file goes back to how it was before this session, or to the version you last edited yourself; a
+    /// file Mason created is deleted. A file that changed after Mason's last edit is left alone.
     public static func undo(_ session: inout Session, path: String, store: SessionStore) throws -> Outcome {
-        let workspace = try Workspace(path: session.workspace)
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         if decision(session, path: path, turn: entry.turn) == .undone { return Outcome(message: "\(path) is already undone.") }
-        let blobs = blobs(store)
-        let before: Data?, after: Data?, current: Data?
-        do { before = try entry.change.beforeBytes(blobs); after = try entry.change.afterBytes(blobs); current = try workspace.data(path) }
-        catch { return Outcome(conflicts: [path], message: "\(path) could not be put back: " + ((error as? MasonError)?.description ?? error.localizedDescription)) }
-        guard current == after else { return Outcome(conflicts: [path], message: conflictWords([path])) }
-        if let before { try workspace.write(path, data: before) } else if current != nil { try workspace.delete(path) }
-        decide(&session, paths: [(path, entry.turn)], state: .undone)
-        session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user undid your changes to \(path). Read it again before relying on what you saw earlier."
-        try store.save(session)
+        let moved = try putBack(&session, where: { $0 == path }, store: store)
+        if let left = moved.left.first { return Outcome(conflicts: [path], message: "\(path) could not be put back: \(left.why).") }
+        guard moved.changed.isEmpty else { return Outcome(conflicts: [path], message: conflictWords([path])) }
         return Outcome(done: [path], message: (entry.change.created ? "Removed \(path), which Mason created." : "Put \(path) back as it was."))
     }
 
     /// Undo all: every file not already undone goes back; conflicts are left alone and named.
     public static func undoAll(_ session: inout Session, store: SessionStore) throws -> Outcome {
-        var outcome = Outcome()
-        for entry in merged(session) where decision(session, path: entry.change.path, turn: entry.turn) != .undone {
-            let one = try undo(&session, path: entry.change.path, store: store)
-            outcome.done += one.done; outcome.conflicts += one.conflicts
+        let unread = session.turns.filter { !$0.undone }.flatMap { $0.unread ?? [] }
+        return try undoEach(&session, where: { _ in true }, unread: unread, store: store)
+    }
+
+    /// `unread` are the files these requests may have changed unseen: those that are not as they were at first are named.
+    static func undoEach(_ session: inout Session, where chosen: (String) -> Bool, unread: [UnreadFile], store: SessionStore) throws -> Outcome {
+        var moved = try putBack(&session, where: chosen, store: store)
+        var named = Set(moved.changed + moved.left.map(\.path))
+        moved.left += PutBack.changed(unread.filter { named.insert($0.path).inserted }, in: session.workspace)
+        let count = moved.done.count, words = [savedWords(moved.saved), conflictWords(moved.changed), NotPutBack.words(moved.left)].filter { !$0.isEmpty }
+        return Outcome(done: moved.done, conflicts: moved.changed + moved.left.map(\.path),
+                       message: ([count == 0 && words.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files")."] + words).joined(separator: " "), saved: moved.saved)
+    }
+
+    /// Puts the chosen files that are not undone yet back as you last had them, and keeps what came of it.
+    private static func putBack(_ session: inout Session, where chosen: (String) -> Bool, store: SessionStore) throws -> PutBack.Result {
+        let workspace = try Workspace(path: session.workspace)
+        let entries = merged(session).filter { chosen($0.change.path) && decision(session, path: $0.change.path, turn: $0.turn) != .undone }
+        let moved = PutBack.move(entries.map { ($0.change, $0.started) }, blobs: blobs(store), in: workspace)
+        guard !moved.done.isEmpty else { return moved }
+        decide(&session, paths: entries.filter { moved.done.contains($0.change.path) }.map { ($0.change.path, $0.turn) }, state: .undone)
+        for path in moved.done {
+            session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user undid your changes to \(path). Read it again before relying on what you saw earlier."
         }
-        let count = outcome.done.count
-        outcome.message = (count == 0 && outcome.conflicts.isEmpty ? "Nothing to undo." : "Put back \(count) \(count == 1 ? "file" : "files").")
-            + (outcome.conflicts.isEmpty ? "" : " " + conflictWords(outcome.conflicts))
-        return outcome
+        try store.save(session)
+        return moved
     }
 
     /// UndoPart(file, hunk): one part of the file's current diff goes back as it was. `hunk` is the part as the panel
-    /// showed it; when the file no longer has that part there, nothing changes.
+    /// showed it; when the file no longer has that part there, nothing changes. A file that changed after Mason's last edit
+    /// is left alone, as Undo file leaves it: what is written here counts as Mason's from then on. The only part is the
+    /// whole change, so it goes back as Undo file does it.
     public static func undoPart(_ session: inout Session, path: String, hunk: Hunk, store: SessionStore) throws -> Outcome {
         let workspace = try Workspace(path: session.workspace)
         guard let entry = merged(session).first(where: { $0.change.path == path }) else { throw MasonError("This session did not change \(path).") }
         guard !entry.change.isOpaque else { throw MasonError("\(path) is binary or too large to undo a part of. Use Undo file.") }
-        guard let data = try workspace.data(path), let current = String(data: data, encoding: .utf8) else {
-            return Outcome(conflicts: [path], message: "\(path) is not there any more, so there is no part to put back.")
-        }
+        let data = try? workspace.data(path)
+        guard entry.change.left(data) else { return Outcome(conflicts: [path], message: conflictWords([path])) }
+        // Where the run deleted the file, its text is gone and the only part is all of it.
+        let current = data.map { String(decoding: $0, as: UTF8.self) } ?? ""
         let parts = hunks(before: entry.change.before, current: current)
         guard hunk.index < parts.count, parts[hunk.index] == hunk else { return Outcome(conflicts: [path], message: "\(path) changed since you looked at it. Look again, then undo the part.") }
+        // Line endings and the end of the file too.
+        if parts.count == 1 { return try undo(&session, path: path, store: store) }
         let reverted = revert(before: entry.change.before, current: current, hunk: hunk.index)
         try workspace.write(path, data: Data(reverted.utf8))
-        // The latest request's record follows the file, so undoing the run or the file later still matches it.
-        if let turnIndex = session.turns.firstIndex(where: { $0.id == entry.turn }), let changeIndex = session.turns[turnIndex].changes.firstIndex(where: { $0.path == path }) {
-            session.turns[turnIndex].changes[changeIndex].after = reverted
-            session.turns[turnIndex].changes[changeIndex].afterBlob = nil
-            session.turns[turnIndex].changes[changeIndex].afterMissing = nil
+        // The latest record of the file follows it, so undoing the run or the file later still matches it.
+        func follow(_ change: inout FileChange) { change.after = reverted; change.afterBlob = nil; change.afterMissing = nil }
+        if let at = session.turns.firstIndex(where: { $0.id == entry.turn }) {
+            if let index = session.turns[at].design?.firstIndex(where: { $0.path == path }) { follow(&session.turns[at].design![index]) }
+            else if let index = session.turns[at].changes.firstIndex(where: { $0.path == path }) { follow(&session.turns[at].changes[index]) }
         }
         session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user put back part of your change to \(path) (lines \(hunk.first)–\(hunk.last)). Read it again before relying on what you saw earlier."
         try store.save(session)
@@ -398,29 +449,6 @@ public enum Keeping {
     }
 
     // MARK: committing
-
-    /// Capture existing edits before the run. A failed status query leaves automatic commits disabled.
-    static func dirtyPaths(_ workspace: Workspace) async -> Set<String>? {
-        guard let status = try? await Experiments.git(workspace, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]) else { return nil }
-        return Set(status.split(separator: "\0").map { String($0.dropFirst(3)) })
-    }
-
-    /// Commit only the selected files, leaving unrelated staged changes alone.
-    public static func commit(_ workspace: Workspace, paths: [String], message: String) async throws -> String? {
-        guard !paths.isEmpty else { return nil }
-        guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else {
-            throw MasonError("Not committed: this project is not a Git repository.")
-        }
-        var subject = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        if subject.isEmpty { subject = "Mason run" }
-        // Only these paths, with the user's own git settings: hooks, identity and signing (agent-loop.md §10).
-        _ = try await Experiments.git(workspace, ["add", "--all", "--"] + paths, userSettings: true)
-        let staged = try await Experiments.git(workspace, ["diff", "--cached", "--name-only", "--"] + paths, userSettings: true)
-        guard !staged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        _ = try await Experiments.git(workspace, ["commit", "-m", subject, "--"] + paths, userSettings: true)
-        let head = try await Experiments.git(workspace, ["rev-parse", "--short", "HEAD"], userSettings: true).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Committed \(paths.count) \(paths.count == 1 ? "file" : "files") as \(head)."
-    }
 
     /// A short commit message from the run's own answer and file list (agent-loop.md §10): the answer's first sentence
     /// as the subject (the request when there is no answer), then the files.
@@ -446,7 +474,7 @@ public enum Keeping {
             let file = workspace.root.appendingPathComponent(path)
             let data = FileManager.default.contents(atPath: file.path)
             let same: Bool
-            if change.afterMissing == true { same = !FileManager.default.fileExists(atPath: file.path) }
+            if change.afterMissing == true { same = !OwnGit.isFile(file) }
             else if let blob = change.afterBlob { same = data.map { StoredSnapshots.hash($0) == blob } ?? false }
             else { same = data == Data(change.after.utf8) }
             if same { paths.append(path) } else { skipped.append(path) }

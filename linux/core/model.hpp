@@ -18,6 +18,8 @@ struct ModelUnavailable : Error {
     double retry_after = 0;
     /// Set when the server was reached and the connection then dropped, or the stream stopped part way.
     bool dropped = false;
+    /// The start of the server's whole answer; the message shows only its words.
+    std::string answer;
     /// docs/design/harness-parity.md §2: a dropped connection, an incomplete stream, a 5xx or a 429 is worth the same
     /// step again; a server that is not there at all, or a 4xx (a wrong model name, a refused request), is not.
     bool retryable() const { return dropped || status == 429 || status >= 500; }
@@ -40,6 +42,13 @@ HttpResponse http_get(const std::string& url, const std::vector<std::string>& he
 /// the reply's header names in lower case. A reply larger than `max_bytes` is an error.
 HttpResponse http_send(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                        double timeout_seconds, size_t max_bytes, std::map<std::string, std::string>* reply_headers = nullptr, const CancelToken& cancel = nullptr);
+/// How a request whose reply is read as it comes has ended: with the whole reply, because `on_data` had enough, because
+/// its time was over, because nothing answered, or because the connection broke in the middle of the reply.
+enum class StreamEnd { Whole, Enough, TimedOut, Unreached, Broken };
+/// One request whose reply goes to `on_data` as it arrives, for as long as that returns true. Redirects are not followed.
+/// `status` and `reply_headers` (names in lower case) are filled in before the first piece.
+StreamEnd http_stream(const std::string& method, const std::string& url, const std::vector<std::string>& headers, const std::string& body, double timeout_seconds,
+                      const std::function<bool(const char* data, size_t count)>& on_data, long& status, std::map<std::string, std::string>& reply_headers, const CancelToken& cancel = nullptr);
 /// POSTs a body and hands each line of the reply to `on_line` as it arrives. Returns the status; a non-200 body goes to `error_body`.
 long http_post_lines(const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                      const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body,
@@ -48,9 +57,23 @@ long http_post_lines(const std::string& url, const std::vector<std::string>& hea
 std::string http_download(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
 
-/// The connection dropped or the server failed part way (no answer, a 5xx): the bytes already written are good to resume.
+/// The connection dropped, or the answer says nothing about the file (none came, a 5xx, too many requests): the bytes
+/// already written are good to resume. The message says which in plain words (DownloadRetry).
 struct DownloadInterrupted : Error {
+    explicit DownloadInterrupted(const std::string& message, int seconds = 0) : Error(message), wait(seconds) {}
+    /// Seconds the server asked to wait; 0 when it named no time.
+    int wait = 0;
+};
+/// Hugging Face wants to know who is asking, or its model's terms accepted first.
+struct DownloadRefused : Error {
     using Error::Error;
+};
+/// What a download says while nothing arrives, and how a second of waiting passes.
+struct DownloadWaits {
+    /// "Connection lost. Trying again in 8 seconds."; an empty text when bytes arrive again. May be empty.
+    std::function<void(const std::string& note)> say;
+    /// Tests let a second pass at once. Empty: a real one.
+    std::function<void()> second;
 };
 /// What a resumable download did: the SHA-256 of the whole file, the ETag the server named it by, and whether the bytes
 /// already on disk were kept (resumed) or thrown away (restarted) because the server ignored the range or the file changed.
@@ -62,11 +85,12 @@ struct DownloadResult {
 /// strong `etag`) and appends to it. Starts again from nothing when the server sends the whole file instead (200), says
 /// the range can't be served (416), or its Content-Range, size or ETag says the file is not the one those bytes came
 /// from. The hash covers the whole file: the bytes already there are read first. `on_etag` hears the server's ETag
-/// before any byte is written. Throws DownloadInterrupted when the transfer breaks, Cancelled when cancelled; either way
-/// the bytes received so far stay in `file`.
+/// before any byte is written. A transfer that breaks is asked for again after a wait, from where it stopped (DownloadRetry);
+/// `waits` says so meanwhile. Throws DownloadInterrupted when that didn't help, DownloadRefused for a 401 or 403, Cancelled
+/// when cancelled, also during a wait; either way the bytes received so far stay in `file`.
 DownloadResult http_download_resume(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                                     const std::string& etag, const std::function<void(const std::string& etag)>& on_etag,
-                                    const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
+                                    const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel, const DownloadWaits& waits = {});
 
 /// One request of a ranged read: `take` gets the bytes of a 200 or 206 answer as they arrive and returns false when it
 /// has enough. The answer's status, and where a redirect leads.
@@ -88,6 +112,8 @@ struct ToolSpec {
 };
 
 struct ModelReply {
+    /// The most calls of one reply that run (docs/design/review-fixes.md §7).
+    static constexpr size_t kMostCalls = 32;
     std::string text;
     std::vector<ToolCall> tool_calls;
     int prompt_tokens = 0;
@@ -145,14 +171,21 @@ std::string validated_endpoint(const std::string& text);
 struct RemoteServer {
     std::string url, key;
 };
-/// The remote servers the user added (remote-model-servers.json in Mason's data folder).
+/// The remote servers the user added (remote-model-servers.json in Mason's data folder). None when the list can't be read;
+/// `remote_servers_problem` says so then.
 std::vector<RemoteServer> remote_servers(const fs::path& home);
+std::string remote_servers_problem(const fs::path& home);
 /// Adds one: a private address (10.x, 172.16–31.x, 192.168.x, fd../fe80 IPv6), a .local or .lan name, or a one-word
 /// host name. Its key is sent to that host only.
 void add_remote_server(const fs::path& home, const std::string& url, const std::string& key = "");
 void remove_remote_server(const fs::path& home, const std::string& url);
+/// Whether requests may go to this address: a server on this computer, or one the user added.
+bool may_connect(const std::string& url);
 /// Whether a URL is a server on another computer.
 bool is_remote_url(const std::string& url);
+/// The header with a model server's key, which goes with every request to it; nothing when it has none. A server on another
+/// computer gets only the key added with it. No request follows a redirect, so a key reaches no other server.
+std::vector<std::string> key_headers(const std::string& url, const std::string& key);
 /// /remote [add URL [KEY] | remove URL]: what to print.
 std::string remote_command(const std::string& arguments, const fs::path& home);
 
@@ -166,12 +199,19 @@ public:
     /// Whether the stream said it was over ([DONE] or a finish_reason). One that stopped without it was cut off.
     bool ended() const { return ended_; }
 private:
+    /// A tool call as it arrives: the number the server gave it, if it gave one, and how many line breaks its texts hold.
+    struct Streamed {
+        std::optional<int64_t> number;
+        ToolCall call;
+        size_t lines = 0;
+    };
     bool ended_ = false;
     /// Splits content into answer text and <think> reasoning, holding back a tag cut in two by the stream.
     std::string split_thinking(const std::string& piece, std::string& reasoning);
+    /// Takes one piece of a tool call.
+    void add_call(const json& piece, const StreamSink* sink);
     ModelReply reply_;
-    std::vector<ToolCall> partial_;
-    std::vector<size_t> lines_;
+    std::vector<Streamed> calls_;
     bool in_think_ = false;
     std::string held_;
 };
@@ -272,23 +312,7 @@ std::string request_purpose();
 
 /// The tools as text, for a server that rejected tools[]: how to write a call as JSON, then each tool.
 std::string text_tools(const std::vector<ToolSpec>& tools);
-/// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
-/// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
-std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools);
-/// docs/design/harness-parity.md §3: every call written as text, in the format the model's chat template uses. The
-/// markers come from the template (tool_call_markers) and then the usual ones; bodies may be JSON (one call, several,
-/// or an array) or <function=name><parameter=key>value</parameter> blocks. Arguments that are not valid JSON are kept as
-/// written for the agent to repair. `why`, when given, hears why a call that was there could not be read.
-std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools,
-                                         const std::vector<std::pair<std::string, std::string>>& template_markers = {}, std::string* why = nullptr);
 /// The opening and closing markers a chat template writes around a tool call (a closer may be empty: it runs to the end).
 std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template);
-/// docs/design/harness-like-codex-claude.md §4: the JSON fallback a model writes when its server takes no tools[]:
-/// {"version":2,"message":…,"tools":[{"name":…,"arguments":{…}}, …]} with 1–8 calls run in order, or version 1 with
-/// one "tool" (or null). The message of such a reply, or nothing when the text is not one.
-std::optional<std::string> protocol_message(const std::string& text);
-inline constexpr size_t kProtocolCalls = 8;
-/// Whether text carries a tool-call marker: a call was meant, even when it cannot be read.
-bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers = {});
 
 }  // namespace mason

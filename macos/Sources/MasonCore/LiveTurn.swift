@@ -32,12 +32,12 @@ public struct LiveItem: Identifiable, Equatable {
 
     /// "Thinking · 12s" while live, "Thought for 12s" after.
     public func thinkingLabel(now: Date = Date()) -> String {
-        let seconds = Int(((ended ?? now).timeIntervalSince(started)).rounded(.down))
+        let seconds = Int(bounded: ((ended ?? now).timeIntervalSince(started)).rounded(.down))
         return ended == nil ? "Thinking · \(max(0, seconds))s" : "Thought for \(max(1, seconds))s"
     }
 
     /// Seconds since the item started, or how long it took.
-    public func elapsed(now: Date = Date()) -> Int { max(0, Int((ended ?? now).timeIntervalSince(started))) }
+    public func elapsed(now: Date = Date()) -> Int { max(0, Int(bounded: (ended ?? now).timeIntervalSince(started))) }
 }
 
 /// The words for a tool row: `Writing index.html · 412 lines`, `Reading app.js`, `Running npm test`.
@@ -172,6 +172,7 @@ public struct LiveTurn: Equatable {
             items[row].ended = now
             // The finished frame's row reads `Drew home.html`.
             if let drew = LiveWords.finished(activity.tool, subject: activity.subject, state: activity.state) { items[row].text = drew }
+            if let rule = activity.refusedBy { items[row].text += " · " + rule }
             status = LiveWords.working
         case .activityOutput(let id, let chunk):
             guard let row = items.firstIndex(where: { $0.activity == id }) else { return }
@@ -202,6 +203,14 @@ public struct LiveTurn: Equatable {
             append(.marker, mark.line, now: now)
             items[items.count - 1].ended = now
             items[items.count - 1].activity = mark.id
+        case .leftOut:
+            closeStreams(now)
+            append(.marker, Trust.leftOut, now: now)
+            items[items.count - 1].ended = now
+        case .rulesUnread(let words):
+            closeStreams(now)
+            append(.marker, words, now: now)
+            items[items.count - 1].ended = now
         case .followUp, .caught, .progress, .designChecks, .steered:
             break
         }

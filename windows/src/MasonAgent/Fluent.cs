@@ -326,7 +326,7 @@ static class Fluent
         bool last = HighContrast;
         try
         {
-            settings.ColorValuesChanged += (_, _) => root.DispatcherQueue.TryEnqueue(() =>
+            settings.ColorValuesChanged += (_, _) => root.DispatcherQueue.Later(() =>
             {
                 bool now = HighContrast;
                 if (now == last) return;

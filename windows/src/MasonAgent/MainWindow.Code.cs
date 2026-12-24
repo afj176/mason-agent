@@ -36,7 +36,7 @@ public sealed partial class MainWindow
     FrameworkElement BuildCodeWorkspace()
     {
         // harness-speed §9: open from the session index; a session is read in full when it is opened.
-        try { codeStore = new CodeStore(Store.Root, lazy: true); }
+        try { CodeTrust.FirstStart(Store.Root); codeStore = new CodeStore(Store.Root, lazy: true); }
         catch (Exception error) { return TroubleNotice("Code sessions are unavailable", error.Message, "Close another Mason Agent instance using this profile, or inspect the saved session files. Existing sessions have not been replaced."); }
         var store = codeStore!;
         var references = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
@@ -45,7 +45,10 @@ public sealed partial class MainWindow
         CodeSession? session = store.SelectedSession;
         CodeEngine? liveEngine=null;
         CodeSession? liveOwner=null;
-        string? submittedDraft = null;
+        // The session a run or a compaction works in. Another one can be open meanwhile (docs/design/review-fixes.md §5, §18).
+        CodeSession? working=null; var moved=new CodeMovedSessions(); string runRow="", runsElsewhere="";
+        // What a session had to say while another one was open; it says so when it is opened.
+        var untold=new Dictionary<Guid,string>();
         StackPanel followUpButtons=null!;
         CodeProject? project = store.SelectedProject;
         const double projectPanelWidth=232;
@@ -54,10 +57,13 @@ public sealed partial class MainWindow
         TextBox draft = null!; Grid draftHost = null!; TextBlock designHint = null!;
     /// <summary>The answers panel on the message box (asks.md) and the ask the user closed with ✕, so it stays closed.</summary>
     ContentControl askHost = null!; CodeAsk? askClosed = null; FrameworkElement composerBox = null!;
+        // Where the open session's question shows, the line that says there is one, and what is typed in the answers' own field.
+        var askPlace = new CodeAskPlace(); Border askLine = null!; TextBlock askText = null!; string askWords = ""; bool askSoon = false;
         Segmented agentMode = null!;
-        // Approval cards line up with the message box under them: the same 720 px column, the same left edge.
-        var approvalHost = new ContentControl { MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        TaskCompletionSource<bool>? pendingApproval = null;
+        // Approval cards line up with the message box under them: the same 720 px column, the same left edge. Each session that
+        // asks has its own; only the open session's shows (review-fixes.md §5).
+        var approvalHost = new Grid { MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var questions = new CodeSessionQuestions(); var pendingApprovals = new Dictionary<Guid, TaskCompletionSource<bool>>();
         Grid transcriptBody = null!;
         ProgressRing spinner = null!;
         Button stop = null!, newSession = null!;
@@ -76,14 +82,15 @@ public sealed partial class MainWindow
         Button designTab = null!; DesignPanel designPanel = null!; DesignWatcher? designWatcher = null; string? variantsAskFor = null; DesignStartPanel startPanel = null!;
         var designCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
-        bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
+        var held = new CodeHeldMessages(); bool sendingHeld = false; // messages waiting for the model to finish loading (review-fixes.md §18)
+        var onItsWay = new Dictionary<Guid, string>(); // by session, the text of its box that a run is about to get
         Border holdLine = null!;
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
         Border modelLine = null!; Action<CodeModelGate, LocalModel?> showModelGate = (_, _) => { };
         ScrollViewer referencesRow = null!; bool compactComposer = false; Grid compactRow = null!, sendSlot = null!; StackPanel composerBody = null!;
         ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
-        bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
+        bool updating = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
         Button send = null!, openFolder = null!, branch = null!, changeButton = null!, filesButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
         TextBlock backgroundCaption = null!; ProgressBar contextBar = null!; StackPanel composerActions = null!;
         // B3: a background run's session is watched here while its worker runs; it takes messages once it has ended.
@@ -189,6 +196,8 @@ public sealed partial class MainWindow
         Guid? backgroundAskFor = null;
         var commandNotice = new InfoBar { IsClosable = true, IsOpen = false, Severity = InfoBarSeverity.Informational, Content = new ScrollViewer { Content = commandText, MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 10) } };
         AutomationProperties.SetName(commandNotice, "Command result");
+        // What a click has to say while a run works in this session.
+        var clickNotice = new InfoBar { IsClosable = true, IsOpen = false, Severity = InfoBarSeverity.Informational }; bool noticeStays = false;
         CodeSession? fileRefreshOwner = null; int fileRefreshRevision = -1, fileRefreshSequence = 0;
         var models = Button("Models", (_, _) => Navigate("Models and connections"));
         var title = Heading("New coding session", 23); title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; title.MaxLines = 1; title.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -234,13 +243,13 @@ public sealed partial class MainWindow
         transcriptScroll.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => followTail = false), true);
         transcriptScroll.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, e) => { if (e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.PageUp or VirtualKey.PageDown or VirtualKey.Home or VirtualKey.End or VirtualKey.Space) followTail = false; }), true);
         double TranscriptTail() => session?.Turns.Count > 0 ? transcriptScroll.ScrollableHeight : 0;
-        transcript.SizeChanged += (_, _) => { if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); }); else if (liveTurn != null && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset >= 40) jumpLatest.Visibility = Visibility.Visible; };
+        transcript.SizeChanged += (_, _) => { if (followTail) DispatcherQueue.Later(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); }); else if (liveTurn != null && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset >= 40) jumpLatest.Visibility = Visibility.Visible; };
         void RestoreTranscriptTail()
         {
             if (!pendingTranscriptTail || !transcriptScroll.IsLoaded || page.Visibility != Visibility.Visible) return;
             pendingTranscriptTail = false; followTail = true; transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, TranscriptTail(), null, true);
         }
-        transcriptScroll.Loaded += (_, _) => DispatcherQueue.TryEnqueue(RestoreTranscriptTail);
+        transcriptScroll.Loaded += (_, _) => DispatcherQueue.Later(RestoreTranscriptTail);
         // Size the transcript from the scroller, as Chat does. Left to stretch, the scroller centres it by its natural width first and the stretched panel then overflows to the right by that margin.
         transcriptScroll.SizeChanged += (_, _) => { transcript.Width = imagesHost.Width = Math.Max(200, Math.Min(transcript.MaxWidth, transcriptScroll.ActualWidth - 56)); if (emptyHost != null) FitWelcome(emptyHost, transcriptScroll.ActualHeight - 60); };
         var state = CodeNote("");
@@ -292,14 +301,16 @@ public sealed partial class MainWindow
             {
                 var site=new CodeWebsite(new CodeWorkspace(owner.Workspace));
                 if (site.PreviewTarget(owner) is {} target) { OpenTab(target.Kind, target.Target, true); return; }
-                dialogOpen=true;
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Open website",Content=address,PrimaryButtonText="Open",CloseButtonText="Cancel"}.ShowAsync()!=ContentDialogResult.Primary || owner!=session)return;
-                var value=address.Text.Trim();
-                if(CodeWebsite.IsPage(value) && !Uri.TryCreate(value,UriKind.Absolute,out _)){site.Page(value);OpenTab("site",value,true);}
-                else OpenTab("web",CodeProtocol.PreviewUri(value).AbsoluteUri,true);
+                (string Kind,string Target)? chosen=null;
+                await Form("Open website",address,"Open",()=>
+                {
+                    var value=address.Text.Trim();
+                    if(CodeWebsite.IsPage(value) && !Uri.TryCreate(value,UriKind.Absolute,out _)){site.Page(value);chosen=("site",value);}
+                    else chosen=("web",CodeProtocol.PreviewUri(value).AbsoluteUri);
+                });
+                if(chosen is var (kind,address1) && owner==session)OpenTab(kind,address1,true);
             }
             catch (Exception error) { state.Text = error.Message; }
-            finally { dialogOpen = false; }
         }
         preview=Button("Website",async (_,_)=>await OpenWebsite());
         websiteShortcut=ChatIcon("Open project website","\uE774",async (_,_)=>await OpenWebsite());
@@ -310,7 +321,7 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(openFolder,"Open an existing folder, or use New folder in the picker. Existing projects restore their sessions.");
         reference = CodeLink("Reference selected file", (_, _) =>
         {
-            if (session == null || CodeExplorerSelection(files) is not { Directory: false } chosen || codeOperation != null) return;
+            if (session == null || CodeExplorerSelection(files) is not { Directory: false } chosen || WorksHere()) return;
             string path = chosen.Path;
             try { _ = new CodeWorkspace(session.Workspace).Read(path); if (!session.References.Contains(path)) { if (session.References.Count >= 6) throw new ArgumentException("Reference up to six files."); session.References.Add(path); RenderReferences(); Save(); } }
             catch (Exception error) { state.Text = error.Message; }
@@ -345,7 +356,7 @@ public sealed partial class MainWindow
         // the "When Mason changes files" chip, a gap, the context count and a 28 px Send square.
         composerTools = new Grid { ColumnSpacing = 6, Padding = new Thickness(8, 6, 8, 8) };
         agentMode.Fit(28, 12);
-        followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
+        followUpButtons=Row(Button("Steer",(_,_)=>{if(!OnItsWay())SubmitFollowUp(true);}),Button("Queue",(_,_)=>{if(!OnItsWay())SubmitFollowUp(false);}));
         followUpButtons.Spacing = 6; followUpButtons.Visibility=Visibility.Collapsed;
         foreach (var control in followUpButtons.Children.OfType<Button>()) control.Style = Token("MasonToolButton");
         foreach (var control in new Control[] { accessChip, toolsChip, runBackground })
@@ -406,9 +417,9 @@ public sealed partial class MainWindow
         // Sets a level on the session and shows it everywhere it appears.
         async void ChooseLevel(CodeSession owner, CodePermission level)
         {
-            if (owner != session || codeOperation != null) return;
+            if (owner != session || WorksHere()) return;
             if (level == CodePermission.FullAccess && !await ConfirmFullAccess(store.SettingsRoot)) return;
-            if (owner != session || codeOperation != null) return;
+            if (owner != session || WorksHere()) return;
             CodeAccess.Apply(owner, level);
             updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
             if (level >= CodePermission.Auto && CodeShells.Unavailable(owner) is { } reason) state.Text = reason;
@@ -416,7 +427,7 @@ public sealed partial class MainWindow
         }
         Grid SwitchLine(string text, bool on, Action<bool> changed)
         {
-            var toggle = new ToggleSwitch { IsOn = on, OnContent = "", OffContent = "", MinWidth = 0, IsEnabled = codeOperation == null };
+            var toggle = new ToggleSwitch { IsOn = on, OnContent = "", OffContent = "", MinWidth = 0, IsEnabled = !WorksHere() };
             AutomationProperties.SetName(toggle, text);
             toggle.Toggled += (_, _) => changed(toggle.IsOn);
             var line = new Grid { Padding = new Thickness(10, 0, 4, 0), MinHeight = 36 };
@@ -431,6 +442,7 @@ public sealed partial class MainWindow
             if (session == null) return;
             var owner = session;
             var current = CodeAccess.EffectivePermission(owner);
+            if (WorksHere()) { var wait = CodeNote(CodeRunInTheWay.Access, 12); wait.Margin = new Thickness(10, 4, 10, 6); levelMenu.Children.Add(wait); }
             foreach (var choice in CodeAccess.Changes)
             {
                 bool chosen = choice.Permission == current;
@@ -448,13 +460,13 @@ public sealed partial class MainWindow
                     option.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(dark ? (byte)36 : (byte)26, caution.R, caution.G, caution.B));
                     check.Foreground = ((TextBlock)words.Children[0]).Foreground = new SolidColorBrush(caution);
                 }
-                option.IsEnabled = codeOperation == null;
+                option.IsEnabled = !WorksHere();
                 option.Click += (_, _) => { levelFlyout.Hide(); ChooseLevel(owner, choice.Permission); };
                 levelMenu.Children.Add(option);
             }
             levelMenu.Children.Add(Divider());
             // Internet: today's Access choices, at the right of the line.
-            var internet = new ComboBox { ItemsSource = CodeAccess.Internet.Select(c => c.Name).ToList(), SelectedIndex = Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == CodeAccess.EffectiveInternet(owner))), MinWidth = 120, IsEnabled = codeOperation == null, VerticalAlignment = VerticalAlignment.Center };
+            var internet = new ComboBox { ItemsSource = CodeAccess.Internet.Select(c => c.Name).ToList(), SelectedIndex = Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == CodeAccess.EffectiveInternet(owner))), MinWidth = 120, IsEnabled = !WorksHere(), VerticalAlignment = VerticalAlignment.Center };
             AutomationProperties.SetName(internet, "Internet");
             internet.SelectionChanged += (_, _) => { if (owner == session && internet.SelectedIndex >= 0) { owner.Network = CodeAccess.Internet[internet.SelectedIndex].Mode; ShowAccess(); Enable(); Save(); } };
             var internetLine = new Grid { Padding = new Thickness(10, 2, 4, 2), MinHeight = 36 };
@@ -473,7 +485,11 @@ public sealed partial class MainWindow
         }
         levelFlyout.Opening += (_, _) => RenderLevelMenu();
         // Shift+Tab in the message box: the next level, wrapping from Auto back to Plan.
-        void NextLevel() { if (session != null && codeOperation == null) ChooseLevel(session, CodeAccess.Next(session)); }
+        void NextLevel()
+        {
+            if (session == null) return;
+            if (WorksHere()) Tell(CodeRunInTheWay.Access); else ChooseLevel(session, CodeAccess.Next(session));
+        }
         // Context use, 11 px and muted; it opens the context page.
         contextText = new TextBlock { Text = "", Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         contextButton = new Button { Content = contextText, Style = Token("MasonQuietButton"), Padding = new Thickness(6, 0, 6, 0) };
@@ -483,14 +499,15 @@ public sealed partial class MainWindow
         stop.Style = Token("MasonIconSquare"); stop.Content = Glyph("", 14); AutomationProperties.SetName(stop, "Stop"); ToolTipService.SetToolTip(stop, "Stop (Esc)");
         if (stop.Parent is Panel stopParent) stopParent.Children.Remove(stop);
         sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        // In a narrow box the parts at the left give way, so the buttons at the right, Send last, always stay in it.
+        var composerLeft = new Grid { ColumnSpacing = 6 };
+        foreach (var width in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) }) composerLeft.ColumnDefinitions.Add(new() { Width = width });
+        foreach (var width in new[] { new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto, GridLength.Auto }) composerTools.ColumnDefinitions.Add(new() { Width = width });
+        composerTools.Children.Add(composerLeft);
         var composerLead = Row(composerProject, plus); composerLead.Spacing = 6;
         composerProject.Visibility = Visibility.Collapsed;
-        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
-        composerTools.Children.Add(composerLead);
-        Grid.SetColumn(levelChip, 1); composerTools.Children.Add(levelChip);
+        composerLeft.Children.Add(composerLead);
+        Grid.SetColumn(levelChip, 1); composerLeft.Children.Add(levelChip);
         // access.md board B: "Commands allowed ✕" after the chip while "Allow all commands this session" is on.
         var pillOff = new Button { Content = Glyph("\uE711", 9), Style = Token("MasonQuietButton"), Padding = new Thickness(5), MinWidth = 0, MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(pillOff, CodeSessionAllows.PillOff); ToolTipService.SetToolTip(pillOff, CodeSessionAllows.PillOff);
@@ -499,16 +516,26 @@ public sealed partial class MainWindow
         commandsPill = new Border { Child = pillRow, Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(10, 0, 4, 0), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
             Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], Visibility = Visibility.Collapsed };
         var afterLevel = Row(thinking, commandsPill); afterLevel.Spacing = 0; afterLevel.Margin = new Thickness(4, 0, 0, 0);
-        Grid.SetColumn(afterLevel, 2); composerTools.Children.Add(afterLevel);
-        CodeSessionAllows.Changed += _ => DispatcherQueue.TryEnqueue(ShowAccess);
-        Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
-        Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
-        Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+        Grid.SetColumn(afterLevel, 2); composerLeft.Children.Add(afterLevel);
+        // The project's name takes what the parts after it leave, and goes when that is too little to read; its tip has the folder.
+        void FitProject()
+        {
+            if (composerProject.Content is not Button { Content: StackPanel parts } || parts.Children.OfType<TextBlock>().FirstOrDefault() is not { } name) return;
+            // The room inside the row, less its other parts, the space between them, and the chip's own two icons and edges.
+            double room = composerTools.ActualWidth - 16 - new FrameworkElement[] { plus, levelChip, afterLevel, followUpButtons, contextButton, sendSlot }.Sum(p => p.DesiredSize.Width) - 7 * 6 - 52;
+            name.MaxWidth = Math.Max(0, room); name.Visibility = room < 24 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => { composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible; if (composerTools.ActualWidth > 0) FitProject(); });
+        composerTools.SizeChanged += (_, _) => FitProject(); levelChip.SizeChanged += (_, _) => FitProject(); afterLevel.SizeChanged += (_, _) => FitProject();
+        CodeSessionAllows.Changed += _ => DispatcherQueue.Later(ShowAccess);
+        Grid.SetColumn(followUpButtons, 1); composerTools.Children.Add(followUpButtons);
+        Grid.SetColumn(contextButton, 2); composerTools.Children.Add(contextButton);
+        Grid.SetColumn(sendSlot, 3); composerTools.Children.Add(sendSlot);
         // The composer's hint (steps-and-rewind.md §4): Esc Esc in an empty box opens Rewind to here.
         rewindHint = new TextBlock { Text = "Esc Esc to rewind", FontSize = 11, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
-        Grid.SetColumn(rewindHint, 3); composerTools.Children.Add(rewindHint);
+        Grid.SetColumn(rewindHint, 3); composerLeft.Children.Add(rewindHint);
         levelHint = new TextBlock { Text = "Shift+Tab to switch", FontSize = 11, TextWrapping = TextWrapping.NoWrap, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
-        Grid.SetColumn(levelHint, 3); composerTools.Children.Add(levelHint);
+        Grid.SetColumn(levelHint, 3); composerLeft.Children.Add(levelHint);
         void ShowRewindHint() { rewindHint.Visibility = draft.Text.Length == 0 && codeOperation == null && session?.Turns.Any(t => t.Role == "user") == true ? Visibility.Visible : Visibility.Collapsed; ShowLevelHint(); }
         // access.md: "Shift+Tab to switch" sits in the same place, hidden when the box is narrow or Esc Esc to rewind shows.
         void ShowLevelHint() => levelHint.Visibility = session != null && codeOperation == null && rewindHint.Visibility != Visibility.Visible && composer.ActualWidth >= 560 ? Visibility.Visible : Visibility.Collapsed;
@@ -530,29 +557,16 @@ public sealed partial class MainWindow
         references.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { });
         draft.MinHeight = 52; draft.MaxHeight = 200; draft.FontSize = 14; draft.Padding = new Thickness(14, 12, 14, 0);
         draft.PlaceholderText = "Ask for a change, or @ a file";
-        // The model is still loading: the message waits, and says so (models branch: ModelReady, CancelModelLoad).
-        // updates-models.md board 5: its own box above the request box, the sentence, then a Cancel button.
-        var holdText = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
-        var holdCancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
-        holdCancel.Click += (_, _) => { heldSend = false; holdLine.Visibility = Visibility.Collapsed; CancelModelLoad(); Enable(); };
-        AutomationProperties.SetName(holdCancel, "Cancel the waiting message");
-        var holdRow = new Grid { ColumnSpacing = 8 };
-        holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); holdRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var holdRing = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
-        holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
-        holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
-        holdLine.Child = holdRow;
+        // The model is still loading: the message waits, and says so in the session it was sent in.
+        holdLine = HoldLine(() => GiveBack(session?.Id));
         (modelLine, showModelGate) = ModelGateLine();
-        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(Enable);
+        modelServing.StateChanged += () => DispatcherQueue.Later(Enable);
         ModelsChanged += Enable;
-        ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
-        {
-            if (!heldSend || !ModelReady) return;
-            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send(resume: draft.Text.Trim() == CodeContinue.Request && CodeContinue.Offered(session));
-        });
+        ModelReadyChanged += () => DispatcherQueue.Later(SendHeld);
+        AiIdle += () => DispatcherQueue.Later(SendHeld);
         composerBody = new StackPanel { Spacing = 0 };
         // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
-        foreach (var part in new InfoBar[] { backgroundAsk, commandNotice })
+        foreach (var part in new InfoBar[] { backgroundAsk, commandNotice, clickNotice })
         {
             part.Margin = new Thickness(8, 8, 8, 0); composerBody.Children.Add(part);
             part.Visibility = part.IsOpen ? Visibility.Visible : Visibility.Collapsed;
@@ -576,8 +590,13 @@ public sealed partial class MainWindow
         composerBody.Children.Add(referencesRow); composerBody.Children.Add(draftHost); composerBody.Children.Add(composerTools);
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
         askHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+        askText = new TextBlock { Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        askLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        askLine.Child = Columns("* auto", 8, askText, Button(CodeAskPlace.ShowIt, (_, _) => ShowAsk(CodeAskCause.Opened)));
         composerBox = composerSurface;
-        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(modelLine); composerStack.Children.Add(askHost); composerStack.Children.Add(composerSurface);
+        composerBox.LostFocus += (_, _) => AskSoon(); root.GotFocus += (_, _) => AskSoon();
+        draft.TextChanged += (_, _) => { if (askHost.Visibility == Visibility.Visible && draft.Text.Trim().Length > 0) { askPlace.TextCame(); ShowAsk(); } };
+        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(modelLine); composerStack.Children.Add(askLine); composerStack.Children.Add(askHost); composerStack.Children.Add(composerSurface);
         composer = composerStack;
         composer.MaxWidth = 720; composer.HorizontalAlignment = HorizontalAlignment.Stretch;
         composer.SizeChanged += (_, _) => ArrangeComposer();
@@ -607,7 +626,7 @@ public sealed partial class MainWindow
             {
                 composerBody.Children.Remove(compactRow);
                 Grid.SetColumn(draftHost, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draftHost);
-                Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+                Grid.SetColumn(sendSlot, 3); composerTools.Children.Add(sendSlot);
                 draft.MinHeight = 52; draft.Padding = new Thickness(14, 12, 14, 0); draft.PlaceholderText = "Ask for a change, or @ a file";
                 composerTools.Visibility = Visibility.Visible;
             }
@@ -693,8 +712,8 @@ public sealed partial class MainWindow
         // G3: undo or redo everything a request changed, including files changed by commands (workspace snapshots).
         async Task UndoRequest(bool redo)
         {
-            if(session==null||codeOperation!=null||dialogOpen)return;
-            sessionTools.Flyout.Hide();
+            if(session==null||dialogOpen)return;
+            sessionTools.Flyout.Hide();if(RunInTheWay())return;
             var turn=redo?CodeRewind.LatestRedoable(session):CodeRewind.LatestUndoable(session);
             if(turn==null){state.Text=redo?"Nothing to redo.":"No request with recorded snapshots to undo yet. Requests record them from this version on.";return;}
             SnapshotChange[] plan;
@@ -703,52 +722,51 @@ public sealed partial class MainWindow
             if(plan.Length==0){state.Text="That request did not change any files.";}
             var rows=new StackPanel{Spacing=6};
             foreach(var change in plan.Take(40)){
-                var (glyph,verb)=change.Conflict?("\uE7BA","Changed since · kept"):(redo?change.To:change.From)==null?("\uE74D","Remove"):(redo?change.From:change.To)==null?("\uE710","Recreate"):("\uE777","Restore");
+                var (glyph,verb)=change.Lost?("\uE7BA","Can't be read from Git · kept"):change.Conflict?("\uE7BA","Changed since · kept"):change.To==null?("\uE74D","Remove"):change.From==null?("\uE710","Recreate"):("\uE777","Restore");
                 var line=Row(Glyph(glyph,14),new TextBlock{Text=change.Path,Style=Token("MasonMono"),VerticalAlignment=VerticalAlignment.Center},new TextBlock{Text=verb,Style=Token("MasonCaptionSecondary"),VerticalAlignment=VerticalAlignment.Center});
                 rows.Children.Add(line);
             }
             if(plan.Length>40)rows.Children.Add(Muted($"…and {plan.Length-40} more files",12));
             var content=Stack(Muted((redo?"Redo puts back what “":"Undo returns the workspace to before “")+(turn.Text.Length>70?turn.Text[..70]+"…":turn.Text)+"”. Files you changed since are left as they are.",14),new ScrollViewer{Content=rows,MaxHeight=280});
-            dialogOpen=true;
             try{
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=redo?"Redo this request?":"Undo this request?",Content=content,PrimaryButtonText=redo?"Redo":"Undo",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
+                if(await ShowDialog(new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=redo?"Redo this request?":"Undo this request?",Content=content,PrimaryButtonText=redo?"Redo":"Undo",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary})!=ContentDialogResult.Primary)return;
                 var result=redo?CodeRewind.Redo(store,session,turn.Id):CodeRewind.Undo(store,session,turn.Id);
                 restoredAt=DateTimeOffset.Now;
                 state.Text=session.Detail;RenderTranscript();RenderTabs();_=RefreshWorkspaceFiles(session);
-            }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
+            }catch(Exception e){state.Text=e.Message;}
         }
         // G8: fork from an earlier request; export and import a session file.
         async Task ForkSession()
         {
-            if(session==null||codeOperation!=null||dialogOpen)return;
-            sessionTools.Flyout.Hide();
+            if(session==null||dialogOpen)return;
+            sessionTools.Flyout.Hide();if(RunInTheWay())return;
             var requests=session.Turns.Where(CodeSessionTransfer.CanFork).Reverse().ToArray();
             if(requests.Length==0){state.Text="Forking works for requests sent from this version on.";return;}
             var picker=new ComboBox{Header="Fork before",ItemsSource=requests.Select(t=>t.Text.Length>80?t.Text[..80]+"…":t.Text).ToArray(),SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};
             var restore=new ToggleSwitch{Header="Also return the files to how they were before it",IsOn=false};
-            dialogOpen=true;
             try{
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Fork this session",Content=Stack(Muted("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.",14),picker,restore),PrimaryButtonText="Fork",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                if(!TrySaveCurrent())return;
+                if(await ShowDialog(new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Fork this session",Content=Stack(Muted("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.",14),picker,restore),PrimaryButtonText="Fork",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary})!=ContentDialogResult.Primary)return;
+                TrySaveCurrent();
                 var (fork,_)=CodeSessionTransfer.Fork(store,session,requests[picker.SelectedIndex].Id,restore.IsOn);
                 Select(fork,store.ProjectFor(fork));state.Text=fork.Detail;
-            }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
+            }catch(Exception e){state.Text=e.Message;}
         }
         async Task ExportSession()
         {
             if(session==null||dialogOpen)return;
             sessionTools.Flyout.Hide();
-            var sanitize=new ToggleSwitch{Header="Remove the project path and anything that looks like a key or token",IsOn=true};
-            dialogOpen=true;
+            var sanitize=new ToggleSwitch{Header="Export a sanitized copy",IsOn=true};
+            var promise=Muted(CodeSanitizedCopy.Sanitized,14);
+            sanitize.Toggled+=(_,_)=>promise.Text=sanitize.IsOn?CodeSanitizedCopy.Sanitized:CodeSanitizedCopy.Whole;
             try{
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Export session",Content=Stack(Muted("Saves the conversation and activity as a JSON file you can import on another computer. Undo history stays here.",14),sanitize),PrimaryButtonText="Choose file…",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                var picker=new Windows.Storage.Pickers.FileSavePicker{SuggestedFileName=string.Join("_",session.Title.Split(Path.GetInvalidFileNameChars()))};
+                if(await ShowDialog(new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Export session",Content=Stack(Muted("Saves the conversation and activity as a JSON file you can import on another computer. Undo history stays here.",14),sanitize,promise),PrimaryButtonText="Choose file…",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary})!=ContentDialogResult.Primary)return;
+                var picker=new Windows.Storage.Pickers.FileSavePicker{SuggestedFileName=string.Join("_",session.Title.Split(Path.GetInvalidFileNameChars()))+(sanitize.IsOn?" (sanitized)":"")};
                 picker.FileTypeChoices.Add("Mason session",new List<string>{".mason-session.json"});
                 WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
                 var file=await picker.PickSaveFileAsync();if(file==null)return;
                 await File.WriteAllTextAsync(file.Path,CodeSessionTransfer.Export(session,sanitize.IsOn));
-                state.Text="Exported to "+file.Path;
-            }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
+                Tell("Exported to "+file.Path,stays:true);
+            }catch(Exception e){Tell(e.Message,stays:true);}
         }
         Button MenuItem(string glyph,string label,Func<Task> action){var b=SubtleButton(label,async(_,_)=>await action(),glyph);b.HorizontalAlignment=HorizontalAlignment.Stretch;b.HorizontalContentAlignment=HorizontalAlignment.Left;return b;}
         var undoButton=MenuItem("\uE7A7","Undo last request",()=>UndoRequest(false));
@@ -771,7 +789,7 @@ public sealed partial class MainWindow
         fullSteps.Click+=(_,_)=>
         {
             preferences=preferences with{FullStepDetails=fullSteps.IsChecked==true};
-            try{Store.Write("appearance.json",preferences);}catch(IOException){}
+            try{Store.Write("appearance.json",preferences);}catch(Exception e)when(CodeSavedFile.Failed(e)){Tell("The setting could not be saved. "+e.Message);}
             workedViews.Clear();workedOpen.Clear();liveTurn=null;liveSource=null;RenderTranscript();
         };
         sessionMenu.Children.Add(fullStepsRow);sessionMenu.Children.Add(fullStepsNote);
@@ -825,18 +843,20 @@ public sealed partial class MainWindow
         workBody.Children.Add(headerFrame);
         var panelBody=new Grid();Grid.SetRow(panelBody,1);workBody.Children.Add(panelBody);
         panelBody.Children.Add(tabs);panelBody.Children.Add(fileArea);
-        changesPanel=BuildChangesPanel(store,()=>session,()=>{RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();},path=>OpenTab("file",path,true),SendReview,message=>state.Text=message);
+        changesPanel=BuildChangesPanel(store,()=>session,()=>{RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();},path=>OpenTab("file",path,true),SendReview,message=>Tell(message));
         panelBody.Children.Add(changesPanel.View);
-        designPanel=BuildDesignPanel(new DesignHost(()=>session,store,message=>state.Text=message,
-            ()=>{RenderReferences();RenderSurfaceHeader();changesPanel.Refresh();RenderTranscript();RefreshSidebar();Save();},
-            request=>{if(session==null||codeOperation!=null)return;draft.Text=request;_=Send();},
-            frame=>{variantsAskFor=frame;ShowAsk();},
-            (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(IOException){}if(owner==session)RenderTranscript();},
-            ()=>codeOperation!=null){StartDesign=()=>OpenStartDesign(),AddToMessage=text=>{if(session==null)return;draft.Text=draft.Text.Trim().Length==0?text:draft.Text.TrimEnd()+"\n"+text;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
+        // What the tab said about one click goes when the next one has worked.
+        string designSaid="";
+        designPanel=BuildDesignPanel(new DesignHost(()=>session,store,message=>{designSaid=message;Tell(message);},
+            ()=>{if(designSaid.Length>0&&state.Text==designSaid)state.Text=session?.Detail??"";designSaid="";RenderReferences();RenderSurfaceHeader();changesPanel.Refresh();RenderTranscript();RefreshSidebar();Save();},
+            SendRequest,
+            frame=>{variantsAskFor=frame;ShowAsk(CodeAskCause.Opened);},
+            (owner,text)=>{CodeDesign.NoteEdit(owner,text);try{store.Save(owner);}catch(Exception e)when(CodeSavedFile.Failed(e)){owner.SaveWarning="Session save failed · "+e.Message;}if(owner==session)RenderTranscript();},
+            WorksHere){StartDesign=()=>OpenStartDesign(),Ask=AskInTurn,AddToMessage=text=>{if(session==null)return;draft.Text=draft.Text.Trim().Length==0?text:draft.Text.TrimEnd()+"\n"+text;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;}});
         panelBody.Children.Add(designPanel.View);
         // design-live.md §3 and §6: the adjustment bar and Start a design sit above the message box, as the asks do.
-        startPanel=BuildStartPanel(()=>{draft.PlaceholderText=compactComposer?"Ask for a change…":"Ask for a change, or @ a file";ShowStarters(transcript,true);},message=>state.Text=message,
-            ()=>{if(session==null||codeOperation!=null)return;startPanel.Close();draft.Text=CodeDesign.SystemRequest;_=Send();});
+        startPanel=BuildStartPanel(()=>{draft.PlaceholderText=compactComposer?"Ask for a change…":"Ask for a change, or @ a file";ShowStarters(transcript,true);},message=>Tell(message),
+            ()=>{if(session==null||RunInTheWay())return;startPanel.Close();SendRequest(CodeDesign.SystemRequest);});
         var stackAbove=(StackPanel)composer;stackAbove.Children.Insert(stackAbove.Children.IndexOf(askHost),designPanel.AdjustBar);stackAbove.Children.Insert(stackAbove.Children.IndexOf(askHost),startPanel.View);
         void OpenStartDesign()
         {
@@ -851,7 +871,7 @@ public sealed partial class MainWindow
         openHtmlInDesign=html=>
         {
             if(session==null)return;
-            if(codeOperation!=null){state.Text=CodeDesign.Words.WaitForRun;return;}
+            if(WorksHere()){Tell(CodeDesign.Words.WaitForRun);return;}
             try
             {
                 var replies=session.Turns.Where(t=>t.Role=="assistant").ToList();
@@ -862,17 +882,18 @@ public sealed partial class MainWindow
             }
             catch(Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException){state.Text=e.Message;}
         };
-        designHandoff=(file,frame)=>
+        designHandoff=async(file,frame)=>
         {
-            if(codeOperation!=null){state.Text="Finish or stop the active run, then open the design again.";return;}
             try
             {
-                var imported=CodeDesignHandoff.Import(store,File.ReadAllText(file));
+                var handed=File.ReadAllText(file);
+                if(CodeDesignHandoff.Folder(handed) is {Length:>0} folder&&!await TrustFolder(folder))return;
+                var imported=CodeDesignHandoff.Import(store,handed);
                 if(session!=imported)Select(imported);else designPanel.Show(imported);
                 OpenPanel("design");
                 if(frame is {Length:>0})designPanel.Focus(CodeDesign.Normalize(frame).StartsWith("design",StringComparison.OrdinalIgnoreCase)?frame:CodeDesign.Find(designPanel.State!,frame)?.Path??frame);
             }
-            catch(Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException or ArgumentException){state.Text=e.Message;}
+            catch(Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException or InvalidOperationException or ArgumentException){await TellAnywhere("Open the design",e.Message);}
         };
         Grid.SetRow(outputPanel,2);workBody.Children.Add(outputPanel);
         tabs.Loaded+=(_,_)=>HideTabStrip(tabs);tabs.LayoutUpdated+=(_,_)=>HideTabStrip(tabs);
@@ -981,14 +1002,14 @@ public sealed partial class MainWindow
         {
             threadBeside = threadBeside == 0 ? 0 : ThreadBeside(page.ActualWidth);
             preferences = preferences with { ThreadBesidePanel = threadBeside };
-            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+            try { Store.Write("appearance.json", preferences); } catch (Exception e) when (CodeSavedFile.Failed(e)) { }
         }
         // At least 420 px of thread and 360 px of panel, whatever was dragged or saved.
         double ThreadBeside(double width) => Math.Clamp(threadBeside > 0 ? threadBeside : 520, 420, Math.Max(420, width - 6 - 360));
         void OpenPanel(string mode)
         {
             if(session==null)return;
-            if(mode=="changes"&&pendingApproval!=null){state.Text="Respond to the pending approval first.";return;}
+            if(mode=="changes"&&pendingApprovals.ContainsKey(session.Id)){Tell("Respond to the pending approval first.");return;}
             panelMode=mode;forcedPanel="viewer";
             if(mode=="changes")changesPanel.Refresh();
             if(mode=="design")designPanel.Reload(null);
@@ -1005,40 +1026,36 @@ public sealed partial class MainWindow
         // The header's Undo / Keep act on what the Changes filter lists: "these" in This run, "all" in Whole session.
         async Task UndoAllChanges(bool listed=false)
         {
-            if(session==null||codeOperation!=null)return;
+            if(session==null||RunInTheWay())return;
             var open=(listed?changesPanel.Listed:CodeChangeDecisions.Listed(session)).Where(c=>c.Decision==null&&!c.Restored).ToArray();
             int toGo=open.Length;if(toGo==0)return;
             bool these=listed&&changesPanel.Scope==CodeChangeScope.ThisRun;
             if(!await Confirm((these?"Undo these ":"Undo all ")+(toGo==1?"1 change":toGo+" changes")+"?","The files go back to how they were before Mason changed them. Changes you kept stay.",these?"Undo these":"Undo all"))return;
-            var left=new List<string>();
-            foreach(var change in open)
-                try{CodeChangeDecisions.Undo(store,session,change.Path);}catch(Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException){left.Add(error.Message);}
-            if(left.Count>0)state.Text=string.Join(" ",left);
+            if(CodeChangeDecisions.UndoAll(store,session,open) is {Length:>0} said)state.Text=said;
             AfterDecision();
         }
         void KeepAllChanges(bool listed=false)
         {
-            if(session==null||codeOperation!=null)return;
+            if(session==null||RunInTheWay())return;
             try{if(listed)foreach(var change in changesPanel.Listed.Where(c=>c.Decision==null&&!c.Restored).ToArray())CodeChangeDecisions.Keep(store,session,change.Path);else CodeChangeDecisions.KeepAll(store,session);}catch(Exception error){state.Text=error.Message;}
             AfterDecision();
         }
         void AfterDecision(){changesPanel.Refresh();RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();}
-        async Task<bool> Confirm(string heading,string body,string yes)
-        {
-            if(dialogOpen)return false;dialogOpen=true;
-            try{return await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=heading,Content=new TextBlock{Text=body,TextWrapping=TextWrapping.Wrap},PrimaryButtonText=yes,CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Close}.ShowAsync()==ContentDialogResult.Primary;}
-            finally{dialogOpen=false;}
-        }
+        async Task<bool> Confirm(string heading,string body,string yes)=>
+            await ShowDialog(new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=heading,Content=new TextBlock{Text=body,TextWrapping=TextWrapping.Wrap},PrimaryButtonText=yes,CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Close})==ContentDialogResult.Primary;
         // Rewind to here (steps-and-rewind.md §4): files and conversation, files only, or conversation only, back to
         // before one of your messages. Your message goes back in the box; files you edited since are left alone.
         async Task RewindTo(CodeTurn turn)
         {
             if(session==null||dialogOpen)return;
             var owner=session;
-            if(codeOperation!=null||owner.State is "Running" or "Awaiting review"){state.Text="Stop the run first.";return;}
+            if(RunInTheWay())return;
+            if(owner.State is "Running" or "Awaiting review"){state.Text=CodeRunInTheWay.Here;return;}
             RewindPlan plan;
-            try{plan=CodeTurnRewind.Plan(store,owner,turn.Id);}
+            // Over many requests in a large folder this takes a moment, which the window doesn't wait for.
+            try{plan=await Task.Run(()=>CodeTurnRewind.Plan(store,owner,turn.Id));}
             catch(InvalidOperationException error){state.Text=error.Message;return;}
+            if(owner!=session||dialogOpen||RunInTheWay())return;
             var content=new StackPanel{Spacing=12,Width=424};
             content.Children.Add(new TextBlock{Text="“"+CodeTurnRewind.Clip(turn.Text,40)+"” and everything after it.",Style=Token("MasonBodySecondary"),TextWrapping=TextWrapping.Wrap});
             var chosen=plan.CanFiles&&plan.CanConversation?RewindScope.Both:plan.CanFiles?RewindScope.Files:RewindScope.Conversation;
@@ -1067,11 +1084,11 @@ public sealed partial class MainWindow
                 {
                     var chip=new StackPanel{Orientation=Orientation.Horizontal,Spacing=5};
                     chip.Children.Add(new TextBlock{Text=System.IO.Path.GetFileName(file.Path),FontFamily=new FontFamily("Cascadia Mono, Consolas"),FontSize=11.5});
-                    if(file.Conflict)chip.Children.Add(new TextBlock{Text="changed since, left alone",FontSize=11.5,Style=Token("MasonCaptionTertiary")});
+                    if(file.Conflict)chip.Children.Add(new TextBlock{Text=file.Left,FontSize=11.5,Style=Token("MasonCaptionTertiary")});
                     else{if(file.Removed>0)chip.Children.Add(new TextBlock{Text="−"+file.Removed,Style=Token("MasonRemovedText")});if(file.Added>0)chip.Children.Add(new TextBlock{Text="+"+file.Added,Style=Token("MasonAddedText")});}
                     var pill=new Border{Child=chip,Padding=new Thickness(7,2,7,2),CornerRadius=new CornerRadius(5),Background=(Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"]};
                     ToolTipService.SetToolTip(pill,file.Path);
-                    double width=System.IO.Path.GetFileName(file.Path).Length*7+(file.Conflict?150:60);
+                    double width=System.IO.Path.GetFileName(file.Path).Length*7+(file.Conflict?file.Left.Length*6:60);
                     if(line==null||used+width>420){line=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};rows.Children.Add(line);used=0;}
                     line.Children.Add(pill);used+=width+6;
                 }
@@ -1079,16 +1096,13 @@ public sealed partial class MainWindow
                 content.Children.Add(rows);
             }
             content.Children.Add(new TextBlock{Text="Your message goes back in the box so you can change it and send again. Files you edited yourself since then are left alone.",FontSize=12,Style=Token("MasonCaptionTertiary"),TextWrapping=TextWrapping.Wrap});
-            dialogOpen=true;
-            ContentDialogResult answer;
-            try{answer=await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Rewind to before this message?",Content=content,PrimaryButtonText="Rewind",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync();}
-            finally{dialogOpen=false;}
+            var answer=await ShowDialog(new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Rewind to before this message?",Content=content,PrimaryButtonText="Rewind",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary});
             if(answer!=ContentDialogResult.Primary||owner!=session)return;
             try
             {
                 var done=CodeTurnRewind.Apply(store,owner,turn.Id,chosen);
                 state.Text=done.Summary;
-                draft.Text=done.Draft;draft.Focus(FocusState.Programmatic);draft.SelectionStart=draft.Text.Length;
+                PutInBox(draft,done.Draft);
             }
             catch(Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException or InvalidDataException){state.Text=error.Message;}
             turnViews.Clear();resultCards.Clear();workedViews.Clear();workedOpen.Clear();
@@ -1110,17 +1124,13 @@ public sealed partial class MainWindow
         {
             if(dialogOpen)return;
             var name=new TextBox{Text=target.Title??"",PlaceholderText="Session name"};AutomationProperties.SetName(name,"Session name");
-            dialogOpen=true;
-            try
+            await Form("Rename session",name,"Rename",()=>
             {
-                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Rename session",Content=name,PrimaryButtonText="Rename",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
-                var value=name.Text.Trim();if(value.Length==0)return;
-                target.Title=value;store.Save(target);
+                var (value,before)=(NameIn(name),target.Title??"");
+                target.Title=value;try{store.Save(target);}catch{target.Title=before;throw;}
                 if(target==session)title.Text=value;
                 RefreshSidebar();
-            }
-            catch(Exception error){state.Text=error.Message;}
-            finally{dialogOpen=false;}
+            });
         }
         branch = Button("Repository", (_, _) => { }); branch.MaxWidth = 200;
         ToolTipService.SetToolTip(branch, "Repository information for the selected project; this does not switch folders.");
@@ -1162,16 +1172,19 @@ public sealed partial class MainWindow
         Grid.SetColumnSpan(toolbar, 2);
         codeSearchHits = WorkspaceSearch;
         // The title bar search opens projects and sessions, and adds projects, through these.
-        openCodeSession = chosen => { if (codeOperation != null) { state.Text = "Finish or stop the current run before switching sessions."; return; } Navigate("Code"); if (chosen != session) Select(chosen); };
+        // A run goes on in its own session while another one is open.
+        openCodeSession = chosen => { Navigate("Code"); if (chosen != session) Select(chosen); };
         // Review captures: open a sample project so the session, settings and harness pages can be rendered.
         void CaptureProject()
         {
             if (session != null || Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_PROJECT") is not { Length: > 0 } folder || !Directory.Exists(folder)) return;
+            CodeTrust.Trust(Store.Root, folder);
             var owner = store.AddProject(folder); Select(store.LastSession(owner.Id) ?? NewSession(owner.Workspace), owner);
         }
+        extraCaptures.Add(("trust-folder", () => CaptureTrust(@"C:\Users\Sam\Downloads\storefront-main")));
         void CaptureViewer(string? kind)
         {
-            Navigate("Code"); CaptureProject(); notesTray.Close(); if (!heldSend) holdLine.Visibility = Visibility.Collapsed; if (session == null) return;
+            Navigate("Code"); CaptureProject(); notesTray.Close(); ShowHold(); if (session == null) return;
             // The empty-state capture adds a session with no moments; the others show the fixture session that has them.
             if (session.Activities.Count == 0 && store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count > 0) is { } worked) Select(worked, project);
             if (kind != null) OpenTab(kind, "", true);
@@ -1250,7 +1263,7 @@ public sealed partial class MainWindow
             if (designPanel.CommentPopover("the heading “Plan your week in minutes”") is { } pop) captureFlyout = pop;
         })));
         extraCaptures.Add(("design-knobs", () => CaptureDesign(() => { designPanel.Focus("design/home.html"); designPanel.OpenKnobs(true); })));
-        extraCaptures.Add(("design-variants-ask", () => CaptureDesign(() => { designPanel.Focus("design/home.html"); variantsAskFor = "design/home.html"; ShowAsk(); })));
+        extraCaptures.Add(("design-variants-ask", () => CaptureDesign(() => { designPanel.Focus("design/home.html"); variantsAskFor = "design/home.html"; ShowAsk(CodeAskCause.Opened); })));
         extraCaptures.Add(("design-variants", () => CaptureDesign(() => designPanel.Focus("design/pricing.html"))));
         extraCaptures.Add(("design-export", () => CaptureDesign(() =>
         {
@@ -1428,30 +1441,30 @@ public sealed partial class MainWindow
         {
             CaptureViewer(null);
             // The real card (Approve builds it); the capture never answers it.
-            _ = Approve(new CodeApproval("edit_file", "Edit catalog.py", "Adds a cursor parameter to catalog() and keeps the offset API.") { Subject = "catalog.py" }, CancellationToken.None);
+            _ = Approve(new CodeApproval("edit_file", "Edit catalog.py", "Adds a cursor parameter to catalog() and keeps the offset API.") { Subject = "catalog.py", Offer = "catalog.py" }, CancellationToken.None);
         }));
         extraCaptures.Add(("computer-ask-paint", () =>
         {
             CaptureViewer(null);
-            approvalHost.Content = ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Paint"), "To draw the toolbar icon and save it into the project.")
-                { Title = CodeComputerText.AskTitle("Paint"), Choices = CodeComputerText.Choices, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\mspaint.exe").ToLowerInvariant() }, _ => { });
+            CaptureCard(ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Paint"), "To draw the toolbar icon and save it into the project.")
+                { Title = CodeComputerText.AskTitle("Paint"), Choices = CodeComputerText.Choices, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\mspaint.exe").ToLowerInvariant() }, _ => { }));
         }));
         extraCaptures.Add(("computer-ask-terminal", () =>
         {
             CaptureViewer(null);
-            approvalHost.Content = ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Windows Terminal"), "To read the build output in the open tab.")
-                { Title = CodeComputerText.AskTitle("Windows Terminal"), Choices = CodeComputerText.Choices, Limit = CodeComputer.LimitLine(CodeComputerTier.ClickOnly, "Windows Terminal"), Warning = CodeComputerText.WarnCommands, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe").ToLowerInvariant() }, _ => { });
+            CaptureCard(ComputerAskCard(new CodeApproval(CodeComputer.AccessTool, CodeComputerText.AskTitle("Windows Terminal"), "To read the build output in the open tab.")
+                { Title = CodeComputerText.AskTitle("Windows Terminal"), Choices = CodeComputerText.Choices, Limit = CodeComputer.LimitLine(CodeComputerTier.ClickOnly, "Windows Terminal"), Warning = CodeComputerText.WarnCommands, Subject = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe").ToLowerInvariant() }, _ => { }));
         }));
         extraCaptures.Add(("computer-thread", () =>
         {
-            approvalHost.Content = null;
+            CaptureCard(null);
             CaptureViewer(null); if (session == null) return;
             var used = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Title == "Toolbar icon in Paint") ?? ComputerCaptureSession(session.Workspace);
             preferences = preferences with { FullStepDetails = true }; workedOpen.Add(0); Select(used, project);
         }));
         extraCaptures.Add(("computer-strip", () =>
         {
-            CaptureViewer(null); approvalHost.Content = null;
+            CaptureViewer(null); CaptureCard(null);
             var strip = new StackPanel { Padding = new Thickness(24), RequestedTheme = root.ActualTheme }; strip.Children.Add(ComputerStripContent("Paint", () => { }, out _));
             var flyout = new Flyout { Content = strip }; flyout.ShowAt(draft); captureFlyout = (strip, flyout);
         }));
@@ -1493,11 +1506,11 @@ public sealed partial class MainWindow
         {
             CaptureViewer(null); if (session == null) return;
             CodeAccess.Apply(session, CodePermission.Auto); ShowAccess();
-            _ = Approve(new CodeApproval("run_command", "gcc -O2 -Wall -Wextra -o bubbles bubbles.c -lm", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet"), CancellationToken.None);
+            _ = Approve(new CodeApproval("run_command", "gcc -O2 -Wall -Wextra -o bubbles bubbles.c -lm", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet") { Offer = "gcc" }, CancellationToken.None);
         }));
         extraCaptures.Add(("code-commands-allowed", () =>
         {
-            pendingApproval?.TrySetResult(false);
+            DeclineAll();
             if (session == null) return;
             CodeSessionAllows.AllowCommands(session.Id); ShowAccess();
         }));
@@ -1513,6 +1526,21 @@ public sealed partial class MainWindow
             levelChip.Flyout.ShowAt(levelChip); captureFlyout = (levelMenu, levelFlyout);
         }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
+        // review-fixes.md §1: a question that no saved rule could answer, and a project's saved rules with the row that adds one.
+        extraCaptures.Add(("code-command-ask-once", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            CodeAccess.Apply(session, CodePermission.Auto); ShowAccess();
+            _ = Approve(new CodeApproval("run_command", "git log --oneline > history.txt\nprintf 'done\u001b[2K\r' | tee -a \"$HOME/\u202egol.txt\"", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet"), CancellationToken.None);
+        }));
+        extraCaptures.Add(("code-saved-rules", () =>
+        {
+            DeclineAll();
+            CaptureViewer(null); if (session == null) return;
+            var at = DateTimeOffset.UtcNow;
+            CodeApprovalRules.Save(store.SettingsRoot, session.Workspace, [new("run_command", "dotnet test", true, at), new("run_command", "git push", false, at), new(CodeEditRules.Tool, "src/", true, at), new(CodeEditRules.Tool, "secrets/", false, at)]);
+            CaptureViewer("harness");
+        }));
         // Steps open in place (steps-and-rewind.md §2): the latest run's Worked card open, scrolled into view.
         extraCaptures.Add(("code-steps", () =>
         {
@@ -1614,7 +1642,7 @@ public sealed partial class MainWindow
             chipPreview = (ChipState.Loading, "Loading Qwen3-Coder-30B · 62%"); titleModelShown = ""; UpdateTitleModel();
             holdLine.Visibility = Visibility.Visible;
         }));
-        openCodeProject = owner => { if (codeOperation != null) { state.Text = "Finish or stop the current run before switching projects."; return; } Navigate("Code"); if (owner != project) SelectProject(owner); };
+        openCodeProject = owner => { Navigate("Code"); if (owner != project) SelectProject(owner); };
         addCodeProject = OpenWorkspace;
         compactCodeContext = CompactContext;
         center.SizeChanged += (_, _) => {title.MaxWidth = folderPath.MaxWidth = Math.Max(100, center.ActualWidth - 190);ArrangeComposer();};
@@ -1644,14 +1672,14 @@ public sealed partial class MainWindow
         };
         sessions.ItemInvoked+=(_,e)=>
         {
-            if(updating||codeOperation!=null||(e.InvokedItem as TreeViewNode)?.Content is not CodeProjectItem item)return;
+            if(updating||(e.InvokedItem as TreeViewNode)?.Content is not CodeProjectItem item)return;
             if(item.Session!=null){if(store.Find(item.Session.Id) is {} picked)Select(picked);}
             else SelectProject(item.Project);
         };
         sessions.Expanding+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,true);};
         sessions.Collapsed+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,false);};
         files.ItemInvoked += (_, e) => { if ((e.InvokedItem as TreeViewNode)?.Content is CodeExplorerItem { Directory: false } item) OpenTab("file", item.Path, true); };
-        files.SelectionChanged += (_, _) => reference.IsEnabled = codeOperation == null && CodeExplorerSelection(files) is { Directory: false };
+        files.SelectionChanged += (_, _) => reference.IsEnabled = !WorksHere() && CodeExplorerSelection(files) is { Directory: false };
         accessFlyout.Opening += (_, _) => ShowAccess();
         toolsFlyout.Opening += (_, _) => RenderTools();
         toolFilter.TextChanged += (_, _) => RenderTools();
@@ -1661,17 +1689,17 @@ public sealed partial class MainWindow
         foreach (var radio in changeChoices)
             radio.Checked += async (_, _) =>
             {
-                if (updating || session == null || codeOperation != null) return;
+                if (updating || session == null || WorksHere()) return;
                 var owner = session;
                 if ((CodePermission)radio.Tag == CodePermission.FullAccess && !await ConfirmFullAccess(store.SettingsRoot)) { ShowAccess(); return; }
                 if (owner != session) return;
                 owner.Permission = (CodePermission)radio.Tag; ShowShell(); ShowAccess(); Enable(); Save();
             };
-        internetModes.Changed += index => { if (!updating && session != null && codeOperation == null) { session.Network = CodeAccess.Internet[index].Mode; ShowAccess(); Enable(); Save(); } };
+        internetModes.Changed += index => { if (!updating && session != null && !WorksHere()) { session.Network = CodeAccess.Internet[index].Mode; ShowAccess(); Enable(); Save(); } };
         shells.SelectionChanged += (_, _) =>
         {
-            if (updating || session == null || codeOperation != null) return;
-            var kind = shellKinds[Math.Max(0, shells.SelectedIndex)]; var executable = CodeShells.Find(kind);
+            if (updating || session == null || WorksHere()) return;
+            var kind = shellKinds[Math.Max(0, shells.SelectedIndex)]; var executable = CodeShells.Find(kind, session.Workspace);
             if (kind != CodeShellKind.Direct && executable == null)
             {
                 state.Text = CodeShells.Name(kind) + " was not found. Install it or choose another shell; the previous selection is retained.";
@@ -1682,25 +1710,21 @@ public sealed partial class MainWindow
             try{if(project!=null)store.SetProjectShell(project.Id,kind);session.Shell = kind; session.ShellExecutable = executable; ShowShell(); ShowAccess(); Enable(); Save();}catch(Exception error){state.Text=error.Message;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;}
         };
         agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; ShowAccess(); Enable(); Save(); } };
-        draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = draft.Text; draftSave.Stop(); draftSave.Start(); } };
-        draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
+        draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = held.Draft(session.Id, Typed(draft)); draftSave.Stop(); draftSave.Start(); } };
+        draftSave.Tick += (_, _) => WindowWork.Run(() => { draftSave.Stop(); Save(); });
         // access.md: Shift+Tab in the message box moves to the next access level (Tab alone still moves focus).
         draft.PreviewKeyDown += (_, e) =>
         {
             if (e.Key != VirtualKey.Tab || !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) return;
             e.Handled = true; NextLevel();
         };
-        draft.KeyDown += async (_, e) =>
+        draft.KeyDown += (_, e) =>
         {
-            bool Down(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            if (e.Key == VirtualKey.Enter && Down(VirtualKey.Control) && Down(VirtualKey.Shift)) { e.Handled = true; await SendBackground(); return; }
-            if (e.Key == VirtualKey.Escape && draft.Text.Length == 0 && codeOperation == null)
+            if (e.Key == VirtualKey.Escape && draft.Text.Length == 0 && !WorksHere())
             {
                 if (lastEscape.IsRunning && lastEscape.ElapsedMilliseconds < 700) { lastEscape.Reset(); e.Handled = true; ShowRewindPicker(); }
                 else lastEscape.Restart();
-                return;
             }
-            if (e.Key == VirtualKey.Enter && !Down(VirtualKey.Shift)) { e.Handled = true; await Send(); }
         };
         // The @ picker: files matching what follows an @ in the message box (CodeFileMentions).
         var mentionList = new ListView { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, MaxHeight = 264, Margin = new Thickness(6, 6, 6, 0), Visibility = Visibility.Collapsed };
@@ -1751,6 +1775,8 @@ public sealed partial class MainWindow
             { if (mentionList.SelectedItem is FrameworkElement { Tag: string path }) { e.Handled = true; PickMention(path); } }
             else if (e.Key == VirtualKey.Escape) { mentionList.Visibility = Visibility.Collapsed; e.Handled = true; }
         };
+        // After the picker, which takes Enter while it is open.
+        OnEnter(draft, (control, shift) => control && shift ? SendBackground() : shift ? null : Send());
         tabs.SelectionChanged += (_, _) => { if (!updating && session != null && tabs.SelectedItem is TabViewItem selected && selected.Tag is CodeTab tab) { session.SelectedTab = tab.Key; Save(); } RenderSurfaceHeader(); RefreshOutput(); };
         tabs.TabCloseRequested += (_, e) =>
         {
@@ -1760,11 +1786,16 @@ public sealed partial class MainWindow
         page.SizeChanged += (_, _) => Arrange();
         // Leaving the session page gives the window sidebar back; coming back folds it again if the panel is open.
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (page.Visibility == Visibility.Visible) Arrange(); else FoldSidebarForPanel(false); });
-        page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { Enable(); DispatcherQueue.TryEnqueue(RestoreTranscriptTail); } });
+        page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { Enable(); DispatcherQueue.Later(RestoreTranscriptTail); } });
         var args = Environment.GetCommandLineArgs(); int workspaceArg = Array.IndexOf(args, "--code-workspace");
         if (workspaceArg >= 0 && workspaceArg + 1 < args.Length)
         {
-            try { project=store.AddProject(args[workspaceArg+1]);session=store.LastSession(project.Id)??NewSession(project.Workspace); }
+            try
+            {
+                var given=new CodeWorkspace(args[workspaceArg+1]).Root;
+                if(CodeTrust.Trusted(Store.Root,given)){project=store.AddProject(given);session=store.LastSession(project.Id)??NewSession(project.Workspace);}
+                else _=OpenFolder(given);
+            }
             catch (Exception error) { state.Text = error.Message; }
         }
         viewerChanged = () => { Arrange(); RenderTranscript(); };
@@ -1779,7 +1810,7 @@ public sealed partial class MainWindow
                 mirroredStates[mirrored.Id] = mirrored.State;
             }
             if (list) RenderProjects();
-            if (session != null && changed.Contains(session)) RefreshRun();
+            if (session != null && changed.Contains(session)) RefreshRun(session);
             if (session != null) RefreshSessionChips(session);
             ShowBackgroundAsk();
             Enable();
@@ -1790,14 +1821,14 @@ public sealed partial class MainWindow
             try
             {
                 var tasks = new LocalTasks(Store.Root);
-                var asking = tasks.Everything().Select(id => (Id: id, Status: tasks.Status(id))).Where(r => CodeBackground.State(r.Status) == CodeBackground.NeedsOk && r.Status.Decision != null)
+                var asking = tasks.Everything().Where(tasks.Readable).Select(id => (Id: id, Status: tasks.Status(id))).Where(r => CodeBackground.State(r.Status) == CodeBackground.NeedsOk && r.Status.Decision != null)
                     .Where(r => session == null || session.Id != r.Status.Session).OrderBy(r => r.Status.Started).FirstOrDefault();
                 if (asking.Status == null) { backgroundAsk.IsOpen = false; backgroundAskFor = null; return; }
                 if (backgroundAskFor == asking.Status.Decision!.Id && backgroundAsk.IsOpen) return;
                 backgroundAskFor = asking.Status.Decision.Id;
                 var spec = tasks.Spec(asking.Id); var id = asking.Id; var pending = asking.Status.Decision;
                 backgroundAsk.Title = "Approval for " + spec.Name;
-                backgroundAsk.Message = pending.Approval.Description.ReplaceLineEndings(" ");
+                backgroundAsk.Message = CodeVisible.Line(pending.Approval.Description);
                 var message = CodeNote("");
                 backgroundAsk.ActionButton = null;
                 backgroundAsk.Content = Row(
@@ -1809,13 +1840,6 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
         }
         openBackgroundList = () => OpenTab("tasks", "", true);
-        openRunBeside = run =>
-        {
-            if (session == null) return;
-            var tab = new CodeTab { Kind = "run", Target = run.Id.ToString(), DisplayTitle = run.Title };
-            if (!CodePanels.Open(session, tab, true)) { state.Text = "Close a viewer tab before opening more than 12."; return; }
-            forcedPanel = "viewer"; RenderTabs(); Arrange(); Save();
-        };
         openBackgroundRun = id =>
         {
             Navigate("Code");
@@ -1824,7 +1848,7 @@ public sealed partial class MainWindow
             {
                 var tasks = new LocalTasks(Store.Root); var home = tasks.Spec(id).Home;
                 if (session == null || !CodeStore.Home(session).Equals(home, StringComparison.OrdinalIgnoreCase))
-                    if (codeOperation == null && store.ProjectForWorkspace(home) is { } owner) SelectProject(owner);
+                    if (store.ProjectForWorkspace(home) is { } owner) SelectProject(owner);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException) { }
             if (session == null) return;
@@ -1834,23 +1858,35 @@ public sealed partial class MainWindow
         // The window sidebar lists projects and sessions and acts on them through these.
         currentCodeSession = () => session;
         codeBusy = () => codeOperation != null;
+        codeRunOnScreen = () => working == session && page.Visibility == Visibility.Visible;
+        runningSession = () => working?.Title;
+        // The session list marks the sessions that wait for an answer.
+        codeAsks = questions.Waits; questions.Changed += RefreshSidebar;
         newCodeSession = owner =>
         {
-            if (codeOperation != null) { state.Text = "Finish or stop the current run before starting another session."; return; }
             Navigate("Code");
             if ((owner ?? project) is { } target) NewProjectSession(target); else _ = OpenWorkspace();
         };
         renameCodeSession = RenameSession;
         deleteCodeSession = async target =>
         {
-            if (codeOperation != null) return;
+            if (CodeRunInTheWay.Delete(target.State) is { } why) { await Notice(DeleteSessionTitle, why); return; }
             if (target != session) { Navigate("Code"); Select(target); }
             if (target == session) await DeleteSession();
         };
         removeCodeProject = RemoveProject;
         ListenToDesign();
         Select(session);
-        Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); CodeLanguageHelper.StopAll(); };
+        // Each part by itself: a session that can't be saved never keeps a chat from being saved or an update from being installed.
+        Closed += (_, _) =>
+        {
+            WindowWork.Run(() => { draftSave.Stop(); DeclineAll(); });
+            foreach (var entry in viewerEntries.Values) WindowWork.Run(entry.Dispose);
+            WindowWork.Run(() => reviewDesk?.Dispose());
+            WindowWork.Run(() => { KeepAskWords(); Save(); });
+            WindowWork.Run(store.Dispose);
+            WindowWork.Run(CodeLanguageHelper.StopAll);
+        };
         // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
         liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask;
             // MASON_LIVE_DEMO_ACCESS=edits: the run may write files without asking (to see a written frame stay); else Plan.
@@ -1893,47 +1929,41 @@ public sealed partial class MainWindow
             foreach(var owner in store.Projects)
             {
                 bool worktree=store.SessionsFor(owner.Id).Any(s=>s.Experiment!=null);
-                var item=new MenuFlyoutItem{Text=ProjectLabel(owner,store.Projects)+(worktree?"  · worktree":""),Icon=new FontIcon{Glyph=owner==project?"":""},IsEnabled=codeOperation==null};
+                var item=new MenuFlyoutItem{Text=ProjectLabel(owner,store.Projects)+(worktree?"  · worktree":""),Icon=new FontIcon{Glyph=owner==project?"":""}};
                 ToolTipService.SetToolTip(item,owner.Workspace);item.Click+=(_,_)=>SelectProject(owner);projectMenu.Items.Add(item);
             }
             if(projectMenu.Items.Count>0)projectMenu.Items.Add(new MenuFlyoutSeparator());
-            var add=new MenuFlyoutItem{Text="Add project…",Icon=new FontIcon{Glyph=""},IsEnabled=codeOperation==null};add.Click+=async(_,_)=>await OpenWorkspace();projectMenu.Items.Add(add);
+            var add=new MenuFlyoutItem{Text="Add project…",Icon=new FontIcon{Glyph=""}};add.Click+=async(_,_)=>await OpenWorkspace();projectMenu.Items.Add(add);
             if(session!=null){var settingsItem=new MenuFlyoutItem{Text="Project settings…",Icon=new FontIcon{Glyph=""}};settingsItem.Click+=(_,_)=>OpenTab("harness","",true);projectMenu.Items.Add(settingsItem);}
             if (project != null) projectMenu.Items.Add(RemoveProjectItem(project));
         }
         async Task ForkIntoWorktree()
         {
-            if(session==null||codeOperation!=null||dialogOpen)return;
-            dialogOpen=true;
-            try{
-                var name=new TextBox{PlaceholderText="Task name"};
-                var dlg=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Create a Git worktree",Content=Stack(CodeNote("Fork the current checkout, including pending file edits, and continue in a sibling worktree."),name),PrimaryButtonText="Create",CloseButtonText="Cancel"};
-                if(await dlg.ShowAsync()!=ContentDialogResult.Primary)return;
+            if(session==null||dialogOpen||RunInTheWay())return;
+            var owner=session;var name=new TextBox{PlaceholderText="Task name"};AutomationProperties.SetName(name,"Task name");
+            await Form("Create a Git worktree",Stack(CodeNote("Fork the current checkout, including pending file edits, and continue in a sibling worktree."),name),"Create",async()=>
+            {
                 var slug=name.Text.Trim();
                 if(!System.Text.RegularExpressions.Regex.IsMatch(slug,@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,48}\z"))throw new ArgumentException("Use a short task name with letters, digits, hyphens or underscores.");
-                var dest=session.Workspace+"-"+slug;
-                var origin=await CodeExperiment.Fork(session,dest,"mason/"+slug,CancellationToken.None);
-                var fork=store.New(dest);fork.Experiment=origin;fork.Model=session.Model;
-                fork.Permission=session.Permission;fork.Mode=session.Mode;fork.Milestones=session.Milestones.ToArray();
-                fork.Messages.AddRange(session.Messages);
-                fork.Turns.AddRange(session.Turns.Where(t=>!t.Rewound).Select(t=>new CodeTurn{Role=t.Role,Text=t.Text,Evidence=t.Evidence}));
-                fork.Shell=session.Shell;fork.ShellExecutable=session.ShellExecutable;fork.Reasoning=session.Reasoning;
-                fork.Title=slug;store.Save(fork);
-                Select(fork,store.ProjectForWorkspace(dest));
-            }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
+                var dest=owner.Workspace+"-"+slug;
+                var settings=CodeCopySettings.Of(Store.Root,CodeApprovalRules.Home(owner));
+                var origin=await CodeExperiment.Fork(owner,dest,"mason/"+slug,CancellationToken.None);
+                settings(dest);
+                Select(CodeExperiment.Continue(store,owner,dest,origin,slug),store.ProjectForWorkspace(dest));
+            });
         }
         MenuFlyoutItem RemoveProjectItem(CodeProject target)
         {
-            var item = new MenuFlyoutItem { Text = "Remove project from Mason…", IsEnabled = codeOperation == null };
+            var item = new MenuFlyoutItem { Text = "Remove project from Mason…" };
             item.Click += async (_, _) => await RemoveProject(target);
             return item;
         }
         async Task RemoveProject(CodeProject target)
         {
-            if (codeOperation != null || dialogOpen) return;
-            dialogOpen = true;
+            if (dialogOpen) return;
             try
             {
+                if (CodeRunInTheWay.Remove(store.SummariesFor(target.Id).Select(s => s.State)) is { } why) { await Notice(RemoveProjectTitle, why); return; }
                 var dialog = new ContentDialog
                 {
                     XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme,
@@ -1943,51 +1973,60 @@ public sealed partial class MainWindow
                     PrimaryButtonText = "Remove from Mason", CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close
                 };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                if (await ShowDialog(dialog) != ContentDialogResult.Primary) return;
                 bool current = project?.Id == target.Id;
-                if (current && !TrySaveCurrent()) return;
+                if (current) TrySaveCurrent();
                 store.RemoveProject(target.Id);
                 if (current) Select(store.SelectedSession, store.SelectedProject, selectionSaved: true);
                 else RenderProjects();
             }
-            catch (Exception error) { state.Text = "Could not remove the project from Mason · " + error.Message; }
-            finally { dialogOpen = false; Enable(); }
+            catch (Exception error) { await TellAnywhere(RemoveProjectTitle, "Could not remove the project from Mason · " + error.Message); }
+            finally { Enable(); }
         }
         void SelectProject(CodeProject owner)=>Select(store.LastSession(owner.Id),owner);
-        void NewProjectSession(CodeProject owner)
+        async void NewProjectSession(CodeProject owner)
         {
-            if(codeOperation!=null||!TrySaveCurrent())return;
-            try{Select(NewSession(owner.Workspace),owner);}catch(Exception error){state.Text="Could not start a session · "+error.Message;}
+            try{if(await TrustFolder(owner.Workspace))Select(NewSession(owner.Workspace),owner);}
+            catch(Exception error){await TellAnywhere("New session","Could not start a session · "+error.Message);}
         }
         async Task OpenWorkspace()
         {
-            if (codeOperation != null) return;
             try
             {
-                var folder=await new FolderPicker(AppWindow.Id).PickSingleFolderAsync();
-                if(folder==null||!TrySaveCurrent())return;
-                var owner=store.AddProject(folder.Path);
+                if(await new FolderPicker(AppWindow.Id).PickSingleFolderAsync() is {} folder)await OpenFolder(folder.Path);
+            }
+            catch (Exception error) { await TellAnywhere("Add project", error.Message); }
+        }
+        // The question comes first: on Cancel the project isn't added and the session on screen stays.
+        async Task OpenFolder(string path)
+        {
+            try
+            {
+                if(!await TrustFolder(path))return;
+                var owner=store.AddProject(path);
                 Select(store.LastSession(owner.Id)??NewSession(owner.Workspace),owner);
             }
-            catch (Exception error) { state.Text = error.Message; }
+            catch (Exception error) { await TellAnywhere("Add project", error.Message); }
         }
         async Task DeleteSession()
         {
-            if (session == null || codeOperation != null || dialogOpen) return;
-            var selected = session; dialogOpen = true;
+            if (session == null || dialogOpen) return;
+            var selected = session; sessionTools.Flyout.Hide();
+            if (CodeRunInTheWay.Delete(selected.State) is { } why) { Tell(why); return; }
             try
             {
                 var content = Stack(Text(selected.Title, 17), CodeNote(selected.Workspace), Text("Deletes this session's conversation, activity, checkpoints and saved change history. Workspace files stay on disk; deleting a session does not undo its edits.", 14));
                 var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Delete coding session?", Content = content, PrimaryButtonText = "Delete session", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close };
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-                draftSave.Stop();
+                if (await ShowDialog(dialog) != ContentDialogResult.Primary) return;
+                if (session == selected) draftSave.Stop();
                 var owner=store.ProjectFor(selected);
                 if (!store.Delete(selected.Id)) return;
+                if (session != selected) { RenderProjects(); return; } // another one was opened while this was asked
                 session = null; // Select normally saves the previous session; never resurrect a deleted journal.
                 Select(owner==null?null:store.LastSession(owner.Id),owner);
             }
             catch (Exception error) { state.Text = "Session deletion failed · " + error.Message; }
-            finally { dialogOpen = false; Enable(); }
+            finally { Enable(); }
         }
         void RenderFiles() => CodeExplorerPopulate(files, allFiles, fileSearch.Text, session, gitStatus);
         void ShowShell()
@@ -2012,7 +2051,7 @@ public sealed partial class MainWindow
                 TintLevelChipNow?.Invoke();
                 commandsPill.Visibility = session != null && CodeSessionAllows.Commands(session.Id) ? Visibility.Visible : Visibility.Collapsed;
                 ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
-                accessSubtitle.Text = "This session · " + (project?.Name ?? (session == null ? "no project" : Path.GetFileName(session.Workspace)));
+                accessSubtitle.Text = WorksHere() ? CodeRunInTheWay.Access : "This session · " + (project?.Name ?? (session == null ? "no project" : Path.GetFileName(session.Workspace)));
                 ToolTipService.SetToolTip(accessChip, session == null ? "What Mason can touch" : CodeAccess.Change(permission).Detail + " " + CodeAccess.InternetChoice(internet).Detail);
             }
             finally { updating = was; }
@@ -2035,13 +2074,14 @@ public sealed partial class MainWindow
             try { groups = CodeToolRows.Groups(Store.Root, owner); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { toolsHost.Children.Add(CodeNote(error.Message)); return; }
             int on = CodeToolRows.CountOn(groups);
-            toolsSubtitle.Text = "In this project · " + on + " on"; toolsCount.Text = on.ToString();
+            toolsSubtitle.Text = WorksHere() ? CodeRunInTheWay.Tools : "In this project · " + on + " on"; toolsCount.Text = on.ToString();
             var filter = toolFilter.Text.Trim();
             foreach (var group in groups)
             {
                 var heading = new TextBlock { Text = group.Title, Style = Token("MasonBodyStrong"), Margin = new Thickness(0, toolsHost.Children.Count == 0 ? 0 : 10, 0, 2) };
                 toolsHost.Children.Add(heading);
-                if (group.Rows.Count == 0) { toolsHost.Children.Add(CodeNote("None yet")); continue; }
+                if (group.Problem != null) toolsHost.Children.Add(CodeNote(group.Problem));
+                else if (group.Rows.Count == 0) toolsHost.Children.Add(CodeNote("None yet"));
                 foreach (var row in group.Rows.Where(r => filter.Length == 0 || r.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) || r.Id.Contains(filter, StringComparison.OrdinalIgnoreCase)))
                 {
                     var line = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
@@ -2055,14 +2095,14 @@ public sealed partial class MainWindow
                     else
                     {
                         var name = row.Kind switch { CodeToolRowKind.Skill => "Use " + row.Name + " in this project", CodeToolRowKind.Connector => "Enable " + row.Name, _ => "Use " + row.Name };
-                        var toggle = new ToggleSwitch { IsOn = row.On && !row.Locked, IsEnabled = !row.Locked && codeOperation == null, OnContent = "", OffContent = "", MinWidth = 0 };
+                        var toggle = new ToggleSwitch { IsOn = row.On && !row.Locked, IsEnabled = !row.Locked && !WorksHere(), OnContent = "", OffContent = "", MinWidth = 0 };
                         AutomationProperties.SetName(toggle, name);
                         toggle.Toggled += (_, _) =>
                         {
                             if (owner != session || toggle.IsOn == row.On) return;
                             try { CodeToolRows.Switch(Store.Root, owner.Workspace, row, toggle.IsOn); }
                             catch (Exception error) { state.Text = error.Message; }
-                            DispatcherQueue.TryEnqueue(RenderTools);
+                            DispatcherQueue.Later(RenderTools);
                         };
                         control = toggle;
                     }
@@ -2090,14 +2130,14 @@ public sealed partial class MainWindow
             {
                 commandText.Text = text; commandNotice.Severity = severity; commandNotice.Title = input.Length > 60 ? input[..60] + "…" : input; commandNotice.IsOpen = true;
             }
-            void Clear() { updating = true; draft.Text = ""; session.Draft = ""; updating = false; }
+            void Clear() => LeaveBox(draft.Text);
             var owner = session;
             try
             {
                 switch (name)
                 {
                     case "/access":
-                        if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change access after the current run.");
+                        if (WorksHere() && rest.Length > 0) throw new InvalidOperationException(CodeRunInTheWay.Access);
                         Show(CodeAccess.Command(rest, owner));
                         updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
                         ShowShell(); ShowAccess(); Enable(); Save();
@@ -2120,7 +2160,7 @@ public sealed partial class MainWindow
                         break;
                     }
                     case "/network":
-                        if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change the network after the current run.");
+                        if (WorksHere() && rest.Length > 0) throw new InvalidOperationException(CodeRunInTheWay.Internet);
                         Show(CodeNetworkSettings.SessionCommand(rest, owner, Store.Root)); ShowAccess(); Enable(); Save();
                         break;
                     case "/policy": Show(CodeProjectPolicy.Command(rest, Store.Root, owner.Workspace)); CountTools(); break;
@@ -2130,7 +2170,7 @@ public sealed partial class MainWindow
                         Clear();
                         Show(await CodeLanguageServers.Command(rest, new CodeWorkspace(owner.Workspace), Store.Root, CancellationToken.None));
                         return true;
-                    case "/update": Clear(); Show(await CodeUpdates.Command(rest, Store.Root, CodeUpdates.CurrentVersion())); ShowUpdateNotice(); return true;
+                    case "/update": Clear(); Show(await CodeUpdates.Command(rest, Store.Root, CodeUpdates.CurrentVersion(), zipFolder: ZipCopy ? AppContext.BaseDirectory : null)); ShowUpdateNotice(); return true;
                     case "/skills":
                     {
                         var words = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -2161,7 +2201,7 @@ public sealed partial class MainWindow
                                 // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
                                 var importable = CodeMcpNative.Importable(owner.Workspace, Store.Root);
                                 var hint = importable.Count == 0 ? "" : "This project's .mcp.json lists " + string.Join(", ", importable) + ". Type /mcp import to register them.";
-                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools))))) + (hint.Length == 0 ? "" : "\n" + hint));
+                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools)) + (s.Env is { Count: > 0 } ? "\n  environment: " + string.Join(", ", s.Env.Keys) : "")))) + (hint.Length == 0 ? "" : "\n" + hint));
                                 break;
                             }
                             case "on" or "off":
@@ -2234,7 +2274,7 @@ public sealed partial class MainWindow
         {
             TitleHit Command(string name, Action run) => new("\uE756", name, "Command", () => { Navigate("Code"); run(); });
             yield return Command("Toggle projects panel", ToggleWorkspace);
-            if (project is {} owner && codeOperation == null)
+            if (project is {} owner)
             {
                 yield return Command("New session in " + ProjectLabel(owner, store.Projects), () => NewProjectSession(owner));
                 yield return Command("Remove project from Mason · " + ProjectLabel(owner, store.Projects), async () => await RemoveProject(owner));
@@ -2243,7 +2283,7 @@ public sealed partial class MainWindow
             IReadOnlyList<CodeDefinition> custom = [];
             try { custom = CodeCustomization.Commands(store.SettingsRoot, session.Workspace); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             foreach (var command in custom)
-                yield return new TitleHit("\uE756", "/" + command.Name + (command.Description.Length > 0 ? " · " + command.Description : ""), "Custom command", () => { Navigate("Code"); draft.Text = "/" + command.Name + " "; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; });
+                yield return new TitleHit("\uE756", "/" + command.Name + (command.Description.Length > 0 ? " · " + command.Description : ""), "Custom command", () => { Navigate("Code"); PutInBox(draft, "/" + command.Name + " ", custom.Select(c => "/" + c.Name + " ")); });
             foreach (var view in CodeViews)
                 yield return Command(view + " view", () => SelectView(view));
             yield return Command("Notes", () => notesTray.Open());
@@ -2257,11 +2297,8 @@ public sealed partial class MainWindow
             yield return Command("Fork session into a worktree", () => _ = ForkIntoWorktree());
             yield return Command("Open website", async () => await OpenWebsite());
             if (session.Tabs.Count > 0) yield return Command("Toggle task viewer", ToggleViewer);
-            if (codeOperation == null)
-            {
-                yield return Command("Delete selected session", async () => await DeleteSession());
-                if (session.Messages.Count > 0) yield return Command("Compact context now", async () => await CompactContext());
-            }
+            yield return Command("Delete selected session", async () => await DeleteSession());
+            if (session.Messages.Count > 0) yield return Command("Compact context now", async () => await CompactContext());
             foreach (var path in allFiles)
                 yield return new TitleHit("\uE8A5", path, "File", () => { Navigate("Code"); OpenTab("file", path, true); });
         }
@@ -2282,31 +2319,34 @@ public sealed partial class MainWindow
         CodeSession NewSession(string workspace) { var created = store.New(workspace); created.Permission = CodePermission.ReviewEdits; store.Save(created); return created; }
         async void Select(CodeSession? selected,CodeProject? selectedProject=null,bool selectionSaved=false)
         {
-            if (codeOperation != null) return;
-            draftSave.Stop();if(!selectionSaved && !TrySaveCurrent())return;
+            // Nothing depends on saving the session that is left: it stays as it is while Mason runs, with its warning, and
+            // its next save tries again (docs/design/review-fixes.md §25).
+            draftSave.Stop();KeepAskWords();if(!selectionSaved)TrySaveCurrent();
             var owner=selected==null?selectedProject??store.SelectedProject:store.ProjectFor(selected);
-            try{if(!selectionSaved && owner!=null)store.ActivateProject(owner.Id,selected?.Id);}catch(Exception error){state.Text="Project switch failed · "+error.Message;return;}
-            foreach (var entry in viewerEntries.Values) entry.Dispose(); viewerEntries.Clear();
-            reviewDesk?.Dispose(); reviewDesk = null; reviewHost.Content = null;
+            // Each part is drawn by itself: what one of them can't read never keeps the session that was clicked from showing,
+            // and neither does a project list that can't be saved.
+            string? unread = selectionSaved || owner == null ? null : store.Remember(owner.Id, selected?.Id); void Draw(params Action[] parts) { var said = WindowWork.Draw(parts); unread ??= said; }
+            Draw(() => { foreach (var entry in viewerEntries.Values) entry.Dispose(); }, () => reviewDesk?.Dispose());
+            viewerEntries.Clear(); reviewDesk = null; reviewHost.Content = null;
             session = selected;project=owner; updating = true; pendingTranscriptTail = true; followTail = true;
-            notesTray.Close(); notesTray.RefreshCount();
             try
             {
-                RenderProjects();
-                title.Text = selected?.Title ?? project?.Name??"A project for your code"; draft.Text = selected?.Draft ?? "";
+                Draw(notesTray.Close, notesTray.RefreshCount, RenderProjects);
+                title.Text = selected?.Title ?? project?.Name??"A project for your code"; draft.Text = selected == null ? "" : held.Box(selected.Id, selected.Draft); ShowHold();
                 folderLabel.Text=project?.Name??"Choose project";folderPath.Text=project?.Name??"";ToolTipService.SetToolTip(folderPath,project?.Workspace);ToolTipService.SetToolTip(projectSwitcher,project?.Workspace??"Add or switch a coding project");
                 fileProject.Text=project?.Name??"No project selected";ToolTipService.SetToolTip(fileProject,project?.Workspace??"");fileState.Text="";
-                shells.SelectedIndex = Array.IndexOf(shellKinds, selected?.Shell ?? CodeShellKind.Recommended); ShowShell(); ShowAccess(); commandNotice.IsOpen = false; SidebarTab(selected?.SidebarFiles==true);
+                shells.SelectedIndex = Array.IndexOf(shellKinds, selected?.Shell ?? CodeShellKind.Recommended); Draw(ShowShell, ShowAccess); commandNotice.IsOpen = clickNotice.IsOpen = false; SidebarTab(selected?.SidebarFiles==true);
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
                 forcedPanel = null; panelMode = null;
-                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? detail : "Ready · describe the work";
+                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : untold.Remove(selected.Id, out var told) ? told : selected.Detail is { Length: > 0 } detail ? detail : "Ready · describe the work";
                 footerText.Text=project==null?"Sessions stay on this computer":project.Name+" · Sessions stay on this computer";
-                context.Text = ContextCaption(selected); ContextLabel(); allFiles = []; gitStatus = null; RenderFiles();
+                allFiles = []; gitStatus = null; variantsAskFor = null; Draw(() => context.Text = ContextCaption(selected), ContextLabel, RenderFiles);
             }
             finally { updating = false; }
-            WatchDesign(selected); variantsAskFor = null; designPanel.Show(selected);
-            AdoptModel(selected?.Model); RenderReferences(); RenderTranscript(); RenderTabs(); Arrange(); Enable(); RefreshReviewDesk();
-            DispatcherQueue.TryEnqueue(RestoreTranscriptTail);
+            Draw(() => WatchDesign(selected), () => designPanel.Show(selected), () => AdoptModel(selected?.Model), RenderReferences, ShowQuestion, () => ShowAsk(CodeAskCause.Arrived), RenderTranscript, RenderTabs, Arrange, Enable, RefreshReviewDesk);
+            if (unread != null) state.Text = unread;
+            if (selected?.Live != null) StartFrameTick(); // it is working: its live rows and clock go on
+            DispatcherQueue.Later(RestoreTranscriptTail);
             int generation = ++fileGeneration;
             if (selected != null)
             {
@@ -2339,7 +2379,7 @@ public sealed partial class MainWindow
         // run that writes a frame opens the Design tab on it (as Changes opens for edits).
         // Subscribed from ListenToDesign() before the page is returned: a statement here, after `return page;`, never ran,
         // so nothing in the app followed the design event (the tab did not open or redraw while Mason wrote).
-        void ListenToDesign() => CodeDesign.Changed += (workspace, paths) => DispatcherQueue.TryEnqueue(() =>
+        void ListenToDesign() => CodeDesign.Changed += (workspace, paths) => DispatcherQueue.Later(() =>
         {
             if (session == null || !string.Equals(Path.GetFullPath(session.Workspace), workspace, StringComparison.OrdinalIgnoreCase)) return;            bool hadTab = designTab.Visibility == Visibility.Visible;
             designPanel.Reload(paths);
@@ -2348,12 +2388,13 @@ public sealed partial class MainWindow
             var written = paths.Select(CodeDesign.Normalize).Where(p => CodeDesign.IsFrame(p, folder)).ToArray();
             // design-live.md §0: the first streamed bytes of a frame open the Design tab beside the thread, even if the
             // panel was closed earlier, but once per request: closed again, it stays closed until the next request.
-            if (running && written.Length > 0 && pendingApproval == null && (designPanel.State?.Drawing.Count > 0 || written.Any(p => designPanel.State?.Frame(p) != null)))
+            if (running && written.Length > 0 && !pendingApprovals.ContainsKey(session.Id) && (designPanel.State?.Drawing.Count > 0 || written.Any(p => designPanel.State?.Frame(p) != null)))
             {
                 var frame = written.FirstOrDefault(p => designPanel.State?.Drawing.ContainsKey(p) == true) ?? written[0];
                 var owner = session.HelperParent ?? session;
                 int request = owner.Turns.Count(t => t.Role == "user");
-                if (CodeDesign.Live(owner.Id).OpenForDrawing(request) && panelMode != "design") OpenPanel("design");
+                // A review comment being typed is not covered: the tab opens once it is done.
+                if (!(panelMode == "changes" && changesPanel.Commenting()) && CodeDesign.Live(owner.Id).OpenForDrawing(request) && panelMode != "design") OpenPanel("design");
                 // Parity: one frame written alone is focused; while a run draws several, the canvas shows all of them.
                 var requestFrames = (owner.Turns.LastOrDefault(t => t.Role == "user")?.Edits.Select(e => CodeDesign.Normalize(e.Path)) ?? [])
                     .Concat(designPanel.State?.Drawing.Keys ?? []).Where(p => CodeDesign.IsFrame(p, folder)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -2370,7 +2411,7 @@ public sealed partial class MainWindow
         });
         void AttachEvidence(CodeSession owner, DeveloperEvidence item)
         {
-            if (owner != session || codeOperation != null) throw new InvalidOperationException("Return to the idle session before attaching evidence.");
+            if (owner != session || WorksHere()) throw new InvalidOperationException("Return to the idle session before attaching evidence.");
             if (owner.Evidence.Count >= 4) throw new InvalidOperationException("Send or remove an attachment first.");
             owner.Evidence.Add(item);
             try { store.Save(owner); } catch { owner.Evidence.Remove(item); throw; }
@@ -2388,7 +2429,7 @@ public sealed partial class MainWindow
             foreach (var item in session.Evidence.ToArray())
             {
                 var chip = Button(item.Label + " ×", (_, _) => {
-                    if (codeOperation != null) return;
+                    if (WorksHere() && RunInTheWay()) return;
                     session.Evidence.Remove(item); RenderReferences(); Save();
                 });
                 ToolTipService.SetToolTip(chip, item.Kind + "\n" + item.Details);
@@ -2396,7 +2437,7 @@ public sealed partial class MainWindow
             }
             foreach (var path in session.References.ToArray())
             {
-                var button = Button("@" + Path.GetFileName(path) + " ×", (_, _) => { if (codeOperation == null) { session.References.Remove(path); RenderReferences(); Save(); } });
+                var button = Button("@" + Path.GetFileName(path) + " ×", (_, _) => { if (WorksHere() && RunInTheWay()) return; session.References.Remove(path); RenderReferences(); Save(); });
                 button.FontSize = 12; button.Padding = new Thickness(6, 3, 6, 3); ToolTipService.SetToolTip(button, path + " · Remove reference"); references.Children.Add(button);
             }
             // design-tools.md §4.2: the comments on frames are one chip; removing it removes the pins.
@@ -2405,7 +2446,7 @@ public sealed partial class MainWindow
                 var owner = session;
                 var chip = Button(CodeDesign.Words.Chip(owner.DesignComments), (_, _) =>
                 {
-                    if (codeOperation != null) return;
+                    if (WorksHere() && RunInTheWay()) return;
                     owner.DesignComments.Clear(); Save(); designPanel.Reload(null); RenderReferences();
                 });
                 chip.FontSize = 12; chip.Padding = new Thickness(6, 3, 6, 3);
@@ -2421,7 +2462,7 @@ public sealed partial class MainWindow
                 var owner = session; var marked = frame;
                 var chip = Button(CodeDesign.Words.DrawingChip(frame), (_, _) =>
                 {
-                    if (codeOperation != null) return;
+                    if (WorksHere() && RunInTheWay()) return;
                     var live = CodeDesign.Live(owner.Id); live.SetMarks(marked, []); CodeDesign.RaiseLive(owner.Workspace);
                 });
                 chip.FontSize = 12; chip.Padding = new Thickness(6, 3, 6, 3);
@@ -2448,61 +2489,85 @@ public sealed partial class MainWindow
         FrameworkElement ProjectChip(CodeProject owner)
         {
             var chevron = MotifIcon(Fluent.Motif.ChevronDown, 10); chevron.VerticalAlignment = VerticalAlignment.Center;
-            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
+            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
             ((StackPanel)chip.Content).Spacing = 6;
             AutomationProperties.SetName(chip, "Project: " + owner.Name + ". Choose another project");
             ToolTipService.SetToolTip(chip, owner.Workspace);
             return chip;
         }
-        // asks.md §1–§2: while the session waits on a question with answers, or on access, the panel takes the message
-        // box's place. Picking sends the answer as the next message; access answers set the level first.
-        void ShowAsk()
+        // asks.md §1–§2: while the session waits on a question with answers, or on access, the answers take the message box's
+        // place, unless it is in use: then a line over it says so (CodeAskPlace). Picking sends the answer as the next
+        // message; access answers set the level first.
+        void ShowAsk(CodeAskCause cause = CodeAskCause.Redraw)
         {
-            var ask = session?.Ask;
             if (askHost == null || composerBox == null) return;
+            var ask = session?.Ask;
+            // An answer that waits for the model has been given: the box is back, with the line that says it waits. While a
+            // run works, here or in another session, no answer could be sent.
+            bool waits = CodeAsks.HasPanel(ask) && !ReferenceEquals(ask, askClosed) && session!.State is not ("Running" or "Awaiting review") && !held.In(session.Id);
             // The variants ask (design-tools.md §4.5) uses the same place on the message box.
-            if (variantsAskFor != null && session != null && codeOperation == null)
+            object? asked = session == null || codeOperation != null ? null : (object?)variantsAskFor ?? (waits ? ask : null);
+            var (look, keyboard) = askPlace.Show(asked, draft.Text.Trim().Length > 0, KeyboardAt(), cause);
+            if (look == CodeAskLook.Line) askText.Text = asked is string shown ? CodeDesign.Words.HowMany(Path.GetFileName(shown)) : CodeAskPlace.Waiting(session!.Title);
+            askLine.Visibility = look == CodeAskLook.Line ? Visibility.Visible : Visibility.Collapsed;
+            if (look != CodeAskLook.Answers)
             {
-                if (!Equals(askHost.Tag, "variants:" + variantsAskFor))
-                {
-                    var owner = session; var frame = variantsAskFor;
-                    askHost.Tag = "variants:" + frame;
-                    askHost.Content = VariantsAskPanel(frame,
-                        (count, direction) =>
-                        {
-                            variantsAskFor = null; ShowAsk();
-                            if (owner != session || codeOperation != null) return;
-                            _ = Send(custom: (engine, active, token) => engine.Variants(active, frame, count, direction, token));
-                        },
-                        () => { variantsAskFor = null; ShowAsk(); draft.Focus(FocusState.Programmatic); });
-                }
-                askHost.Visibility = Visibility.Visible; composerBox.Visibility = Visibility.Collapsed;
+                bool had = askHost.Content != null && root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is DependencyObject at && Inside(at, askHost);
+                askHost.Content = null; askHost.Tag = null; askHost.Visibility = Visibility.Collapsed; composerBox.Visibility = Visibility.Visible;
+                KeepAskWords();
+                if (had) { draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; }
                 return;
             }
-            if (askHost.Tag is string) { askHost.Content = null; askHost.Tag = null; }
-            bool show =ask != null && CodeAsks.HasPanel(ask) && !ReferenceEquals(ask, askClosed) && codeOperation == null && session!.State is not ("Running" or "Awaiting review");
-            if (!show)
+            if (!Equals(askHost.Tag, asked))
             {
-                if (askHost.Content != null) { askHost.Content = null; askHost.Tag = null; }
-                askHost.Visibility = Visibility.Collapsed; composerBox.Visibility = Visibility.Visible;
-                return;
-            }
-            if (!ReferenceEquals(askHost.Tag, ask))
-            {
-                var owner = session!;
-                askHost.Tag = ask;
-                askHost.Content = AskPanel(ask!,
-                    answer =>
+                var owner = session!; askHost.Tag = asked; askWords = "";
+                void Close() { if (asked is string) variantsAskFor = null; else askClosed = ask; ShowAsk(); draft.Focus(FocusState.Programmatic); }
+                // What is typed stays in the field when the message could not go.
+                async Task Answer(string text) { var words = askWords; askWords = ""; await Send(new(owner.Id, text)); if (Equals(askHost.Tag, asked)) askWords = words; }
+                askHost.Content = asked is string frame
+                    ? VariantsAskPanel(frame, keyboard, (count, direction) =>
                     {
+                        variantsAskFor = null; ShowAsk();
                         if (owner != session || codeOperation != null) return;
-                        var message = answer.Message;
-                        if (answer.Level is { } level) ChooseLevel(owner, level);
-                        draft.Text = message; _ = Send();
-                    },
-                    text => { if (owner != session || codeOperation != null) return; draft.Text = text; _ = Send(); },
-                    () => { askClosed = ask; ShowAsk(); draft.Focus(FocusState.Programmatic); });
+                        _ = Send(new(owner.Id, "", Work: (engine, active, token) => engine.Variants(active, frame, count, direction, token)));
+                    }, Close)
+                    : AskPanel(ask!, keyboard, words => askWords = words,
+                        answer =>
+                        {
+                            if (owner != session || codeOperation != null) return;
+                            if (answer.Level is { } level) ChooseLevel(owner, level);
+                            _ = Answer(answer.Message);
+                        },
+                        text => { if (owner == session && codeOperation == null) _ = Answer(text); },
+                        Close);
             }
             askHost.Visibility = Visibility.Visible; composerBox.Visibility = Visibility.Collapsed;
+        }
+        // What was typed in the answers' own field and not sent is in the message box when they go.
+        void KeepAskWords()
+        {
+            var words = askWords.Trim(); askWords = "";
+            if (words.Length == 0 || session == null) return;
+            string typed = Typed(draft).TrimEnd();
+            updating = true; draft.Text = typed.Length == 0 ? words : typed + "\n" + words; updating = false;
+            session.Draft = held.Draft(session.Id, Typed(draft));
+        }
+        // The box is left, or a menu closed: the question that waits may take its place. A moment later, so that nothing moves
+        // away under the click that left it.
+        async void AskSoon()
+        {
+            if (askSoon || askLine.Visibility != Visibility.Visible) return;
+            askSoon = true;
+            try { await Task.Delay(250); if (askLine.Visibility == Visibility.Visible) ShowAsk(); }
+            finally { askSoon = false; }
+        }
+        // Where the keyboard is. The line over the box belongs to it.
+        CodeKeyboard KeyboardAt()
+        {
+            if (root.XamlRoot == null || FocusManager.GetFocusedElement(root.XamlRoot) is not DependencyObject at) return CodeKeyboard.Elsewhere;
+            if (!Inside(at, root)) return CodeKeyboard.Menu;
+            if (Inside(at, composerBox) || Inside(at, askLine)) return CodeKeyboard.MessageBox;
+            return at is TextBox or RichEditBox or PasswordBox or WebView2 ? CodeKeyboard.OtherField : CodeKeyboard.Elsewhere;
         }
         void RenderTranscript()
         {
@@ -2512,6 +2577,8 @@ public sealed partial class MainWindow
             ShowAsk();
             sessionHeader.Visibility = session == null || session.Turns.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             ShowMood(); UpdateStatusRow();
+            // Another session's thread is not to be seen under this one's name, whatever happens below.
+            if (shownSession != session) transcript.Children.Clear();
             // The thread is reconciled, never cleared (live-runs.md): kept views stay, only what changed is replaced.
             var desired = new List<UIElement>(); emptyHost = null; resultActions = null;
             if (session == null || session.Turns.Count == 0)
@@ -2521,7 +2588,7 @@ public sealed partial class MainWindow
                     // The new session screen (thread-first.md §2): the pose, the question, the request box and three suggestions.
                     var slot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
                     var screen = NewSessionScreen(project?.Name ?? "this project", session.Workspace, slot,
-                        prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; });
+                        prompt => PutInBox(draft, prompt, CodeStarters.For(session.Workspace).Append(CodeDesign.Words.StartText)));
                     // Board 3: the project picker chip sits at the left of the request box's control row.
                     composerProject.Content = project != null ? ProjectChip(project) : null;
                     PlaceComposer(slot);
@@ -2670,14 +2737,14 @@ public sealed partial class MainWindow
                     {
                         var request = turn;
                         container = RequestWithActions(turn.Text,
-                            copy: () => { var data = new Windows.ApplicationModel.DataTransfer.DataPackage(); data.SetText(request.Text); Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data); state.Text = "Copied your message."; },
-                            edit: () => { draft.Text = request.Text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = draft.Text.Length; },
+                            copy: () => Copied.Text(request.Text.ReplaceLineEndings("\n"), () => state.Text = "Copied your message."),
+                            edit: () => PutInBox(draft, request.Text),
                             rewind: () => _ = RewindTo(request),
                             running: () => codeOperation != null || session?.State is "Running" or "Awaiting review");
                         container.HorizontalAlignment = HorizontalAlignment.Right;
                     }
                     // A reply that streamed in the live turn keeps its view: the finished thread does not re-render it.
-                    else container = liveNow == null && liveTurn?.TextFor(index) is { } streamed ? streamed : CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
+                    else container = liveNow == null && liveTurn?.TextFor(index) is { } streamed ? streamed : Drawn(() => CodeMarkdown(turn.Text, a => OpenTextArtifact(a)), turn.Text);
                     if (turn.Evidence.Length > 0)
                     {
                         var captured = Stack(container);
@@ -2710,7 +2777,7 @@ public sealed partial class MainWindow
                         // Kept between refreshes, so an opened "Worked …" line stays open.
                         string workedKey = (preferences.FullStepDetails ? "full|" : "") + start + "|" + items.Count + "|" + worked + "|" + string.Join(",", items.Select(a => a.State));
                         if (!workedViews.TryGetValue(start, out var line) || line.Key != workedKey)
-                            workedViews[start] = line = (workedKey, WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true)));
+                            workedViews[start] = line = (workedKey, Drawn(() => WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true)), worked));
                         desired.Add(line.View);
                     }
                     activityShown = true;
@@ -2739,9 +2806,9 @@ public sealed partial class MainWindow
                     var owner = session;
                     void Decided() { owner.SuggestedNote = null; TrySaveCurrent(); RenderTranscript(); }
                     desired.Add(NoteSuggestionCard(suggested, notesTray.Full,
-                        remember: () => { try { state.Text = notesTray.Add(suggested); Decided(); } catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException) { state.Text = e.Message; } },
+                        remember: () => { try { state.Text = notesTray.Add(suggested); Decided(); } catch (Exception e) when (e is ArgumentException or InvalidOperationException || CodeSavedFile.Failed(e)) { state.Text = e.Message; } },
                         edit: () => { Decided(); notesTray.Open(suggested); },
-                        dismiss: () => { try { CodeNotes.Dismiss(store.SettingsRoot, owner.Workspace, suggested); } catch (IOException) { } Decided(); }));
+                        dismiss: () => { try { CodeNotes.Dismiss(store.SettingsRoot, owner.Workspace, suggested); } catch (Exception e) when (CodeSavedFile.Failed(e)) { } Decided(); }));
                 }
             }
             if (liveNow != null && liveTurn != null)
@@ -2753,7 +2820,7 @@ public sealed partial class MainWindow
             turnViews = keptViews; shownSession = session; shownTurns = session.Turns.Count; shownLive = liveNow != null;
             SyncChildren(transcript, desired); ShowRewindHint();
             // No synchronous layout pass: the scroller follows the end only when the reader is there.
-            if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); });
+            if (followTail) DispatcherQueue.Later(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); });
         }
         // The result card's footer actions (thread-first.md §4).
         async Task CardAction(CodeSession owner, CodeTurn request, string name)
@@ -2767,9 +2834,13 @@ public sealed partial class MainWindow
                 case "Commit…": OpenTab("delivery", "", true); break;
                 case "Open preview": await OpenWebsite(); break;
                 case "Undo run":
-                    if (codeOperation != null) return;
+                    if (RunInTheWay()) return;
                     if (!await Confirm("Undo this run?", "The files this run changed go back to how they were before it. Files you changed since are left alone.", "Undo run")) return;
-                    try { CodeChangeDecisions.UndoRun(store, owner, request.Id); state.Text = "Undid the run."; }
+                    try
+                    {
+                        var went = CodeChangeDecisions.UndoRun(store, owner, request.Id);
+                        state.Text = string.Join(" ", new[] { "Undid the run.", went.SavedWords, went.LeftWords }.Where(w => w.Length > 0));
+                    }
                     catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { state.Text = error.Message; }
                     AfterDecision();
                     break;
@@ -2823,7 +2894,7 @@ public sealed partial class MainWindow
             if (user && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset < 90) followTail = true;
             var tab = new CodeTab { Kind = kind, Target = target };
             int previousCount = session.Tabs.Count;
-            if (!CodePanels.Open(session, tab, user)) { state.Text = "Close a viewer tab before opening more than 12."; return; }
+            if (!CodePanels.Open(session, tab, user)) { Tell("Close a viewer tab before opening more than 12."); return; }
             if (user) { forcedPanel = "viewer"; panelMode = "tab"; } RenderTabs();
             Arrange(); Save();
         }
@@ -2900,7 +2971,7 @@ public sealed partial class MainWindow
         {
             if (session == null) return;
             if (panelMode != "files") OpenPanel("files");
-            DispatcherQueue.TryEnqueue(() => { fileSearch.Focus(FocusState.Keyboard); fileSearch.SelectAll(); });
+            DispatcherQueue.Later(() => { fileSearch.Focus(FocusState.Keyboard); fileSearch.SelectAll(); });
         }
         void ToggleViewer()
         {
@@ -2912,15 +2983,20 @@ public sealed partial class MainWindow
         void Enable()
         {
             bool ready = codeOperation == null;
+            // Another session is working: this one's box is free to type in, and Send says what it waits for.
+            bool elsewhere = !ready && working != session;
             bool workspaceReady = session != null;
-            newSession.IsEnabled = ready && project != null;
-            sessions.IsEnabled = openFolder.IsEnabled = projectSwitcher.IsEnabled=ready;
-            shells.IsEnabled = internetModes.IsEnabled = ready && workspaceReady;
+            // Only a run in this session is in the way of its settings, and none is in the way of another session or project.
+            bool own = ready || elsewhere;
+            if (own && !noticeStays) clickNotice.IsOpen = false;
+            if (ready && runsElsewhere.Length > 0 && state.Text == runsElsewhere) state.Text = session?.Detail ?? "";
+            newSession.IsEnabled = project != null;
+            shells.IsEnabled = internetModes.IsEnabled = own && workspaceReady;
             accessChip.IsEnabled = toolsChip.IsEnabled = levelChip.IsEnabled = workspaceReady; ShowRewindHint();
-            deleteSession.IsEnabled = ready && workspaceReady;
-            thinking.IsEnabled = ready && workspaceReady; showThinking(workspaceReady && ModelThinks()); imagesHost.Visibility = session == imagesFor && session != null ? Visibility.Visible : Visibility.Collapsed;
-            reference.IsEnabled = ready && CodeExplorerSelection(files) is { Directory: false };
-            agentMode.IsEnabled = ready && workspaceReady; foreach (var radio in changeChoices) radio.IsEnabled = ready && workspaceReady && session?.Mode != "ask";
+            deleteSession.IsEnabled = workspaceReady;
+            thinking.IsEnabled = own && workspaceReady; showThinking(workspaceReady && ModelThinks()); imagesHost.Visibility = session == imagesFor && session != null ? Visibility.Visible : Visibility.Collapsed;
+            reference.IsEnabled = own && CodeExplorerSelection(files) is { Directory: false };
+            agentMode.IsEnabled = own && workspaceReady; foreach (var radio in changeChoices) radio.IsEnabled = own && workspaceReady && session?.Mode != "ask";
             contextLink.IsEnabled = branch.IsEnabled = changeButton.IsEnabled = preview.IsEnabled = workspaceReady;
             // Until the session has done something there is no activity to view.
             ToolTipService.SetToolTip(contextLink, workspaceReady ? ContextCaption(session) : "Open a workspace folder to start a session.");
@@ -2928,19 +3004,21 @@ public sealed partial class MainWindow
             bool watching = BackgroundLive(session);
             // §7: with no model to answer, typing still works but Send waits for one; the line above says how to get one.
             var (gate, gateModel) = session != null && ready && !canGuide && !watching ? ModelGateFor(CurrentModel()) : (CodeModelGate.Ready, null);
-            showModelGate(heldSend ? CodeModelGate.Loading : gate, gateModel);
-            draft.IsEnabled = session != null && (ready||canGuide) && !watching; send.IsEnabled = session != null && ready && !watching && CodeModelGates.CanSend(gate);
+            showModelGate(session != null && held.In(session.Id) ? CodeModelGate.Loading : gate, gateModel);
+            draft.IsEnabled = session != null && (ready||canGuide||elsewhere) && !watching; send.IsEnabled = session != null && (ready||elsewhere) && !watching && CodeModelGates.CanSend(gate);
             runBackground.IsEnabled = session != null && !canGuide && !watching && session.Mode == "build";
             runBackground.Visibility = backgroundCaption.Visibility = session != null && !canGuide && !watching && session.Mode == "build" ? Visibility.Visible : Visibility.Collapsed;
             followUpButtons.Visibility=canGuide?Visibility.Visible:Visibility.Collapsed;
             draft.PlaceholderText=watching?"This run is working in the background. Watch it here; continue it once it is done.":canGuide?"Steer this run or queue a follow-up…":session?.PendingInput.Count>0?"Type /queue to resume pending messages…":"Ask for a change, or @ a file";
-            send.Visibility = ready ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
-            ToolTipService.SetToolTip(stop, liveOwner != null && liveOwner != session ? "Stop " + liveOwner.Title : "Stop (Esc)");
-            spinner.Visibility = ready ? Visibility.Collapsed : Visibility.Visible; spinner.IsActive = !ready;
+            // Stop would answer the question of the session that works, so it is on that session's page only.
+            bool worksHere = !ready && !elsewhere;
+            send.Visibility = worksHere ? Visibility.Collapsed : Visibility.Visible; stop.Visibility = worksHere ? Visibility.Visible : Visibility.Collapsed;
+            ToolTipService.SetToolTip(stop, "Stop (Esc)");
+            spinner.Visibility = worksHere ? Visibility.Visible : Visibility.Collapsed; spinner.IsActive = worksHere;
+            ShowAsk(); // a question can be answered only while nothing runs
         }
         void ContextLabel()
         {
-            if (liveOwner != null && liveOwner == session && session.PromptTokens is int seen) runPeakPrompt = Math.Max(runPeakPrompt, seen);
             contextLink.Content = session?.PromptTokens is int used && session.ContextTokens is int limit ? $"{CompactTokens(used)} / {CompactTokens(limit)}" : "none yet";
             contextText.Text = session?.PromptTokens is int shownUsed && session.ContextTokens is int shownLimit ? $"{CompactTokens(shownUsed)} / {CompactTokens(shownLimit)}" : "";
             contextButton.Visibility = contextText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -2975,10 +3053,10 @@ public sealed partial class MainWindow
             if (codeReflectedState == "Running" && endingLook != null && current.Ending!.Code != CodeRunEnding.Stopped)
                 Notifications.Show(current.Ending.Code == CodeRunEnding.Done ? "Mason finished" : "Mason · " + endingLook.Headline,
                     current.Title + " · " + (current.Ending.KeptText is { } kept ? kept + " · " : "") + current.Detail, window,
-                    endingLook.Tone == CodeEndingTone.Danger ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
+                    endingLook.Tone == CodeEndingTone.Danger ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected, NotifiedSession(current));
             else if (codeReflectedState == "Running" && endingLook == null && current.State is "Completed" or "Failed" or "Blocked")
                 Notifications.Show(current.State == "Completed" ? "Mason finished" : "Mason stopped: " + current.State, current.Title + " · " + current.Detail, window,
-                    current.State != "Completed" ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
+                    current.State != "Completed" ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected, NotifiedSession(current));
             codeReflectedState = current.State;
         }
         // Refreshes are split by what changed (live-runs.md): streamed text and clocks only move the live turn's rows on the
@@ -3023,15 +3101,23 @@ public sealed partial class MainWindow
             if (frameTick == null)
             {
                 frameTick = DispatcherQueue.CreateTimer(); frameTick.Interval = TimeSpan.FromMilliseconds(33); frameTick.IsRepeating = true;
-                frameTick.Tick += (_, _) => FrameTick();
+                frameTick.Tick += (_, _) => WindowWork.Run(FrameTick);
             }
             if (!frameTick.IsRunning) frameTick.Start();
         }
-        void RefreshRun()
+        void RefreshRun(CodeSession of)
         {
-            if (refreshQueued) return; refreshQueued = true;
-            DispatcherQueue.TryEnqueue(() => { refreshQueued = false; if (session == null) return;
-                ReflectRunState(session);
+            if (moved.Add(of)) DispatcherQueue.Later(() => { foreach (var run in moved.Take()) WindowWork.Run(() => Refresh(run)); });
+            void Refresh(CodeSession run)
+            {
+                // The taskbar, the notifications and the session list follow the run; the page follows the session that is open.
+                if (CodeMovedSessions.Leads(run, working)) ReflectRunState(run);
+                if (run == liveOwner && run.PromptTokens is int seen) runPeakPrompt = Math.Max(runPeakPrompt, seen);
+                if (run != session)
+                {
+                    if (runRow != run.State + "|" + run.Title) { runRow = run.State + "|" + run.Title; RefreshSidebar(); }
+                    return;
+                }
                 bool live = session.Live != null && session.State is "Running" or "Awaiting review";
                 if (live) StartFrameTick();
                 // A first run renames "New session"; the project tree binds a snapshot, so rebuild it when the title changes.
@@ -3039,93 +3125,90 @@ public sealed partial class MainWindow
                 // While a run works the frame tick owns the one activity line.
                 if (!live) state.Text = session.Detail;
                 context.Text = ContextCaption(session); ContextLabel();
-                if (liveOwner == session && submittedDraft != null && session.Draft.Length == 0)
-                {
-                    if (draft.Text == submittedDraft) { updating = true; draft.Text = ""; updating = false; }
-                    submittedDraft = null; RenderReferences();
-                }
                 string shape = Shape(session);
                 if (shape == shownShape) return;
                 bool files = shownShape.Length == 0 || !shape.StartsWith(shownShape.Split('|')[0], StringComparison.Ordinal) || session.Changes.Count.ToString() != shownShape.Split('|').ElementAtOrDefault(2);
                 shownShape = shape;
                 var spent = System.Diagnostics.Stopwatch.StartNew(); var parts = new List<string>();
-                void Part(string name, Action work) { long at = spent.ElapsedTicks; work(); if (LiveTrace.On) parts.Add(name + "=" + ((spent.ElapsedTicks - at) * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("0.0")); }
+                void Part(string name, Action work) { long at = spent.ElapsedTicks; WindowWork.Run(work); if (LiveTrace.On) parts.Add(name + "=" + ((spent.ElapsedTicks - at) * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("0.0")); }
                 Part("transcript", RenderTranscript); Part("tabs", RenderTabs); Part("arrange", Arrange); Part("review", RefreshReviewDesk);
                 if (files || !live) { Part("files", RenderFiles); _ = RefreshWorkspaceFiles(session); }
                 if (LiveTrace.On) LiveTrace.Log("refresh", string.Join(" ", parts));
-            });
+            }
         }
-        async Task<bool> Approve(CodeApproval request, CancellationToken cancellation)
+        Task<bool> Approve(CodeApproval request, CancellationToken cancellation) => AskInTurn(working ?? session, request, cancellation);
+        // review-fixes.md §5 and §16: a question belongs to the session that asks, whatever is open, and waits there for its turn.
+        Task<bool> AskInTurn(CodeSession? owner, CodeApproval request, CancellationToken cancellation) =>
+            questions.Ask(owner?.Id ?? Guid.Empty, () => AskOnCard(owner, request, cancellation), cancellation);
+        // The open session's question shows. The card of another one stays in the page out of sight, so it comes back as it was.
+        void ShowQuestion()
+        {
+            var here = session?.Id ?? Guid.Empty; questions.Open(here);
+            foreach (var card in approvalHost.Children.OfType<FrameworkElement>()) card.Visibility = card.Tag is not Guid asker || asker == here ? Visibility.Visible : Visibility.Collapsed;
+        }
+        void DeclineAll() { foreach (var pending in pendingApprovals.Values.ToArray()) pending.TrySetResult(false); }
+        void CaptureCard(FrameworkElement? card) { approvalHost.Children.Clear(); if (card != null) approvalHost.Children.Add(card); }
+        async Task<bool> AskOnCard(CodeSession? owner, CodeApproval request, CancellationToken cancellation)
         {
             if (View() == CodeWorkspaceView.Review) SelectView(CodeWorkspaceView.Workbench);
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); pendingApproval = completion;
+            var asker = owner?.Id ?? Guid.Empty;
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); pendingApprovals[asker] = completion;
             using var registration = cancellation.Register(() => completion.TrySetCanceled(cancellation));
-            var owner = liveOwner ?? session;
-            // Elsewhere: another session, or a background run's thread open in the viewer beside this run.
-            bool elsewhere = owner != null && (owner != session || session?.SelectedTab?.StartsWith("run:", StringComparison.Ordinal) == true && session.ViewerVisible);
+            // An answer counts only while its card is on screen; what it saves is saved with it.
+            void Answer(Func<bool> answer) { if (questions.Counts(asker)) completion.TrySetResult(answer()); }
+            async Task<bool> Asked(FrameworkElement card, string heading, string about)
+            {
+                card.Tag = asker; approvalHost.Children.Add(card); ShowQuestion();
+                if (card.Visibility == Visibility.Visible) FadeIn(card);
+                var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
+                Notifications.Show(heading, (owner?.Title ?? "Coding session") + " · " + about, window, PoseApproval, owner == null ? null : NotifiedSession(owner));
+                try { return await completion.Task; }
+                finally { approvalHost.Children.Remove(card); pendingApprovals.Remove(asker); TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
+            }
             // computer-use.md board A: one app per card, Allow for this session · Always allow · Deny.
             if (request.Tool == CodeComputer.AccessTool && CodeApprovalChoices.Of(request).Length == 3)
-            {
-                var askCard = ComputerAskCard(request, index => completion.TrySetResult(CodeApprovalChoices.Choose(request, index, 3)));
-                approvalHost.Content = askCard; FadeIn(askCard);
-                var askWindow = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                TaskbarStatus.Show(askWindow, TaskbarStatus.Kind.NeedsYou);
-                Notifications.Show("Mason needs your OK", (owner?.Title ?? "Coding session") + " · " + (CodeApprovalChoices.Title(request) ?? request.Description), askWindow, PoseApproval);
-                try { return await completion.Task; }
-                finally { approvalHost.Content = null; pendingApproval = null; TaskbarStatus.Show(askWindow, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
-            }
+                return await Asked(ComputerAskCard(request, index => Answer(() => CodeApprovalChoices.Choose(request, index, 3))), "Mason needs your OK", CodeApprovalChoices.Title(request) ?? request.Description);
             // small-model-harness.md §4: a command shows as the model wrote it, in a monospace box that wraps and scrolls
             // past about eight lines, with where it runs on one small line under it.
             bool isCommand = request.Tool is "run_command" or "run_shell";
             FrameworkElement detail;
             if (isCommand)
             {
-                var commandLine = new TextBlock { Text = request.Description, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                var commandLine = new TextBlock { Text = CodeVisible.Text(request.Description), FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
                 var commandBox = new Border { Child = new ScrollViewer { Content = commandLine, MaxHeight = 150, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled },
                     Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 8, 10, 8) };
-                var where = CodeNote(request.Detail, 12); where.TextWrapping = TextWrapping.Wrap;
+                var where = CodeNote(CodeVisible.Text(request.Detail), 12); where.TextWrapping = TextWrapping.Wrap;
                 detail = Stack(commandBox, where);
             }
             else
             {
-                var described = new TextBlock { Text = request.Description, Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap };
-                var scroll = CodeScroll(Stack(described, CodeNote(request.Detail))); scroll.MaxHeight = 190; detail = scroll;
+                var described = new TextBlock { Text = CodeVisible.Text(request.Description), Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap };
+                var scroll = CodeScroll(Stack(described, CodeNote(CodeVisible.Text(request.Detail)))); scroll.MaxHeight = 190; detail = scroll;
             }
             var toolName = request.Tool.Replace('_', ' ');
-            var allow = IconButton("\uE73E", "Allow once", (_, _) => completion.TrySetResult(true), true);
-            var decline = IconButton("\uE711", "Decline", (_, _) => completion.TrySetResult(false));
-            // G4: "Always allow" saves a project rule; the suggested subject is the program and first argument, the folder or the server.
-            var rule = new TextBox { Header = "Allow when it starts with", Text = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject), FontFamily = new FontFamily("Cascadia Mono, Consolas"), MinWidth = 320 };
-            var ruleNote = new TextBlock { Text = isCommand ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Harness settings." : "Saved for this project in your Mason profile. Remove it in Harness settings.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
-            var always = new Button { Content = Row(Glyph("\uE8FB"), new TextBlock { Text = "Always allow…" }) };
-            var saveRule = Button("Save rule and allow", (_, _) =>
-            {
-                try
-                {
-                    if (owner != null) CodeApprovalRules.Add(store.SettingsRoot, owner.Workspace, new(request.Tool, rule.Text.Trim(), true, DateTimeOffset.UtcNow));
-                    always.Flyout?.Hide(); completion.TrySetResult(true);
-                }
-                catch (Exception e) { ruleNote.Text = e.Message; }
-            }, true);
-            always.Flyout = new Flyout { Content = Stack(new TextBlock { Text = "Always allow " + toolName, Style = Token("MasonBodyStrong") }, rule, ruleNote, saveRule) };
+            var allow = IconButton("\uE73E", "Allow once", (_, _) => Answer(() => true), true);
+            var decline = IconButton("\uE711", "Decline", (_, _) => Answer(() => false));
+            // "Always allow…" saves a project rule for the start of the command, the folder or the server.
+            void Unsaved(string words) => Tell(words, stays: true);
+            var always = AlwaysAllow(store.SettingsRoot, request, owner, () => completion.TrySetResult(true), Unsaved);
             // A host is kept exactly, not as a prefix: one list per project for commands and the web tools.
-            if (request.Tool == "network")
+            if (request.Tool == "network" && always != null)
             {
                 always.Flyout = null;
                 always.Content = new TextBlock { Text = "Always for this project" };
-                always.Click += (_, _) =>
+                always.Click += (_, _) => Answer(() =>
                 {
-                    try { if (owner != null) CodeNetworkSettings.Allow(store.SettingsRoot, owner.Workspace, request.RuleSubject); completion.TrySetResult(true); }
-                    catch (Exception e) { ToolTipService.SetToolTip(always, e.Message); }
-                };
+                    if (owner != null && CodeApprovalRules.Keep(() => CodeNetworkSettings.Allow(store.SettingsRoot, CodeApprovalRules.Home(owner), request.RuleSubject)) is { } why) Unsaved(why);
+                    return true;
+                });
                 allow.Content = Row(Glyph(""), new TextBlock { Text = "Once" });
                 decline.Content = Row(Glyph(""), new TextBlock { Text = "No" });
             }
-            AutomationProperties.SetName(always, "Always allow " + toolName + " in this project");
             AutomationProperties.SetName(allow, "Allow " + toolName + " once"); AutomationProperties.SetName(decline, "Decline " + toolName);
             var icon = MascotImage(PoseApproval, 28, "waiting for your decision");
             var heading = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
-            heading.Children.Add(new TextBlock { Text = elsewhere ? "Approval for " + owner!.Title : isCommand ? "Run this command?" : "Review " + toolName, Style = Token("MasonBodyLargeStrong"), TextWrapping = TextWrapping.Wrap });
+            heading.Children.Add(new TextBlock { Text = isCommand ? "Run this command?" : "Review " + toolName, Style = Token("MasonBodyLargeStrong"), TextWrapping = TextWrapping.Wrap });
             heading.Children.Add(new TextBlock { Text = "Mason is waiting for your decision", Style = Token("MasonCaptionSecondary") });
             var approvalHead = Row(icon, heading); approvalHead.Spacing = 14; var approvalBody = Stack(approvalHead, detail);
             if (request.Jpeg != null)
@@ -3140,12 +3223,12 @@ public sealed partial class MainWindow
             var choices = CodeApprovalChoices.Of(request);
             if (choices.Length >= 2)
             {
-                if (CodeApprovalChoices.Title(request) is { } choiceTitle && !elsewhere) ((TextBlock)heading.Children[0]).Text = choiceTitle;
+                if (CodeApprovalChoices.Title(request) is { } choiceTitle) ((TextBlock)heading.Children[0]).Text = choiceTitle;
                 var choiceRow = Row();
                 for (int i = 0; i < choices.Length; i++)
                 {
                     int index = i;
-                    var choice = Button(choices[i], (_, _) => completion.TrySetResult(CodeApprovalChoices.Choose(request, index, choices.Length)), i == 0);
+                    var choice = Button(choices[i], (_, _) => Answer(() => CodeApprovalChoices.Choose(request, index, choices.Length)), i == 0);
                     AutomationProperties.SetName(choice, choices[i]);
                     choiceRow.Children.Add(choice);
                 }
@@ -3154,21 +3237,18 @@ public sealed partial class MainWindow
             else if (isCommand && owner != null)
             {
                 // access.md board B: once, this session, always, decline.
-                var allowSession = Button(CodeSessionAllows.Button, (_, _) => { CodeSessionAllows.AllowCommands(owner.Id); completion.TrySetResult(true); });
+                var allowSession = Button(CodeSessionAllows.Button, (_, _) => Answer(() => { CodeSessionAllows.AllowCommands(owner.Id); return true; }));
                 AutomationProperties.SetName(allowSession, CodeSessionAllows.Button);
-                approvalBody.Children.Add(Row(allow, allowSession, always, decline));
+                // Beside an open side panel the four don't fit on one line.
+                var answers = new WrapRow { Spacing = 8, LineSpacing = 8 };
+                foreach (var answer in always == null ? new[] { allow, allowSession, decline } : [allow, allowSession, always, decline]) answers.Children.Add(answer);
+                approvalBody.Children.Add(answers);
             }
-            else approvalBody.Children.Add(Row(allow, always, decline));
-            if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
+            else approvalBody.Children.Add(always == null ? Row(allow, decline) : Row(allow, always, decline));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
             // No wider than the message box under it.
             approvalCard.MaxWidth = 720; approvalCard.HorizontalAlignment = HorizontalAlignment.Stretch;
-            approvalHost.Content = approvalCard; FadeIn(approvalCard);
-            var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
-            Notifications.Show("Mason needs your review", (owner?.Title ?? "Coding session") + " · " + request.Description, window, PoseApproval);
-            try { return await completion.Task; }
-            finally { approvalHost.Content = null; pendingApproval = null; TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
+            return await Asked(approvalCard, "Mason needs your review", CodeVisible.Line(request.Description));
         }
         // The "can't read images" card, in the thread under what Mason has done so far. It ends when the user keeps going,
         // or when a model that reads images is in use: switched here, in the title bar or on the Models page.
@@ -3179,57 +3259,68 @@ public sealed partial class MainWindow
             void Show()
             {
                 if (modelLoad == null && CurrentModel() is { } now && now.Id != asked.Id && ModelSees(now)) { done.TrySetResult(); return; }
-                imagesHost.Content = ImagesCard(asked, () => done.TrySetResult());
+                imagesHost.Content = ImagesCard(asked, () => { if (questions.Counts(owner.Id)) done.TrySetResult(); });
             }
             imagesFor = owner; Show(); Enable(); ModelsChanged += Show;
             var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
             TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
-            if (imagesHost.Content is FrameworkElement card) { FadeIn(card); card.StartBringIntoView(); }
+            if (owner == session && imagesHost.Content is FrameworkElement card) { FadeIn(card); card.StartBringIntoView(); }
             try { await done.Task; }
             finally { ModelsChanged -= Show; imagesFor = null; imagesHost.Content = null; Enable(); TaskbarStatus.Show(window, codeOperation != null ? TaskbarStatus.Kind.Working : TaskbarStatus.Kind.None); }
         }
         async Task CompactContext()
         {
-            if (session == null || codeOperation != null || aiOperation != null) return;
+            if (session == null || RunInTheWay()) return;
+            if (aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (CurrentModel() is not { } profile) { Enable(); return; }
+            var owner = session;
             using var answering = modelServing.Hold(profile.Id);
-            using var cancellation = new CancellationTokenSource(); codeOperation = aiOperation = cancellation; Enable();
+            using var cancellation = new CancellationTokenSource(); codeOperation = aiOperation = cancellation; working = owner; Enable();
             try
             {
-                var model = new CodeLocalModel(profile, KeyOf(profile), CodeThinking.ForCode(session), value => OnUi(() => context.Text = value));
-                await new CodeEngine(store, model, Approve, RefreshRun).Compact(session, cancellation.Token);
-                context.Text = ContextCaption(session); state.Text = session.Detail; RenderTabs();
+                var model = new CodeLocalModel(profile, KeyOf(profile), CodeThinking.ForCode(owner), value => OnUi(() => { if (owner == session) context.Text = value; }));
+                await new CodeEngine(store, model, Approve, () => RefreshRun(owner)).Compact(owner, cancellation.Token);
+                if (owner == session) { context.Text = ContextCaption(owner); state.Text = owner.Detail; RenderTabs(); }
             }
-            catch (Exception error) { state.Text = error.Message; }
-            finally { codeOperation = aiOperation = null; Enable(); RenderTabs(); }
+            catch (Exception error) { Say(owner, error.Message); }
+            finally { working = null; codeOperation = aiOperation = null; Enable(); RenderTabs(); }
         }
-        void SubmitFollowUp(bool steer)
+        void SubmitFollowUp(bool steer,string? text=null)
         {
             if(liveEngine==null || session!=liveOwner || session==null)return;
             try{
-                liveEngine.SendWhileRunning(session,draft.Text,steer,includeReview: true);draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
-            }catch(Exception error){state.Text=error.Message;}
+                liveEngine.SendWhileRunning(session,text??Typed(draft),steer,includeReview: true);if(text==null)draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
+            }catch(Exception error){Tell(error.Message);}
         }
+        // The text a run is about to get stays in the box of its session until the run has it: Mason looks at the project first.
+        // Pressing Enter once more meanwhile sends it only once.
+        bool OnItsWay() => session != null && onItsWay.TryGetValue(session.Id, out var text) && draft.Text == text;
+        async Task SendOnce(Func<Task> work)
+        {
+            if (OnItsWay()) return;
+            Guid? from = session is { } owner && onItsWay.TryAdd(owner.Id, draft.Text) ? owner.Id : null;
+            try { await work(); } finally { if (from is { } done) onItsWay.Remove(done); }
+        }
+        Task SendBackground(bool sameFolder = false) => SendOnce(() => StartBackground(sameFolder));
         // B1: the request runs in the background, in its own worktree, through the task worker. A folder without Git asks once.
-        async Task SendBackground(bool sameFolder = false)
+        async Task StartBackground(bool sameFolder)
         {
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (BackgroundLive(session) || dialogOpen) return;
             if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            string input = draft.Text.Trim(); if (input.Length == 0) return;
+            string boxed = draft.Text, input = Typed(draft).Trim(); if (input.Length == 0) return;
             var owner = session; var home = CodeStore.Home(owner);
+            if (!await TrustFolder(home) || owner != session) return;
             try
             {
                 var permission = owner.Mode == "ask" ? CodePermission.ReadOnly : owner.Permission;
                 sameFolder |= permission == CodePermission.ReadOnly || CodeBackground.RunsInFolder(Store.Root, home);
                 if (!sameFolder && !await Task.Run(() => CodeBackground.IsRepository(home, CancellationToken.None)))
                 {
-                    dialogOpen = true;
-                    var ask = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Run in the background", Content = CodeNote(CodeBackground.NoGitQuestion, 14),
-                        PrimaryButtonText = "Initialise Git", SecondaryButtonText = "Run in the project folder", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
-                    var answer = await ask.ShowAsync(); dialogOpen = false;
+                    var answer = await ShowDialog(new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Run in the background", Content = CodeNote(CodeBackground.NoGitQuestion, 14),
+                        PrimaryButtonText = "Initialise Git", SecondaryButtonText = "Run in the project folder", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary });
                     if (answer == ContentDialogResult.Primary) { state.Text = "Initialising Git…"; await Task.Run(() => CodeBackground.InitRepository(home, CancellationToken.None)); }
                     else if (answer == ContentDialogResult.Secondary) { CodeBackground.RememberRunsInFolder(Store.Root, home); sameFolder = true; }
                     else return;
@@ -3240,70 +3331,200 @@ public sealed partial class MainWindow
                 owner.Model = profile.Id; var models = BackgroundModels(owner, profile.Id);
                 new LocalTasks(Store.Root).Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), place.Workspace, input, models.Main.Endpoint, models.Main.Model, permission, models.Main.Lifetime,
                     models: models, place: place, connection: profile.Id);
-                if (owner == session) { updating = true; draft.Text = ""; updating = false; }
-                owner.Draft = ""; Save();
-                state.Text = CodeBackground.Title(input) + (place.Branch != null ? " · in worktree " + place.Branch : " · " + (place.Warning ?? "in the project folder"));
+                if (owner == session) { LeaveBox(boxed); Save(); }
+                else
+                {
+                    owner.Draft = held.Sent(owner.Id, owner.Draft, input);
+                    try { store.Save(owner); } catch (Exception error) { owner.SaveWarning = "Session save failed · " + error.Message; }
+                }
+                Say(owner, CodeBackground.Title(input) + (place.Branch != null ? " · in worktree " + place.Branch : " · " + (place.Warning ?? "in the project folder")));
                 RefreshSessionChips(owner);
                 if (owner == session) OpenTab("tasks", "", true);
             }
-            catch (Exception error) { state.Text = error.Message; }
-            finally { dialogOpen = false; Enable(); }
+            catch (Exception error) { Say(owner, error.Message); }
+            finally { Enable(); }
+        }
+        // A step never closes a comment that is being typed (§25): Compare opens once it is done, unless something else was
+        // sent or opened by then.
+        async Task CompareBuilt(CodeSession built, string frame, string? page)
+        {
+            int turns = built.Turns.Count;
+            while (panelMode == "changes" && changesPanel.Commenting() || panelMode == "design" && designPanel.Commenting())
+            {
+                await Task.Delay(500);
+                if (session != built || built.Turns.Count != turns) return;
+            }
+            OpenPanel("design");
+            designPanel.Compare(frame, page);
         }
         // Continue on the step-limit card (harness-speed §8): the same request resumes with a fresh step budget. It goes
         // through the one send path, so held models, follow-ups and records behave exactly as for a typed message.
         async Task ContinueRun()
         {
-            if (!CodeContinue.Offered(session) || codeOperation != null || aiOperation != null) return;
-            updating = true; draft.Text = CodeContinue.Request; updating = false;
-            await Send(resume: true);
+            if (!CodeContinue.Offered(session)) return;
+            await Send(new(session!.Id, CodeContinue.Request, Resume: true));
         }
-        // custom: work the host starts in this session instead of a message (design variants, design-tools.md §4.5).
-        async Task Send(bool resume = false, Func<CodeEngine, CodeSession, CancellationToken, Task>? custom = null)
+        bool WorksHere() => codeOperation != null && (working == null || working == session);
+        // What a click has to say. While a run works in this session the line over the box belongs to the run, so the words
+        // stand beneath it, until the run ends or, when they stay true, until they are closed.
+        void Tell(string words, bool stays = false)
         {
-            if (BackgroundLive(session)) { state.Text = "This run is working in the background. Watch it here; continue it once it is done."; return; }
-            if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
+            if (!WorksHere()) { state.Text = words; return; }
+            clickNotice.Message = words; noticeStays = stays; clickNotice.IsOpen = true;
+        }
+        // The same for what the sidebar offers on every page: on another one, and with no session open, there is no such line.
+        Task TellAnywhere(string heading, string words)
+        {
+            if (session == null || page.Visibility != Visibility.Visible) return Notice(heading, words);
+            Tell(words); return Task.CompletedTask;
+        }
+        // A run is in the way of what was clicked, and the page says where it works.
+        bool RunInTheWay()
+        {
+            if (codeOperation == null) return false;
+            if (WorksHere()) Tell(CodeRunInTheWay.Here); else state.Text = runsElsewhere = CodeRunInTheWay.Elsewhere(working!.Title);
+            return true;
+        }
+        // What a session has to say shows on its own page. While another one is open, that page says it with the session's name,
+        // and its own says it when it is opened.
+        void Say(CodeSession owner, string words)
+        {
+            if (owner == session) { state.Text = words; return; }
+            untold[owner.Id] = words; state.Text = owner.Title + " · " + words;
+        }
+        // The files an @ can name in a session: the open project's list, or its own when another project is open.
+        async Task<string[]> FilesOf(CodeSession owner)
+        {
+            if (session?.Workspace == owner.Workspace) { if (allFiles.Length == 0) await RefreshWorkspaceFiles(session, true); return allFiles; }
+            try { return await Task.Run(() => new CodeWorkspace(owner.Workspace).Files(".", 1000).Files); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { return []; }
+        }
+        // The box lets go of what was sent from it; what is typed besides, and what waits for a model, stay in the draft.
+        void LeaveBox(string? sent)
+        {
+            if (session == null) return;
+            if (CodeHeldMessages.Rest(draft.Text, sent ?? "") is var rest && rest.Length < draft.Text.Length)
+            {
+                int caret = Math.Max(0, draft.SelectionStart - (draft.Text.Length - rest.Length));
+                updating = true; draft.Text = rest; updating = false; draft.SelectionStart = caret;
+            }
+            session.Draft = held.Draft(session.Id, Typed(draft));
+        }
+        // The box says what the session's draft says, without what waits for a model. The caret stays at its place in the text.
+        void ShowDraft()
+        {
+            string typed = Typed(draft), shown = session == null ? "" : held.Box(session.Id, session.Draft);
+            if (typed == shown) return;
+            int caret = shown.EndsWith(typed, StringComparison.Ordinal) ? shown.Length - typed.Length + draft.SelectionStart : shown.Length;
+            updating = true; draft.Text = shown; updating = false; draft.SelectionStart = caret;
+        }
+        void ShowHold() => holdLine.Visibility = session != null && held.In(session.Id) ? Visibility.Visible : Visibility.Collapsed;
+        void GiveBack(Guid? from = null)
+        {
+            bool here = session != null && held.In(session.Id) && (from == null || from == session.Id);
+            held.GiveBack(from);
+            if (here)
+            {
+                ShowDraft();
+                // The answers sit where the box is: it takes its place back, with the text to send again.
+                if (draft.Text.Length > 0) askClosed = session!.Ask;
+            }
+            ShowHold(); Enable();
+        }
+        // §18: what waited for the model goes to the session it was sent in, one at a time, and what is open stays open. When the
+        // model did not load, or is gone again, the text goes back to the box of its session.
+        async void SendHeld()
+        {
+            if (sendingHeld) return; sendingHeld = true;
+            try
+            {
+                // Once Mason closes nothing starts any more: what waits is in the draft of its session.
+                while (closing?.Begun != true && ModelReady && held.Next is { } next)
+                {
+                    if (store.Find(next.Session) == null) { held.Remove(next); continue; }
+                    if (!modelLoaded || ModelGateFor(CurrentModel()).Gate != CodeModelGate.Ready) { GiveBack(); return; }
+                    if (codeOperation != null || aiOperation != null) return; // AiIdle brings it here again
+                    await Send(next);
+                    // The run has had it, or something else went first. If it could not be sent, its session says why.
+                    if (held.Next == next && ModelReady && codeOperation == null && aiOperation == null) GiveBack(next.Session);
+                    else if (held.Next == next) return;
+                }
+            }
+            catch (Exception error) { state.Text = error.Message; }
+            finally { sendingHeld = false; }
+        }
+        // A request the app writes goes through the box when nothing is typed there, so it is still there if no model can answer.
+        void SendRequest(string request)
+        {
+            if (session == null || RunInTheWay()) return;
+            if (draft.Text.Trim().Length > 0) { _ = Send(new(session.Id, request)); return; }
+            draft.Text = request; _ = Send();
+        }
+        // Sends what is in the box, or a message that did not come from it: an answer, Continue, work the host starts in this
+        // session (design variants, design-tools.md §4.5), one that waited for the model. What is typed in the box then stays.
+        // A message goes to its own session, which need not be the open one (§18): the page, the box and the panels are the
+        // open session's.
+        Task Send(CodeOutgoing? message = null) => message == null ? SendOnce(() => SendNow(null)) : SendNow(message);
+        async Task SendNow(CodeOutgoing? message)
+        {
+            bool resume = message?.Resume == true, boxed = message == null; var custom = message?.Work;
+            var owner = message == null || message.Session == session?.Id ? session : store.Find(message.Session);
+            if (BackgroundLive(owner)) { Say(owner!, "This run is working in the background. Watch it here; continue it once it is done."); return; }
+            if(liveEngine!=null && owner==liveOwner){SubmitFollowUp(false,message?.Text);return;}
+            if (codeOperation != null && working != null && working != owner) { state.Text = runsElsewhere = CodeRunInTheWay.Elsewhere(working.Title); return; }
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
-            if (session == null) { state.Text = "Open a workspace folder first."; return; }
-            if (custom == null && await BoxCommand(draft.Text.Trim())) return;
-            if (CurrentModel() is not { } profile) { Enable(); return; }
+            if (owner == null) { state.Text = "Open a workspace folder first."; return; }
+            if (boxed && await BoxCommand(Typed(draft).Trim())) return;
+            // The first model of all is in use only once it has loaded. A message sent before that waits for it as for any other.
+            if (CurrentModel() == null && ModelReady) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
-            if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
-            string input = custom != null ? "" : draft.Text.Trim(); if (custom == null && input.Length == 0 && session.ReviewComments.Count == 0 && session.DesignComments.Count == 0 && CodeDesign.Live(session.Id).Marks().Count == 0) return;
-            // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
-            if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }
-            if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }
-            if (input.StartsWith("/note ", StringComparison.OrdinalIgnoreCase) || input.StartsWith("/notes add ", StringComparison.OrdinalIgnoreCase))
+            if (ModelGateFor(CurrentModel()) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
+            string sent = draft.Text, input = message?.Text ?? Typed(draft).Trim(); if (custom == null && input.Length == 0 && owner.ReviewComments.Count == 0 && owner.DesignComments.Count == 0 && CodeDesign.Live(owner.Id).Marks().Count == 0) return;
+            // A folder that isn't trusted yet is asked about before anything is read; on Cancel the message stays in the box.
+            if (!await TrustFolder(owner.Workspace)) { if (owner != session) Say(owner, "Not sent, because this folder isn't trusted. Send it again to trust it."); return; }
+            if (boxed && owner != session) return;
+            if (codeOperation != null) { if (boxed) RunInTheWay(); return; }
+            if (boxed && input is "/note" or "/notes") { LeaveBox(sent); notesTray.Open(); return; }
+            if (boxed && (input.StartsWith("/note ", StringComparison.OrdinalIgnoreCase) || input.StartsWith("/notes add ", StringComparison.OrdinalIgnoreCase)))
             {
                 var words = input[(input.StartsWith("/notes add ", StringComparison.OrdinalIgnoreCase) ? 11 : 6)..];
-                try { state.Text = notesTray.Add(words); updating = true; draft.Text = ""; session.Draft = ""; updating = false; }
+                try { state.Text = notesTray.Add(words); LeaveBox(sent); }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { state.Text = e.Message; }
                 return;
             }
-            notesTray.Close();
+            if (owner == session) notesTray.Close();
             // design-live.md §6: Start a design's choices go with the request; the message box is Describe it.
-            if (custom == null && startPanel.IsOpen && input.Length > 0) { input = startPanel.Request(input); startPanel.Close(); draft.PlaceholderText = compactComposer ? "Ask for a change…" : "Ask for a change, or @ a file"; }
+            if (boxed && startPanel.IsOpen && input.Length > 0) { input = startPanel.Request(input); startPanel.Close(); draft.PlaceholderText = compactComposer ? "Ask for a change…" : "Ask for a change, or @ a file"; }
+            // §18: the model is still loading. The message waits in this session with the text it has, and the box is free.
+            if (!ModelReady)
+            {
+                held.Add((message ?? new(owner.Id, "")) with { Text = input });
+                if (owner == session) LeaveBox(boxed ? sent : null);
+                ShowHold(); Enable(); Save();
+                return;
+            }
+            if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: the marks go with the message as a picture of the frame with them, and in words by element.
-            var drawnMarks = custom == null ? CodeDesign.Live(session.Id).Marks() : new Dictionary<string, IReadOnlyList<DesignMark>>();
+            var drawnMarks = custom == null ? CodeDesign.Live(owner.Id).Marks() : new Dictionary<string, IReadOnlyList<DesignMark>>();
             if (drawnMarks.Count > 0)
             {
                 var pictures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var colour = "#" + ThemePalette.Tokens(page.ActualTheme == ElementTheme.Dark).Accent.ToString("X6");
                 foreach (var (frame, marks) in drawnMarks)
                 {
-                    try { pictures[frame] = await CodeDesignRender.MarkedPicture(session.Workspace, frame, marks, colour, CancellationToken.None); }
+                    try { pictures[frame] = await CodeDesignRender.MarkedPicture(owner.Workspace, frame, marks, colour, CancellationToken.None); }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Microsoft.Playwright.PlaywrightException or TimeoutException) { }
                 }
                 input = (input.Length > 0 ? input + "\n\n" : "") + DesignMarks.Text(drawnMarks, pictures);
-                CodeDesign.Live(session.Id).MarksSent = true;
+                CodeDesign.Live(owner.Id).MarksSent = true;
             }
             // Files named with @ go to the model with the request, like "Reference selected file".
-            if (input.Contains('@'))
-            {
-                if (allFiles.Length == 0) await RefreshWorkspaceFiles(session, true);
-                if (CodeFileMentions.Attach(session, input, allFiles).Count > 0) RenderReferences();
-            }
-            followTail = true; pendingTranscriptTail = true;
-            var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable(); designPanel.Reload(null);
+            if (input.Contains('@') && CodeFileMentions.Attach(owner, input, await FilesOf(owner)).Count > 0) RenderReferences();
+            if (codeOperation != null || aiOperation != null || closing?.Begun == true) { if (boxed) RunInTheWay(); return; } // something else started meanwhile
+            var active = owner; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; working = active; untold.Remove(active.Id);
+            if (active == session) { followTail = true; pendingTranscriptTail = true; draftSave.Stop(); }
+            // Enable comes with the engine below. Before that it would switch the box off for a moment, and the keyboard would leave it.
+            if (active == session) designPanel.Reload(null);
             // The model stays loaded until this request ends; the session remembers which one answered.
             var answering = modelServing.Hold(profile.Id); active.Model = profile.Id;
             // The model's record (model-records.json) gets this run when it ends, however it ends.
@@ -3311,17 +3532,25 @@ public sealed partial class MainWindow
             try
             {
                 // Model progress can arrive from the stream reader off the UI thread; the activity line itself belongs to the frame tick.
-                var model = ModelFor(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
+                var model = ModelFor(active, profile, value => OnUi(() => { if (active == session) context.Text = value; }), value => OnUi(() => active.Detail = value));
                 CodeEngine engine = null!;
-                engine = new CodeEngine(store, model, Approve, RefreshRun)
+                int turns = active.Turns.Count; bool taken = false;
+                // The engine has the message once its turn is there. What was sent leaves the box then; anything else typed stays.
+                void Taken()
+                {
+                    if (message != null) active.Draft = held.Taken(message, active.Draft); else onItsWay.Remove(active.Id);
+                    if (active == session) LeaveBox(boxed ? sent : null);
+                    ShowHold(); RenderReferences();
+                }
+                engine = new CodeEngine(store, model, (request, token) => AskInTurn(active, request, token), () => { if (!taken && active.Turns.Count > turns) { taken = true; OnUi(Taken); } RefreshRun(active); })
                 {
                     ModelName = NameOf(profile),
                     // models-page.md "When the model can't read images": the request lets go of its model while the card
                     // waits, so another can take its place, and carries on with the one in use afterwards.
-                    OfferImages = (asked, token) => OnUiAsync(async () =>
+                    OfferImages = (_, token) => OnUiAsync(async () =>
                     {
                         answering.Dispose();
-                        try { await AskForImages(asked, profile, token); }
+                        try { await questions.Ask(active.Id, async () => { await AskForImages(active, profile, token); return true; }, token); }
                         finally
                         {
                             var next = CurrentModel() ?? profile; answering = modelServing.Hold(next.Id);
@@ -3331,37 +3560,38 @@ public sealed partial class MainWindow
                 };
                 liveEngine=engine;liveOwner=active;Enable();
                 active.ActionLimit = CodeStepLimit.ForRun(Store.Root); // Settings › General › Step limit, shared with /steps; none by default
-                if (custom == null) submittedDraft = draft.Text;
                 // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
                 var task = custom != null ? custom(engine, active, cancellation.Token) : resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
                 await task;
                 // Resolve deferred link findings before the completed turn builds its frame card.
-                if (active == session) designPanel.Reload(null);
-                updating = true; if (custom == null) draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
+                if (active == session) { designPanel.Reload(null); RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title; }
                 // design-live.md §2: Build it that changed files ends with Compare: the approved frame and the built page.
                 if (custom == null && CodeDesign.IsBuildRequest(input) && active == session && active.Turns.LastOrDefault(t => t.Role == "user") is { } built
                     && built.Edits.Any(e => !CodeDesign.InDesign(e.Path)) && CodeDesign.BuiltFrame(input) is { } builtFrame)
                 {
                     var builtPage = built.Edits.Select(e => CodeDesign.Normalize(e.Path)).FirstOrDefault(p => !CodeDesign.InDesign(p) && CodeWebsite.IsPage(p));
-                    OpenPanel("design");
-                    designPanel.Compare(builtFrame, builtPage);
+                    _ = WindowWork.Run(() => CompareBuilt(active, builtFrame, builtPage));
                 }
+                // Another session of the same project that is open has the changed files too.
                 try
                 {
-                    var listing = await Task.Run(() => new CodeWorkspace(active.Workspace).Files(".", 1000));
-                    if (active == session)
+                    if (session is { } shown && shown.Workspace == active.Workspace)
                     {
-                        allFiles = listing.Files; RenderFiles();
-                        fileState.Text = $"{allFiles.Length} files" + (listing.Truncated ? " · bounded listing" : "");
-                        await RefreshGit(active);
+                        var listing = await Task.Run(() => new CodeWorkspace(active.Workspace).Files(".", 1000));
+                        if (shown == session)
+                        {
+                            allFiles = listing.Files; RenderFiles();
+                            fileState.Text = $"{allFiles.Length} files" + (listing.Truncated ? " · bounded listing" : "");
+                            await RefreshGit(shown);
+                        }
                     }
                 }
                 catch (Exception error) { fileState.Text = "File listing refresh failed · " + error.Message; }
             }
-            catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
-            finally { answering.Dispose(); var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;
+            catch (Exception error) { Say(active, error.Message); runFailure = error.Message; }
+            finally { answering.Dispose(); var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure));
                 // design-live.md §7: drawings clear when the run that answered them ends, as comment pins do.
-                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; Enable(); ShowAsk(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood();
+                if (CodeDesign.Live(active.Id) is { MarksSent: true } sentMarks) { sentMarks.ClearMarks(); sentMarks.MarksSent = false; CodeDesign.RaiseLive(active.Workspace); }liveEngine=null;liveOwner=null;working=null;RenderReferences();codeOperation = null; if (active == session) designPanel.Reload(null); if (aiOperation == cancellation) aiOperation = null; if (active == session) { ShowDraft(); ShowAsk(CodeAskCause.Arrived); } Enable(); updating = true; RenderProjects(); updating = false; ShowMood();
                 bool saved = active == session && TrySaveCurrent() && active.SaveWarning == null;
                 if (active == session)
                 {
@@ -3369,6 +3599,7 @@ public sealed partial class MainWindow
                         (saved ? " · Session saved locally" : " · Session not saved");
                     if (!saved || runFailure != null) RenderTranscript();
                 }
+                else if (state.Text == runsElsewhere) state.Text = session?.Detail ?? ""; // it runs no more
             }
         }
     }

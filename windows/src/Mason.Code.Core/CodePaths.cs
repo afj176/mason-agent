@@ -18,11 +18,61 @@ public static class CodePaths
         return Within(Physical(folder), Physical(path));
     }
 
-    /// <summary>The final physical path of a path's nearest existing folder, with the rest of the path after it.</summary>
-    static string Physical(string path)
+    /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> or inside it, as written. A drive's root counts too.</summary>
+    internal static bool Within(string folder, string path) => path.Equals(folder, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A place in the project's .mason folder, for what Mason writes there on its own. A link that came with the project
+    /// must not lead it to another place (docs/design/review-fixes.md §4). Throws IOException then.</summary>
+    public static string InMason(string project, params string[] parts)
+    {
+        var place = Path.Combine([project, ".mason", .. parts]);
+        return Within(Follow(project), Follow(place)) ? place : throw new IOException(Path.GetRelativePath(project, place).Replace('\\', '/') + " is a link that leads out of the project, so Mason doesn't use it.");
+    }
+
+    /// <summary>A path on another computer: \\server\share, or a drive letter that stands for one. Nothing is asked of it.</summary>
+    internal static bool OnNetwork(string path)
+    {
+        if (path.StartsWith(@"\\", StringComparison.Ordinal)) return !path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase);
+        try { return Path.GetPathRoot(path) is { Length: > 0 } drive && new DriveInfo(drive).DriveType == DriveType.Network; }
+        catch (ArgumentException) { return false; }
+    }
+
+    /// <summary>Where a path leads once every link in it is followed. The links themselves are read, never what they lead to,
+    /// so a link to another computer comes back as that computer's path without it hearing from Mason.</summary>
+    internal static string Follow(string path)
+    {
+        path = Path.GetFullPath(path);
+        for (int hops = 0; hops < 40; hops++)
+        {
+            string at = Path.GetPathRoot(path) ?? ""; string? led = null;
+            var parts = path[at.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length && led == null; i++)
+                if (Link(at = Path.Combine(at, parts[i])) is { } target) led = Path.GetFullPath(Path.Combine([target, .. parts[(i + 1)..]]));
+            if (led == null) break;
+            path = led;
+            if (OnNetwork(path)) break;
+        }
+        return Path.TrimEndingDirectorySeparator(path);
+
+        static string? Link(string at)
+        {
+            try
+            {
+                // Every bit is set for a path where nothing is.
+                var kind = new FileInfo(at).Attributes;
+                if ((int)kind == -1 || !kind.HasFlag(FileAttributes.ReparsePoint)) return null;
+                return (kind.HasFlag(FileAttributes.Directory) ? new DirectoryInfo(at) : (FileSystemInfo)new FileInfo(at)).ResolveLinkTarget(returnFinalTarget: false)?.FullName;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    /// <summary>The final physical path of a path's nearest existing file or folder, with the rest of the path after it.</summary>
+    internal static string Physical(string path)
     {
         path = Path.GetFullPath(path); var suffix = new Stack<string>(); var existing = path;
-        while (!Directory.Exists(existing))
+        while (!Path.Exists(existing))
         {
             suffix.Push(Path.GetFileName(existing)); existing = Path.GetDirectoryName(existing) ?? throw new DirectoryNotFoundException("Cannot resolve the path " + path + ".");
         }

@@ -1,4 +1,5 @@
 #include "hooks.hpp"
+#include "rx.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -9,7 +10,6 @@
 #include <chrono>
 #include <cstring>
 #include <map>
-#include <regex>
 
 namespace mason::hooks {
 
@@ -25,14 +25,21 @@ std::string read_or_empty(const fs::path& file) {
     }
 }
 
+/// A word of a hook file or a hook's answer. Anything but text says nothing.
+std::string word(const json& from, const char* name) {
+    const auto found = from.find(name);
+    return found != from.end() && found->is_string() ? found->get<std::string>() : "";
+}
+
 struct Ran {
     int exit_code = -1;
     std::string out, err;
     bool timed_out = false;
 };
 
-/// Runs `command` with /bin/sh in `folder`, `input` on stdin, for at most `seconds`; its process group is ended at the deadline.
-Ran run_command(const std::string& command, const std::string& input, const std::string& folder, double seconds, const std::vector<std::pair<std::string, std::string>>& env) {
+/// Runs `command` with /bin/sh in `folder`, `input` on stdin, for at most `seconds`. Its process group is ended at the
+/// deadline and on Stop, which throws Cancelled.
+Ran run_command(const std::string& command, const std::string& input, const std::string& folder, double seconds, const std::vector<std::pair<std::string, std::string>>& env, const CancelToken& cancel) {
     Ran ran;
     int in[2], out[2], err[2];
     if (pipe2(in, O_CLOEXEC) != 0) return ran;
@@ -56,13 +63,15 @@ Ran run_command(const std::string& command, const std::string& input, const std:
         close(in[1]); close(out[0]); close(err[0]);
         return ran;
     }
+    setpgid(child, child);  // here too: a stop may come before the child has done it
     // stdin is written whole up front (events are small); a hook that does not read it gets EPIPE, ignored.
     signal(SIGPIPE, SIG_IGN);
     size_t written = 0;
     fcntl(in[1], F_SETFL, O_NONBLOCK);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(seconds * 1000));
-    bool in_open = true, out_open = true, err_open = true;
-    while (out_open || err_open) {
+    bool in_open = true, out_open = true, err_open = true, ended = false;
+    int status = 0;
+    while (!ended) {
         if (in_open && written >= input.size()) { close(in[1]); in_open = false; }
         pollfd fds[3];
         int count = 0;
@@ -71,7 +80,8 @@ Ran run_command(const std::string& command, const std::string& input, const std:
         if (in_open) fds[count++] = {in[1], POLLOUT, 0};
         const long long left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
         if (left <= 0) { ran.timed_out = true; break; }
-        if (poll(fds, static_cast<nfds_t>(count), static_cast<int>(std::min<long long>(left, 200))) < 0 && errno != EINTR) break;
+        if (is_cancelled(cancel)) break;
+        if (poll(fds, static_cast<nfds_t>(count), static_cast<int>(std::min<long long>(left, out_open || err_open ? 200 : 20))) < 0 && errno != EINTR) break;
         for (int i = 0; i < count; i++) {
             if (!fds[i].revents) continue;
             if (in_open && fds[i].fd == in[1]) {
@@ -90,13 +100,17 @@ Ran run_command(const std::string& command, const std::string& input, const std:
                 else err_open = false;
             }
         }
+        // A hook that closed its output may still be at work, and its limit holds until it ends.
+        ended = !out_open && !err_open && waitpid(child, &status, WNOHANG) == child;
     }
     if (in_open) close(in[1]);
     close(out[0]);
     close(err[0]);
-    if (ran.timed_out) kill(-child, SIGKILL);
-    int status = 0;
-    waitpid(child, &status, 0);
+    if (!ended) {
+        kill(-child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    check_cancel(cancel);
     if (!ran.timed_out) ran.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     return ran;
 }
@@ -111,14 +125,14 @@ const std::vector<std::string>& events() {
 std::vector<Command> parse(const std::string& text, const std::string& source, bool project) {
     std::vector<Command> commands;
     if (trim(text).empty()) return commands;
-    const json root = json::parse(text, nullptr, false);
+    const json root = outside_json(text);
     if (!root.is_object()) return commands;
     const json& hooks = root.contains("hooks") && root["hooks"].is_object() ? root["hooks"] : root;
     for (const std::string& event : events()) {
         if (!hooks.contains(event) || !hooks[event].is_array()) continue;
         for (const json& group : hooks[event]) {
             if (!group.is_object()) continue;
-            const std::string matcher = group.value("matcher", "");
+            const std::string matcher = word(group, "matcher");
             // {"matcher", "hooks": [{"type": "command", "command", "timeout"}]}, or a command written directly in the group.
             json list = group.contains("hooks") && group["hooks"].is_array() ? group["hooks"] : json::array({group});
             for (const json& hook : list) {
@@ -161,8 +175,8 @@ bool matches(const std::string& matcher, const std::string& tool) {
     if (const auto found = aliases.find(tool); found != aliases.end()) names.insert(names.end(), found->second.begin(), found->second.end());
     for (const std::string& name : names) {
         try {
-            if (std::regex_match(name, std::regex(pattern))) return true;
-        } catch (const std::regex_error&) {
+            if (rx::regex_match(name, rx::regex(pattern))) return true;
+        } catch (const rx::regex_error&) {
             for (const std::string& part : split(pattern, '|')) {
                 if (trim(part) == name) return true;
             }
@@ -171,7 +185,17 @@ bool matches(const std::string& matcher, const std::string& tool) {
     return false;
 }
 
-Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id) {
+namespace {
+bool applies(const Command& command, const std::string& event, const std::string& subject) {
+    return command.event == event && ((event != "PreToolUse" && event != "PostToolUse") || matches(command.matcher, subject));
+}
+}  // namespace
+
+bool any(const std::vector<Command>& commands, const std::string& event, const std::string& subject) {
+    return std::any_of(commands.begin(), commands.end(), [&](const Command& command) { return applies(command, event, subject); });
+}
+
+Outcome run(const std::vector<Command>& commands, const std::string& event, const std::string& subject, json input, const std::string& project, const std::string& session_id, const CancelToken& cancel) {
     Outcome outcome;
     input["hook_event_name"] = event;
     input["cwd"] = project;
@@ -179,9 +203,8 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
     const std::string body = input.dump();
     const std::vector<std::pair<std::string, std::string>> env = {{"MASON_PROJECT_DIR", project}, {"CLAUDE_PROJECT_DIR", project}};
     for (const Command& command : commands) {
-        if (command.event != event) continue;
-        if ((event == "PreToolUse" || event == "PostToolUse") && !matches(command.matcher, subject)) continue;
-        const Ran ran = run_command(command.command, body, project, command.timeout_seconds, env);
+        if (!applies(command, event, subject)) continue;
+        const Ran ran = run_command(command.command, body, project, command.timeout_seconds, env, cancel);
         outcome.ran.push_back(command.command);
         if (ran.timed_out) {
             outcome.context += (outcome.context.empty() ? "" : "\n") + std::string("[The ") + event + " hook \"" + utf8_prefix(command.command, 80) + "\" ran past its time limit and was stopped.]";
@@ -193,10 +216,10 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
             outcome.reason += (outcome.reason.empty() ? "" : "\n") + trim(ran.err.empty() ? ran.out : ran.err);
             continue;
         }
-        const json reply = json::parse(trim(ran.out), nullptr, false);
+        const json reply = outside_json(trim(ran.out));
         if (reply.is_object()) {
-            std::string decision = reply.value("decision", "");
-            std::string reason = reply.value("reason", "");
+            std::string decision = word(reply, "decision");
+            std::string reason = word(reply, "reason");
             if (reply.contains("hookSpecificOutput") && reply["hookSpecificOutput"].is_object()) {
                 const json& specific = reply["hookSpecificOutput"];
                 if (specific.contains("permissionDecision") && specific["permissionDecision"].is_string()) decision = specific["permissionDecision"].get<std::string>();
@@ -206,7 +229,7 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
             if (reply.contains("additionalContext") && reply["additionalContext"].is_string()) outcome.context += (outcome.context.empty() ? "" : "\n") + reply["additionalContext"].get<std::string>();
             if (reply.contains("continue") && reply["continue"].is_boolean() && !reply["continue"].get<bool>()) {
                 decision = "deny";
-                if (reason.empty()) reason = reply.value("stopReason", "");
+                if (reason.empty()) reason = word(reply, "stopReason");
             }
             if (decision == "deny" || decision == "block") {
                 outcome.deny = true;

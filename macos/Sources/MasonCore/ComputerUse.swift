@@ -31,29 +31,28 @@ public struct ComputerUseSettings: Codable, Equatable {
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
-        alwaysAllowed = (try? c.decodeIfPresent([ComputerAppRef].self, forKey: .alwaysAllowed)) ?? []
-        denied = (try? c.decodeIfPresent([ComputerAppRef].self, forKey: .denied)) ?? []
-        showHiddenAppsAfter = (try? c.decodeIfPresent(Bool.self, forKey: .showHiddenAppsAfter)) ?? true
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        alwaysAllowed = try c.decodeIfPresent([ComputerAppRef].self, forKey: .alwaysAllowed) ?? []
+        denied = try c.decodeIfPresent([ComputerAppRef].self, forKey: .denied) ?? []
+        showHiddenAppsAfter = try c.decodeIfPresent(Bool.self, forKey: .showHiddenAppsAfter) ?? true
     }
 
     public static func file(_ home: URL) -> URL { home.appendingPathComponent("computer-use.json") }
 
-    public static func load(home: URL = DataHome.url) -> ComputerUseSettings {
-        guard let data = try? Data(contentsOf: file(home)) else { return ComputerUseSettings() }
-        return (try? JSONDecoder().decode(ComputerUseSettings.self, from: data)) ?? ComputerUseSettings()
-    }
+    static func saved(_ home: URL) -> SavedFile<ComputerUseSettings> { SavedFile(file(home), "The settings for computer use") }
+    public static func load(home: URL = DataHome.url) -> ComputerUseSettings { (try? saved(home).read()) ?? ComputerUseSettings() }
+    /// Why they can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
 
     public func save(home: URL = DataHome.url) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try encoder.encode(self).write(to: ComputerUseSettings.file(home), options: .atomic)
+        try ComputerUseSettings.saved(home).write(encoder.encode(self))
     }
 
     /// Changes the stored settings and saves them.
     @discardableResult
     public static func update(home: URL = DataHome.url, _ change: (inout ComputerUseSettings) -> Void) throws -> ComputerUseSettings {
-        var settings = load(home: home)
+        var settings = try saved(home).toChange() ?? ComputerUseSettings()
         change(&settings)
         try settings.save(home: home)
         return settings
@@ -198,6 +197,10 @@ public enum ComputerWords {
     public static let masonItself = "Mason can't use its own window."
     public static func changed(_ x: Int, _ y: Int) -> String { "The screen changed under (\(x), \(y)). Take a new screenshot." }
     public static func outside(_ x: Int, _ y: Int) -> String { "(\(x), \(y)) is outside the screenshot." }
+    /// "Outlook is in front now, not Paint. Take a new screenshot."
+    public static func inFrontInstead(_ app: String, _ now: String?) -> String { (now.map { "\($0) is in front now, not \(app)." } ?? "\(app) is no longer in front.") + " Take a new screenshot." }
+    /// " Mason stopped after 32 of 300 characters.", or nothing when it had not begun.
+    public static func stoppedAfter(_ done: Int, _ all: Int, _ what: String) -> String { done == 0 ? "" : " Mason stopped after \(done) of \(all) \(what)." }
     public static let stopped = "Stopped: the user pressed Esc."
     public static let busy = "Another session is using the computer."
 
@@ -357,6 +360,17 @@ public enum ComputerActions {
     public static let limit = 16
     public static let typeLimit = 4000
 
+    /// The text in the pieces it is typed in: a few characters each, a Tab or Enter always the last of its piece, since
+    /// what is in front, or which field, can change after one (docs/design/review-fixes.md §23).
+    static func pieces(_ text: String) -> [String] {
+        var pieces: [String] = [], piece = ""
+        for character in text {
+            piece.append(character)
+            if piece.count == 16 || character == "\t" || character == "\n" { pieces.append(piece); piece = "" }
+        }
+        return piece.isEmpty ? pieces : pieces + [piece]
+    }
+
     /// Reads the `actions` of a computer call, strictly: unknown actions or fields, missing fields and values out of
     /// range are refused before anything is done. At Plan only looking is allowed.
     public static func parse(_ arguments: [String: Any], plan: Bool) throws -> [ComputerAction] {
@@ -375,7 +389,7 @@ public enum ComputerActions {
     static func integer(_ value: Any?) -> Int? {
         if let number = value as? Int { return number }
         if let number = value as? Double, number.rounded() == number, abs(number) < 1e9 { return Int(number) }
-        if let number = value as? NSNumber { return number.intValue }
+        if let number = value as? NSNumber { return Int(bounded: number.doubleValue) }
         return nil
     }
 
@@ -511,6 +525,9 @@ public struct KeyChord: Equatable {
         if last.count == 1 { return KeyChord(modifiers: modifiers, key: last.lowercased()) }
         throw MasonError("\(last) is not a key name. Use names such as Return, Tab, Escape, BackSpace, Delete, Up, F5, or one character.")
     }
+
+    /// Enter, Tab and Esc are how one leaves a password box; any other key would type into it.
+    var leavesPasswordBox: Bool { ["Return", "KP_Enter", "Tab", "Escape"].contains(key) }
 
     /// "Ctrl+S", "Cmd+Shift+T", "Return".
     public var shown: String {
@@ -811,7 +828,7 @@ public enum ComputerReport {
         }
     }
 
-    static func seconds(_ value: Double) -> String { value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
+    static func seconds(_ value: Double) -> String { value == value.rounded() ? String(Int(bounded: value)) : String(format: "%.1f", value) }
 
     /// A refusal as a step line.
     public static func refused(_ why: String) -> String { "✕ " + why }
@@ -830,7 +847,9 @@ public enum ComputerInput: Equatable {
     /// dx and dy in wheel notches; up and left are positive.
     case scroll(x: Double, y: Double, dx: Int, dy: Int)
     case key(KeyChord, repeatCount: Int)
-    case hold(KeyChord, seconds: Double)
+    /// A held key: down until its release.
+    case press(KeyChord)
+    case release(KeyChord)
     case type(String)
 }
 
@@ -898,6 +917,7 @@ public enum ComputerCommand {
         let name = words.count > 1 ? words[1].trimmingCharacters(in: .whitespaces) : ""
         switch verb {
         case "":
+            if let problem = ComputerUseSettings.problem(home: home) { return problem }
             let settings = ComputerUseSettings.load(home: home)
             var lines = ["Computer use: " + (settings.enabled ? "on" : "off"),
                          "Always allowed: " + (settings.alwaysAllowed.isEmpty ? "none" : settings.alwaysAllowed.map(\.name).joined(separator: ", ")),

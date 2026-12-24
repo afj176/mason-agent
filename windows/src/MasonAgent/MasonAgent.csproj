@@ -3,6 +3,9 @@
  <!-- Published builds are precompiled (ReadyToRun): the first page appears about 25% sooner for a larger payload. Native AOT is not used: reflection-based JSON is not trim-safe. -->
  <PropertyGroup Condition="'$(Configuration)' == 'Release'"><PublishReadyToRun>true</PublishReadyToRun></PropertyGroup>
  <PropertyGroup><PlaywrightPlatform>win-x64</PlaywrightPlatform></PropertyGroup>
+ <!-- Every program Mason reads from (a command, a language server, the browser) keeps threads waiting. .NET starts with one per
+      processor and adds more slowly, so on a small computer everything else would wait for them. -->
+ <PropertyGroup><ThreadPoolMinThreads>64</ThreadPoolMinThreads></PropertyGroup>
  <ItemGroup><ProjectReference Include="../Mason.Code.Core/Mason.Code.Core.csproj" /></ItemGroup>
  <!-- Windows App SDK as its component packages rather than the Microsoft.WindowsAppSDK metapackage: the
       metapackage also brings Windows AI, ONNX Runtime and DirectML (about 42 MB) that this app never uses.

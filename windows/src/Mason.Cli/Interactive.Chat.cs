@@ -74,12 +74,13 @@ internal sealed partial class Interactive
             conversation = library.State.Conversations.Where(c => c.Turns.Count > 0).OrderByDescending(c => c.Updated).FirstOrDefault();
             if (conversation == null) Term.Line(Term.Paint(Term.Dim, "  There is no earlier chat to continue; starting a new one."));
         }
-        if (conversation == null) { conversation = library.New(); SaveChats(); }
+        if (conversation == null) conversation = ChatLibrary.Own();
         else library.State.Selected = conversation.Id;
         if (profile == null) await SelectModel(null, quiet: true);
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, needsModelChoice ? "choose with /model" : "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
         UpdateNotice();
+        NameUnread(library);
         if (resume && conversation.Turns.Count > 0) ShowRecent(conversation);
         if (profile == null && !needsModelChoice) NoModelHelp();
         while (true)
@@ -95,6 +96,9 @@ internal sealed partial class Interactive
             catch (Exception error) when (error is not OutOfMemoryException) { Term.Line(Term.Paint(Term.Red, "✗ " + error.Message)); }
         }
     }
+
+    /// <summary>The chats that can't be read are left out, and named where chats are listed (docs/design/review-fixes.md §25).</summary>
+    static void NameUnread(ChatLibrary library) { if (library.UnreadNotice.Length > 0) Term.Line(Term.Paint(Term.Yellow, "  " + library.UnreadNotice)); }
 
     void SaveChats()
     {
@@ -127,20 +131,21 @@ internal sealed partial class Interactive
                 Term.Line(); Term.Line(Term.Paint(Term.Dim, "  While Mason answers: Esc or Ctrl+C stops it. Approvals take one key: y once, a always, n no."));
                 return true;
             case "/new":
-                conversation = library.New(profile?.Id); SaveChats();
+                conversation = ChatLibrary.Own(profile?.Id);
                 Term.Line(Term.Paint(Term.Dim, "  New conversation."));
                 return true;
             case "/resume":
             {
                 library.Refresh();
                 var recent = library.State.Conversations.Where(c => c.Turns.Count > 0).OrderByDescending(c => c.Updated).Take(20).ToList();
-                if (recent.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  There are no earlier chats yet.")); return true; }
+                if (recent.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  There are no earlier chats yet.")); NameUnread(library); return true; }
                 if (rest.Length == 0)
                 {
                     Term.Line();
                     for (int i = 0; i < recent.Count; i++)
                         Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(recent[i] == chat ? Term.Paint(Term.Bold, Term.Clip(recent[i].Title, 60)) : Term.Clip(recent[i].Title, 60))}" +
                             Term.Paint(Term.Dim, $"  ·  {recent[i].Turns.Count(t => t.Role == "user")} messages  ·  {recent[i].Updated.LocalDateTime:g}" + (recent[i] == chat ? "  ← current" : "")));
+                    NameUnread(library);
                     if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER.")); return true; }
                     Term.Write("  Number to continue (Enter keeps this one): ");
                     rest = Console.ReadLine()?.Trim() ?? "";
@@ -192,7 +197,7 @@ internal sealed partial class Interactive
         string State(bool on) => on ? Term.Paint(Term.Green, "on ") : Term.Paint(Term.Yellow, "off");
         bool internet = ChatTools.InternetOn(host);
         int skills = CodeSkills.Computer(host).Count, servers = CodeMcpRegistry.Active(host).Count(s => s.Tools.Length > 0);
-        Term.Line("  " + "web".PadRight(8) + State(chat.Tools.Web) + Term.Paint(Term.Dim, "  web_fetch and web_search; every new host asks" + (internet ? "" : " · the computer's internet setting is off (/network computer ask in mason)")));
+        Term.Line("  " + "web".PadRight(8) + State(chat.Tools.Web) + Term.Paint(Term.Dim, "  web_fetch and web_search; every new host asks" + (internet ? "" : CodeNetworkSettings.ComputerProblem(host) is { } unread ? " · " + unread + " It counts as off." : " · the computer's internet setting is off (/network computer ask in mason)")));
         Term.Line("  " + "skills".PadRight(8) + State(chat.Tools.Skills) + Term.Paint(Term.Dim, "  read_skill · " + skills + " skill" + (skills == 1 ? "" : "s") + " from bundles and " + Path.Combine(host, "skills")));
         Term.Line("  " + "mcp".PadRight(8) + State(chat.Tools.Mcp) + Term.Paint(Term.Dim, "  " + servers + " MCP server" + (servers == 1 ? "" : "s") + " with allowed tools; every call asks"));
         Term.Line(Term.Paint(Term.Dim, "  Tools are offered only to a llama.cpp connection; otherwise: " + ChatTools.Unsupported));
@@ -213,33 +218,38 @@ internal sealed partial class Interactive
         var printer = new LivePrinter();
         var clock = Stopwatch.StartNew(); bool stopping = false;
         Term.Cursor(false);
-        ChatServerInfo server; ChatPreparedRequest prepared;
+        ChatServerInfo server; ChatPreparedRequest prepared; string note = "";
         try
         {
-            string note = "";
             var preparing = Task.Run(async () =>
             {
                 var found = await client.ChatServer(profile!, key, cancellation.Token);
                 options.Reasoning = found.Reasoning ? CodeThinking.ForChat(options.Reasoning) : "default";
 
-                return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, value => note = value, cancellation.Token));
+                return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, host, value => note = value, cancellation.Token));
             });
             while (!preparing.IsCompleted)
             {
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) cancellation.Cancel();
-                Term.Status(printer.Status(live.Snapshot(), "Getting ready") + (note.Length > 0 ? "  ·  " + note : ""));
+                if (EscapePressed()) cancellation.Cancel();
+                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(live.Snapshot(), "Getting ready") + (note.Length > 0 ? "  ·  " + note : ""));
                 await Task.Delay(33);
             }
             (server, prepared) = await preparing;
         }
         catch { Term.Status(""); Term.Cursor(true); run = null; throw; }
-        if (prepared.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
-        if (prepared.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + prepared.Notice));
+        library.Keep(chat);
+        void Take(ChatPreparedRequest request)
+        {
+            note = ""; chat.CompactionStatus = request.Notice;
+            if (request.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
+            if (request.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + request.Notice));
+        }
+        Take(prepared);
         if (!ChatTools.Supported(server) && ChatTools.Offered(host, chat.Tools).Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + ChatTools.Unsupported + " This message is sent without tools."));
         var user = new ChatTurn { Text = input, RequestText = content, Attachments = attached };
         var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = profile!.DisplayName, BudgetSummary = prepared.Plan.Summary };
         chat.Turns.Add(user); chat.Turns.Add(answer); chat.Updated = DateTimeOffset.UtcNow; chat.ProfileId = profile.Id;
-        if (chat.Title == "New conversation") chat.Title = input.Length > 54 ? input[..54] + "…" : input;
+        if (chat.Title == "New conversation") chat.Title = ChatConversation.TitleFrom(input);
         chat.DraftAttachments.Clear(); SaveChats();
 
         // Text from every round is kept: a preamble before a tool call stays in the answer.
@@ -251,11 +261,20 @@ internal sealed partial class Interactive
             lock (chatApprovals) chatApprovals.Enqueue((request, reply));
             return reply.Task;
         });
-        var work = Task.Run(() => ChatTools.Run(client, profile, key, prepared.Messages, prepared.Plan.Output, chat.MaxTokens, options, server, chat.Tools, tools,
+        // A prompt the server finds too long is prepared once more. The loop below takes it over: it alone saves and prints.
+        TaskCompletionSource? again = null;
+        async Task<ChatPreparedRequest> Shorter(CodePromptRefusal? refusal, IReadOnlyList<AiMessage> added)
+        {
+            var next = await prepared.Shorter!(refusal, added, cancellation.Token); var taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (text) { prepared = next; again = taken; }
+            await taken.Task.WaitAsync(cancellation.Token); return next;
+        }
+        var (first, plan) = (prepared.Messages, prepared.Plan);
+        var work = Task.Run(() => ChatTools.Run(client, profile, key, first, plan.Output, chat.MaxTokens, options, server, chat.Tools, tools,
             step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Enqueue(step); } live.ToolFinished(step.Failed, step.Label); },
             chunk => { lock (text) text.Append(chunk); live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
             () => { }, cancellation.Token,
-            name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }));
+            name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }, Shorter));
         try
         {
             while (!work.IsCompleted)
@@ -263,11 +282,13 @@ internal sealed partial class Interactive
                 (ChatApprovalRequest Request, TaskCompletionSource<ChatApprovalAnswer> Answer)? waiting = null;
                 lock (chatApprovals) if (chatApprovals.Count > 0) waiting = chatApprovals.Dequeue();
                 if (waiting is { } ask) { printer.Pump(live.Snapshot()); Term.Status(""); Term.Cursor(true); ask.Answer.TrySetResult(ChatApprove(ask.Request, cancellation.Token)); Term.Cursor(false); continue; }
-                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
+                if (EscapePressed() && !stopping) cancellation.Cancel();
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 var snapshot = live.Snapshot();
                 printer.Pump(snapshot);
-                Term.Status(printer.Status(snapshot, "Waiting for the model") + "  ·  Esc to stop");
+                TaskCompletionSource? shortened; lock (text) (shortened, again) = (again, null);
+                if (shortened != null) { Term.Status(""); Take(prepared); shortened.SetResult(); }
+                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(snapshot, "Waiting for the model") + (note.Length > 0 ? "  ·  " + note : "  ·  Esc to stop"));
                 await Task.Delay(33);
             }
         }
@@ -275,7 +296,7 @@ internal sealed partial class Interactive
         try
         {
             var result = await work;
-            var feedback = ChatCompletionFeedback.From(result, prepared.Plan);
+            var feedback = ChatCompletionFeedback.From(result, prepared.Plan); answer.BudgetSummary = prepared.Plan.Summary;
             answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.PerformanceSummary;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -300,7 +321,7 @@ internal sealed partial class Interactive
         string bar = Term.Paint(Term.Yellow, "  ▌ ");
         Term.Line();
         Term.Line(bar + Term.Paint(Term.Bold, request.Title));
-        foreach (var line in request.Detail.ReplaceLineEndings("\n").Split('\n').Take(12)) Term.Line(bar + Term.Paint(Term.Dim, Term.Clip(line, Term.Width - 6)));
+        foreach (var line in CodeVisible.Wrap(request.Detail, Math.Max(20, Term.Width - 6))) Term.Line(bar + Term.Paint(Term.Dim, line));
         if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return ChatApprovalAnswer.No; }
         string always = request.Kind == "host" ? "always (Chat)" : "always";
         Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} {always}   {Term.Paint(Term.Accent, "n")} no  › ");

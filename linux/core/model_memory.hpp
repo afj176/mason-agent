@@ -113,6 +113,9 @@ struct MemoryReading {
     std::shared_ptr<const MemoryReading> chip = {};
     /// Where Transformers models run (PyTorch): an NVIDIA chip, or system memory. Null when it is no different.
     std::shared_ptr<const MemoryReading> python = {};
+    /// What the prompts a model's server keeps may take of the computer's memory (saved_prompts.hpp). It is free for a
+    /// model; the size Mason suggests leaves it when it can.
+    double prompt_bytes = 0;
     /// System memory as a reading: where a model on the processor runs.
     MemoryReading processor() const;
     bool usable() const { return total_bytes > 0 && free_bytes >= 0 && free_bytes <= total_bytes; }

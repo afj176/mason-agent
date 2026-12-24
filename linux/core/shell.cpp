@@ -1,6 +1,7 @@
 #include "shell.hpp"
 
 #include "network.hpp"
+#include "programs.hpp"
 #include "sandbox.hpp"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -23,15 +26,6 @@ namespace mason::shell {
 namespace {
 
 bool executable(const std::string& file) { return ::access(file.c_str(), X_OK) == 0; }
-
-std::string find_program(const std::string& name) {
-    const char* search = std::getenv("PATH");
-    for (const std::string& folder : split(search ? search : "/usr/bin:/bin", ':', false)) {
-        const std::string candidate = folder + "/" + name;
-        if (executable(candidate)) return candidate;
-    }
-    return "";
-}
 
 std::vector<char*> to_argv(const std::vector<std::string>& arguments) {
     std::vector<char*> argv;
@@ -61,23 +55,35 @@ std::string path() {
     return "/bin/sh";
 }
 
-std::string sandbox_tool() {
-    static const std::string found = [] {
-        const std::string tool = find_program("bwrap");
-        if (tool.empty()) return std::string();
-        // Some systems install bubblewrap but forbid unprivileged user namespaces; then it cannot create a sandbox.
-        const pid_t child = fork();
-        if (child == 0) {
-            const int null = open("/dev/null", O_RDWR);
-            dup2(null, 0); dup2(null, 1); dup2(null, 2);
-            execl(tool.c_str(), "bwrap", "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "/bin/true", static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        int status = 0;
-        if (child < 0 || waitpid(child, &status, 0) < 0) return std::string();
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? tool : std::string();
-    }();
-    return found;
+namespace {
+/// Some systems install bubblewrap but forbid unprivileged user namespaces; then it cannot create a sandbox.
+bool makes_a_sandbox(const std::string& tool) {
+    const pid_t child = fork();
+    if (child == 0) {
+        const int null = open("/dev/null", O_RDWR);
+        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        execl(tool.c_str(), "bwrap", "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "/bin/true", static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+}  // namespace
+
+std::string sandbox_tool(const std::string& project) {
+    // Looked up once for a project, and each one found is tried once.
+    static std::mutex lock;
+    static std::map<std::string, std::string> found;
+    static std::map<std::string, bool> tried;
+    std::lock_guard<std::mutex> guard(lock);
+    const auto [tool, first] = found.try_emplace(project);
+    if (!first) return tool->second;
+    const std::string program = programs::find("bwrap", project);
+    if (program.empty()) return "";
+    const auto [works, untried] = tried.try_emplace(program);
+    if (untried) works->second = makes_a_sandbox(program);
+    if (works->second) tool->second = program;
+    return tool->second;
 }
 
 bool sandbox_available() { return !sandbox_tool().empty(); }
@@ -98,7 +104,7 @@ std::string quote(const std::string& argument) {
 }
 
 CommandResult run(const std::string& command, const Workspace& workspace, bool sandboxed, double timeout_seconds, const CancelToken& cancel,
-                  const std::function<void(const char*, size_t)>& on_output, int input_fd, const NetworkRelay* network) {
+                  const std::function<void(const char*, size_t)>& on_output, int input_fd, NetworkRelay* network) {
     struct Closer {
         int fd;
         ~Closer() { if (fd >= 0) ::close(fd); }
@@ -106,7 +112,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     if (command.empty() || command.size() > 8000 || command.find('\0') != std::string::npos) throw Error("Use a shell command of 1–8,000 characters.");
     std::vector<std::string> arguments;
     sandbox::Policy policy;
-    std::unique_ptr<sandbox::Placeholders> placeholders;
+    std::unique_ptr<sandbox::StandIns> stand_ins;
     struct NamespaceFiles {
         int user = -1, net = -1;
         ~NamespaceFiles() { if (user >= 0) ::close(user); if (net >= 0) ::close(net); }
@@ -125,8 +131,9 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
     } layer;
     if (sandboxed) {
-        if (!sandbox_available()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
-        policy = sandbox::policy_for(workspace.root());
+        const std::string tool = sandbox_tool(workspace.root());
+        if (tool.empty()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
+        policy = sandbox::policy_for(workspace.root(), workspace.project());
         if (policy.executable.empty()) throw Error("The sandbox could not find Mason's own program to start the command with. No unrestricted fallback was run.");
         if (network) {
             policy.relay_folder = network->folder().string();
@@ -151,9 +158,10 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
                 policy.overlay_work = (layer.base / "work").string();
             }
         }
-        placeholders = std::make_unique<sandbox::Placeholders>(workspace.root());
+        stand_ins = std::make_unique<sandbox::StandIns>(sandbox::stand_ins_for(policy));
+        policy.stand_ins = stand_ins->folders(policy.workspace);
         arguments = sandbox::arguments(policy);
-        arguments.insert(arguments.begin(), sandbox_tool());
+        arguments.insert(arguments.begin(), tool);
         const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
         arguments.insert(arguments.end(), inner.begin(), inner.end());
     } else {
@@ -163,6 +171,8 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     int pipe_ends[2];
     if (pipe2(pipe_ends, O_CLOEXEC) != 0) throw Error("The command could not start: no pipe.");
     std::vector<char*> argv = to_argv(arguments);
+    std::optional<NetworkRelay::Command> reaching;
+    if (network) reaching.emplace(*network);
     const pid_t child = fork();
     if (child < 0) {
         close(pipe_ends[0]); close(pipe_ends[1]);
@@ -198,6 +208,9 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     CommandResult result;
     OutputKeeper kept;
     const auto started = std::chrono::steady_clock::now();
+    // The time a question about a host waits for the user is not the command's (docs/design/review-fixes.md §7).
+    const auto waited = [network] { return network ? static_cast<double>(network->waited().count()) / 1000 : 0; };
+    const double waited_before = waited();
     bool killed = false, stopped_by_user = false, exited = false;
     int status = 0;
     char buffer[4096];
@@ -215,7 +228,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
         if (!exited && waitpid(child, &status, WNOHANG) == child) exited = true;
         if (is_cancelled(cancel) && !killed) { stopped_by_user = true; kill_group(); }
-        if (!killed && seconds_since(started) > timeout_seconds) { result.timed_out = true; kill_group(); }
+        if (!killed && seconds_since(started) - (waited() - waited_before) > timeout_seconds) { result.timed_out = true; kill_group(); }
         if (exited) {
             // The shell is gone. Anything it left running in its session still holds the pipe; end it so the output can close.
             kill_group();
@@ -230,7 +243,9 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
             break;
         }
     }
+    reaching.reset();
     close(pipe_ends[0]);
+    const std::string links = sandboxed ? sandbox::put_links_back(policy.git) : "";
     if (stopped_by_user) throw Cancelled();
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     result.truncated = kept.clipped();
@@ -242,6 +257,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
     }
     if (result.timed_out) result.output += "\n[Stopped: the command exceeded " + std::to_string(static_cast<int>(timeout_seconds)) + " seconds.]";
+    result.output += links;
     if (sandboxed) {
         // §2 what the sandbox refused: exactly, from the throwaway layer, else from the failure's own words.
         if (!policy.overlay_upper.empty()) {
@@ -345,6 +361,23 @@ void prune_server_logs(const fs::path& folder, size_t keep) {
     }
 }
 
+void wait_for_end(const fs::path& log, std::chrono::steady_clock::time_point until, const CancelToken& cancel) {
+    const int fd = open(log.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK && !is_cancelled(cancel) && std::chrono::steady_clock::now() < until) usleep(10'000);
+    close(fd);
+}
+
+namespace {
+/// Closes every descriptor but the standard ones. For a forked child, so it allocates nothing.
+void close_inherited() {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) return;
+#endif
+    for (int fd = 3; fd < 4096; fd++) close(fd);
+}
+}  // namespace
+
 int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, LogCap limits) {
     if (arguments.empty()) throw Error("Nothing to start.");
     std::vector<char*> argv = to_argv(arguments);
@@ -360,6 +393,9 @@ int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, 
         // Mason starts models from short-lived worker threads.)
         setsid();
         reset_signals();
+        // It never becomes another program, so it drops what Mason has open here itself: a session's lock, say, would
+        // outlive Mason with it.
+        close_inherited();
         // Appending: every write lands at the current end, so the watcher can cut the log back while it runs. The
         // shared lock is held by this watcher and the program for as long as either runs, so pruning leaves it alone.
         const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);

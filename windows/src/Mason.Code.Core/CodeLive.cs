@@ -38,6 +38,9 @@ public sealed record CodeLiveView(int Id, CodeLiveKind Kind, string Label, strin
 {
     /// <summary>design-live.md §0: the design frame this row writes ("design/home.html"), for its live thumbnail; else null.</summary>
     public string? Frame { get; init; }
+    /// <summary>review-fixes.md §1, §4: what the run says about itself (saved rules that can't be read, what was left out). It
+    /// is a muted line, read to its end, as in the thread after the run.</summary>
+    public bool Note { get; init; }
     /// <summary>The words on the row: "Thinking · 12s" while live, "Thought for 12s" when done; tool and check labels as they are.</summary>
     public string Caption => Kind switch
     {
@@ -272,7 +275,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         lock (gate)
         {
             FlushThink();
-            foreach (var item in items) if (item.Ended == null) { item.Ended = Now; item.Failed = item.Activity is { } a ? Failed(a) : item.Kind == CodeLiveKind.Tool; }
+            foreach (var item in items) if (item.Ended == null) { item.Ended = Now; item.Failed = item.Activity is { } a ? Failed(a) : item.Kind == CodeLiveKind.Tool && item.Tool is not ("ask_user" or "request_access"); }
             version++;
         }
     }
@@ -291,7 +294,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 double seconds = Seconds(i.Started, i.Ended ?? now);
                 string label = i.Activity is { } linked && done ? CodeLiveLabels.Done(linked, i.Label) : i.Label;
                 return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking or CodeLiveKind.Steer ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id)
-                    { Frame = CodeLiveLabels.FrameOf(i.Tool, i.Path ?? (i.Activity is { } act ? CodeLiveLabels.PathOf(act) : null)) };
+                    { Frame = CodeLiveLabels.FrameOf(i.Tool, i.Path ?? (i.Activity is { } act ? CodeLiveLabels.PathOf(act) : null)), Note = i.Tool is CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool };
             }).ToList();
         }
     }
@@ -338,12 +341,18 @@ public sealed class CodeThinkSplitter
         return output;
     }
     public IEnumerable<(bool Reasoning, string Text)> Flush() { var rest = held; held = ""; return rest.Length == 0 ? [] : [(inside, rest)]; }
+    /// <summary>What a whole reply says outside its thinking.</summary>
+    public static string Words(string text)
+    {
+        var splitter = new CodeThinkSplitter();
+        return string.Concat(splitter.Split(text).Concat(splitter.Flush()).Where(part => !part.Reasoning).Select(part => part.Text)).Trim();
+    }
 }
 
 /// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>
 public static class CodeLiveLabels
 {
-    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or "commit_run")
+    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool or CodeCommitStart.Tool)
         && !tool.StartsWith("workflow_", StringComparison.Ordinal);
     static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
     /// <summary>design-live.md §0: the design frame a write tool writes, or null.</summary>
@@ -390,7 +399,8 @@ public static class CodeLiveLabels
             "independent_source_review" => "Reading the changes",
             "context_compaction" => "Compacting the conversation",
             CodeCompactionLine.ClearedTool => CodeCompactionLine.Cleared,
-            "commit_run" => "Committing the run",
+            CodeTrust.LeftOutTool => CodeTrust.LeftOut,
+            CodeCommitStart.Tool => "Committing the run",
             "delegate_task" => "Handing part of the work to a helper",
             "ask_user" => "Asking you",
             "request_access" => "Asking for access",
@@ -403,6 +413,7 @@ public static class CodeLiveLabels
     }
     public static string For(CodeActivity activity, int lines)
     {
+        if (activity.Tool == CodeApprovalRules.UnreadTool) return activity.Result;
         string? path = null, command = null;
         try
         {
@@ -427,7 +438,7 @@ public static class CodeLiveLabels
         // A frame finished: "Drew home.html".
         activity.State == "Completed" && FrameOf(activity.Tool, PathOf(activity)) is { } frame ? CodeDesign.Words.DrewFrame(Path.GetFileName(frame)) :
         activity.Tool is CodeComputer.Tool or CodeComputer.FindTool or CodeComputer.ActTool && CodeComputerResult.Read(activity.Result) is { } used ? CodeComputerText.Used(used.App ?? "the computer", used.Steps.Count(s => s.State != CodeComputerStep.NotRun)) :
-        activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
+        activity.State == "Denied" ? label + " · " + (CodeApprovalRules.Denied(activity) ?? "declined") : activity.State == "Skipped" ? label + " · skipped" : label;
     public static int CountLines(string text) => text.Length == 0 ? 0 : text.Count(c => c == '\n') + (text.EndsWith('\n') ? 0 : 1);
 }
 
@@ -498,8 +509,8 @@ public static class MarkdownList
     public static bool TryItem(string line, out int indent, out string marker, out string text)
     {
         line = line.TrimEnd('\r'); indent = 0; marker = text = "";
-        var match = Item.Match(line);
-        if (!match.Success || Rule.IsMatch(line)) return false;
+        var match = RichText.First(Item, line);
+        if (!match.Success || RichText.First(Rule, line).Success) return false;
         indent = Indent(match.Groups[1].Value); marker = match.Groups[2].Value; text = match.Groups[3].Value.Trim(); return true;
     }
     public static bool IsItem(string line) => TryItem(line, out _, out _, out _);

@@ -86,7 +86,7 @@ The popover has three groups, in this order:
    does not change.
 2. **Skills.** One row per skill, with the switch "Use NAME in this project" and detail `Project skill` or `Your skill`.
 3. **Connectors · MCP.** One row per MCP server, with the "Enable NAME" switch and detail
-   `<Local program | HTTP on this computer> · <n> tools` (leave out the tool count when it isn't known).
+   `<Local program | HTTP on this computer | HTTPS on HOST> · <n> tools` (leave out the tool count when it isn't known).
 
 Rows have accessible names (`Use <name>`). Groups with no rows show one muted line: `None yet`.
 
@@ -101,7 +101,7 @@ A modal window titled **Add tools**. A left list of four sections, each with its
   existing new-skill flow) and `Show skills folder` (opens the project's skills folder, creating it if needed).
 - **Connectors** · Tool servers (MCP) on this computer. Body: "Connectors use MCP. Mason runs them on this computer and
   asks you which of their tools it may call." Then the existing add-server form, reworded: Name, How it runs
-  (`Local program` / `HTTP on this computer`), `Program and arguments` or `Address`, the button `Find its tools`, and the
+  (`Local program` / `HTTP or HTTPS`), `Program and arguments` or `Address`, the button `Find its tools`, and the
   discovered tools as checkboxes tagged `reads` or `changes things` where known, followed by `Add connector`. Use the
   existing discovery and allow-list code.
 - **Extensions** · Bundles of skills and connectors. Body: "An extension bundles skills, connectors and commands.
@@ -156,7 +156,7 @@ The app tells people when a newer Mason release is out. It never downloads or in
 - **Source:** `https://api.github.com/repos/afj176/mason-agent/releases/latest`. Read `tag_name` (strip a leading `v`)
   and `html_url`. Compare it with this build's version (major.minor.patch, numerically). Send no identifying data, and
   use a generic User-Agent: `MasonAgent-UpdateCheck`.
-- **When:** at app start, at most once every 24 hours. Cache the last check time, the latest version and its URL in the
+- **When:** at app start and while the app stays open, at most once every 24 hours. Cache the last check time, the latest version and its URL in the
   Mason data folder (`update-check.json`). The check is in the background and never blocks startup, and failures are
   silent.
 - **Setting:** Settings › General gets a switch **Check for updates** (on by default) with the note `Once a day, Mason

@@ -33,27 +33,29 @@ public struct ProjectSandbox: Codable, Equatable {
 public enum SandboxSettings {
     static func file(_ home: URL) -> URL { home.appendingPathComponent("project-sandbox.json") }
     static func computerFile(_ home: URL) -> URL { home.appendingPathComponent("sandbox.json") }
+    struct Computer: Decodable { var blockHomeReads: Bool? }
+
+    static func saved(_ home: URL) -> SavedFile<[String: ProjectSandbox]> { SavedFile(file(home), "The sandbox settings", showsPath: true) }
+    static func savedComputer(_ home: URL) -> SavedFile<Computer> { SavedFile(computerFile(home), "The sandbox settings", showsPath: true) }
+    /// Why they can't be read, for where they are shown and for a command that would run without them; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem ?? savedComputer(home).problem }
 
     /// A project's choices; empty when it has made none.
     public static func project(home: URL = DataHome.url, workspace: String) -> ProjectSandbox {
-        guard let data = try? Data(contentsOf: file(home)), let all = try? JSONDecoder().decode([String: ProjectSandbox].self, from: data) else { return ProjectSandbox() }
+        let all = (try? saved(home).read()) ?? [:]
         return all[NetworkSettings.projectKey(workspace)] ?? ProjectSandbox()
     }
 
     public static func save(_ choices: ProjectSandbox, home: URL = DataHome.url, workspace: String) throws {
-        var all = (try? JSONDecoder().decode([String: ProjectSandbox].self, from: Data(contentsOf: file(home)))) ?? [:]
+        var all = try saved(home).toChange() ?? [:]
         all[NetworkSettings.projectKey(workspace)] = choices == ProjectSandbox() ? nil : choices
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(all).write(to: file(home), options: .atomic)
+        try saved(home).write(encoder.encode(all))
     }
 
     /// Settings › Block reading outside the project: commands see only the project, the writable roots and the system.
-    public static func blockHomeReads(home: URL = DataHome.url) -> Bool {
-        guard let data = try? Data(contentsOf: computerFile(home)), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        return object["blockHomeReads"] as? Bool ?? false
-    }
+    public static func blockHomeReads(home: URL = DataHome.url) -> Bool { (try? savedComputer(home).read())?.blockHomeReads ?? false }
 
     public static func setBlockHomeReads(_ on: Bool, home: URL = DataHome.url) throws {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -63,7 +65,7 @@ public enum SandboxSettings {
     /// Lets the project's commands write a folder. The home folder, a drive root, a folder that holds credentials or
     /// Mason's data, and folders whose contents run later (bin folders, launch agents) are refused.
     public static func allowWriting(_ folder: String, home: URL = DataHome.url, workspace: String) throws {
-        let path = SandboxPaths.absolute(folder)
+        let path = SandboxPaths.absolute(folder, in: workspace)
         guard SandboxPaths.writableRootAllowed(path, data: home.path) else {
             throw MasonError("\(SandboxPaths.shown(path)) can't be a writable folder: it is the home folder, a drive root, a system folder, or holds credentials or programs that run later.")
         }
@@ -75,8 +77,9 @@ public enum SandboxSettings {
     /// Removes a folder, path or variable from whichever of the project's lists holds it. True when one was removed.
     @discardableResult
     public static func forget(_ entry: String, home: URL = DataHome.url, workspace: String) throws -> Bool {
+        _ = try saved(home).toChange()
         var choices = project(home: home, workspace: workspace)
-        let path = SandboxPaths.absolute(entry)
+        let path = SandboxPaths.absolute(entry, in: workspace)
         let before = choices
         choices.writable.removeAll { $0 == path || $0 == entry }
         choices.unreadable.removeAll { $0 == path || $0 == entry }
@@ -102,7 +105,7 @@ public enum SandboxSettings {
             try allowWriting(argument, home: home, workspace: workspace)
         case "hide":
             guard !argument.isEmpty else { throw MasonError("Name the path: /sandbox hide <path>") }
-            let path = SandboxPaths.absolute(argument)
+            let path = SandboxPaths.absolute(argument, in: workspace)
             if !choices.unreadable.contains(path) { choices.unreadable.append(path) }
             try save(choices, home: home, workspace: workspace)
         case "pass":
@@ -121,7 +124,7 @@ public enum SandboxSettings {
         default:
             return "/sandbox                  " + help + "\n" +
                 "/sandbox write <folder>   Let this project's commands write a folder outside the project\n" +
-                "/sandbox hide <path>      Hide a path from this project's commands\n" +
+                "/sandbox hide <path>      Hide a path from this project's commands: ~/x, /x or one in the project\n" +
                 "/sandbox pass NAME        Pass a variable whose name looks secret to this project's commands\n" +
                 "/sandbox remove <entry>   Remove a folder, path or variable from the lists\n" +
                 "/sandbox local on|off     Local servers: commands may listen on this computer and reach each other\n" +
@@ -133,6 +136,7 @@ public enum SandboxSettings {
 
     /// What the project's sandbox allows beyond the defaults, one line each.
     public static func describe(home: URL = DataHome.url, workspace: String) -> String {
+        if let problem = problem(home: home) { return problem }
         let choices = project(home: home, workspace: workspace)
         var lines = ["Commands write the project, the temporary folder and ~/Library/Caches."]
         lines.append(choices.writable.isEmpty ? "No other writable folders." : "Also writable: " + choices.writable.map(SandboxPaths.shown).joined(separator: ", "))
@@ -173,10 +177,11 @@ public enum SandboxPaths {
     /// The home folder as the sandbox sees it, with links resolved.
     public static var home: String { realPath(NSHomeDirectory()) }
 
-    /// A path as the user typed it, made absolute: ~ is the home folder.
-    public static func absolute(_ path: String) -> String {
+    /// A path as the user typed it, made absolute: ~ is the home folder, and any other one counts from the project it is for.
+    public static func absolute(_ path: String, in project: String? = nil) -> String {
         var expanded = path.trimmingCharacters(in: .whitespaces)
         if expanded == "~" { expanded = NSHomeDirectory() } else if expanded.hasPrefix("~/") { expanded = NSHomeDirectory() + String(expanded.dropFirst()) }
+        else if let project, !expanded.hasPrefix("/") { expanded = project + "/" + expanded }
         let standard = URL(fileURLWithPath: expanded).standardizedFileURL.path
         if FileManager.default.fileExists(atPath: standard) { return realPath(standard) }
         // Not there yet: the nearest folder that is, resolved, so /var/x is still named as /private/var/x.
@@ -187,6 +192,12 @@ public enum SandboxPaths {
         }
         guard parent != "/" else { return standard }
         return ([realPath(parent)] + rest).joined(separator: "/")
+    }
+
+    /// Where a path of a project lies in a copy of it; nil for one outside the project.
+    static func copied(_ path: String, of project: String, to copy: String) -> String? {
+        let project = absolute(project), path = absolute(path, in: project)
+        return Trust.within(project, path) ? absolute(copy) + path.dropFirst(project.count) : nil
     }
 
     /// A path for people: the home folder as ~.

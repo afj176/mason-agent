@@ -63,7 +63,12 @@ public sealed partial class CodeStore
     /// <summary>One project's sessions in full, newest first; loads only that project's sessions.</summary>
     public CodeSession[] SessionsFor(Guid projectId)=>SummariesFor(projectId).Select(r=>Find(r.Id)).OfType<CodeSession>().OrderByDescending(s=>s.Updated).ToArray();
     /// <summary>The project's selected session, else its newest; loads only that one.</summary>
-    public CodeSession? LastSession(Guid projectId)=>LastSummary(projectId) is {} row?Find(row.Id):null;
+    public CodeSession? LastSession(Guid projectId)
+    {
+        var last=RequireProject(projectId).LastSessionId;
+        // When its file can't be read, the next one is it.
+        return SummariesFor(projectId).OrderByDescending(r=>r.Id==last).Select(r=>Find(r.Id)).FirstOrDefault(s=>s!=null);
+    }
     CodeSessionSummary? LastSummary(Guid projectId)
     {
         var project=RequireProject(projectId);var rows=SummariesFor(projectId);
@@ -92,8 +97,8 @@ public sealed partial class CodeStore
     public void RemoveProject(Guid id)
     {
         var project = RequireProject(id);
-        if (SessionsFor(id).Any(s => s.State is "Running" or "Awaiting review"))
-            throw new InvalidOperationException("Finish or stop the project's active run before removing it.");
+        if (CodeRunInTheWay.Remove(SessionsFor(id).Select(s => s.State)) is { } why) throw new InvalidOperationException(why);
+        CodeTrust.Forget(SettingsRoot, project.Workspace);
 
         // Only move the catalog entry. Journals, workspace files and offline folders are never opened.
         var projects = projectState.Projects;
@@ -121,6 +126,13 @@ public sealed partial class CodeStore
         projectState.SelectedProjectId=projectId;project.LastSessionId=selected?.Id;project.Expanded=true;
         try{SaveProjects();}catch{projectState.SelectedProjectId=previous;project.LastSessionId=last;project.Expanded=expanded;throw;}
     }
+    /// <summary>Notes what is open, so that Mason begins there next time. When that can't be saved the session shows all the
+    /// same, and this is the line that says so.</summary>
+    public string? Remember(Guid projectId,Guid? sessionId)
+    {
+        try{ActivateProject(projectId,sessionId);return null;}
+        catch(Exception e)when(e is ArgumentException||CodeSavedFile.Failed(e)){return "The project list could not be saved: "+Path.GetFileName(ProjectPath)+". Mason may open another session next time.";}
+    }
     public void SetProjectExpanded(Guid id,bool expanded)
     {
         var project=RequireProject(id);if(project.Expanded==expanded)return;
@@ -131,25 +143,32 @@ public sealed partial class CodeStore
     {
         var data=JsonSerializer.SerializeToUtf8Bytes(projectState,Json);
         if(data.Length>2*1024*1024)throw new InvalidDataException("The saved project list exceeds 2 MiB.");
+        PutAsideDamagedProjects();
         WriteSnapshot(ProjectPath,data);
+    }
+    static ProjectState ReadProjects(string path)
+    {
+        if(new FileInfo(path).Length>2*1024*1024)throw new InvalidDataException("The saved project list exceeds 2 MiB.");
+        var read=JsonSerializer.Deserialize<ProjectState>(CodeSavedFile.Text(path)??"null",Json)??throw new InvalidDataException("Empty project list.");
+        if(read.Version!=1||read.Projects==null||read.RemovedProjects==null||read.Projects.Count>512)throw new InvalidDataException("Unsupported project list.");
+        var ids=new HashSet<Guid>();var folders=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var project in read.Projects.Concat(read.RemovedProjects))
+        {
+            if(project==null||project.Id==Guid.Empty||!ids.Add(project.Id)||!folders.Add(ProjectFolder(project.Workspace)))throw new InvalidDataException("Duplicate or invalid project identity.");
+            if(project.PreferredShell.HasValue&&!Enum.IsDefined(project.PreferredShell.Value))throw new InvalidDataException("Unknown project shell.");
+            if(project.Internet.HasValue&&!Enum.IsDefined(project.Internet.Value))throw new InvalidDataException("Unknown project internet setting.");
+        }
+        return read;
     }
     void LoadProjects()
     {
         bool changed=false;
         if(File.Exists(ProjectPath))
         {
-            if(new FileInfo(ProjectPath).Length>2*1024*1024)throw new InvalidDataException("The saved project list exceeds 2 MiB.");
-            projectState=JsonSerializer.Deserialize<ProjectState>(File.ReadAllBytes(ProjectPath),Json)??throw new InvalidDataException("Empty project list.");
-            if(projectState.Version!=1||projectState.Projects==null||projectState.RemovedProjects==null||projectState.Projects.Count>512)throw new InvalidDataException("Unsupported project list.");
-            var ids=new HashSet<Guid>();var folders=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach(var project in projectState.Projects.Concat(projectState.RemovedProjects))
-            {
-                if(project==null||project.Id==Guid.Empty||!ids.Add(project.Id)||!folders.Add(ProjectFolder(project.Workspace)))throw new InvalidDataException("Duplicate or invalid project identity.");
-                if(project.PreferredShell.HasValue&&!Enum.IsDefined(project.PreferredShell.Value))throw new InvalidDataException("Unknown project shell.");
-                if(project.Internet.HasValue&&!Enum.IsDefined(project.Internet.Value))throw new InvalidDataException("Unknown project internet setting.");
-                if(project.LastSessionId is Guid id&&SummaryOf(id) is {} session&&!SameProject(session.ListedUnder,project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
-            }
-            if(projectState.SelectedProjectId.HasValue && SelectedProject == null)throw new InvalidDataException("The saved selected project is not registered.");
+            try{projectState=ReadProjects(ProjectPath);}
+            catch(Exception error)when(error is not OutOfMemoryException){projectState=new();damagedProjects=Path.GetFileName(ProjectPath);changed=true;}
+            // The session and project shown last only say where to begin.
+            if(projectState.SelectedProjectId.HasValue && SelectedProject == null)projectState.SelectedProjectId=null;
         }
         // Migration is derived from journals, without rewriting or relocating
         // them. Missing/offline folders remain visible and recoverable.
@@ -158,7 +177,7 @@ public sealed partial class CodeStore
         foreach(var session in rows)
         {
             if(removedFolders.Contains(ProjectFolder(session.ListedUnder)) || ProjectForWorkspace(session.ListedUnder)!=null)continue;
-            if(projectState.Projects.Count>=512)throw new InvalidDataException("The saved project list exceeds 512 folders.");
+            if(projectState.Projects.Count>=512)break; // the newest come first
             projectState.Projects.Add(new(){Workspace=ProjectFolder(session.ListedUnder),LastSessionId=session.Id});changed=true;
         }
         foreach(var project in projectState.Projects)
@@ -171,6 +190,9 @@ public sealed partial class CodeStore
             var project=rows.Select(s=>ProjectForWorkspace(s.ListedUnder)).FirstOrDefault(p=>p!=null)??projectState.Projects[0];
             projectState.SelectedProjectId=project.Id;project.Expanded=true;changed=true;
         }
-        if(changed)SaveProjects();
+        if(!changed)return;
+        try{SaveProjects();}
+        // The next change to the list saves it, and says so when it can't.
+        catch(Exception error)when(error is IOException or UnauthorizedAccessException){}
     }
 }

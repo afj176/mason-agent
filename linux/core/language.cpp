@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include "navigation.hpp"
+#include "programs.hpp"
+#include "saved_file.hpp"
 #include "shell.hpp"
 
 namespace mason {
@@ -127,46 +129,35 @@ std::string note(const std::vector<std::string>& lines, const std::string& name,
 
 std::string quoted(const std::string& word) { return "'" + replace_all(word, "'", "'\\''") + "'"; }
 
-/// The folders a server's program is looked for in: the PATH, where Mason installs them, and where the languages'
-/// own tools put programs.
-std::vector<std::string> search_folders(const fs::path& home) {
-    const char* path = std::getenv("PATH");
-    std::vector<std::string> folders = split(path ? path : "", ':', false);
-    const std::string own = language_servers::folder(home).string(), user = home_dir();
-    for (const std::string& more : {own + "/bin", own + "/npm/node_modules/.bin", user + "/.cargo/bin", user + "/go/bin", user + "/.dotnet/tools", user + "/.local/bin", std::string("/usr/local/bin"), std::string("/usr/bin")}) {
-        folders.push_back(more);
-    }
-    return folders;
-}
-
-std::string find_program(const std::string& name, const fs::path& home) {
+/// A server's program: on PATH, where Mason installs them, or where the languages' own tools put programs.
+std::string find_program(const std::string& name, const fs::path& home, const std::string& project) {
     std::error_code failure;
     if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0 && !fs::is_directory(name, failure) ? name : "";
-    for (const std::string& folder : search_folders(home)) {
-        const std::string candidate = folder + "/" + name;
-        if (access(candidate.c_str(), X_OK) == 0 && !fs::is_directory(candidate, failure)) return candidate;
+    const std::string own = language_servers::folder(home).string(), user = home_dir();
+    return programs::find(name, project, {own + "/bin", own + "/npm/node_modules/.bin", user + "/.cargo/bin", user + "/go/bin", user + "/.dotnet/tools", user + "/.local/bin", "/usr/local/bin", "/usr/bin"});
+}
+
+fs::path named_servers(const fs::path& home) { return home / "language-servers.json"; }
+
+/// Adds the commands such a list names, by extension. False when an entry is no command; that one is left out.
+bool take_servers(const json& list, std::map<std::string, std::vector<std::string>>& all) {
+    if (!list.is_object()) return false;
+    bool right = true;
+    for (const auto& [kind, command] : list.items()) {
+        if (!command.is_array() || command.empty() || !std::all_of(command.begin(), command.end(), [](const json& part) { return part.is_string(); })) {
+            right = false;
+            continue;
+        }
+        all[kind] = command.get<std::vector<std::string>>();
     }
-    return "";
+    return right;
 }
 
 /// Servers the user names themselves, by extension. The variable wins over the file.
 std::map<std::string, std::vector<std::string>> overrides(const fs::path& home) {
     std::map<std::string, std::vector<std::string>> all;
-    const auto take = [&](const std::string& text) {
-        const json object = json::parse(text, nullptr, false);
-        if (!object.is_object()) return;
-        for (const auto& [kind, command] : object.items()) {
-            if (!command.is_array() || command.empty()) continue;
-            std::vector<std::string> parts;
-            for (const json& part : command) parts.push_back(part.is_string() ? part.get<std::string>() : "");
-            all[kind] = parts;
-        }
-    };
-    std::error_code failure;
-    if (fs::exists(home / "language-servers.json", failure)) {
-        try { take(read_file(home / "language-servers.json")); } catch (const std::exception&) {}
-    }
-    if (const char* named = std::getenv("MASON_LANGUAGE_SERVERS"); named && *named) take(named);
+    take_servers(saved_file::read_or_nothing(named_servers(home), saved_file::object), all);
+    if (const char* named = std::getenv("MASON_LANGUAGE_SERVERS"); named && *named) take_servers(outside_json(named), all);
     return all;
 }
 
@@ -329,7 +320,15 @@ const Language* language_for(const std::string& kind) {
 
 fs::path folder(const fs::path& home) { return home / "language-servers"; }
 
-std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home) {
+std::string problem(const fs::path& home) {
+    return saved_file::problem(named_servers(home), language_servers::kNamedServers, [](const json& saved) {
+        std::map<std::string, std::vector<std::string>> named;
+        if (!take_servers(saved_file::object(saved), named)) throw Error("An entry is no command.");
+        return named;
+    });
+}
+
+std::optional<LanguageServer> server_for(const std::string& kind, const fs::path& home, const std::string& project) {
     const Language* entry = language_for(kind);
     std::string id = kind;
     if (entry) {
@@ -338,7 +337,7 @@ std::optional<LanguageServer> server_for(const std::string& kind, const fs::path
     }
     const std::map<std::string, std::vector<std::string>> named = overrides(home);
     if (const auto own = named.find(kind); own != named.end()) {
-        const std::string program = find_program(own->second[0], home);
+        const std::string program = find_program(own->second[0], home, project);
         if (!program.empty()) {
             std::vector<std::string> command = {program};
             command.insert(command.end(), own->second.begin() + 1, own->second.end());
@@ -347,7 +346,7 @@ std::optional<LanguageServer> server_for(const std::string& kind, const fs::path
     }
     if (!entry) return std::nullopt;
     for (const std::vector<std::string>& candidate : entry->candidates) {
-        const std::string program = find_program(candidate[0], home);
+        const std::string program = find_program(candidate[0], home, project);
         if (program.empty()) continue;
         std::vector<std::string> command = {program};
         command.insert(command.end(), candidate.begin() + 1, candidate.end());
@@ -356,10 +355,10 @@ std::optional<LanguageServer> server_for(const std::string& kind, const fs::path
     return std::nullopt;
 }
 
-bool available() {
+bool available(const std::string& project) {
     if (!overrides(data_home()).empty()) return true;
     for (const Language& entry : known()) {
-        if (entry.key != "python" && server_for(entry.extensions[0])) return true;
+        if (entry.key != "python" && server_for(entry.extensions[0], data_home(), project)) return true;
     }
     return false;
 }
@@ -380,7 +379,7 @@ std::pair<std::vector<json>, size_t> frames(const std::string& output) {
         const long length = std::atol(output.c_str() + header + 15);
         if (length <= 0) { at = blank + 4; continue; }
         if (blank + 4 + static_cast<size_t>(length) > output.size()) break;
-        const json message = json::parse(output.substr(blank + 4, static_cast<size_t>(length)), nullptr, false);
+        const json message = outside_json(output.substr(blank + 4, static_cast<size_t>(length)));
         if (message.is_object()) found.push_back(message);
         at = blank + 4 + static_cast<size_t>(length);
     }
@@ -457,23 +456,23 @@ std::string built_in_errors(const Workspace& workspace, const std::string& path,
     return note(lines, space == std::string::npos || !object.contains("engine") ? engine : engine.substr(0, space), path);
 }
 
-LanguageState state(const Language& language, const fs::path& home) {
-    if (const std::optional<LanguageServer> server = server_for(language.extensions[0], home)) return {server->name, ""};
+LanguageState state(const Language& language, const fs::path& home, const std::string& project) {
+    if (const std::optional<LanguageServer> server = server_for(language.extensions[0], home, project)) return {server->name, ""};
     // Python is still checked without a server, by the Jedi that ships with Mason.
     const std::string before = language.key == "python" ? "syntax errors only, from the Jedi that ships with Mason. For type errors: " : "";
     if (const std::optional<Plan> plan = installer(language, home)) {
-        if (find_program(plan->needs, home).empty()) return {std::nullopt, before + "needs " + tool_name(plan->needs) + " first, then /languages install " + language.key};
+        if (find_program(plan->needs, home, project).empty()) return {std::nullopt, before + "needs " + tool_name(plan->needs) + " first, then /languages install " + language.key};
         return {std::nullopt, before + "/languages install " + language.key + " (uses " + plan->needs + ")"};
     }
     return {std::nullopt, language.install.hint};
 }
 
-std::pair<std::string, bool> described(const Language& language, const fs::path& home) {
-    if (const std::optional<LanguageServer> server = server_for(language.extensions[0], home)) return {server->name + ", installed", false};
+std::pair<std::string, bool> described(const Language& language, const fs::path& home, const std::string& project) {
+    if (const std::optional<LanguageServer> server = server_for(language.extensions[0], home, project)) return {server->name + ", installed", false};
     const bool python = language.key == "python";
     const std::string before = python ? "Checked for syntax errors by the Jedi that ships with Mason. Pyright adds type errors. " : "Not installed. ";
     if (const std::optional<Plan> plan = installer(language, home)) {
-        if (!find_program(plan->needs, home).empty()) return {python ? trim(before) : "Not installed", true};
+        if (!find_program(plan->needs, home, project).empty()) return {python ? trim(before) : "Not installed", true};
         return {before + "Installing it needs " + tool_name(plan->needs) + " first.", false};
     }
     return {language.install.hint.empty() ? "Not installed" : before + language.install.hint, false};
@@ -492,17 +491,17 @@ std::vector<const Language*> present(const Workspace& workspace) {
     return found;
 }
 
-std::string install(const Language& language, const fs::path& home) {
+std::string install(const Language& language, const fs::path& home, const std::string& project) {
     const std::optional<Plan> plan = installer(language, home);
     if (!plan) throw Error("Mason cannot install the " + language.name + " server itself." + (language.install.hint.empty() ? "" : " " + language.install.hint));
-    const std::string program = find_program(plan->needs, home);
+    const std::string program = find_program(plan->needs, home, project);
     if (program.empty()) throw Error("Installing the " + language.name + " server needs " + tool_name(plan->needs) + ", which was not found on this computer.");
     std::error_code failure;
     fs::create_directories(folder(home) / "bin", failure);
     std::vector<std::string> arguments = {program};
     arguments.insert(arguments.end(), plan->arguments.begin(), plan->arguments.end());
     const Ran ran = run_program(arguments, plan->environment, 900);
-    const std::optional<LanguageServer> server = server_for(language.extensions[0], home);
+    const std::optional<LanguageServer> server = server_for(language.extensions[0], home, project);
     if (server && ran.status == 0) return "Installed " + server->name + " for " + language.name + ".";
     const std::string tail = utf8_suffix(trim(ran.output), 1500);
     throw Error("Installing the " + language.name + " server did not work (" + plan->needs + " exit " + std::to_string(ran.status) + ")." + (tail.empty() ? "" : "\n" + tail));
@@ -510,7 +509,7 @@ std::string install(const Language& language, const fs::path& home) {
 
 std::string command(const std::string& rest, const Workspace* workspace, const fs::path& home) {
     const std::vector<std::string> words = split(trim(rest), ' ', false);
-    const std::string first = words.empty() ? "" : words[0];
+    const std::string first = words.empty() ? "" : words[0], project = workspace ? workspace->root() : "";
     if (first == "help") return kHelp;
     if (first == "install") {
         const Language* chosen = nullptr;
@@ -521,7 +520,7 @@ std::string command(const std::string& rest, const Workspace* workspace, const f
             }
         }
         if (!chosen) throw Error("Use /languages install NAME, with a name from /languages all.");
-        return install(*chosen, home);
+        return install(*chosen, home, project);
     }
     if (!first.empty() && first != "all") throw Error("Use /languages, /languages all or /languages install NAME.");
     const bool everything = first == "all" || !workspace;
@@ -533,15 +532,16 @@ std::string command(const std::string& rest, const Workspace* workspace, const f
     }
     std::vector<std::string> lines;
     for (const Language* language : listed) {
-        const LanguageState found = state(*language, home);
+        const LanguageState found = state(*language, home, project);
         lines.push_back(language->name + " [" + language->key + "]  ·  " + (found.installed ? *found.installed + ", installed" : "not installed: " + found.action));
     }
     if (!everything && has_scripts(*workspace)) {
-        lines.push_back(std::string("TypeScript and JavaScript  ·  ") + (symbols::available() ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)"));
+        lines.push_back(std::string("TypeScript and JavaScript  ·  ") + (symbols::available(project) ? "the TypeScript compiler that ships with Mason" : "needs Node.js (node on the PATH)"));
     }
     for (const auto& [kind, named] : overrides(home)) lines.push_back("." + kind + " files  ·  " + join(named, " ") + ", named by you");
-    if (lines.empty()) return "No file in this project is in a language Mason knows a server for. /languages all lists them.";
-    return join(lines, "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.");
+    const std::string unread = problem(home).empty() ? "" : "\n" + problem(home);
+    if (lines.empty()) return "No file in this project is in a language Mason knows a server for. /languages all lists them." + unread;
+    return join(lines, "\n") + (everything ? "" : "\nEdits to these files are checked by the installed servers. /languages all lists every language.") + unread;
 }
 
 }  // namespace language_servers

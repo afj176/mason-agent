@@ -415,7 +415,7 @@ public static partial class CodeDesignRender
 
     /// <summary>The CLI's pictures: each frame rendered at 1× to .mason/out/{stem}.png.</summary>
     public static Task<DesignExport> Pictures(string workspace, IReadOnlyList<DesignFrame> frames, CancellationToken ct) =>
-        Export(workspace, frames, "png", Path.Combine(workspace, ".mason", "out"), null, ct);
+        Export(workspace, frames, "png", CodePaths.InMason(workspace, "out"), null, ct);
 
     // ── browse_page capture (§3) ───────────────────────────────────────────────────────────────────
     /// <summary>Clones the element with its computed styles inlined (only where they differ from the element's defaults),

@@ -100,6 +100,7 @@ public static class ChartModel
             }
             series.Add(new(name, points));
         }
+        if (series.SelectMany(s => s.Points).Any(p => Math.Abs(p.X) > Mason.Code.RichLimits.Number || Math.Abs(p.Y ?? 0) > Mason.Code.RichLimits.Number)) return Error("A value is too big to draw.");
         if (series.All(s => s.Points.All(p => p.Y == null))) return Error("No plottable values. NULL values are gaps; choose numeric measures or Count rows.");
         if (definition.Kind == "Stacked bar" && series.SelectMany(s => s.Points).GroupBy(p => p.X).Any(g => !double.IsFinite(g.Sum(p => Math.Max(0, p.Y ?? 0))) || !double.IsFinite(g.Sum(p => Math.Min(0, p.Y ?? 0))))) return Error("Stacked totals exceed the numeric range. Rescale the values.");
         if (definition.Kind == "Donut" && (series[0].Points.Any(p => p.Y < 0) || series[0].Points.Sum(p => p.Y ?? 0) <= 0)) return Error("Donut requires nonnegative values and a positive total.");

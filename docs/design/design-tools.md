@@ -39,7 +39,8 @@ design/
 - A frame is an `.html` or `.svg` file under `design/`. Its size comes from `<meta name="mason:frame" content="1440x900">`
   (or the SVG's `viewBox`); presets: Desktop 1440×900, Tablet 834×1194, Phone 390×844, Slide 1920×1080.
 - Frames link `tokens.css` and may use only local files: no network fetches (fonts and pictures are copied into
-  `design/assets/`).
+  `design/assets/`). Preview, the Design tab and pages in replies reach nothing but this computer, so what a page takes
+  from the web is missing there.
 - Knobs (§4.3) are CSS variables a frame declares with `/* knob: label, min–max */` beside them.
 - Git tracks it all; Undo, review and the Changes panel work on design files like any others.
 - Open Design projects (`DESIGN.md`, `tokens.css`, `open-design.json`) and doop exports (`designs/*.html`, token CSS)
@@ -124,12 +125,12 @@ model can be asked "add knobs for spacing and accent" and declares them, as Clau
 
 **Variants** on a focused frame asks "How many?" (2–4) and an optional direction. Each variant is a helper on the
 same model (rule: helpers-background-design), writing `name.v2.html`, `name.v3.html`… side by side in the canvas as
-they draw. **Keep this one** renames the chosen variant over the original and moves the rest to `design/old/`.
+they draw. When they need your OK, their questions come one at a time. **Keep this one** renames the chosen variant over the original and moves the rest to `design/old/`.
 
 ### 4.6 Export (board D)
 
 Per frame, per deck, or all: **PNG** (1× and 2×), **PDF** (decks one slide per page), **SVG** (SVG frames as they
-are), **Standalone HTML** (one file, assets inlined). PPTX and Canva are not in this change (§8). **Build it** is the
+are), **Standalone HTML** (one file, assets inlined). An export never writes over a file: the next one is `home 2.png`. PPTX and Canva are not in this change (§8). **Build it** is the
 hand-off: a request "Build design/home.html into the app using the project's own components", which is what Claude
 Code's handoff bundle does, without a bundle.
 
@@ -162,7 +163,8 @@ macOS `MasonCore`, Linux `core`), shared by the app and `mason`, and make every 
 - **CLI ↔ app:** `/design open` hands the same session to Mason Agent; anything done in the app (comments, knob keeps,
   Build it) is part of that session, and the terminal shows it when it continues.
 - **Rewind, Undo and sessions:** design files are ordinary files, so Esc Esc rewind, Undo all and Keep all cover them,
-  and switching sessions switches the design state with it.
+  and switching sessions switches the design state with it. What you change in the tab yourself is yours: Undo run and
+  Rewind leave it (`review-fixes.md`, §2).
 
 ## 5. In `mason` (board E)
 

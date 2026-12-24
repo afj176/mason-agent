@@ -26,7 +26,7 @@ public sealed partial class MainWindow
         };
         // The confirm button is amber, like the chip it turns on.
         dialog.PrimaryButtonStyle = Token("MasonCautionButton");
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return false;
+        if (await ShowDialog(dialog) != ContentDialogResult.Primary) return false;
         CodeFullAccess.SetConfirmed(settingsRoot);
         return true;
     }

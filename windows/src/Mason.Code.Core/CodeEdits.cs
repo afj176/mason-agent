@@ -57,12 +57,19 @@ public static class CodeEdits
     {
         loose = false;
         var exact = Occurrences(content, edit.OldText);
-        // new_text takes the file's line endings, so a CRLF file never gets LF lines (and the other way round).
-        if (exact.Count > 0) { var put = Lines(edit.NewText, newline); return exact.Select(at => (at, edit.OldText.Length, put)).ToList(); }
+        // Line endings stay as they are (docs/design/review-fixes.md §24): new lines end as the replaced ones do, or else as most
+        // of the file's do. Where old_text begins with a bare line feed and the file has a CR before it, the passage begins at the CR.
+        string usual = Ending(content) ?? "\n";
+        (int, int, string) Put(int start, int length, string text)
+        {
+            if (start > 0 && content[start] == '\n' && content[start - 1] == '\r') { start--; length++; }
+            return (start, length, Lines(text, Ending(content.AsSpan(start, length)) ?? usual));
+        }
+        if (exact.Count > 0) return exact.Select(at => Put(at, edit.OldText.Length, edit.NewText)).ToList();
         // CRLF/LF normalised: the model writes "\n", Windows checkouts are often CRLF (and the other way round).
-        string oldText = Lines(edit.OldText, newline), newText = Lines(edit.NewText, newline);
+        string oldText = Lines(edit.OldText, newline);
         var normalised = Occurrences(content, oldText);
-        if (normalised.Count > 0) return normalised.Select(at => (at, oldText.Length, newText)).ToList();
+        if (normalised.Count > 0) return normalised.Select(at => Put(at, oldText.Length, edit.NewText)).ToList();
         // Line by line: trailing whitespace ignored, then leading indentation too.
         var lines = LineSpans(content);
         var wanted = edit.OldText.Replace("\r\n", "\n").Split('\n').ToList();
@@ -93,10 +100,16 @@ public static class CodeEdits
                     if (end < content.Length && content[end] == '\n') end++;
                     return (start, end - start, "");
                 }
-                return (start, end - start, Lines(text, newline));
+                return Put(start, end - start, text);
             }).ToList();
         }
         return [];
+    }
+    /// <summary>The line ending most lines of a text have, null when it has none.</summary>
+    static string? Ending(ReadOnlySpan<char> text)
+    {
+        int all = text.Count('\n'), crlf = text.Count("\r\n");
+        return all == 0 ? null : crlf > all - crlf ? "\r\n" : "\n";
     }
 
     /// <summary>When old_text matched only ignoring indentation, new_text moves by the same indentation difference: the
@@ -210,15 +223,38 @@ public static class CodeEdits
 
     /// <summary>A file changed on disk since the model last saw it: nothing is written, and the current text of the
     /// changed region (or the whole file when it is short) comes back so no extra read is needed.</summary>
-    public static string Stale(string path, string seen, string current)
+    public static string Stale(string path, string seen, string current) => $"{path} changed since you last read it, so nothing was written. " + Current(seen, current);
+
+    static string Current(string seen, string current)
     {
         var lines = SplitLines(current);
         string text;
         if (lines.Length <= 200) text = Numbered(lines, 1, lines.Length);
         else text = Changes(seen, current).Region;
         if (text.Length > 60_000) text = text[..60_000] + "\n[clipped]";
-        return $"{path} changed since you last read it, so nothing was written. " +
-            (lines.Length <= 200 ? "Its current text:" : "The current text where it changed:") + "\n" + text + "\nMake your change against this text.";
+        return (lines.Length <= 200 ? "Its current text:" : "The current text where it changed:") + "\n" + text + "\nMake your change against this text.";
+    }
+
+    /// <summary>The file is no longer the one an approval card was made from (docs/design/review-fixes.md §13). The model gets the
+    /// text as it is now; <paramref name="current"/> is null when the file is gone or holds no text.</summary>
+    public static string ChangedWhileWaiting(string path, string? shown, string? current) =>
+        $"{path} changed while the edit was waiting for approval, so nothing was written." + (current == null ? "" : " " + Current(shown ?? "", current));
+
+    /// <summary>Right before an approved edit is written: each file must still be the one its card was made from (null: no file).
+    /// Otherwise nothing is written, and the model has seen the current text from then on.</summary>
+    internal static void StillAsShown(CodeWorkspace scope, CodeSession session, IEnumerable<(string Path, CodeFile? Shown)> files)
+    {
+        var changed = new List<string>();
+        foreach (var (path, shown) in files)
+        {
+            CodeFile? now = null; bool readable = true;
+            try { if (File.Exists(scope.Resolve(path))) now = scope.Read(path); }
+            catch (Exception e) when (e is InvalidDataException or DecoderFallbackException) { readable = false; }
+            if (readable && now?.Sha256 == shown?.Sha256) continue;
+            if (now != null) session.Seen[now.Path] = now.Content; else session.Seen.Remove(path);
+            changed.Add(ChangedWhileWaiting(path, shown?.Content, now?.Content));
+        }
+        if (changed.Count > 0) throw new CodeStaleEditException(string.Join("\n\n", changed));
     }
 }
 

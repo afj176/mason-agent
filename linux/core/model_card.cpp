@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
+#include "rx.hpp"
 
 namespace mason::model_card {
 
@@ -77,6 +77,19 @@ Loaded loaded(const std::string& name, const std::string& path, const std::funct
     if (memory.shared) model.bytes = model.system_bytes;
     else if (settings.cpu && memory.gpu) model.bytes = 0;
     return model;
+}
+
+std::optional<double> system_share(const std::function<MemoryProfile(const Settings&)>& at, const Settings& settings, const MemoryReading& memory) {
+    const MemoryProfile full = at({settings.context, settings.cpu, {}});
+    const bool on_chip = !settings.cpu && memory.gpu;
+    if (full.unreadable || full.weight_bytes <= 0 || (on_chip && !memory.usable())) return std::nullopt;
+    const double held = loaded("", "", at, settings, memory, "", true).system_bytes;
+    if (!on_chip) return held;
+    // What the BIOS set aside for the chip is not part of the computer's own memory, and is filled first.
+    if (memory.shared) return std::max(0.0, held - memory.aside_free_bytes);
+    // Beside the layers kept off a card: the tables llama.cpp never puts on one, and what is more than it has free.
+    const double there = sizes::need_gib(at(settings), memory, settings.context) * kGiB;
+    return held + (full.tensors ? full.tensors->host : 0) + std::max(0.0, there - memory.free_bytes);
 }
 
 // ---- room -------------------------------------------------------------------------------------------------------
@@ -284,7 +297,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
 
     // The size in view.
     card.best = chosen.context == best.context && !by_hand && !too_big;
-    card.label = too_big ? kTooBig : !card.best ? "Your choice" : best.processor ? "Largest that fits in memory" : best.partly ? "Suggested for this computer" : "Best fit for this computer";
+    card.label = too_big ? kTooBig : !card.best ? "Your choice" : best.processor && best.largest ? "Largest that fits in memory" : best.processor || best.partly ? "Suggested for this computer" : "Best fit for this computer";
     if (too_big) card.label_tone = Tone::Over;
     card.headline = too_big ? "Needs " + gb(automatic.needs_gib) : size + " context";
     if (too_big) {
@@ -383,7 +396,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         const sizes::Verdict verdict_there = where.cpu && has_gpu ? sizes::judge(sizes::on_processor(at({tokens, true, {}})), free.processor(), tokens, nullptr) : verdict;
         if (where.too_big) one.line = kTooBig, one.tone = Tone::Over;
         else if (tokens == best.context) {
-            one.line = best.processor ? "Largest that fits" : best.partly ? "Suggested" : "Best fit";
+            one.line = best.processor && best.largest ? "Largest that fits" : best.processor || best.partly ? "Suggested" : "Best fit";
             one.tone = !readable ? Tone::Muted : best.whole && !(best.processor && chip_here) ? Tone::Good : Tone::Tight;
         }
         else if (!readable) one.line = "Checked when it loads";
@@ -442,7 +455,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
 
 Fits fits(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
     if (!memory.usable()) return {"Checked when it loads", Tone::Muted, 0};
-    const sizes::BestFit best = sizes::best_fit(profile, memory, record);
+    const sizes::BestFit best = sizes::most_fit(profile, memory, record);
     // On the processor beside a graphics chip it fits, in the slowest place there is.
     const bool slow = best.processor && (memory.gpu || memory.chip);
     if (best.whole) return {"Up to " + context_label(best.context) + (slow ? ", slowest" : ""), sizes::enough_for_coding(best.context, record) && !slow ? Tone::Good : Tone::Tight, best.context};
@@ -505,8 +518,8 @@ std::string quant(const LocalModel& model, const MemoryProfile* profile) {
 
 std::string display_name(const LocalModel& model) {
     std::string name = model.name.substr(model.name.rfind('/') + 1);
-    static const std::regex part(R"(-\d{5}-of-\d{5}$)");
-    name = std::regex_replace(name, part, "");
+    static const rx::regex part(R"(-\d{5}-of-\d{5}$)");
+    name = rx::regex_replace(name, part, "");
     const std::string ending = to_lower(quant(model, nullptr));
     if (!ending.empty() && name.size() > ending.size() && ends_with(to_lower(name), ending)) name.resize(name.size() - ending.size());
     if (ends_with(to_lower(name), "-ud-")) name.resize(name.size() - 4);

@@ -4,6 +4,7 @@
 
 #include "design.hpp"
 #include "design_look.hpp"
+#include "saved_file.hpp"
 
 #include <cmath>
 #include <random>
@@ -488,7 +489,7 @@ bool MainWindow::design_look_key(guint key) {
 void MainWindow::design_parts_measured(GtkWidget* view, const std::string& report) {
     for (const auto& [path, card] : design_board_.cards) {
         if (card.tile.view != view || card.drawing) continue;
-        const std::optional<design::Parts> parts = design::parts_of(json::parse(report, nullptr, false));
+        const std::optional<design::Parts> parts = design::parts_of(outside_json(report));
         if (!parts) return;
         design_parts_[path] = *parts;
         // Pages finish loading together: the findings are worked out once for all of them.
@@ -594,6 +595,8 @@ void MainWindow::fill_design_match() {
             if (!state) return;
             try {
                 design::leave_match(state->project(), key);
+            } catch (const saved_file::Refused& error) {
+                controller_.notice.emit(error.what());
             } catch (const std::exception&) {
                 controller_.notice.emit("Mason could not save that in the project's .mason folder.");
             }
