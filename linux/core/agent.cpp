@@ -1676,7 +1676,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     session.detail.clear();
     store_.save(session);
     if (!resuming && depth_ == 0) snapshot::finish_interrupted_swap(store_.home(), *workspace);
-    if (!resuming) say_rules_unread(session);
+    if (!resuming) {
+        say_rules_unread(session);
+        say_unread(session, workflows::unread(*workspace));
+    }
 
     // Pin the workflow file before the first tool. A changed or unreadable gate cannot authorize a commit.
     const auto gate_config = [&]() -> std::optional<std::string> {
@@ -2401,6 +2404,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
     try {
         found = workflows::load(workspace);
     } catch (const std::exception&) {
+        say_unread(session, workflows::unread(workspace));  // It can be damaged during the run.
         return "";
     }
     std::erase_if(found, [&](const auto& item) { return std::find(item.second.events.begin(), item.second.events.end(), event) == item.second.events.end(); });
@@ -2619,6 +2623,12 @@ void Agent::say_rules_unread(Session& session) {
     if (warning.empty()) return;
     rules_unread_said_ = true;
     end_check(&session, begin_check(warning), warning, kNoteState);
+    store_.save(session);
+}
+
+void Agent::say_unread(Session& session, const std::string& line) {
+    if (line.empty() || depth_ > 0 || !unread_said_.insert(line).second) return;
+    end_check(&session, begin_check(line), line, kNoteState);
     store_.save(session);
 }
 

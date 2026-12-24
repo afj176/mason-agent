@@ -22,6 +22,10 @@ struct ProjectWorkflow {
 namespace workflows {
 /// The project's workflows by name. Throws Error when the file is present but not valid.
 std::map<std::string, ProjectWorkflow> load(const Workspace& workspace);
+/// How a run that goes on without them begins to say why their file can't be used (docs/design/review-fixes.md §7).
+inline constexpr const char* kLeftOut = "This project's workflows were left out. ";
+/// What it says, or nothing when the file is all right or there is none.
+std::string unread(const Workspace& workspace);
 /// The shell command that runs a workflow from the project folder.
 std::string command_line(const ProjectWorkflow& workflow);
 }  // namespace workflows

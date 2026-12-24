@@ -341,6 +341,10 @@ private:
     /// A request whose saved rules can't be read says so once: those that refuse don't hold in it.
     void say_rules_unread(Session& session);
     bool rules_unread_said_ = false;
+    /// For a file a request goes on without, because it can't be read (docs/design/review-fixes.md §7): a line in the run,
+    /// once. A helper's run is part of the one that started it and says nothing.
+    void say_unread(Session& session, const std::string& line);
+    std::set<std::string> unread_said_;
     /// A deny rule holds at every access level, also where nothing is asked (docs/design/review-fixes.md §1): these throw
     /// saved_rules::Refused when one names a file the tool would change, or the command it would run.
     void may_change(const std::string& tool, const std::vector<std::string>& files, const Session& session) const;

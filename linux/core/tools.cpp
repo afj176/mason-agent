@@ -3,6 +3,7 @@
 #include "bundles.hpp"
 #include "policy.hpp"
 #include "rx.hpp"
+#include "tool_failure.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,16 +18,32 @@ namespace mason {
 
 namespace workflows {
 
+/// The line where a text stops being JSON, or 0.
+static size_t broken_line(const std::string& text) {
+    try {
+        // Nothing of it is kept, however deep it nests.
+        (void)json::parse(text, [](int, json::parse_event_t, json&) { return false; });
+    } catch (const json::parse_error& error) {
+        return 1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(std::min(std::max<size_t>(error.byte, 1) - 1, text.size())), '\n'));
+    }
+    return 0;
+}
+
 std::map<std::string, ProjectWorkflow> load(const Workspace& workspace) {
     std::map<std::string, ProjectWorkflow> found;
     if (!workspace.exists("mason.workflows.json")) return found;
-    const json parsed = outside_json(workspace.read("mason.workflows.json"));
-    if (!parsed.is_object() || parsed.value("version", 0) != 1 || !parsed.contains("workflows") || !parsed["workflows"].is_object() || parsed["workflows"].size() > 24) {
+    const std::string text = workspace.read("mason.workflows.json");
+    const json parsed = outside_json(text);
+    if (const size_t line = parsed.is_discarded() ? broken_line(text) : 0) throw Error("Line " + std::to_string(line) + " of mason.workflows.json is not valid JSON.");
+    if (!parsed.is_object() || parsed.value("version", json()) != 1 || !parsed.contains("workflows") || !parsed["workflows"].is_object() || parsed["workflows"].size() > 24) {
         throw Error("mason.workflows.json must be version 1 with at most 24 workflows.");
     }
     static const rx::regex name_pattern("^[A-Za-z][A-Za-z0-9_-]{0,49}$");
     for (auto item = parsed["workflows"].begin(); item != parsed["workflows"].end(); ++item) {
-        const json& value = item.value();
+        // A field that is null is one that was left out.
+        json value = item.value();
+        if (value.is_object()) std::erase_if(value.get_ref<json::object_t&>(), [](const auto& field) { return field.second.is_null(); });
+        const std::string which = "The workflow " + (item.key().size() > 60 ? utf8_prefix(item.key(), 60) + "…" : item.key()) + " in mason.workflows.json ";
         ProjectWorkflow workflow;
         bool valid = rx::regex_match(item.key(), name_pattern) && value.is_object() && value.contains("executable") && value["executable"].is_string();
         if (valid) {
@@ -40,22 +57,38 @@ std::map<std::string, ProjectWorkflow> load(const Workspace& workspace) {
                 workflow.arguments.push_back(argument.get<std::string>());
             }
         }
-        if (!valid) throw Error("The workflow " + item.key() + " in mason.workflows.json is not valid.");
-        if (value.contains("directory") && value["directory"].is_string()) workflow.directory = value["directory"].get<std::string>();
-        if (workflow.directory != ".") workspace.resolve(workflow.directory);
-        if (value.contains("events") && value["events"].is_array()) {
+        // One that isn't what it should be is said, or a check the project asks for would be skipped without a word.
+        if (!valid || (value.contains("directory") && !value["directory"].is_string()) || (value.contains("events") && !value["events"].is_array()) || (value.contains("beforeVerify") && !value["beforeVerify"].is_boolean())) {
+            throw Error(which + "is not valid.");
+        }
+        if (value.contains("directory")) workflow.directory = value["directory"].get<std::string>();
+        try {
+            if (workflow.directory != ".") workspace.resolve(workflow.directory);
+        } catch (const std::exception&) {
+            throw Error(which + "runs in a folder that is not in this project.");
+        }
+        if (value.contains("events")) {
             for (const json& event : value["events"]) {
                 const std::string name = event.is_string() ? event.get<std::string>() : "";
-                if (name != "afterPlan" && name != "afterEdit" && name != "beforeVerify") throw Error("The workflow " + item.key() + " names an event other than afterPlan, afterEdit or beforeVerify.");
+                if (name != "afterPlan" && name != "afterEdit" && name != "beforeVerify") throw Error(which + "names an event other than afterPlan, afterEdit or beforeVerify.");
                 workflow.events.push_back(name);
             }
         }
-        if (value.contains("beforeVerify") && value["beforeVerify"].is_boolean() && value["beforeVerify"].get<bool>() && std::find(workflow.events.begin(), workflow.events.end(), "beforeVerify") == workflow.events.end()) {
+        if (value.contains("beforeVerify") && value["beforeVerify"].get<bool>() && std::find(workflow.events.begin(), workflow.events.end(), "beforeVerify") == workflow.events.end()) {
             workflow.events.push_back("beforeVerify");
         }
         found[item.key()] = std::move(workflow);
     }
     return found;
+}
+
+std::string unread(const Workspace& workspace) {
+    try {
+        load(workspace);
+        return "";
+    } catch (const std::exception& error) {
+        return kLeftOut + tool_failure::words(error);
+    }
 }
 
 /// A word quoted so the shell passes it on exactly.

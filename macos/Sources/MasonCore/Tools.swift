@@ -12,24 +12,44 @@ public struct ProjectWorkflows {
     }
     public let workflows: [String: Workflow]
 
+    /// What a run says when their file can't be read and it goes on without them (docs/design/review-fixes.md §7).
+    static func unread(_ workspace: Workspace) -> String? {
+        do { _ = try load(workspace); return nil } catch { return "This project's workflows were left out. \(error)" }
+    }
+
+    /// Why a text isn't JSON, with the line where it stops being that. A Mac's Foundation names the line; the one the tests
+    /// have on Linux names the character.
+    private static func broken(_ text: Data, _ error: Error) -> MasonError {
+        let told = (error as NSError).userInfo["NSDebugDescription"] as? String ?? ""
+        func number(after word: String) -> Int? {
+            told.range(of: " \(word) [0-9]+", options: .regularExpression).flatMap { Int(told[$0].dropFirst(word.count + 2)) }
+        }
+        let read = number(after: "character").map { text.prefix($0) } ?? (text.isEmpty || told.contains("end of file") ? text : nil)
+        let line = number(after: "line") ?? read.map { 1 + $0.filter { $0 == UInt8(ascii: "\n") }.count }
+        return MasonError((line.map { "Line \($0) of " } ?? "") + "mason.workflows.json is not valid JSON.")
+    }
+
     public static func load(_ workspace: Workspace) throws -> ProjectWorkflows {
         guard workspace.exists("mason.workflows.json") else { return ProjectWorkflows(workflows: [:]) }
-        guard let object = try? JSONSerialization.jsonObject(with: Data(try workspace.read("mason.workflows.json").utf8)) as? [String: Any],
-              object["version"] as? Int == 1, let listed = object["workflows"] as? [String: Any], listed.count <= 24 else {
+        let text = Data(try workspace.read("mason.workflows.json").utf8), written: Any
+        do { written = try JSONSerialization.jsonObject(with: text, options: .fragmentsAllowed) } catch { throw broken(text, error) }
+        guard let object = written as? [String: Any], object["version"] as? Int == 1, let listed = object["workflows"] as? [String: Any], listed.count <= 24 else {
             throw MasonError("mason.workflows.json must be version 1 with at most 24 workflows.")
         }
         var found: [String: Workflow] = [:]
         for (name, value) in listed {
-            guard name.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,49}$"#, options: .regularExpression) != nil, let item = value as? [String: Any],
+            let which = "The workflow \(name.count > 60 ? name.prefix(60) + "…" : name) in mason.workflows.json "
+            // A field that is null is one that was left out. One that isn't what it should be is said, or a check the project
+            // asks for would be skipped without a word.
+            guard name.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,49}$"#, options: .regularExpression) != nil, let item = (value as? [String: Any])?.filter({ !($0.value is NSNull) }),
                   let executable = item["executable"] as? String, !executable.trimmingCharacters(in: .whitespaces).isEmpty,
-                  let arguments = item["arguments"] as? [String] ?? (item["arguments"] == nil ? [] : nil), arguments.count <= 40, !arguments.contains(where: { $0.count > 4000 }) else {
-                throw MasonError("The workflow \(name) in mason.workflows.json is not valid.")
+                  let arguments = (item["arguments"] ?? [String]()) as? [String], arguments.count <= 40, !arguments.contains(where: { $0.count > 4000 }),
+                  let directory = (item["directory"] ?? ".") as? String, var events = (item["events"] ?? [String]()) as? [String], let before = (item["beforeVerify"] ?? false) as? Bool else {
+                throw MasonError(which + "is not valid.")
             }
-            let directory = item["directory"] as? String ?? "."
-            if directory != "." { _ = try workspace.resolve(directory) }
-            var events = item["events"] as? [String] ?? []
-            if item["beforeVerify"] as? Bool == true, !events.contains("beforeVerify") { events.append("beforeVerify") }
-            guard events.allSatisfy({ ["afterPlan", "afterEdit", "beforeVerify"].contains($0) }) else { throw MasonError("The workflow \(name) names an event other than afterPlan, afterEdit or beforeVerify.") }
+            if directory != "." { do { _ = try workspace.resolve(directory) } catch { throw MasonError(which + "runs in a folder that is not in this project.") } }
+            if before, !events.contains("beforeVerify") { events.append("beforeVerify") }
+            guard events.allSatisfy({ ["afterPlan", "afterEdit", "beforeVerify"].contains($0) }) else { throw MasonError(which + "names an event other than afterPlan, afterEdit or beforeVerify.") }
             found[name] = Workflow(executable: executable, arguments: arguments, directory: directory, events: events)
         }
         return ProjectWorkflows(workflows: found)

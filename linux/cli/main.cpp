@@ -232,10 +232,10 @@ public:
     }
 
 private:
-    /// Saved rules that can't be read are said where a run starts: a line of its own in a terminal; a script reads it once,
-    /// on stderr, apart from the answers.
+    /// Saved rules or workflows that can't be read are said where a run starts: a line of its own in a terminal; a script
+    /// reads it once, on stderr, apart from the answers.
     static bool say_rules_unread(const live::Item& item) {
-        if (item.state != kNoteState || item.text.find(ApprovalRules::kUnheld) == std::string::npos) return false;
+        if (item.state != kNoteState || (item.text.find(ApprovalRules::kUnheld) == std::string::npos && !starts_with(item.text, workflows::kLeftOut))) return false;
         static std::set<std::string> said;
         if (term::interactive) {
             for (const std::string& row : term::fold("── " + item.text + " ──", std::max(20, term::width() - 4))) term::line(paint(term::dim, "  " + row));

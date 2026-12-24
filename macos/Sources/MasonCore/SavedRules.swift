@@ -158,6 +158,15 @@ extension Agent {
         emit(.rulesUnread(words))
     }
 
+    /// The same about the project's workflows, which a run goes on without (docs/design/review-fixes.md §7).
+    func sayWorkflowsUnread(_ session: inout Session, _ workspace: Workspace) {
+        guard !saidWorkflowsUnread, helperScope == nil, let last = session.turns.indices.last, let words = ProjectWorkflows.unread(workspace),
+              session.turns[last].rulesUnread?.contains(words) != true else { return }
+        saidWorkflowsUnread = true
+        session.turns[last].rulesUnread = [session.turns[last].rulesUnread, words].compactMap { $0 }.joined(separator: "\n")
+        emit(.rulesUnread(words))
+    }
+
     /// What they say about a question. A refusal is kept for the step and for the model.
     func judged(_ request: ApprovalRequest, _ session: Session) -> RuleVerdict {
         let said = savedRules(session).judge(request, project: session.workspace)

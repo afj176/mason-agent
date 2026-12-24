@@ -374,6 +374,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                             left_out = true;
                             std::cerr << trust::kLeftOut << std::endl;
                         }
+                        if (change.kind == AgentEvent::Kind::Check && change.state == kNoteState && starts_with(change.text, workflows::kLeftOut)) std::cerr << change.text << std::endl;
                         if (change.kind != AgentEvent::Kind::ActivityFinished) return;
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
                     }, data_home());

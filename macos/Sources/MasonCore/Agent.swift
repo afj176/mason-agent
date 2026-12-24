@@ -73,7 +73,8 @@ public enum AgentEvent {
     case compacted(Compacted)
     /// The folder isn't trusted and nobody could be asked: parts of the project were left out (Trust.leftOut).
     case leftOut
-    /// The project's saved rules can't be read: what is said about it, once in a run (docs/design/review-fixes.md §1).
+    /// The project's saved rules or its workflows can't be read: what is said about it, once in a run
+    /// (docs/design/review-fixes.md §1, §7).
     case rulesUnread(String)
 }
 
@@ -374,6 +375,8 @@ public final class Agent {
     var saidLeftOut = false
     /// Set once the user was told that the saved rules can't be read.
     var saidRulesUnread = false
+    /// Set once the user was told that the project's workflows can't be read.
+    var saidWorkflowsUnread = false
     /// This request's hooks (harness-parity §12): the user's, and the project's once allowed.
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.
@@ -535,7 +538,9 @@ public final class Agent {
     func runHooks(_ event: String, in workspace: Workspace, session: inout Session) async -> (failure: String?, ranAll: Bool) {
         let asks = event == "beforeVerify" && helperScope == nil && session.turns.last?.changes.isEmpty == false
         guard policy?.hooks == true, session.permission != .readOnly, !session.askOnly, session.permission.allowsAuto || asks,
-              !hooksNeedSandbox || session.permission != .auto || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else {
+              !hooksNeedSandbox || session.permission != .auto || Shell.sandboxAvailable else { return (nil, false) }
+        guard let found = try? ProjectWorkflows.load(workspace) else {
+            sayWorkflowsUnread(&session, workspace)  // It can be damaged during the run.
             return (nil, false)
         }
         let marked = found.workflows.filter { $0.value.events.contains(event) }.sorted { $0.key < $1.key }
@@ -1137,6 +1142,7 @@ public final class Agent {
         }
         if leftOut { sayLeftOut(&session) }
         sayRulesUnread(&session)
+        sayWorkflowsUnread(&session, workspace)
         session.state = "Running"; session.detail = ""
         persist(session)
         do {

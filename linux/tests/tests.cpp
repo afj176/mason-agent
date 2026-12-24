@@ -10588,6 +10588,9 @@ static void test_small_model_harness() {
 #include "command_folder_tests.inc"
 #include "exec_settings_tests.inc"
 #include "copy_choices_tests.inc"
+#include "notes_in_a_copy_tests.inc"
+#include "terminal_lines_tests.inc"
+#include "workflow_file_tests.inc"
 #include "host_question_tests.inc"
 #include "stop_question_tests.inc"
 
@@ -10665,7 +10668,7 @@ int main(int argc, char** argv) {
         {"sandbox: a background run's own copy", test_background_copies_in_sandbox},
         {"sandbox: the second try", test_second_try},
         {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},
-        {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
+        {"workflows: a file that can't be read", test_workflow_file}, {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
         {"after a no", test_after_no}, {"after a no: hosts", test_after_no_hosts},
         {"questions in line", test_question_line}, {"questions in line: what the relay asks", test_relay_questions}, {"questions in line: a site a command wants", test_host_questions_in_a_run},
         {"questions in line: the ones that wait", test_questions_that_wait}, {"questions in line: a background run", test_background_answers}, {"questions in line: Stop is no no", test_stop_at_a_question},

@@ -15,7 +15,7 @@ static void test_chat_of_its_own() {
     CHECK(!first.latest().has_value());
 
     ScriptedModel model;
-    model.replies = {{"Hello.", {}}, {"Hi.", {}}, {"Hello again.", {}}};
+    model.replies = {say("Hello."), say("Hi."), say("Hello again.")};
     chat::send(one, "To the first", {}, model, first, nullptr, nullptr);
     chat::send(two, "To the second", {}, model, second, nullptr, nullptr);
     chat::send(one, "Again to the first", {}, model, first, nullptr, nullptr);

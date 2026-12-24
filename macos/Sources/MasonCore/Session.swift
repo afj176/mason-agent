@@ -316,7 +316,7 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var answering: [ReviewComment]?
     /// Set when parts of the project were left out because its folder isn't trusted: the thread says Trust.leftOut.
     public var leftOut: Bool?
-    /// What the thread says when the project's saved rules couldn't be read as this request began.
+    /// What the thread says when the project's saved rules or its workflows couldn't be read as this request began.
     public var rulesUnread: String?
     /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
     public var unread: [UnreadFile]?

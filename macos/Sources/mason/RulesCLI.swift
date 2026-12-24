@@ -49,11 +49,10 @@ extension CLI {
         }
     }
 
-    private static let saidRulesUnread = Box(false)
-    /// That the project's rules can't be read, once, on stderr: apart from the answer a script reads.
+    private static let saidRulesUnread = Box(Set<String>())
+    /// That the project's rules or its workflows can't be read, once, on stderr: apart from the answer a script reads.
     static func sayRulesUnread(_ words: String) {
-        guard !saidRulesUnread.value else { return }
-        saidRulesUnread.value = true
+        guard saidRulesUnread.value.insert(words).inserted else { return }
         FileHandle.standardError.write(Data((words + "\n").utf8))
     }
 
