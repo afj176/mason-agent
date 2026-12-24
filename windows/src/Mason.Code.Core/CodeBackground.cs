@@ -237,6 +237,13 @@ public static partial class CodeBackground
         return touched;
     }
 
+    /// <summary>How many background runs work or wait for an OK now, in any project. An open terminal is no run.</summary>
+    public static int AtWork(LocalTasks tasks) => tasks.Everything().Count(id =>
+    {
+        try { return tasks.Spec(id).Terminal == null && tasks.Status(id).Active; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { return false; }
+    });
+
     /// <summary>B5: tells the user when a background run needs an OK or is done, once per change. The first poll only
     /// learns the current states, so opening Mason does not repeat old news.</summary>
     public sealed class Watcher(LocalTasks tasks, Action<Guid, string> notify)

@@ -425,14 +425,14 @@ extension AppModel {
 
     /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
     func setUpdateChecks(_ on: Bool) {
-        UpdateCheck.setEnabled(on, home: dataHome)
+        do { try UpdateCheck.setEnabled(on, home: dataHome) } catch { notice = describe(error); return }
         refreshUpdateNotice()
         if on { startUpdateCheck() }
     }
 
     /// Settings, General: Install updates automatically.
     func setAutoInstallUpdates(_ on: Bool) {
-        UpdateCheck.setAutoInstall(on, home: dataHome)
+        do { try UpdateCheck.setAutoInstall(on, home: dataHome) } catch { notice = describe(error) }
         refreshUpdateNotice()
     }
 }

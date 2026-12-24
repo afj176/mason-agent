@@ -69,16 +69,16 @@ public static partial class CodeUpdates
         return plus >= 0 ? text[..plus] : text;
     }
 
+    const string What = "The settings for updates";
+    /// <summary>What is saved. While the file can't be read Mason looks for no update, because that may be switched off in it
+    /// (docs/design/review-fixes.md §26).</summary>
     public static CodeUpdateState Load(string root)
     {
-        try
-        {
-            var path = File_(root);
-            if (!File.Exists(path) || new FileInfo(path).Length > 65536) return new();
-            return JsonSerializer.Deserialize<CodeUpdateState>(File.ReadAllText(path)) ?? new();
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+        try { return CodeSavedFile.Read<CodeUpdateState>(File_(root), What) ?? new(); }
+        catch (IOException) { return new() { Enabled = false }; }
     }
+    /// <summary>Why the settings for updates can't be read, for where they are shown; null when they can be.</summary>
+    public static string? Problem(string root) => CodeSavedFile.Problem<CodeUpdateState>(File_(root), What);
 
     public static void Save(string root, CodeUpdateState state)
     {
@@ -89,10 +89,10 @@ public static partial class CodeUpdates
     public static bool Due(CodeUpdateState state, DateTimeOffset now) =>
         state.Enabled && (state.Checked is not { } at || now - at >= Interval || at - now > TimeSpan.FromHours(1));
 
-    /// <summary>Changes what is saved. A file that can't be read is put aside, and a new one begins.</summary>
+    /// <summary>Changes what is saved. Throws, and says which file it is, when it can't be read.</summary>
     static CodeUpdateState Change(string root, Func<CodeUpdateState, CodeUpdateState> change)
     {
-        lock (gate) { var state = change(CodeSavedFile.ReadOrPutAside<CodeUpdateState>(File_(root)) ?? new()); Save(root, state); return state; }
+        lock (gate) { var state = change(CodeSavedFile.ToChange<CodeUpdateState>(File_(root), What) ?? new()); Save(root, state); return state; }
     }
 
     public static void SetEnabled(string root, bool on) => Change(root, saved => saved with { Enabled = on });
@@ -239,6 +239,7 @@ public static partial class CodeUpdates
             case "": break;
             default: return canInstall ? "Use /update, /update install, /update on or /update off." : "Use /update, /update on or /update off.";
         }
+        if (Problem(root) is { } unread) return unread;
         var before = Load(root);
         if (!before.Enabled) return "Update checks are off. /update on switches them back on.";
         var state = await Check(root, force: true, handler: handler);

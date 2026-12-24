@@ -168,6 +168,32 @@ final class SavedFileTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path).sorted(), ["home", "project"])
     }
 
+    /// Checking may be switched off in it, so nothing is asked while nobody knows.
+    func testNoUpdateIsLookedForWhileItsSettingsCantBeRead() async throws {
+        try UpdateCheck.setEnabled(false, home: home)
+        let file = home.appendingPathComponent("update-check.json"), good = try Data(contentsOf: file)
+        try put(cut, file)
+        let unread = "The settings for updates could not be read: update-check.json."
+        let refused = "The settings for updates could not be read, so nothing was changed. Repair or remove this file first: " + file.path
+        let fetch: UpdateCheck.Fetch = { _ in XCTFail("nothing is asked"); throw MasonError("offline") }
+        _ = await UpdateCheck.refresh(home: home, force: true, fetch: fetch)
+        for word in ["", "install"] {
+            let said = await UpdateCheck.command(word, home: home, fetch: fetch)
+            XCTAssertEqual(said, unread, word)
+        }
+        for word in ["on", "off"] {
+            let said = await UpdateCheck.command(word, home: home, fetch: fetch)
+            XCTAssertEqual(said, refused, word)
+        }
+        XCTAssertThrowsError(try UpdateCheck.setAutoInstall(true, home: home))
+        UpdateCheck.dismiss("2.40.0", home: home)
+        XCTAssertEqual(try Data(contentsOf: file), cut)
+        try good.write(to: file)
+        try UpdateCheck.setAutoInstall(true, home: home)
+        XCTAssertTrue(UpdateCheck.load(home: home).autoInstall)
+        XCTAssertFalse(UpdateCheck.load(home: home).enabled, "and what was chosen before is still there")
+    }
+
     // MARK: what goes on, and what doesn't
 
     func testAlwaysCountsForTheSessionInComputerUse() async throws {

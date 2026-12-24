@@ -258,6 +258,7 @@ struct GeneralPane: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("Updates") {
+                if let unread = UpdateCheck.problem(home: model.dataHome) { UnreadFile(unread) }
                 Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
                 Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
                 Toggle(UpdateCheck.autoInstallTitle, isOn: Binding(get: { model.autoInstallUpdates }, set: { model.setAutoInstallUpdates($0) }))

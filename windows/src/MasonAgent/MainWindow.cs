@@ -164,7 +164,7 @@ public sealed partial class MainWindow : Window
         string from = currentRoute;
         currentRoute = name; if (changed) pageShown = Environment.TickCount64;
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
-        if(name == "Settings" && changed) { refreshChanges?.Invoke(); refreshWebSearch?.Invoke(); refreshComputerSection?.Invoke(); }
+        if(name == "Settings" && changed) { refreshChanges?.Invoke(); refreshWebSearch?.Invoke(); refreshComputerSection?.Invoke(); refreshUpdates?.Invoke(); }
         if(name == "Models and connections") ModelsChanged?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;

@@ -12,6 +12,8 @@ public sealed partial class MainWindow
 {
     readonly DispatcherTimer backgroundTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     CodeBackground.Watcher? backgroundWatcher;
+    /// <summary>How many background runs work now, in any project. An update waits for them.</summary>
+    int backgroundAtWork;
     /// <summary>The run the Background panel should open on (set by a notification), or null.</summary>
     Guid? backgroundFocus;
     /// <summary>Opens the Background panel on one run; assigned by the code workspace.</summary>
@@ -117,6 +119,7 @@ public sealed partial class MainWindow
             try
             {
                 var (stamp, active) = await Task.Run(() => BackgroundStamp(Store.Root));
+                backgroundAtWork = active ? await Task.Run(() => CodeBackground.AtWork(tasks)) : 0;
                 if (!active && stamp == seen) return;
                 seen = stamp;
                 var updates = await Task.Run(() => CodeBackground.ReadUpdates(store, tasks));

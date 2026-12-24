@@ -119,19 +119,19 @@ static class UpdateInstallChecks
 
     static async Task Damaged(string area, Action<bool, string> check)
     {
-        const string cut = "{\"Enabled\":true,\"Dismissed\":\"9.9.0\",\"AutoIn";
-        var changes = new (string Name, Func<string, Task> Change, Func<CodeUpdateState, bool> Kept)[]
-        {
-            ("a switch", data => { CodeUpdates.SetAutoInstall(data, true); return Task.CompletedTask; }, state => state.AutoInstall),
-            ("Later", data => { CodeUpdates.Dismiss(data, "9.9.9"); return Task.CompletedTask; }, state => state.Dismissed == "9.9.9"),
-            ("the daily check", async data => await CodeUpdates.Check(data, handler: Release("9.9.9")), state => state.Latest == "9.9.9"),
-        };
-        foreach (var (name, change, kept) in changes)
-        {
-            var data = Directory.CreateDirectory(Path.Combine(area, name)).FullName; File.WriteAllText(Path.Combine(data, "update-check.json"), cut);
-            await change(data);
-            var aside = Path.Combine(data, "update-check.damaged.json");
-            check(File.Exists(aside) && File.ReadAllText(aside) == cut && kept(CodeUpdates.Load(data)), $"update-check.json that can't be read is put aside, and {name} is saved in a new one");
-        }
+        const string cut = "{\"Enabled\":false,\"Dismissed\":\"9.9.0\",\"AutoIn", unread = "The settings for updates could not be read: update-check.json.";
+        var data = Directory.CreateDirectory(area).FullName; var file = Path.Combine(data, "update-check.json"); File.WriteAllText(file, cut);
+        var refused = "The settings for updates could not be read, so nothing was changed. Repair or remove this file first: " + file;
+        async Task<string> Said(Func<Task<string>> work) { try { return await work(); } catch (IOException e) { return e.Message; } }
+        var github = Release("9.9.9"); var wrong = new List<string>();
+        foreach (var (word, answer) in new[] { ("", unread), ("on", refused), ("off", refused) })
+            if (await Said(() => CodeUpdates.Command(word, data, "9.9.0", github)) is var said && said != answer) wrong.Add($"/update {word}: {said}");
+        foreach (var (name, change) in new (string, Action)[] { ("a switch", () => CodeUpdates.SetAutoInstall(data, true)), ("Later", () => CodeUpdates.Dismiss(data, "9.9.9")) })
+            if (await Said(() => { change(); return Task.FromResult("changed"); }) is var said && said != refused) wrong.Add($"{name}: {said}");
+        var updates = Directory.CreateDirectory(Path.Combine(data, "updates", "9.9.9")).FullName;
+        bool asked = await CodeUpdates.CheckAgain(data, false, github, Now.AddDays(40));
+        await CodeUpdates.Check(data, force: true, handler: github);
+        check(wrong.Count == 0 && !asked && github.Asked == 0 && CodeUpdates.Problem(data) == unread, "update settings that can't be read: nothing is asked and nothing is changed, and the file is named" + (wrong.Count > 0 ? ": " + string.Join("; ", wrong) : ""));
+        check(File.ReadAllText(file) == cut && CodeUpdates.Tidy(data, "9.9.0") == 0 && Directory.Exists(updates) && Directory.GetFiles(data).Length == 1, "the file stays as it is, and so does an update that was downloaded");
     }
 }

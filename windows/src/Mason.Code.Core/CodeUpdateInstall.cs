@@ -133,7 +133,7 @@ public static partial class CodeUpdates
         try
         {
             var updates = new DirectoryInfo(UpdatesFolder(root));
-            if (!updates.Exists) return 0;
+            if (!updates.Exists || Problem(root) != null) return 0;
             var latest = Load(root).Latest;
             var keep = IsNewer(latest, current) ? latest : null;
             foreach (var release in updates.GetDirectories())

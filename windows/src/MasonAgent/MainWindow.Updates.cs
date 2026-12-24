@@ -62,8 +62,8 @@ public sealed partial class MainWindow
         updateIdle.Tick += (_, _) => WindowWork.Run(() =>
         {
             if (updateStage != UpdateStage.Ready) { updateIdle.Stop(); return; }
-            if (restartWhenIdle && !WorkGoingOn) { updateIdle.Stop(); RestartToUpdate(); return; }
-            RenderUpdateCard();
+            if (restartWhenIdle && !WorkGoingOn && backgroundAtWork == 0) { updateIdle.Stop(); _ = RestartToUpdate(); return; }
+            if (updateSaid != UpdateSays()) RenderUpdateCard();
         });
         updateAgain.Tick += async (_, _) =>
         {
@@ -131,11 +131,18 @@ public sealed partial class MainWindow
         if (Uri.TryCreate(url, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.Host == "github.com") await Windows.System.Launcher.LaunchUriAsync(link);
     }
 
+    /// <summary>What Ready says now, by what works in the window and in the background; shown again when it changes.</summary>
+    (string Body, string Restart) UpdateSays() => CodeUpdateWait.Card(updateVersion ?? "", runningSession?.Invoke() != null, answeredChat?.Invoke() != null, updatePreview ? 0 : backgroundAtWork, restartWhenIdle, installOnClose == "quit");
+    (string Body, string Restart) updateSaid;
+
     /// <summary>Restart now: check the installer once more, then close; the window's Closed event starts the relauncher.</summary>
-    void RestartToUpdate()
+    Task RestartToUpdate() => WindowWork.Run(async () =>
     {
         if (updatePreview) return;
-        if (WorkGoingOn) { restartWhenIdle = true; updateIdle.Start(); RenderUpdateCard(); return; }
+        // A background run that has just started is waited for as well.
+        try { backgroundAtWork = await Task.Run(() => CodeBackground.AtWork(new LocalTasks(Store.Root))); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (WorkGoingOn || backgroundAtWork > 0) { restartWhenIdle = true; updateIdle.Start(); RenderUpdateCard(); return; }
+        restartWhenIdle = false;
         var state = CodeUpdates.Load(Store.Root);
         if (CodeUpdates.ReadyInstaller(state) is not { } path || CodeUpdates.SetupAsset(state) is not { } asset || !CodeUpdates.Verify(path, asset))
         {
@@ -144,7 +151,7 @@ public sealed partial class MainWindow
         }
         installOnClose = "restart";
         _ = closing.Request();
-    }
+    });
 
     /// <summary>Stops models Mason owns and starts the relauncher, which waits for this process to exit.</summary>
     void LaunchInstaller(bool reopen)
@@ -153,6 +160,8 @@ public sealed partial class MainWindow
         {
             var state = CodeUpdates.Load(Store.Root);
             if (CodeUpdates.ReadyInstaller(state) is not { } path || CodeUpdates.SetupAsset(state) is not { } asset || !CodeUpdates.Verify(path, asset)) return;
+            // "When I quit": Setup would end a background run that still works. The update stays ready for the next time.
+            if (!reopen && CodeBackground.AtWork(new LocalTasks(Store.Root)) > 0) return;
             try { modelServing.Dispose(); } catch (Exception e) when (e is InvalidOperationException or IOException) { }
             CodeUpdates.StartInstaller(Store.Root, path, Environment.ProcessId, reopen ? Path.Combine(AppContext.BaseDirectory, "MasonAgent.exe") : null);
         }
@@ -227,13 +236,12 @@ public sealed partial class MainWindow
             case UpdateStage.Ready:
             {
                 updateCardBody.Children.Add(Title("Ready to install"));
-                bool working = WorkGoingOn; string work = working && runningSession?.Invoke() == null ? "answer" : "run";
-                updateCardBody.Children.Add(Body(installOnClose == "quit" ? $"Verified. Mason {v} installs when you quit." : restartWhenIdle ? $"Verified. Mason restarts when this {work} ends and reopens this session." : "Verified. Mason restarts and reopens this session."));
-                var restart = Accent(working || restartWhenIdle ? $"Restart when this {work} ends" : "Restart now", (_, _) => RestartToUpdate());
+                updateSaid = UpdateSays(); updateCardBody.Children.Add(Body(updateSaid.Body));
+                var restart = Accent(updateSaid.Restart, (_, _) => _ = RestartToUpdate());
                 restart.IsEnabled = !restartWhenIdle;
                 var quit = Plain("When I quit", (_, _) => { if (updatePreview) return; installOnClose = "quit"; restartWhenIdle = false; RenderUpdateCard(); });
                 updateCardBody.Children.Add(installOnClose == "quit" ? Actions(restart) : Actions(restart, quit));
-                if (working && !updatePreview) updateIdle.Start();
+                if (!updatePreview) updateIdle.Start();
                 break;
             }
             case UpdateStage.Failed:
@@ -248,31 +256,42 @@ public sealed partial class MainWindow
         }
     }
 
+    Action? refreshUpdates;
     /// <summary>Settings › General: Check for updates and Install updates automatically, shared with the CLI's /update.</summary>
     FrameworkElement GeneralSettings()
     {
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(new TextBlock { Text = "General", Style = Token("MasonBodyStrong"), Margin = new Thickness(0, 8, 0, 0) });
         var saved = CodeUpdates.Load(Store.Root);
-        var check = new ToggleSwitch { Header = "Check for updates", IsOn = saved.Enabled };
-        var automatic = new ToggleSwitch { Header = "Install updates automatically", IsOn = saved.AutoInstall, IsEnabled = saved.Enabled };
+        var unread = new StackPanel();
+        var check = new ToggleSwitch { Header = "Check for updates" };
+        var automatic = new ToggleSwitch { Header = "Install updates automatically" };
         ToolTipService.SetToolTip(automatic, ZipCopy ? "This copy came as a ZIP, so it has no installer; the card opens the release page instead." : "Downloads a new release on its own and shows Ready to install when it is verified.");
+        void ShowUpdates()
+        {
+            var problem = CodeUpdates.Problem(Store.Root); saved = CodeUpdates.Load(Store.Root);
+            unread.Children.Clear(); if (problem != null) unread.Children.Add(UnreadSettings(problem));
+            check.Visibility = automatic.Visibility = problem == null ? Visibility.Visible : Visibility.Collapsed;
+            check.IsOn = saved.Enabled; automatic.IsOn = saved.AutoInstall; automatic.IsEnabled = saved.Enabled;
+        }
+        async Task<bool> SaveUpdates(Action change)
+        {
+            try { change(); ShowUpdates(); return true; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { ShowUpdates(); await Notice("The setting could not be saved", error.Message); return false; }
+        }
+        // Only the user's own change differs from what is saved.
         check.Toggled += async (_, _) =>
         {
-            try
-            {
-                CodeUpdates.SetEnabled(Store.Root, check.IsOn); automatic.IsEnabled = check.IsOn;
-                if (check.IsOn) await CheckForUpdates(); else { updateDownload?.Cancel(); updateStage = UpdateStage.None; RenderUpdateCard(); }
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
+            if (check.IsOn == saved.Enabled || !await SaveUpdates(() => CodeUpdates.SetEnabled(Store.Root, check.IsOn))) return;
+            if (saved.Enabled) await CheckForUpdates(); else { updateDownload?.Cancel(); updateStage = UpdateStage.None; RenderUpdateCard(); }
         };
         automatic.Toggled += async (_, _) =>
         {
-            try { CodeUpdates.SetAutoInstall(Store.Root, automatic.IsOn); if (automatic.IsOn) ShowUpdateNotice(); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
+            if (automatic.IsOn != saved.AutoInstall && await SaveUpdates(() => CodeUpdates.SetAutoInstall(Store.Root, automatic.IsOn)) && saved.AutoInstall) ShowUpdateNotice();
         };
+        refreshUpdates = ShowUpdates; ShowUpdates();
         var note = Muted(CodeUpdates.SettingNote, 12); note.TextWrapping = TextWrapping.Wrap; note.MaxWidth = 300;
-        panel.Children.Add(check); panel.Children.Add(automatic); panel.Children.Add(note);
+        panel.Children.Add(unread); panel.Children.Add(check); panel.Children.Add(automatic); panel.Children.Add(note);
         // How many model steps one request takes before it pauses, shared with the CLI's /steps. harness-like-codex-claude.md §1:
         // empty shows No limit, the default; a number from 1 to 500 sets one.
         var steps = new NumberBox

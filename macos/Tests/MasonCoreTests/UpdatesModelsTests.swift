@@ -57,7 +57,7 @@ final class UpdatesModelsTests: XCTestCase {
         let release = try XCTUnwrap(UpdateCheck.available(UpdateCheck.load(home: folder), current: "2.13.4"))
         XCTAssertEqual(release.notes, "Faster reviews.")
         XCTAssertEqual(release.assets.count, 1)
-        UpdateCheck.setAutoInstall(true, home: folder)
+        try UpdateCheck.setAutoInstall(true, home: folder)
         XCTAssertTrue(UpdateCheck.load(home: folder).autoInstall)
         XCTAssertFalse(UpdateCheck.settingNote.lowercased().contains("never download"))
     }
@@ -216,7 +216,7 @@ final class UpdatesModelsTests: XCTestCase {
     }
 
     func testManualRuntimeCheckCachesVerifiedBuildEvenWithDailyChecksOff() async throws {
-        UpdateCheck.setEnabled(false, home: folder)
+        try UpdateCheck.setEnabled(false, home: folder)
         let name = "llama-b7240-\(LlamaRuntime.assetSuffix)"
         let asset = asset(name, tag: "b7240", path: "/ggml-org/llama.cpp/releases/download/b7240/\(name)")
         let json = #"{"tag_name":"b7240","assets":[\#(asset)]}"#

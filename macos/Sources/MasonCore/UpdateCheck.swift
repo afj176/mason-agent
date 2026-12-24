@@ -71,16 +71,31 @@ public enum UpdateCheck {
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("update-check.json") }
 
-    public static func load(home: URL = DataHome.url) -> Cache {
+    static func saved(_ home: URL) -> SavedFile<Cache> {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: file(home)), data.count <= 256 * 1024, let cache = try? decoder.decode(Cache.self, from: data) else { return Cache() }
-        return cache
+        return SavedFile(file(home), "The settings for updates", decoder: decoder)
+    }
+    /// Why the settings for updates can't be read, for where they are shown; nil when they can be.
+    public static func problem(home: URL = DataHome.url) -> String? { saved(home).problem }
+
+    /// What is saved. While the file can't be read Mason looks for no update, because that may be switched off in it
+    /// (docs/design/review-fixes.md §26).
+    public static func load(home: URL = DataHome.url) -> Cache {
+        do { return try saved(home).read() ?? Cache() } catch {
+            var off = Cache(); off.enabled = false
+            return off
+        }
     }
 
     public static func save(_ cache: Cache, home: URL = DataHome.url) throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        try encoder.encode(cache).write(to: file(home), options: .atomic)
+        try saved(home).write(encoder.encode(cache))
+    }
+
+    private static func change(_ home: URL, _ edit: (inout Cache) -> Void) throws {
+        var cache = try saved(home).toChange() ?? Cache()
+        edit(&cache)
+        try save(cache, home: home)
     }
 
     /// A version as three numbers. It accepts `x`, `x.y` and `x.y.z`, with or without a leading v, as every platform
@@ -142,23 +157,9 @@ public enum UpdateCheck {
     public static func cliLine(_ release: Release) -> String { "Mason \(release.version) is available: \(release.url)" }
 
     /// Hides the app notice for this version only.
-    public static func dismiss(_ version: String, home: URL = DataHome.url) {
-        var cache = load(home: home)
-        cache.dismissed = clean(version)
-        try? save(cache, home: home)
-    }
-
-    public static func setEnabled(_ on: Bool, home: URL = DataHome.url) {
-        var cache = load(home: home)
-        cache.enabled = on
-        try? save(cache, home: home)
-    }
-
-    public static func setAutoInstall(_ on: Bool, home: URL = DataHome.url) {
-        var cache = load(home: home)
-        cache.autoInstall = on
-        try? save(cache, home: home)
-    }
+    public static func dismiss(_ version: String, home: URL = DataHome.url) { try? change(home) { $0.dismissed = clean(version) } }
+    public static func setEnabled(_ on: Bool, home: URL = DataHome.url) throws { try change(home) { $0.enabled = on } }
+    public static func setAutoInstall(_ on: Bool, home: URL = DataHome.url) throws { try change(home) { $0.autoInstall = on } }
 
     /// True for a page of this project's releases on GitHub.
     static func isOwnPage(_ url: String) -> Bool {
@@ -269,13 +270,12 @@ public enum UpdateCheck {
     /// path); `progress` hears each step.
     public static func command(_ rest: String, home: URL = DataHome.url, current: String = MasonVersion.current, fetch: Fetch = network,
                                executable: URL? = nil, progress: @escaping @Sendable (String) -> Void = { _ in }) async -> String {
-        switch rest.trimmingCharacters(in: .whitespaces).lowercased() {
-        case "on":
-            setEnabled(true, home: home)
-            return "Update checks are on. " + settingNote
-        case "off":
-            setEnabled(false, home: home)
-            return "Update checks are off. Mason does not ask GitHub for the latest release."
+        let word = rest.trimmingCharacters(in: .whitespaces).lowercased()
+        if ["", "install"].contains(word), let unread = problem(home: home) { return unread }
+        switch word {
+        case "on", "off":
+            do { try setEnabled(word == "on", home: home) } catch { return (error as? MasonError)?.description ?? error.localizedDescription }
+            return word == "on" ? "Update checks are on. " + settingNote : "Update checks are off. Mason does not ask GitHub for the latest release."
         case "":
             guard load(home: home).enabled else { return "Update checks are off. /update on switches them back on." }
             let result = await check(home: home, now: Date(), force: true, fetch: fetch)
@@ -288,7 +288,7 @@ public enum UpdateCheck {
             let wasOff = !cache.enabled
             if wasOff { cache.enabled = true; try? save(cache, home: home) }
             let result = await check(home: home, now: Date(), force: true, fetch: fetch)
-            if wasOff { setEnabled(false, home: home) }
+            if wasOff { try? setEnabled(false, home: home) }
             guard result.answered else { return "Mason could not reach GitHub to check for updates." }
             var enabled = result.cache; enabled.enabled = true
             guard let release = available(enabled, current: current) else { return "Mason \(current) is the latest release." }

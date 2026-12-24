@@ -624,6 +624,7 @@ internal sealed partial class Interactive
         if (zipFolder != null) { Lines($"Mason {latest} is available: {state.Url}\n" + CodeUpdates.ZipSteps(latest, zipFolder)); return true; }
         if (CodeUpdates.SetupAsset(state) is not { } setup) { Term.Line(Term.Paint(Term.Yellow, $"  Mason {latest} has no Windows installer yet. Its release page: {state.Url}")); return true; }
         if (Mutex.TryOpenExisting(@"Local\MasonAgent.Desktop.App", out var open)) { open.Dispose(); Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open. Close it first (or update from its sidebar card), then run /update install again.")); return true; }
+        if (CodeUpdateWait.InTheWay(CodeBackground.AtWork(new LocalTasks(host))) is { } works) { Term.Line(Term.Paint(Term.Yellow, "  " + works)); return true; }
         Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", checked against the release"));
         if (!Confirm("Download and install it? This session ends while it installs.")) return true;
         string path;

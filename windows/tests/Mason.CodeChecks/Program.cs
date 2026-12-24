@@ -94,6 +94,17 @@ if(args.Length==2 && args[0]=="--closing-checks"){int count=0;await ClosingCheck
 if(args.Length==2 && args[0]=="--window-guard-checks"){int count=0;await WindowGuardChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" window guard checks passed.");return;}
 if(args.Length==2 && args[0]=="--answers-place-checks"){int count=0;AnswersPlaceChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" answers place checks passed.");return;}
 if(args.Length==2 && args[0]=="--moved-sessions-checks"){int count=0;MovedSessionsChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} moved session checks passed.");return;}
+if(args.Length==2 && args[0]=="--background-draft-checks"){int count=0;BackgroundDraftChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} background draft checks passed.");return;}
+if(args.Length==2 && args[0]=="--run-in-the-way-checks"){int count=0;RunInTheWayChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} run in the way checks passed.");return;}
+if(args.Length==2 && args[0]=="--unsaved-always-checks"){int count=0;UnsavedAlwaysChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} unsaved answer checks passed.");return;}
+if(args.Length==2 && args[0]=="--failed-save-checks"){int count=0;FailedSaveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} failed save checks passed.");return;}
+if(args.Length==2 && args[0]=="--open-session-checks"){int count=0;OpenSessionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} open session checks passed.");return;}
+if(args.Length==2 && args[0]=="--discover-sharing-checks"){int count=0;await DiscoverSharingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} Discover sharing checks passed.");return;}
+if(args.Length==2 && args[0]=="--repaired-file-checks"){int count=0;await RepairedFileChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} repaired file checks passed.");return;}
+if(args.Length==2 && args[0]=="--copying-checks"){int count=0;await CopyingChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} copying checks passed.");return;}
+if(args.Length==2 && args[0]=="--damaged-extension-checks"){int count=0;DamagedExtensionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} damaged extension checks passed.");return;}
+if(args.Length==2 && args[0]=="--held-chat-message-checks"){int count=0;HeldChatMessageChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} held chat message checks passed.");return;}
+if(args.Length==2 && args[0]=="--update-wait-checks"){int count=0;UpdateWaitChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine($"{count} update wait checks passed.");return;}
 if(args.Length==2 && args[0]=="--stale-run-checks"){int count=0;StaleRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" stale run checks passed.");return;}
 if(args.Length==2 && args[0]=="--typed-text-checks"){int count=0;TypedTextChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" typed text checks passed.");return;}
 if(args.Length==2 && args[0]=="--session-question-checks"){int count=0;await SessionQuestionChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" session question checks passed.");return;}
@@ -412,6 +423,17 @@ try
     AnswersPlaceChecks.Run(Check);
     StaleRunChecks.Run(root, Check);
     MovedSessionsChecks.Run(Check);
+    BackgroundDraftChecks.Run(Check);
+    RunInTheWayChecks.Run(root, Check);
+    UnsavedAlwaysChecks.Run(root, Check);
+    FailedSaveChecks.Run(root, Check);
+    OpenSessionChecks.Run(root, Check);
+    await DiscoverSharingChecks.Run(root, Check);
+    await RepairedFileChecks.Run(root, Check);
+    await CopyingChecks.Run(Check);
+    DamagedExtensionChecks.Run(root, Check);
+    HeldChatMessageChecks.Run(Check);
+    UpdateWaitChecks.Run(root, Check);
     CrashLogChecks.Run(root, Check);
     await BackgroundCommandChecks.Run(root, Check);
     await SavedFileChecks.Run(root, Check);
