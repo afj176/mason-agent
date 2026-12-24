@@ -111,6 +111,7 @@ public static class CodeCommand
             if (input.IsInvalid) throw new Win32Exception();
             IntPtr size = IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
             var attributes = Marshal.AllocHGlobal(size); var handles = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            var environment = Marshal.StringToHGlobalUni(Variables());
             Info info = default; bool initialized = false;
             try
             {
@@ -120,9 +121,9 @@ public static class CodeCommand
                 if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
                 var startup = new StartupEx { Startup = new Startup { Size = Marshal.SizeOf<StartupEx>(), Flags = 0x100, Input = stdin, Output = output.DangerousGetHandle(), Error = output.DangerousGetHandle() }, Attributes = attributes };
                 var command = new StringBuilder(CommandLine(executable, arguments));
-                if (!CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004u, IntPtr.Zero, directory, ref startup, out info)) throw new Win32Exception();
+                if (!CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080404u, environment, directory, ref startup, out info)) throw new Win32Exception();
             }
-            finally { if (initialized) DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); Marshal.FreeHGlobal(handles); }
+            finally { Marshal.FreeHGlobal(environment); if (initialized) DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); Marshal.FreeHGlobal(handles); }
             terminal?.Started();
             using var nativeProcess = new SafeFileHandle(info.Process, true);
             try
@@ -159,6 +160,15 @@ public static class CodeCommand
             return new(exit, text + stopped, clipped) { TimedOut = timedOut };
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
+    }
+    /// <summary>The user's own environment. Python writes UTF-8 to a window but a code page with few letters to anything
+    /// else, so it is told to write UTF-8 here too (§25), unless the user has set something of their own.</summary>
+    static string Variables()
+    {
+        var all = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables()) all[(string)entry.Key] = (string?)entry.Value ?? "";
+        all.TryAdd("PYTHONIOENCODING", "utf-8");
+        return string.Concat(all.Select(v => v.Key + "=" + v.Value + "\0")) + "\0";
     }
     public const int DefaultTimeoutSeconds = 120, MaxTimeoutSeconds = 600;
     /// <summary>The model's timeout_seconds (or timeout_ms) for run_shell/run_command: 1 to 600 seconds, 120 when absent.</summary>

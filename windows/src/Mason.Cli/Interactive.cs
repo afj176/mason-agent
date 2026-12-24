@@ -381,6 +381,8 @@ internal sealed partial class Interactive
         // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
         Term.Cursor(false);
+        // What the run before said is printed already; this one's words begin with its own live turn.
+        session.Live = null;
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
         // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
         var work = custom != null ? Task.Run(() => custom(engine)) : resume && CodeEngine.CanContinue(session) ? Task.Run(() => engine.Continue(session, cancellation.Token)) : Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: (session.ReviewComments.Count > 0 || session.DesignComments.Count > 0) && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));

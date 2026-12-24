@@ -12,12 +12,12 @@ static class CodeCommandOutput
     /// <summary>Output that starts or ends in the middle of a line's letters, because only a part was read.</summary>
     [Flags] internal enum Cut { None = 0, Start = 1, End = 2 }
 
-    /// <summary>Command Prompt and older programs write in the console's code page, newer ones in UTF-8, and one command
-    /// can run both. So each line is read as UTF-8 when it is UTF-8, and in the console's code page when it is not.</summary>
+    /// <summary>Command Prompt and older programs write in a code page, newer ones in UTF-8, and one command can run both.
+    /// So each line is read as UTF-8 when it is UTF-8, and in the code page its letters fit when it is not.</summary>
     internal static string Text(ReadOnlySpan<byte> bytes, Cut cut = Cut.None)
     {
         if (Utf8.IsValid(bytes)) return Encoding.UTF8.GetString(bytes);
-        var text = new StringBuilder(bytes.Length);
+        var lines = new List<string?>(); var others = new List<byte[]>();
         for (int at = 0; at < bytes.Length;)
         {
             int end = bytes[at..].IndexOf((byte)'\n');
@@ -26,15 +26,15 @@ static class CodeCommandOutput
             // A letter cut in half at an end of the part is left out; the line is UTF-8 all the same.
             if (at == 0 && (cut & Cut.Start) != 0) for (int skip = 1; skip <= 3 && skip <= line.Length && !Utf8.IsValid(line) && (line[skip - 1] & 0xC0) == 0x80; skip++) if (Utf8.IsValid(line[skip..])) line = line[skip..];
             if (last && (cut & Cut.End) != 0) for (int drop = 1; drop <= 3 && drop <= line.Length && !Utf8.IsValid(line); drop++) if (Utf8.IsValid(line[..^drop])) line = line[..^drop];
-            text.Append((Utf8.IsValid(line) ? Encoding.UTF8 : Console).GetString(line));
+            bool utf8 = Utf8.IsValid(line);
+            lines.Add(utf8 ? Encoding.UTF8.GetString(line) : null);
+            if (!utf8) others.Add(line.ToArray());
             if (last) break;
             at += end + 1;
         }
-        return text.ToString();
+        var read = CodeOutputLetters.Read(others); int next = 0;
+        return string.Concat(lines.Select(line => line ?? read[next++]));
     }
-
-    /// <summary>The code page of a console Windows opens for a program that is started without a window.</summary>
-    static readonly Encoding Console = CodePagesEncodingProvider.Instance.GetEncoding((int)GetOEMCP()) ?? Encoding.UTF8;
 
     // ---- the log on disk ------------------------------------------------------------------------------------------
 
@@ -55,7 +55,6 @@ static class CodeCommandOutput
         return true;
     }
     [StructLayout(LayoutKind.Sequential)] struct Range { public long From, To; }
-    [DllImport("kernel32.dll")] static extern uint GetOEMCP();
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool DeviceIoControl(SafeFileHandle file, uint code, ref Range input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
 }

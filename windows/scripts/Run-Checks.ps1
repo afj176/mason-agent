@@ -19,12 +19,14 @@ try {
     dotnet run --no-build --project $checks -c Release -- --modern-checks (New-CheckFolder 'modern')
     if($LASTEXITCODE -ne 0){throw 'The search, Git, steering, rewind or investigation checks failed'}
 } finally {$env:MASON_DATA_HOME=$previousData}
-# The command line's detached terminal: start one, leave, come back, send input, end it. It publishes the command line
-# and drives a real console, so it runs on a PC and not on GitHub's runner.
+# The command line's detached terminal: start one, leave, come back, send input, end it. Then mason at its prompt, with a
+# stand-in for the model. They publish the command line and drive it, so they run on a PC and not on GitHub's runner.
 if($env:MASON_SKIP_TERMINAL_CHECK -ne '1'){
     $cli=Join-Path $appRoot '.cache/check-cli'
     dotnet publish (Join-Path $appRoot 'src/Mason.Cli') -c Release -r win-x64 --self-contained true -p:UseSharedCompilation=false -p:NuGetAudit=false -m:1 -o $cli
     if($LASTEXITCODE -ne 0){throw 'Command line publish failed'}
     & python (Join-Path $appRoot 'tests/terminal/reattach.py') (Join-Path $cli 'mason.exe') (New-CheckFolder 'task-client')
     if($LASTEXITCODE -ne 0){throw 'The detached terminal check failed'}
+    & python (Join-Path $appRoot 'tests/terminal/prompt.py') (Join-Path $cli 'mason.exe') (New-CheckFolder 'prompt')
+    if($LASTEXITCODE -ne 0){throw 'The prompt checks failed'}
 }
