@@ -457,6 +457,14 @@ internal sealed partial class Interactive : IDisposable
         }
         finally { run = null; Term.Status(""); Term.Cursor(true); lock (approvals) approvals.Clear(); lock (imageAsks) imageAsks.Clear(); }
         try { await work; } catch (OperationCanceledException) { } catch (Exception error) { failure ??= error; }
+        // docs/design/review-fixes.md §18: a message that could not be sent goes back to the prompt. One that is too long stays above.
+        if (failure != null && work.IsFaulted && custom == null && !resume && session.Turns.Count == turns)
+        {
+            Term.Line("  " + Term.Paint(Term.Red, "✗ Not sent"));
+            foreach (var line in Wrap(failure.Message, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line));
+            if (Term.Interactive && input.Length <= CodeEngine.MessageLimit) Typed.Return(input);
+            return;
+        }
         Pump(printer, ref shown, final: true);
         ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
         Outcome(first, turns, clock.Elapsed, failure, printer);

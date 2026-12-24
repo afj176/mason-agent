@@ -28,6 +28,8 @@ struct ChatContext {
     static let someDidNotFit = "Some earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation."
     static let noSummary = "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation."
     static let tooLong = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, or load a larger context. Nothing was removed."
+    /// The same when the user has set how long an answer may be.
+    static let tooLongWithALimit = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, choose Automatic output, or load a larger context. Nothing was removed."
     static func unmeasured(_ left: Int) -> String {
         "This connection does not say how large its context is, so Mason sends at most \(unknownMessages) messages or 4 million characters. The \(ResultBudget.grouped(left)) oldest messages were not sent. They stay in the conversation."
     }
@@ -49,6 +51,8 @@ struct ChatContext {
     private var scale = 1.0
     /// Whether a summary was asked for already, and how often the server found the prompt too long.
     private var asked = false, refusals = 0
+    /// Whether the answer is allowed no more than the room it always has.
+    private var onlyRoom = false
     /// The two messages `join` made one of.
     private var joined: (older: ChatMessage, newer: ChatMessage)?
     /// About what the tool definitions take. Zero once a server turned them down.
@@ -81,9 +85,20 @@ struct ChatContext {
     private func size(_ chat: ChatConversation, from: Int, summary: ChatSummary?) -> Int {
         Int((Double(estimate(request(chat, from: from, summary: summary))) * scale).rounded())
     }
+    /// What stays free beside the prompt for the answer: as much as the user allows it, up to a quarter of the context, so
+    /// a high limit does not push the earlier messages out.
+    private func answerRoom(_ chat: ChatConversation) -> Int { max(1, min(chat.maxTokens ?? 0, (window ?? 0) / 4)) }
+    /// The limit that goes with the next request: the user's, as far as the context holds it beside the prompt. nil leaves
+    /// it as it was set.
+    func answerLimit(_ chat: ChatConversation) -> Int? {
+        guard let window, let limit = chat.maxTokens, limit > 0 else { return nil }
+        let room = answerRoom(chat)
+        if onlyRoom { return room }
+        return max(room, min(limit, window - size(chat, from: from, summary: remembers ? chat.summary : nil)))
+    }
     private func fits(_ tokens: Int, _ chat: ChatConversation) -> Bool {
         guard let window else { return true }
-        return tokens + (chat.maxTokens ?? 1) <= window
+        return tokens + answerRoom(chat) <= window
     }
     private func under(_ tokens: Int, _ percent: Int, more: Int = 0, _ chat: ChatConversation) -> Bool {
         guard let window else { return true }
@@ -116,10 +131,10 @@ struct ChatContext {
         chat.promptEstimate = estimate(request(chat))
     }
 
-    /// The most characters one more tool result may hand the model: half of the room that is left.
+    /// The most characters one more tool result may hand the model: half of the room that is left beside the answer's.
     func room(_ chat: ChatConversation) -> Int {
         guard let window else { return .max }
-        return max(400, (window - size(chat, from: from, summary: remembers ? chat.summary : nil)) * 5 / 4)
+        return max(400, (window - answerRoom(chat) - size(chat, from: from, summary: remembers ? chat.summary : nil)) * 5 / 4)
     }
 
     // MARK: shortening
@@ -246,17 +261,21 @@ struct ChatContext {
         return first == 0 ? nil : ChatContext.unmeasured(shown(chat.messages[1..<from]))
     }
 
-    /// The server refused the prompt as larger than its context. The message is prepared once more with the server's own
-    /// measure; when that is refused too, it goes without the earlier ones. Returns why it cannot be sent at all, or nil
-    /// when it is to be asked again.
+    /// The server refused the prompt as larger than its context. A long limit for the answer gives way first, because some
+    /// servers count it with the prompt. Then the message is prepared once more with the server's own measure; when that is
+    /// refused too, it goes without the earlier ones. Returns why it cannot be sent at all, or nil when it is to be asked again.
     mutating func refused(_ refusal: PromptSize.Refusal, _ chat: inout ChatConversation, model: ChatModel, onEvent: (AgentEvent) -> Void) async throws -> String? {
         let sent = estimate(request(chat)), alone = from >= (ChatContext.exchanges(chat).last ?? 1) && !remembers
+        let allowed = answerLimit(chat) ?? chat.maxTokens ?? 0
         var holds = max(256, sent / 2)
-        if let named = refusal.window ?? window { holds = named }
+        if let named = refusal.window ?? window {
+            holds = named; window = named
+            if !onlyRoom, allowed > answerRoom(chat) { onlyRoom = true; return nil }
+        }
         window = holds
         if alone {
             // Two messages that were joined may fit one by one.
-            guard let (older, newer) = joined, chat.messages.last?.role == "user" else { return ChatContext.tooLong }
+            guard let (older, newer) = joined, chat.messages.last?.role == "user" else { return chat.maxTokens == nil ? ChatContext.tooLong : ChatContext.tooLongWithALimit }
             chat.messages[chat.messages.count - 1] = older
             chat.messages.append(newer)
             joined = nil

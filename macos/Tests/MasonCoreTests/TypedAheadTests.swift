@@ -91,4 +91,15 @@ final class TypedAheadTests: XCTestCase {
         XCTAssertEqual(end.count, 9)
         XCTAssertEqual(end.last?.last, "z")
     }
+
+    func testAMessageThatIsTooLongSaysHowLongItIs() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("mason-long-" + UUID().uuidString), folder = base.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = try SessionStore(home: base.appendingPathComponent("home")), model = ScriptedModel([])
+        var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: String(repeating: "a", count: 17_000))
+        XCTAssertTrue(session.state == "Failed" && session.turns.isEmpty && model.seen.isEmpty)
+        XCTAssertEqual(session.detail, "A message has at most 16,000 characters, and this one has 17,000. Put the long part in a file and name the file instead.")
+    }
 }

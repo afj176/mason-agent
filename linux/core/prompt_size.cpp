@@ -69,7 +69,10 @@ std::optional<Refusal> refusal(const std::exception& error) {
     rx::smatch match;
     if (refusal.window == 0 && rx::regex_search(said, match, named)) refusal.window = size_in(match.str(3));
     if (refusal.window < 256) refusal.window = 0;
-    // The prompt is the largest number of tokens the server names beside its context's.
+    // A server that wants room for the answer too says what each takes: "(39,000 in the messages, 1,000 in the completion)".
+    static const rx::regex prompt(R"(([0-9][0-9,]*) (input tokens|prompt tokens|tokens (from|in) the (input|messages|prompt)|in (the|your) (input|messages|prompt)))");
+    if (refusal.prompt == 0 && refusal.window > 0 && rx::regex_search(said, match, prompt)) refusal.prompt = size_in(match.str(1));
+    // Otherwise it is the largest number of tokens the server names beside its context's.
     if (refusal.prompt == 0 && refusal.window > 0) {
         static const rx::regex counted(R"(([0-9][0-9,]*) (input |prompt )?tokens)");
         for (auto at = said.cbegin(); rx::regex_search(at, said.cend(), match, counted); at = match.suffix().first) {

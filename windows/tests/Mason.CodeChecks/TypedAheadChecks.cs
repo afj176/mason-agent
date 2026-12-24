@@ -23,6 +23,8 @@ static class TypedAheadChecks
         Type("one\r\ttwo\r\nthree\n\nfour\r\r"); check(typed.Message == "one\n\ttwo\nthree\n\nfour", "a line end is one line break, whichever characters it came with: " + typed.Message.ReplaceLineEndings("⏎"));
         check(typed.Tail(40) == "one  two three  four  " && typed.Tail(8) == "… four  ", "the status line shows its end on one line: " + typed.Tail(8));
         typed.Clear(); Type("😀😀😀"); check(typed.Tail(4) == "…😀", "and never half a character: " + typed.Tail(4));
+        typed.Clear(); typed.Return("first\nsecond"); check(typed.Message == "first\nsecond", "a message that could not be sent is text again");
+        typed.Clear(); Type("later"); typed.Return("first"); check(typed.Message == "first\nlater", "before what was typed since: " + typed.Message.ReplaceLineEndings("⏎"));
 
         // ── a question ───────────────────────────────────────────────────────────────────────
         long now = 0; CodeQuestionKeys question = new(typed, "", 0);

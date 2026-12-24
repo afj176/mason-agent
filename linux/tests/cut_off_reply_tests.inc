@@ -3,6 +3,7 @@
 
 namespace {
 const std::string kCutWords = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts: for a long file, write the first part with write_file, then add the rest with edit_file.";
+const std::string kCutChatWords = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts.";
 /// A reply with calls of the tool-call channel, their arguments as the server sent them.
 ModelReply native_calls(const std::vector<std::pair<std::string, std::string>>& calls, const std::string& finish) {
     ModelReply reply;
@@ -124,8 +125,8 @@ void test_cut_off_streams() {
     tools.approve = [&](const ApprovalRequest&) { asked++; return ChatAnswer::No; };
     tools.step = [&](const Activity& step) { if (step.state != "running") steps.push_back(step); };
     chat::send(conversation, "Look it up.", {}, client, store, nullptr, nullptr, &tools);
-    CHECK(asked == 0 && steps.size() == 1 && steps[0].tool == "web_search" && steps[0].state == "failed" && steps[0].result == kCutWords && ends_with(steps[0].subject, "not run · the reply was cut off"));
+    CHECK(asked == 0 && steps.size() == 1 && steps[0].tool == "web_search" && steps[0].state == "failed" && steps[0].result == kCutChatWords && ends_with(steps[0].subject, "not run · the reply was cut off"));
     CHECK(conversation.messages.back().content == "I could not search." && bodies.size() == 2);
     const json sent = bodies.size() == 2 ? json::parse(bodies[1]) : json({{"messages", json::array({json::object()})}});
-    CHECK(sent["messages"].back().value("content", "") == kCutWords);
+    CHECK(sent["messages"].back().value("content", "") == kCutChatWords);
 }

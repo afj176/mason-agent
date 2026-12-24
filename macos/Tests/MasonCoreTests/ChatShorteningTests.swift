@@ -51,7 +51,7 @@ final class ChatShorteningTests: XCTestCase {
             letters += all.utf8.filter { $0 == UInt8(ascii: "#") }.count * 7
             for call in messages.flatMap({ $0.toolCalls ?? [] }) { letters += call.name.utf8.count + call.arguments.utf8.count }
             let prompt = letters * 10 / 37, notes = ModelPurpose.current == "digest"
-            let most = notes ? ModelPurpose.maxTokens ?? 1 : output
+            let most = ModelPurpose.maxTokens ?? (notes ? 1 : output)
             guard prompt + most <= size else {
                 turnedDown += 1
                 let said = "the request (\(prompt) tokens) exceeds the available context size (\(size) tokens), try increasing it"

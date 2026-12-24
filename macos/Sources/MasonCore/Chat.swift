@@ -493,7 +493,10 @@ public enum Chat {
                 while answered == nil {
                     do {
                         onEvent(.modelCallStarted("step"))
-                        answered = try await model.stream(messages: context.request(conversation), tools: tooled, onDelta: onDelta)
+                        let request = context.request(conversation)
+                        answered = try await ModelPurpose.$maxTokens.withValue(context.answerLimit(conversation)) {
+                            try await model.stream(messages: request, tools: tooled, onDelta: onDelta)
+                        }
                     } catch {
                         if let refusal = PromptSize.refusal(error) {
                             // Larger than the context: the older messages give way. A message that does not fit by itself goes
@@ -539,7 +542,7 @@ public enum Chat {
                     tools.onStepStarted(starting)
                     onEvent(.activityStarted(row))
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
-                    if let why = call.notRun { outcome = (.failed, why) }
+                    if let why = call.notRun { outcome = (.failed, why == WrittenJSON.cutWords ? WrittenJSON.cutInChat : why) }
                     else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader, always: always) }
                     // Stop takes back the question that is open. Nobody said no, so the next message doesn't go on from one.
                     if outcome.0 == .denied, Task.isCancelled { outcome = (.failed, "Stopped by the user.") }

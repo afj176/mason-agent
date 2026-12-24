@@ -156,7 +156,8 @@ public static class ChatTools
     static string Field(JsonElement arguments, string name) => arguments.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
 
     /// <summary>Runs one tool call and returns what goes back to the model. Failures come back as text, never as errors.</summary>
-    public static async Task<string> Execute(string name, string argumentsJson, Session session, ChatToolSwitches switches, ChatToolStep step, CancellationToken ct, int? window = null)
+    /// <param name="most">The characters there is room for. A page is read in parts of that size.</param>
+    public static async Task<string> Execute(string name, string argumentsJson, Session session, ChatToolSwitches switches, ChatToolStep step, CancellationToken ct, int? most = null)
     {
         step.Tool = name;
         try
@@ -181,7 +182,7 @@ public static class ChatTools
                             catch (CodeSearchException failed) { searchFailure = failed.Message; return failed.Message; }
                         }
                         int offset = arguments.TryGetProperty("offset", out var at) && at.ValueKind == JsonValueKind.Number ? at.GetInt32() : 0;
-                        return await web.Fetch(Field(arguments, "url"), offset, ct, window == null ? CodeWeb.PageChars : CodeResultBudget.Characters(window) - 500);
+                        return await web.Fetch(Field(arguments, "url"), offset, ct, most is int room ? Math.Max(200, room - 500) : CodeWeb.PageChars);
                     }
                     finally
                     {
@@ -226,35 +227,73 @@ public static class ChatTools
     }
 
     /// <summary>
-    /// Sends a chat request with tools: the model may call one tool per round, up to eight rounds, and then must answer.
+    /// Sends a chat request with tools: the model may call one tool per round, up to eight rounds or until its context is full,
+    /// and then must answer.
     /// <paramref name="onRound"/> runs before each round. Text from earlier rounds stays (live-runs.md): the caller keeps
     /// appending. <paramref name="onToolStarted"/> reports a call the moment its name arrives, before it runs.
+    /// <paramref name="shorter"/> prepares the message once more when the prompt is longer than the context
+    /// (docs/design/review-fixes.md §25), as <see cref="ChatPreparedRequest.Shorter"/> does; it gets what the tools added since.
     /// </summary>
     public static async Task<AiChatResult> Run(LocalAiClient client, AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> request, int? output, int? requestedOutput,
         ChatGenerationOptions options, ChatServerInfo server, ChatToolSwitches switches, Session session, Action<ChatToolStep> onStep, Action<string> onText, Action<string>? onReasoning,
-        Action onRound, CancellationToken ct, Action<string>? onToolStarted = null)
+        Action onRound, CancellationToken ct, Action<string>? onToolStarted = null, Func<CodePromptRefusal?, IReadOnlyList<AiMessage>, Task<ChatPreparedRequest>>? shorter = null)
     {
-        var messages = Offer(request, options, server, session.Root, switches).ToList();
-        if (!options.ToolDefinitions.HasValue) return await client.StreamChat(profile, key, request, output, onText, ct, onReasoning, options, server);
+        var messages = Offer(request, options, server, session.Root, switches).ToList(); int sent = messages.Count;
+        async Task Shorten(CodePromptRefusal? refusal)
+        {
+            var added = messages.Skip(sent).ToArray(); var prepared = await shorter!(refusal, added);
+            messages = [.. Offer(prepared.Messages, options, server, session.Root, switches)]; sent = messages.Count;
+            messages.AddRange(added); output = prepared.Plan.Output;
+            // What the server said of its context holds for the next pages too.
+            if (server.Llama && prepared.Plan.Context is int holds) server = server with { Context = holds };
+        }
         for (int round = 0; ; round++)
         {
-            bool last = round >= MaxRounds;
-            options.ToolChoice = last ? "none" : null;
+            bool tools = options.ToolDefinitions.HasValue; options.ToolChoice = null;
+            var count = tools ? await client.MeasureChat(profile, key, messages, options, server, ct) : null;
+            bool Full() => count != null && !ChatCompactor.Under(count, requestedOutput, ChatCompactor.FullPercent);
+            // What the tools brought fills the context: the older messages give way, so there is room for the answer.
+            if (round > 0 && shorter != null && Full())
+                try { await Shorten(null); count = await client.MeasureChat(profile, key, messages, options, server, ct); }
+                catch (ArgumentException) { /* Nothing is left to give way. */ }
+            // Without room for another result the model answers with what it has read.
+            bool last = !tools || round >= MaxRounds || Full();
+            if (tools && last) options.ToolChoice = "none";
             if (round > 0)
             {
-                var plan = await client.PlanChat(profile, key, messages, requestedOutput, options, server, ct);
-                output = plan.Output;
+                int? limit = requestedOutput is int chosen && count != null ? Math.Min(chosen, Math.Max(1, count.Available)) : requestedOutput;
+                output = (await client.PlanChat(profile, key, messages, limit, options, server, ct)).Output;
             }
             onRound();
-            var result = await client.StreamChat(profile, key, messages, output, onText, ct, onReasoning, options, server, onToolName: onToolStarted);
+            AiChatResult? result = null; bool begun = false;
+            while (result == null)
+            {
+                try
+                {
+                    result = await client.StreamChat(profile, key, messages, output, piece => { begun = true; onText(piece); }, ct, onReasoning == null ? null : piece => { begun = true; onReasoning(piece); }, options, server,
+                        onToolName: onToolStarted == null ? null : name => { begun = true; onToolStarted(name); });
+                }
+                catch (Exception error) when (!begun && shorter != null && CodePromptRefusal.Of(error) is { } refusal)
+                {
+                    try { await Shorten(refusal); }
+                    catch (ArgumentException why) when (round == 0) { throw new ArgumentException(why.Message + " " + error.Message, error); }
+                    catch (ArgumentException) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error); }
+                }
+            }
             if (result.ToolCalls.Count == 0 || last) return result;
             var call = result.ToolCalls[0];
             var step = new ChatToolStep { Tool = call.Name };
             string answer;
             // docs/design/review-fixes.md §6: a call the reply stopped inside of is not run; the model reads why.
-            if (call.Cut) { answer = CodeCutCallException.Words; step.Failed = true; step.Outcome = "not run · the reply was cut off"; }
-            // As in a coding session, one result takes about a tenth of the context at most.
-            else answer = CodeResultBudget.Fit(call.Name, step.Failed ? "Failed" : "Completed", await Execute(call.Name, call.Arguments, session, switches, step, ct, server.Context), server.Context);
+            if (call.Cut) { answer = CodeCutCallException.InChat; step.Failed = true; step.Outcome = "not run · the reply was cut off"; }
+            else
+            {
+                // As in a coding session, one result takes about a tenth of the context at most, and never more than half of the room that is left.
+                int most = CodeResultBudget.Characters(server.Context);
+                if (await client.MeasureChat(profile, key, messages, options, server, ct) is { } now) most = Math.Min(most, Math.Max(400, (now.Context - now.Prompt) * 5 / 4));
+                var said = await Execute(call.Name, call.Arguments, session, switches, step, ct, most);
+                answer = CodeResultBudget.FitIn(call.Name, step.Failed ? "Failed" : "Completed", said, most);
+            }
             onStep(step);
             messages.Add(new("assistant", "") { ToolCalls = [call] });
             messages.Add(new("tool", answer.Length == 0 ? "(empty)" : answer) { ToolCallId = call.Id });

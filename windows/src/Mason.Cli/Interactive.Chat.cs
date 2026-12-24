@@ -214,10 +214,9 @@ internal sealed partial class Interactive
         var printer = new LivePrinter();
         var clock = Stopwatch.StartNew(); bool stopping = false;
         Term.Cursor(false);
-        ChatServerInfo server; ChatPreparedRequest prepared;
+        ChatServerInfo server; ChatPreparedRequest prepared; string note = "";
         try
         {
-            string note = "";
             var preparing = Task.Run(async () =>
             {
                 var found = await client.ChatServer(profile!, key, cancellation.Token);
@@ -235,8 +234,13 @@ internal sealed partial class Interactive
         }
         catch { Term.Status(""); Term.Cursor(true); run = null; throw; }
         library.Keep(chat);
-        if (prepared.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
-        if (prepared.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + prepared.Notice));
+        void Take(ChatPreparedRequest request)
+        {
+            note = ""; chat.CompactionStatus = request.Notice;
+            if (request.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
+            if (request.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + request.Notice));
+        }
+        Take(prepared);
         if (!ChatTools.Supported(server) && ChatTools.Offered(host, chat.Tools).Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + ChatTools.Unsupported + " This message is sent without tools."));
         var user = new ChatTurn { Text = input, RequestText = content, Attachments = attached };
         var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = profile!.DisplayName, BudgetSummary = prepared.Plan.Summary };
@@ -253,11 +257,20 @@ internal sealed partial class Interactive
             lock (chatApprovals) chatApprovals.Enqueue((request, reply));
             return reply.Task;
         });
-        var work = Task.Run(() => ChatTools.Run(client, profile, key, prepared.Messages, prepared.Plan.Output, chat.MaxTokens, options, server, chat.Tools, tools,
+        // A prompt the server finds too long is prepared once more. The loop below takes it over: it alone saves and prints.
+        TaskCompletionSource? again = null;
+        async Task<ChatPreparedRequest> Shorter(CodePromptRefusal? refusal, IReadOnlyList<AiMessage> added)
+        {
+            var next = await prepared.Shorter!(refusal, added, cancellation.Token); var taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (text) { prepared = next; again = taken; }
+            await taken.Task.WaitAsync(cancellation.Token); return next;
+        }
+        var (first, plan) = (prepared.Messages, prepared.Plan);
+        var work = Task.Run(() => ChatTools.Run(client, profile, key, first, plan.Output, chat.MaxTokens, options, server, chat.Tools, tools,
             step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Enqueue(step); } live.ToolFinished(step.Failed, step.Label); },
             chunk => { lock (text) text.Append(chunk); live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
             () => { }, cancellation.Token,
-            name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }));
+            name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }, Shorter));
         try
         {
             while (!work.IsCompleted)
@@ -269,7 +282,9 @@ internal sealed partial class Interactive
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 var snapshot = live.Snapshot();
                 printer.Pump(snapshot);
-                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(snapshot, "Waiting for the model") + "  ·  Esc to stop");
+                TaskCompletionSource? shortened; lock (text) (shortened, again) = (again, null);
+                if (shortened != null) { Term.Status(""); Take(prepared); shortened.SetResult(); }
+                Term.Status(!Typed.Empty ? TypedLine(Later) : printer.Status(snapshot, "Waiting for the model") + (note.Length > 0 ? "  ·  " + note : "  ·  Esc to stop"));
                 await Task.Delay(33);
             }
         }
@@ -277,7 +292,7 @@ internal sealed partial class Interactive
         try
         {
             var result = await work;
-            var feedback = ChatCompletionFeedback.From(result, prepared.Plan);
+            var feedback = ChatCompletionFeedback.From(result, prepared.Plan); answer.BudgetSummary = prepared.Plan.Summary;
             answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.PerformanceSummary;
         }
         catch (Exception error) when (error is not OutOfMemoryException)

@@ -11,6 +11,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     public string ModelName { get; set; } = "";
     /// <summary>What the model hears when it asks to create the open project folder itself.</summary>
     public const string RootDirectoryGuidance = "'.' is the open project folder, so there is nothing to create. Create the requested files now with write_file and bare names such as index.html.";
+    /// <summary>How long one message can be, in characters.</summary>
+    public const int MessageLimit = 16_000;
     /// <summary>The request text <see cref="Continue"/> sends, so the same request resumes.</summary>
     public const string ContinueRequest = "Continue from where you paused.";
     /// <summary>agent-loop.md §17: said under a closing answer the model ran out of room for.</summary>
@@ -299,16 +301,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         input=input?.ReplaceLineEndings("\n")??"";
         bool newTask=input?.StartsWith("/new ",StringComparison.OrdinalIgnoreCase)==true;
         if(newTask)input=input![5..].Trim();
-        // The next message answers any open ask, so the panel on the message box goes away.
-        session.Ask=null;
         var modelRequest=CodeCustomization.Prepare(store.SettingsRoot,session,input!);
-        if (string.IsNullOrWhiteSpace(input) || input.Length > 16_000) throw new ArgumentException("Describe a change in 1–16,000 characters.");
+        if (string.IsNullOrWhiteSpace(input)) throw new ArgumentException("Describe a change in 1–16,000 characters.");
+        if (input.Length > MessageLimit) throw new ArgumentException($"A message has at most {MessageLimit:N0} characters, and this one has {input.Length:N0}. Put the long part in a file and name the file instead.");
         if (session.Mode is not ("build" or "ask")) throw new ArgumentException("Choose Build or Ask mode.");
         if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("This session already has an active run.");
         if (!Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell)) throw new ArgumentException("Choose a supported permission mode and shell.");
         if(session.ActionLimit is <1 or >CodeSession.MaxActionLimit)throw new ArgumentException($"Choose a step limit from 1 to {CodeSession.MaxActionLimit} responses, or no limit.");
         if(session.Mode=="build"&&session.Permission >= CodePermission.Auto&&(CodePaths.Contains(session.Workspace,AppContext.BaseDirectory)||CodePaths.Contains(session.Workspace,store.Root)||CodePaths.Contains(session.Workspace,store.SettingsRoot)))
             throw new UnauthorizedAccessException("Auto workspace cannot contain the harness binaries or session store. Select a project outside those protected locations.");
+        // This message answers any open ask, so the panel on the message box goes away.
+        session.Ask=null;
         var scope = new CodeWorkspace(session.Workspace) { Trusted = CodeTrust.Trusted(store.SettingsRoot, session.Workspace) };
         // review-fixes.md §3: what the commit after the run may hold depends on what the request finds, before any hook of it runs.
         // A message sent while the last request worked goes on with it, as Continue does.

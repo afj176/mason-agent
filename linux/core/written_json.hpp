@@ -23,6 +23,8 @@ struct WrittenJson {
     /// What the model reads for a call the reply stopped inside of (§6). It is not run.
     static constexpr const char* kCutCall =
         "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts: for a long file, write the first part with write_file, then add the rest with edit_file.";
+    /// The same in Chat, which writes no files.
+    static constexpr const char* kCutChatCall = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts.";
 
     /// Whether the call it holds may run. A reply that stopped at its length limit closed nothing itself, so a call that
     /// needed any completion was cut there.

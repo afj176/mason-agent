@@ -1457,9 +1457,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         }
     }
     const std::string input = resuming ? session.turns.back().request : review::request(request, session.comments);
-    if (input.empty() || utf8_length(input) > 16000) {
+    if (const size_t length = utf8_length(input); input.empty() || length > 16000) {
         session.state = "Failed";
-        session.detail = "Describe a request in 1–16,000 characters.";
+        session.detail = input.empty() ? "Describe a request in 1–16,000 characters."
+                                       : "A message has at most 16,000 characters, and this one has " + grouped_text(static_cast<long long>(length)) + ". Put the long part in a file and name the file instead.";
         end_run(session, "failed", false);
         return;
     }

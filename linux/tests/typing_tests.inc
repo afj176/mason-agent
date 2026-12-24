@@ -102,3 +102,13 @@ static void test_typing_shown() {
     CHECK(end.size() == 9);
     CHECK(end.back().back() == 'z');
 }
+
+static void test_typing_too_long() {
+    Sandbox box;
+    SessionStore store(box.home);
+    Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
+    QwenModel model;
+    Agent(store, model, nullptr, [](const AgentEvent&) {}).run(session, std::string(17000, 'a'));
+    CHECK(session.state == "Failed" && session.turns.empty() && model.seen.empty());
+    CHECK(session.detail == "A message has at most 16,000 characters, and this one has 17,000. Put the long part in a file and name the file instead.");
+}

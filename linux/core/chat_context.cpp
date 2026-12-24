@@ -146,8 +146,17 @@ long long ChatContext::estimate(size_t from, const ChatSummary* summary) const {
 
 int ChatContext::size(size_t from, const ChatSummary* summary) const { return static_cast<int>(std::min(1e9, std::round(static_cast<double>(estimate(from, summary)) * scale_))); }
 
+/// What a prompt leaves for the answer: as much as the chat allows one to take, up to a quarter of the context. With a limit
+/// as large as the context nothing that was said before would fit.
+int ChatContext::answer_room() const { return std::max(1, std::min(chat_.max_tokens, window_ / 4)); }
+
+int ChatContext::answer_limit() const {
+    if (chat_.max_tokens <= 0 || window_ <= 0) return std::max(0, chat_.max_tokens);
+    return std::max(answer_room(), std::min(chat_.max_tokens, window_ - size(from_, remembered())));
+}
+
 /// Whether a prompt leaves room for the answer.
-bool ChatContext::fits(long long tokens) const { return window_ <= 0 || tokens + std::max(1, chat_.max_tokens) <= window_; }
+bool ChatContext::fits(long long tokens) const { return window_ <= 0 || tokens + answer_room() <= window_; }
 
 bool ChatContext::under(long long tokens, int percent) const { return window_ <= 0 || (fits(tokens) && tokens * 100 < static_cast<long long>(window_) * percent); }
 
@@ -163,11 +172,12 @@ bool ChatContext::join() {
 void ChatContext::counted(int tokens) {
     chat_.prompt_tokens = tokens;
     chat_.prompt_estimate = static_cast<int>(std::min<long long>(estimate(from_, remembered()), 1 << 30));
+    measured();
 }
 
 std::string ChatContext::result(const std::string& tool, const std::string& text) const {
     size_t most = result_budget::characters(window_);
-    if (window_ > 0) most = std::min(most, static_cast<size_t>(std::max(400LL, (window_ - static_cast<long long>(size(from_, remembered()))) * 5 / 4)));
+    if (window_ > 0) most = std::min(most, static_cast<size_t>(std::max(400LL, (window_ - answer_room() - static_cast<long long>(size(from_, remembered()))) * 5 / 4)));
     return result_budget::fit_in(tool, text, most);
 }
 
@@ -246,7 +256,8 @@ std::string ChatContext::known_summary(const std::vector<size_t>& starts) {
     return kDidNotFit;
 }
 
-/// What the next prompt takes: the server's count of the last one, and an estimate of what came since.
+/// What the next prompt takes: the server's count of the last one, and an estimate of what came since. Later sizes are
+/// reckoned by that count too.
 int ChatContext::measured() {
     const double guess = std::max(1.0, static_cast<double>(estimate(from_, remembered())));
     if (chat_.prompt_tokens <= 0) return size(from_, remembered());
@@ -279,12 +290,17 @@ std::string ChatContext::unmeasured(const std::vector<size_t>& starts) {
 }
 
 std::string ChatContext::refused(const prompt_size::Refusal& refusal) {
-    const int sent = static_cast<int>(std::min<long long>(estimate(from_, remembered()), 1 << 30));
+    const int sent = static_cast<int>(std::min<long long>(estimate(from_, remembered()), 1 << 30)), limit = answer_limit();
     const bool alone = from_ >= exchanges().back() && !remembers_;
     window_ = refusal.window > 0 ? refusal.window : window_ > 0 ? window_ : std::max(256, sent / 2);
+    // Some servers want room for all that the answer may take. By their count of the prompt it may be less than was asked
+    // for. Without such a limit a prompt that was turned down is at least as long as the context.
+    const bool beside = limit > 0 && refusal.prompt > 0;
+    counted(beside || refusal.prompt > window_ ? refusal.prompt : std::max(sent, window_));
+    if (beside && fits(refusal.prompt) && answer_limit() < limit) return "";
     if (alone) {
         // Two messages that were joined may fit one by one.
-        if (!joined_ || chat_.messages.back().role != "user") return kTooLong;
+        if (!joined_ || chat_.messages.back().role != "user") return chat_.max_tokens > 0 ? kTooLongWithLimit : kTooLong;
         chat_.messages.back() = std::move(joined_->first);
         chat_.messages.push_back(std::move(joined_->second));
         joined_.reset();
@@ -292,8 +308,6 @@ std::string ChatContext::refused(const prompt_size::Refusal& refusal) {
         return "";
     }
     if (!chat_.automatic_compaction) return compaction::kChatFullMessage;
-    chat_.prompt_tokens = refusal.prompt > 0 ? refusal.prompt : std::max(sent, window_);
-    chat_.prompt_estimate = sent;
     if (++refusals_ == 1) prepare();
     else send_alone();
     return "";

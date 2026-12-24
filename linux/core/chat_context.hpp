@@ -25,6 +25,7 @@ public:
     static constexpr const char* kNoSummary = "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation.";
     /// Why a message was not sent.
     static constexpr const char* kTooLong = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, or load a larger context. Nothing was removed.";
+    static constexpr const char* kTooLongWithLimit = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, leave the answer's length to the server, or load a larger context. Nothing was removed.";
     /// The longest message a chat takes, in bytes, and with kUnknownMessages what is sent at most to a server that does not
     /// say how large its context is.
     static constexpr size_t kMostText = 4 * 1024 * 1024;
@@ -41,15 +42,18 @@ public:
     void prepare();
     /// The messages for the model.
     std::vector<ChatMessage> request() const;
+    /// The most tokens the answer to `request` may take: as many as the chat allows, or what the prompt leaves of the
+    /// context when that is less. 0: the server decides.
+    int answer_limit() const;
     /// Takes in the server's count of the prompt that was just answered.
     void counted(int tokens);
     /// The server refused the prompt as larger than its context. The message is prepared once more with the server's own
-    /// measure; when that is refused too, it goes without the earlier ones. Returns why it cannot be sent at all, or an
-    /// empty text when it is to be asked again.
+    /// measure; when that is refused too, it goes without the earlier ones. A prompt that fits beside a shorter answer is
+    /// asked again as it is. Returns why it cannot be sent at all, or an empty text when it is to be asked again.
     std::string refused(const prompt_size::Refusal& refusal);
     /// The server takes no tools, so they need no room.
     void without_tools() { tools_ = 0; }
-    /// A tool's result as the model reads it: at most half of the room that is left.
+    /// A tool's result as the model reads it: at most half of what the prompt and the answer leave.
     std::string result(const std::string& tool, const std::string& text) const;
 
     /// The user's own words in the messages before `through`, oldest first, up to this many characters. The newest have
@@ -68,6 +72,7 @@ private:
     const ChatSummary* remembered() const;
     long long estimate(size_t from, const ChatSummary* summary) const;
     int size(size_t from, const ChatSummary* summary) const;
+    int answer_room() const;
     bool fits(long long tokens) const;
     bool under(long long tokens, int percent) const;
     std::string summarize(size_t first, size_t through, const std::string& prior, int longest);

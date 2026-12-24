@@ -1,6 +1,7 @@
 ﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Mason.Code;
 
 namespace Mason;
 
@@ -70,79 +71,157 @@ public static class ChatCompactionHistory
         }
         return null;
     }
+    /// <summary>The line over the message box when the model does not read all of the conversation as it stands here: what was left
+    /// out of the last message sent, or how many messages a summary stands for. Empty when it reads everything.</summary>
+    public static string Note(ChatConversation conversation)
+    {
+        // An earlier version kept other texts in the same place: why a summary had not been used.
+        if (conversation.CompactionStatus.EndsWith(ChatCompactor.Stay, StringComparison.Ordinal)) return conversation.CompactionStatus;
+        return Active(conversation) is not { } summary ? "" : summary.Written ? $"The {summary.CoveredMessages:N0} oldest messages are summarized for the model. {ChatCompactor.Stay}" : ChatCompactor.NoSummary;
+    }
 }
 
-public sealed record ChatPreparedRequest(AiMessage[] Messages, ChatBudgetPlan Plan, ChatCompactionSnapshot? Summary, string Notice = "");
+public sealed record ChatPreparedRequest(AiMessage[] Messages, ChatBudgetPlan Plan, ChatCompactionSnapshot? Summary, string Notice = "")
+{
+    /// <summary>Prepares the message once more when the prompt turned out longer than the context: with the sizes the server named,
+    /// or with Mason's own count when what the tools have added since fills it. Throws the reason when nothing before the
+    /// message is left to give way.</summary>
+    public Func<CodePromptRefusal?, IReadOnlyList<AiMessage>, CancellationToken, Task<ChatPreparedRequest>>? Shorter { get; init; }
+}
 /// <summary>Keeps a long conversation within the model's context: the older messages become a summary with the user's own words
 /// beside it, written in one request at most for each message sent. When that is not enough the oldest messages are left
 /// out, so a message that fits by itself is always sent. Nothing is removed from the conversation.</summary>
 public static class ChatCompactor
 {
     /// <summary>The same share of the context as in a coding session (docs/design/review-fixes.md §9).</summary>
-    public const int TriggerPercent = Mason.Code.CodeContext.TriggerPercent;
+    public const int TriggerPercent = CodeContext.TriggerPercent;
     /// <summary>What is sent at most, with <see cref="LocalAiClient.ChatTextLimit"/>, to a server that does not say how large its context is.</summary>
     public const int UnknownContextMessages = 400;
     /// <summary>The newest exchanges, which stay as they are.</summary>
     const int Recent = 2;
     /// <summary>The share the newest exchange may fill, so that a long one is still there for the next question.</summary>
-    const int FullPercent = 90;
+    public const int FullPercent = 90;
+    /// <summary>The room kept for the answer: the limit the user chose, and never more than a quarter of the context. So a chat is
+    /// shortened at three quarters of it, whatever the limit is.</summary>
+    static int Room(int? limit, int context) => Math.Max(1, Math.Min(limit ?? 1, context / 4));
+    static bool Fits(ChatTokenBudget count, int? limit) => count.Fits(Room(limit, count.Context));
+    /// <summary>Whether a prompt takes less than this share of the context and leaves the answer its room.</summary>
+    public static bool Under(ChatTokenBudget count, int? limit, int percent, int more = 0) =>
+        Fits(count with { Prompt = count.Prompt + more }, limit) && (count.Prompt + (long)more) * 100 < (long)count.Context * percent;
+    /// <summary>How long the answer to this prompt may be: what the user chose, or what is left when that is less.</summary>
+    static int? Limit(int? chosen, ChatTokenBudget? count) => chosen is int most && count != null ? Math.Min(most, Math.Max(Room(chosen, count.Context), count.Available)) : chosen;
     /// <summary>False for text longer than any context, which is not worth counting.</summary>
     public static bool Countable(IReadOnlyList<AiMessage> messages) => messages.Sum(m => (long)m.Content.Length) <= LocalAiClient.ChatTextLimit;
+    /// <summary>How each note about messages the model did not get ends.</summary>
+    internal const string Stay = "They stay in the conversation.";
+    const string DidNotFit = "The earlier messages did not fit beside this one, so it was sent without them. " + Stay;
+    internal const string NoSummary = "The model wrote no summary of the older messages, so it got only what you wrote in them. " + Stay;
+    const string Off = "Chat context is full and automatic compaction is off. Originals are retained; start a new chat or load a larger context.";
+    static string TooLong(ChatConversation conversation) => "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, " +
+        (conversation.MaxTokens == null ? "" : "choose Automatic output, ") + "or load a larger context. Nothing was removed.";
 
-    static ChatBudgetPlan Plan(int? output, ChatGenerationOptions options, ChatServerInfo server, ChatTokenBudget? measured)
+    /// <summary>What a request takes on a server that counts nothing: about four bytes a token.</summary>
+    static ChatTokenBudget Estimate(IReadOnlyList<AiMessage> request) => new((int)(request.Sum(m => (long)Encoding.UTF8.GetByteCount(m.Content)) / 4), 0, 1);
+    /// <summary>A prompt that turned out longer than the context: what the server said when it was the server that found it, the
+    /// request without what the tools added since, whether a summary was asked for already, how often the server refused, and
+    /// what it said of its sizes until now.</summary>
+    sealed record Refused(CodePromptRefusal? Said, AiMessage[] Request, IReadOnlyList<AiMessage> Added, bool Asked, int Times, int? Window, double Scale);
+
+    static ChatBudgetPlan Plan(int? chosen, ChatGenerationOptions options, ChatServerInfo server, ChatTokenBudget? count, bool real)
     {
-        var plan = ChatBudgetPlan.Resolve(output, options, server.Llama && server.Reasoning, measured?.Prompt, measured?.Context, measured?.DecoderContext);
+        var (limit, measured) = (Limit(chosen, count), real ? count : null);
+        var plan = ChatBudgetPlan.Resolve(limit, options, server.Llama && server.Reasoning, measured?.Prompt, measured?.Context, measured?.DecoderContext);
         options.EffectiveReasoningBudget = plan.Reasoning;
-        return plan;
+        return limit == chosen ? plan : plan with { Automatic = true };
     }
 
     /// <param name="root">Mason's data folder, for the tools this conversation offers: they take room too.</param>
-    public static async Task<ChatPreparedRequest> Prepare(LocalAiClient client, AiEndpointProfile profile, string key, ChatConversation conversation,
-        string input, int before, ChatGenerationOptions options, ChatServerInfo server, string root, Action<string> progress, CancellationToken ct)
+    public static Task<ChatPreparedRequest> Prepare(LocalAiClient client, AiEndpointProfile profile, string key, ChatConversation conversation,
+        string input, int before, ChatGenerationOptions options, ChatServerInfo server, string root, Action<string> progress, CancellationToken ct) =>
+        Prepare(client, profile, key, conversation, input, before, options, server, root, progress, null, ct);
+    static async Task<ChatPreparedRequest> Prepare(LocalAiClient client, AiEndpointProfile profile, string key, ChatConversation conversation,
+        string input, int before, ChatGenerationOptions options, ChatServerInfo server, string root, Action<string> progress, Refused? refused, CancellationToken ct)
     {
+        if (Encoding.UTF8.GetByteCount(input) > LocalAiClient.ChatTextLimit) throw new ArgumentException("That message is too long for a chat.");
         if (server.DecoderContext is int decoder && conversation.MaxTokens > decoder)
             throw new ArgumentException($"The separate decoder permits {decoder:N0} output tokens. Choose Automatic or a smaller output limit; summarizing input cannot increase decoder capacity.");
-        Task<ChatTokenBudget?> Count(AiMessage[] request) => client.MeasureChat(profile, key, ChatTools.Offer(request, options, server, root, conversation.Tools), options, server, ct);
+        int? window = refused == null ? server.Context : refused.Window; double scale = refused?.Scale ?? 1; bool asked = refused?.Asked == true;
+        // Only what the server counts can say that a message doesn't fit. After an estimate it is sent, and the server decides.
+        bool exact = server.ExactContext && refused is null or { Times: 0 };
+        async Task<ChatTokenBudget> Measure(IReadOnlyList<AiMessage> request, ChatGenerationOptions with) =>
+            await client.MeasureChat(profile, key, request, with, server, ct) ?? Estimate(request);
+        // After a refusal what Mason counts is put right with what the server said.
+        ChatTokenBudget Known(ChatTokenBudget count) => count with { Prompt = (int)(count.Prompt * scale), Context = window!.Value };
+        IReadOnlyList<AiMessage> Offered(AiMessage[] request) => ChatTools.Offer(refused == null ? request : [.. request, .. refused.Added], options, server, root, conversation.Tools);
+        async Task<ChatTokenBudget> Count(AiMessage[] request) => Known(await Measure(Offered(request), options));
         ChatPreparedRequest Ready(AiMessage[] request, ChatTokenBudget? count, ChatCompactionSnapshot? summary = null, string notice = "")
         {
             LocalAiClient.ValidateChatMessages(request);
-            var plan = Plan(conversation.MaxTokens, options, server, count);
+            var plan = Plan(conversation.MaxTokens, options, server, count, exact || server.ExactContext && Fits(count!));
             _ = options.Body(profile, request, plan.Output, server.Llama, server.RestrictedTextAdapter);
-            return new(request, plan, summary, notice);
+            return new(request, plan, summary, notice)
+            {
+                Shorter = (said, added, stop) => Prepare(client, profile, key, conversation, input, before, options, server, root, progress,
+                    new(said, request, added, asked, (refused?.Times ?? 0) + (said == null ? 0 : 1), window, scale), stop)
+            };
         }
-        bool Fits(ChatTokenBudget count) => count.Fits(conversation.MaxTokens ?? 1);
-        bool Under(ChatTokenBudget count, int percent, int more = 0) => Fits(count with { Prompt = count.Prompt + more }) && (count.Prompt + (long)more) * 100 < (long)count.Context * percent;
+        bool Fits(ChatTokenBudget count) => ChatCompactor.Fits(count, conversation.MaxTokens);
+        bool Under(ChatTokenBudget count, int percent, int more = 0) => ChatCompactor.Under(count, conversation.MaxTokens, percent, more);
 
         var messages = ChatRequests.BuildRaw(conversation, input, before);
         var pairs = ChatCompactionHistory.Pairs(conversation, before);
         AiMessage[] Newest(int count, ChatCompactionSnapshot? memory) => ChatRequests.BuildRaw(conversation, input, before, memory, count == 0 ? before : pairs[^count].EndIndex - 1);
         bool shortens = conversation.AutomaticCompaction && pairs.Count > 0;
-        if (!server.ExactContext) return Unmeasured();
+        var alone = Newest(0, null);
+        if (refused != null)
+        {
+            if (refused.Request.SequenceEqual(alone)) throw new ArgumentException(TooLong(conversation));
+            if (!shortens) throw new ArgumentException(Off);
+            if (refused.Said is { } said)
+            {
+                int sent = (await Measure(Offered(refused.Request), options)).Prompt;
+                window = said.Window ?? window ?? Math.Max(256, sent / 2);
+                scale = Math.Clamp((double)(said.Prompt ?? Math.Max(sent, window.Value) + 1) / Math.Max(1, sent), 0.5, 4);
+                if (refused.Times > 1) return Ready(alone, await Count(alone), null, DidNotFit);
+            }
+        }
+        else if (window == null && !exact) return Unmeasured();
         var measured = shortens && !Countable(messages) ? null : await Count(messages);
+        if (exact && !shortens && !Fits(measured!)) throw new ArgumentException(pairs.Count == 0 ? TooLong(conversation) : Off);
         if (!shortens || measured != null && Under(measured, TriggerPercent)) return Ready(messages, measured);
 
         progress("Compacting older messages… Originals stay in the conversation.");
-        var alone = Newest(0, null); var least = await Count(alone);
-        if (!Fits(least!))
-            throw new ArgumentException("The current message, attachments or custom output limit cannot fit even without older history. Shorten the message, use Automatic output or load a larger context. Nothing was summarized or removed.");
-        int context = least!.Context, longest = Math.Min(Math.Clamp(context / 8, 128, 3000), least.DecoderContext ?? int.MaxValue), room = longest + context / 16;
+        var least = await Count(alone); var active = ChatCompactionHistory.Active(conversation, before);
+        if (exact && !Fits(least)) throw new ArgumentException(TooLong(conversation));
+        if (asked)
+        {
+            // One summary for each message at most. As many of the exchanges after it go along as fit.
+            for (int kept = active == null ? -1 : pairs.Count - active.CoveredMessages / 2; kept >= 0; kept--)
+            {
+                var some = Newest(kept, active); var takes = await Count(some);
+                if (Under(takes, FullPercent)) return Ready(some, takes, null, Told(active!, kept));
+            }
+            return Ready(alone, least, null, DidNotFit);
+        }
+        int context = least.Context, longest = Math.Min(Math.Clamp(context / 8, 128, 3000), least.DecoderContext ?? int.MaxValue), room = longest + context / 16;
         int keep = Math.Min(Recent, pairs.Count);
         for (; keep > 0; keep--)
         {
             var recent = Newest(keep, null); var count = await Count(recent);
-            if (!Under(count!, keep == 1 ? FullPercent : TriggerPercent, keep == pairs.Count ? 0 : room)) continue;
+            if (!Under(count, keep == 1 ? FullPercent : TriggerPercent, keep == pairs.Count ? 0 : room)) continue;
             if (keep == pairs.Count) return Ready(recent, count);
             break;
         }
         if (keep == 0 && !Under(least, FullPercent, room))
-            return Ready(alone, least, null, "This message fills most of the context, so it was sent without the earlier ones. They stay in the conversation.");
+            return Ready(alone, least, null, "This message fills most of the context, so it was sent without the earlier ones. " + Stay);
 
-        int through = pairs.Count - keep; var active = ChatCompactionHistory.Active(conversation, before);
+        int through = pairs.Count - keep;
         int covered = active == null ? 0 : active.CoveredMessages / 2;
         if (active != null && covered == through && measured != null && Under(measured, FullPercent)) return Ready(messages, measured);
         // A summary that is missing, or that no longer leaves room, is written again from the first message.
-        bool afresh = active == null || !active.Written || covered >= through;
-        var written = await Summarize(client, profile, key, pairs.Take(through).Skip(afresh ? 0 : covered).ToList(), active is { Written: true } ? active.Summary : "", longest, context, options, server, progress, ct);
+        bool afresh = active == null || !active.Written || covered >= through; asked = true;
+        var written = await Summarize(client, profile, key, pairs.Take(through).Skip(afresh ? 0 : covered).ToList(), active is { Written: true } ? active.Summary : "", longest, context, options, server,
+            async (request, with) => Known(await Measure(request, with)), progress, ct);
         var letters = measured is { Prompt: > 0 } ? Math.Clamp((double)messages.Sum(m => (long)m.Content.Length) / measured.Prompt, 1, 6) : 4;
         var snapshot = new ChatCompactionSnapshot
         {
@@ -152,10 +231,14 @@ public static class ChatCompactor
             BeforeTokens = measured?.Prompt, ContextTokens = context, Model = profile.DisplayName
         };
         var shortened = Newest(keep, snapshot); var after = await Count(shortened);
-        while (keep > 0 && !Under(after!, FullPercent)) after = await Count(shortened = Newest(--keep, snapshot));
-        if (!Fits(after!)) return Ready(alone, least, null, "The earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation.");
-        snapshot.AfterTokens = after!.Prompt; snapshot.Validate();
-        return Ready(shortened, after, snapshot, written.Length > 0 ? "" : "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation.");
+        while (keep > 0 && !Under(after, FullPercent)) after = await Count(shortened = Newest(--keep, snapshot));
+        if (!Fits(after)) return Ready(alone, least, null, DidNotFit);
+        snapshot.AfterTokens = after.Prompt; snapshot.Validate();
+        return Ready(shortened, after, snapshot, Told(snapshot, keep));
+
+        // What the user is told when the conversation goes on with this summary and so many exchanges after it.
+        string Told(ChatCompactionSnapshot memory, int kept) => !memory.Written ? NoSummary
+            : kept < pairs.Count - memory.CoveredMessages / 2 ? "Some earlier messages did not fit beside this one, so it was sent without them. " + Stay : "";
 
         ChatPreparedRequest Unmeasured()
         {
@@ -164,13 +247,13 @@ public static class ChatCompactor
             while (kept < pairs.Count && kept * 2 + 4 <= UnknownContextMessages &&
                 (letters -= pairs[^(kept + 1)].Assistant.Text.Length + Math.Max(pairs[^(kept + 1)].User.Text.Length, pairs[^(kept + 1)].User.RequestText.Length)) >= 0) kept++;
             if (!shortens || kept == pairs.Count) return Ready(messages, null);
-            return Ready(Newest(kept, null), null, null, $"This connection does not say how large its context is, so Mason sends at most {UnknownContextMessages} messages or 4 million characters. The {(pairs.Count - kept) * 2:N0} oldest messages were not sent. They stay in the conversation.");
+            return Ready(Newest(kept, null), null, null, $"This connection does not say how large its context is, so Mason sends at most {UnknownContextMessages} messages or 4 million characters. The {(pairs.Count - kept) * 2:N0} oldest messages were not sent. {Stay}");
         }
     }
 
     /// <summary>One request for the memory of older messages; empty when the model writes none.</summary>
     static async Task<string> Summarize(LocalAiClient client, AiEndpointProfile profile, string key, List<ChatHistoryPair> pairs, string prior, int longest, int context,
-        ChatGenerationOptions chosen, ChatServerInfo server, Action<string> progress, CancellationToken ct)
+        ChatGenerationOptions chosen, ChatServerInfo server, Func<AiMessage[], ChatGenerationOptions, Task<ChatTokenBudget>> count, Action<string> progress, CancellationToken ct)
     {
         var options = new ChatGenerationOptions { Reasoning = server.Reasoning ? "off" : "default", Temperature = 0, TimeoutMinutes = chosen.TimeoutMinutes, Silence = chosen.Silence };
         prior = ChatRetention.Clipped(prior, Math.Max(400, context));
@@ -194,7 +277,7 @@ public static class ChatCompactor
 
         async Task<bool> Holds(AiMessage[] candidate)
         {
-            if (!Countable(candidate) || !(await client.MeasureChat(profile, key, candidate, options, server, ct))!.Fits(longest)) return false;
+            if (!Countable(candidate) || !(await count(candidate, options)).Fits(longest)) return false;
             request = candidate; return true;
         }
     }

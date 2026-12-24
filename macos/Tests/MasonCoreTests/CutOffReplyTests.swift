@@ -161,7 +161,8 @@ final class CutOffReplyTests: XCTestCase {
             XCTAssertTrue(web.requested.isEmpty && web.sent.isEmpty, "half a question is not looked up: " + how)
             XCTAssertEqual(steps.map(\.outcome), ["not run · the reply was cut off"], how)
             XCTAssertEqual(steps.map(\.state), [.failed], how)
-            XCTAssertTrue(model.seen.count == 2 && model.seen[1].contains { $0.role == "tool" && $0.content.contains(Self.words) }, "the model reads why: " + how)
+            let why = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts."
+            XCTAssertTrue(model.seen.count == 2 && model.seen[1].contains { $0.role == "tool" && $0.content.hasSuffix(why) }, "the model reads why: " + how)
             XCTAssertEqual(chat.messages.last?.content, "I could not search.", how)
             XCTAssertFalse(chat.messages.contains { ($0.content + ($0.toolCalls ?? []).map(\.arguments).joined()).contains("rain in Ber") }, "nor kept: " + how)
         }

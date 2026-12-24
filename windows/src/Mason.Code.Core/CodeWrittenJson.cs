@@ -153,5 +153,7 @@ public readonly record struct CodeWrittenJson(CodeWritten State, string Json, in
 /// <summary>A call the reply stopped inside of (docs/design/review-fixes.md §6): it is not run, and the model reads why.</summary>
 public sealed class CodeCutCallException() : InvalidOperationException(Words)
 {
+    /// <summary>In Chat, which writes no files.</summary>
+    public const string InChat = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts.";
     public const string Words = "The reply reached its length limit in the middle of this call, so nothing was run. Send it again in smaller parts: for a long file, write the first part with write_file, then add the rest with edit_file.";
 }

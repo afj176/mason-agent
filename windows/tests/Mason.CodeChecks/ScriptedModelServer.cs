@@ -16,6 +16,8 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
     public string Template { get; init; } = "plain";
     /// <summary>False: a server that is not llama.cpp, so it says nothing about its context and counts nothing.</summary>
     public bool Props { get; init; } = true;
+    /// <summary>The context such a server names in its list of models, when it does.</summary>
+    public int? Named { get; init; }
     /// <summary>The chat requests, in order, and what each said it was for (X-Mason-Purpose).</summary>
     public readonly List<JsonElement> Chats = [];
     public readonly List<string> Purposes = [];
@@ -34,7 +36,7 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
             case "/v1/chat/completions":
                 Chats.Add(body); Purposes.Add(request.Headers.TryGetValues("X-Mason-Purpose", out var purpose) ? purpose.First() : "");
                 return reply(body, Chats.Count - 1);
-            case "/v1/models": answer = new { data = new[] { new { id = Model } } }; break;
+            case "/v1/models": answer = new { data = new[] { new { id = Model, meta = new { n_ctx = Named } } } }; break;
             case "/props" when Props: answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools }, default_generation_settings = new { n_ctx = Context } }; break;
             case "/apply-template": answer = new { prompt = Rendered(body) + (Others > 0 && body.TryGetProperty("tools", out _) ? new string(' ', Others * 4) : "") }; break;
             case "/tokenize": answer = new { tokens = new int[body.GetProperty("content").GetString()!.Length / 4] }; break;

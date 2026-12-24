@@ -12,11 +12,13 @@ void test_prompt_size() {
     CHECK(sizes(turned_down(400, R"({"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":90000,"n_ctx":65536}})"), 90000, 65536));
     CHECK(sizes(turned_down(400, R"({"error":{"message":"request (90000 tokens) exceeds the available context size (65536 tokens), try increasing it"}})"), 90000, 65536));
     CHECK(sizes(turned_down(400, R"({"object":"error","message":"This model's maximum context length is 65,536 tokens. However, your request has 90,000 input tokens. Please reduce the length of the input messages."})"), 90000, 65536));
-    CHECK(sizes(turned_down(400, R"({"object":"error","message":"This model's maximum context length is 32,768 tokens. However, you requested 40,000 tokens (39,000 in the messages, 1,000 in the completion)."})"), 40000, 32768));
+    CHECK(sizes(turned_down(400, R"({"object":"error","message":"This model's maximum context length is 32,768 tokens. However, you requested 40,000 tokens (39,000 in the messages, 1,000 in the completion)."})"), 39000, 32768));
     CHECK(sizes(turned_down(400, "The input (90000 tokens) is longer than the model's context length (65536 tokens)."), 90000, 65536));
     CHECK(sizes(turned_down(400, "Input length (90000 tokens) exceeds the maximum allowed length (65536 tokens). Use a shorter input."), 90000, 65536));
     CHECK(sizes(turned_down(400, "Trying to keep the first 90000 tokens when context the overflows. However, the model is loaded with context length of only 65536 tokens, which is not enough."), 90000, 65536));
-    CHECK(sizes(turned_down(400, "'max_tokens' is too large: 8192. This model's maximum context length is 65536 tokens and your request has 60000 input tokens."), 0, 65536));
+    CHECK(sizes(turned_down(400, "'max_tokens' is too large: 8192. This model's maximum context length is 65536 tokens and your request has 60000 input tokens."), 60000, 65536));
+    CHECK(sizes(turned_down(400, "This model's maximum context length is 4097 tokens, however you requested 4500 tokens (500 in your prompt; 4000 for the completion)."), 500, 4097));
+    CHECK(sizes(turned_down(400, "Requested token count exceeds the model's maximum context length of 8192 tokens. You requested a total of 9000 tokens: 808 tokens from the input messages and 8192 tokens for the completion."), 808, 8192));
     CHECK(sizes(turned_down(413, R"({"error":"Prompt is too long for the context"})"), 0, 0));
     CHECK(sizes(turned_down(400, R"({"error":{"message":"exceeds the context","n_prompt_tokens":"many","n_ctx":-5}})"), 0, 0));
     CHECK(sizes(turned_down(400, R"({"error":{"message":"exceeds the context","n_prompt_tokens":-3,"n_ctx":8192}})"), 0, 8192));

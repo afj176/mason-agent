@@ -10576,6 +10576,7 @@ static void test_small_model_harness() {
 #include "linked_names_tests.inc"
 #include "waiting_summary_tests.inc"
 #include "chat_shortening_tests.inc"
+#include "chat_room_tests.inc"
 #include "saved_file_tests.inc"
 #include "unread_internet_tests.inc"
 #include "odd_reply_tests.inc"
@@ -10605,6 +10606,7 @@ int main(int argc, char** argv) {
         {"long chats: long messages", test_chat_long_messages}, {"long chats: large, small and unknown contexts", test_chat_other_contexts},
         {"long chats: pages the model reads", test_chat_pages_fit}, {"long chats: the request for a summary", test_chat_summary_request},
         {"long chats: what the user is told", test_chat_context_note}, {"long chats: the user's own words", test_chat_own_words},
+        {"long chats: the answer's room", test_chat_answer_room},
         {"long chats: saved by an earlier version", test_chat_of_an_earlier_version},
         {"visible text: a background run's question", test_background_question},
         {"sanitized export: what is a secret", test_sanitized_texts}, {"sanitized export: the copy", test_sanitized_copy}, {"sanitized export: a long session", test_sanitized_speed},
@@ -10619,7 +10621,7 @@ int main(int argc, char** argv) {
         {"saved files: an internet setting that can't be read", test_unread_internet},
         {"schedules: each on its own", test_schedules_alone}, {"schedules: a list that can't be read", test_unreadable_schedules},
         {"chat: mason chat has a chat of its own", test_chat_of_its_own},
-        {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown},
+        {"typing: characters, keys and pasted text", test_typing_presses}, {"typing: a question", test_typing_and_questions}, {"typing: what is shown", test_typing_shown}, {"typing: a message that is too long", test_typing_too_long},
         {"trust: the list of folders", test_trusted_folders}, {"trust: the first start", test_trust_first_start}, {"trust: folders Mason makes", test_trusted_copies}, {"trust: imports", test_imports},
         {"trust: a run nobody was asked about", test_untrusted_run}, {"trust: a workflow before a check", test_workflow_before_check}, {"trust: a milestone's check", test_milestone_rules}, {"trust: the project's server", test_project_server}, {"trust: exec", test_exec_left_out},
         {"sandbox: what stands in for missing files, and Git", test_stand_ins_and_git}, {"sandbox: what stands in, and the user's ignore file", test_stand_ins_and_the_users_ignore_file},

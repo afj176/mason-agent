@@ -113,8 +113,18 @@ public sealed partial class MainWindow
         var autoCompact = new ToggleSwitch { Header = "Automatic conversation compaction", OnContent = "Summarize older messages when context fills", OffContent = "Use full history without summaries" };
         var usageTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
         CancellationTokenSource? usageCancellation = null; int usageGeneration = 0;
+        // docs/design/review-fixes.md §9: a line over the message box says what the model does not get of the conversation. It is
+        // about the last answer, so it goes while a message is answered, and the lines about the model come before it.
+        var shortened = Muted("", 12); shortened.TextWrapping = TextWrapping.Wrap; shortened.Visibility = Visibility.Collapsed; AutomationProperties.SetLiveSetting(shortened, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        void ShowShortened()
+        {
+            var words = busy || held.In(conversation.Id) || chatModelLine.Visibility == Visibility.Visible ? "" : ChatCompactionHistory.Note(conversation);
+            if (shortened.Text != words) shortened.Text = words;
+            shortened.Visibility = words.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
         void SummaryIndicator()
         {
+            ShowShortened();
             var summary = ChatCompactionHistory.Active(conversation);
             reviewSummary.Visibility = summary == null ? Visibility.Collapsed : Visibility.Visible;
             compactionNote.Text = summary?.Description ?? (conversation.AutomaticCompaction ? $"Automatic compaction at {ChatCompactor.TriggerPercent}% · originals stay in the library" : "Automatic compaction off · full history is used");
@@ -127,7 +137,7 @@ public sealed partial class MainWindow
             usageTimer.Stop(); usageCancellation?.Cancel(); usageGeneration++; SummaryIndicator();
             if (busy) return;
             if (serverUnreachable) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · the selected model is not reachable; start it or choose another connection"; return; }
-            if (serverInfo?.ExactContext != true) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · this connection does not report exact prompt tokens; automatic compaction is unavailable" + (serverInfo?.RestrictedTextAdapter == true ? ". Restart the managed model to enable it." : ""); return; }
+            if (serverInfo?.ExactContext != true) { contextMeter.Value = 0; contextUsage.Text = "Context usage unavailable · this connection does not report exact prompt tokens" + (serverInfo?.RestrictedTextAdapter == true ? ". Restart the managed model to enable it." : ""); return; }
             contextUsage.Text = "Counting context…"; usageTimer.Start();
         }
         usageTimer.Tick += async (_, _) => await WindowWork.Run(async () =>
@@ -204,7 +214,7 @@ public sealed partial class MainWindow
         }
         var resetSettings = Button("Reset generation and use Automatic output", (_, _) => { conversation.Generation = new(); conversation.MaxTokens = null; LoadSettings(); SaveSoon(); });
         var options = new Flyout { Content = new ScrollViewer { Content = Stack(Text("Conversation settings", 21), contextStatus, system, tokens, automaticOutput, autoCompact,
-            Text("Compaction protects source-quoted facts and separately checks the digest for omissions and contradictions before use. A failed or uncertain check discards it; unchanged history is used if it fits, otherwise Send is blocked with recovery guidance. Review the validation record beside the context meter. Originals stay saved.", 12),
+            Text($"When a conversation fills {ChatCompactor.TriggerPercent}% of the model's context, the older messages are summarized for the model, with your own words beside the summary. If that isn't enough, the oldest are left out. A line over the message box says so, and every message stays in the conversation.", 12),
             Text("Automatic uses the shared window left after the exact prompt, or the independent output window for encoder–decoder models, with no fixed app output ceiling. Servers without exact token discovery manage their own Automatic output. Reasoning caps leave answer headroom; unused thinking space is available for the answer.", 12),
             new Expander { Header="Sampling & penalties", Content=sampling, HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
             new Expander { Header="Output & advanced", Content=Stack(answerSpace,jsonOutput,Stack2(stops,stopsReason),parseReasoning,timeoutChoice), HorizontalAlignment=HorizontalAlignment.Stretch, HorizontalContentAlignment=HorizontalAlignment.Stretch },
@@ -475,6 +485,7 @@ public sealed partial class MainWindow
             var profile = CurrentModel();
             var (gate, gateModel) = ModelGateFor(profile);
             showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate) && !message.IsReadOnly;
+            ShowShortened();
         }
         void ShowHeld()
         {
@@ -651,7 +662,7 @@ public sealed partial class MainWindow
             busy = !enabled; history.IsEnabled = historySearch.IsEnabled = newChat.IsEnabled = message.IsEnabled = attach.IsEnabled = settingsButton.IsEnabled = enabled;
             send.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
             foreach (var action in turnActions) action.IsEnabled = enabled;
-            ServerControls();
+            ServerControls(); ShowShortened();
         }
         // The box shows the message being edited, or the one being written.
         void ShowBox() { if (message.IsReadOnly) GiveBack(); if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
@@ -668,7 +679,7 @@ public sealed partial class MainWindow
             var input = (again?.Text ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
             var attached = (again?.Attachments ?? conversation.BoxAttachments).ToList();
             var replaced = again?.Id ?? conversation.Edit?.Turn; int before = conversation.Turns.FindIndex(t => t.Id == replaced); if (before < 0) before = conversation.Turns.Count;
-            AiMessage[] request; string content, key;
+            string content, key;
             try
             {
                 if (!double.IsNaN(tokens.Value) && (!double.IsFinite(tokens.Value) || tokens.Value != Math.Truncate(tokens.Value) || tokens.Value is < 1 or > int.MaxValue)) throw new ArgumentException("Use Automatic (blank) or a positive whole output-token limit in Conversation settings.");
@@ -676,14 +687,14 @@ public sealed partial class MainWindow
                 if(numeric.Any(n=>n.Box.SmallChange==1&&double.IsFinite(n.Box.Value)&&n.Box.Value!=Math.Truncate(n.Box.Value))||!double.IsFinite(timeoutChoice.Value)||timeoutChoice.Value!=Math.Truncate(timeoutChoice.Value))throw new ArgumentException("Top K, seed and timeout must be whole numbers.");
                 conversation.Generation.Validate();
                 conversation.MaxTokens = double.IsNaN(tokens.Value) ? null : (int)tokens.Value;
-                content = ChatRequests.UserContent(input, attached); request = ChatRequests.BuildRaw(conversation, content, before);
+                content = ChatRequests.UserContent(input, attached);
                 key = KeyOf(profile); conversation.ProfileId = profile.Id;
             }
             catch (Exception error) { state.Text = error.Message; return; }
             usageTimer.Stop(); usageCancellation?.Cancel(); usageGeneration++;
             using var answering = modelServing.Hold(profile.Id); // the model stays loaded until this answer ends
             using var cancellation = new CancellationTokenSource(); aiOperation = cancellation; Enabled(false); serverGeneration++;
-            using var client = new LocalAiClient(); ChatServerInfo verifiedServer; ChatBudgetPlan plan;
+            using var client = new LocalAiClient(); ChatServerInfo verifiedServer; ChatPreparedRequest prepared; var usage = contextUsage.Text;
             var generationOptions=JsonSerializer.Deserialize<ChatGenerationOptions>(JsonSerializer.Serialize(conversation.Generation))!;
             // live-runs.md: your message shows at once, with a "Getting ready · 1s" row while the model is checked and the
             // conversation measured. The thread above is not rebuilt; the rows below it update in place.
@@ -717,30 +728,35 @@ public sealed partial class MainWindow
                 frame.Stop(); transcript.Children.Remove(sent); transcript.Children.Remove(liveView.Panel);
                 state.Text = reason; aiOperation = null; Enabled(true); ShowBox(); QueueContextUsage();
             }
-            try
+            // The conversation keeps a summary made for this message, and the box shows how it was sent and what it takes.
+            void Take(ChatPreparedRequest next)
             {
-                verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
-                // The choice belongs to the conversation; a model without thinking controls answers the way it always does.
-                generationOptions.Reasoning=verifiedServer.Reasoning?CodeThinking.ForChat(generationOptions.Reasoning):"default";
-                var prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,Store.Root,
-                    note => OnUi(() => contextUsage.Text=note),cancellation.Token);
-                cancellation.Token.ThrowIfCancellationRequested();
-                plan=prepared.Plan; request=prepared.Messages;
-                conversation.CompactionStatus=prepared.Notice;
-                if(prepared.Summary is {} summary)
+                conversation.CompactionStatus=next.Notice;
+                if(next.Summary is {} summary)
                 {
                     conversation.Compactions.Add(summary);
                     try { library.Save(); }
                     catch { conversation.Compactions.Remove(summary); throw; }
                 }
                 SummaryIndicator();
-                budgetStatus.Text=plan.Summary;
-                if(plan.Prompt is int prompt && plan.Context is int context) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
+                budgetStatus.Text=next.Plan.Summary;
+                if(next.Plan is {Prompt: int prompt, Context: int context}) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
+                else contextUsage.Text=usage;
+            }
+            try
+            {
+                verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
+                // The choice belongs to the conversation; a model without thinking controls answers the way it always does.
+                generationOptions.Reasoning=verifiedServer.Reasoning?CodeThinking.ForChat(generationOptions.Reasoning):"default";
+                prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,Store.Root,
+                    note => OnUi(() => contextUsage.Text=note),cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                Take(prepared);
             }
             catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); return;}
             if (replacing) conversation.Turns.RemoveRange(before, conversation.Turns.Count - before);
             var user = pendingUser;
-            var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = plan.Summary };
+            var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = NameOf(profile), BudgetSummary = prepared.Plan.Summary };
             conversation.Turns.Add(user); conversation.Turns.Add(answer); conversation.Updated = DateTimeOffset.UtcNow;
             if (conversation.Title == "New conversation") conversation.Title = ChatConversation.TitleFrom(input);
             title.Text = conversation.Title;
@@ -762,12 +778,19 @@ public sealed partial class MainWindow
                     OnUi(() => shown.TrySetResult(ChatApproval(liveView.Panel, ask, token)));
                     return shown.Task.Unwrap();
                 });
-                var result = await ChatTools.Run(client, profile, key, request, plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
+                // A prompt the server finds too long is prepared once more.
+                async Task<ChatPreparedRequest> Shorter(CodePromptRefusal? refusal, IReadOnlyList<AiMessage> added)
+                {
+                    var next = await prepared.Shorter!(refusal, added, cancellation.Token); var taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    OnUi(() => { try { Take(next); prepared = next; answer.BudgetSummary = next.Plan.Summary; taken.SetResult(); } catch (Exception error) { taken.SetException(error); } });
+                    await taken.Task; return next;
+                }
+                var result = await ChatTools.Run(client, profile, key, prepared.Messages, prepared.Plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
                     step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Add(step); } live.ToolFinished(step.Failed, step.Label); },
                     chunk => { lock (text) { if (chunk.Length > 0) firstText ??= clock.Elapsed.TotalSeconds; text.Append(chunk); } live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
                     () => { }, cancellation.Token,
-                    name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); });
-                var feedback = ChatCompletionFeedback.From(result, plan);
+                    name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }, Shorter);
+                var feedback = ChatCompletionFeedback.From(result, prepared.Plan);
                 answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.ChatFigures(firstText);
                 // The figures sit under the reply only; the composer line speaks up only when something needs attention.
                 state.Text = feedback.Detail.Length > 0 ? answer.State + " · See the message for details and recovery." : "";
@@ -903,7 +926,7 @@ public sealed partial class MainWindow
         attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => hintRow.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
         var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(hintRow); compose.Children.Add(chatModelLine);
-        holdLine = HoldLine(GiveBack); compose.Children.Add(holdLine); compose.Children.Add(composer);
+        holdLine = HoldLine(GiveBack); compose.Children.Add(holdLine); compose.Children.Add(shortened); compose.Children.Add(composer);
         // The model in use is shared: when it changes, this page follows.
         Guid? asked = null;
         ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state); compose.Children.Add(unreadChats);

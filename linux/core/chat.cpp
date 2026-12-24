@@ -439,7 +439,7 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
     if (call.cut) {
         step.state = "failed";
         step.subject += std::string(step.subject.empty() ? "" : " · ") + "not run · the reply was cut off";
-        return WrittenJson::kCutCall;
+        return WrittenJson::kCutChatCall;
     }
     const json parsed = json::parse(call.arguments, nullptr, false);
     const json arguments = parsed.is_object() ? parsed : json::object();
@@ -677,6 +677,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         std::optional<ModelReply> answered;
         while (!answered) {
             std::vector<ChatMessage> asked = context.request();
+            if (auto* client = dynamic_cast<OpenAIClient*>(&model); client && conversation.max_tokens > 0) client->add_extra_body({{"max_tokens", context.answer_limit()}});
             if (last && !offered_tools.empty()) asked.push_back({"system", "You have used every tool round for this message. Answer now from what you have.", {}, ""});
             try {
                 answered = model.stream(asked, sent, sink, cancel);

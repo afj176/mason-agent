@@ -14,6 +14,8 @@ public sealed class CodeTypedAhead
     /// <summary>The text as a message: without the spaces and line breaks around it.</summary>
     public string Message => text.ToString().Trim();
     public void Clear() => text.Clear();
+    /// <summary>A message that could not be sent, before what was typed since.</summary>
+    public void Return(string message) => text.Insert(0, Empty ? message : message + "\n");
 
     /// <summary>Enter, also as the line break of a pasted text.</summary>
     public static bool IsEnter(ConsoleKeyInfo key) => key.Key == ConsoleKey.Enter || key.KeyChar is '\r' or '\n';

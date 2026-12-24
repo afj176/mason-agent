@@ -23,17 +23,30 @@ static class ChatShorteningChecks
     }
 
     /// <summary>One message, as the app and the command line send it.</summary>
-    static async Task<(string Answer, string Notice)> Ask(ScriptedModelServer server, ChatConversation chat, string text, string root, int? before = null)
+    /// <param name="page">What every web page holds that the model reads for its answer.</param>
+    static async Task<(string Answer, string Notice)> Ask(ScriptedModelServer server, ChatConversation chat, string text, string root, int? before = null, string page = "")
     {
         using var client = new LocalAiClient(server); var info = await client.ChatServer(Profile, "", default); var options = new ChatGenerationOptions();
-        var prepared = await ChatCompactor.Prepare(client, Profile, "", chat, text, before ?? chat.Turns.Count, options, info, root, _ => { }, default);
-        if (prepared.Summary is { } summary) chat.Compactions.Add(summary);
+        ChatPreparedRequest prepared = null!;
+        ChatPreparedRequest Take(ChatPreparedRequest next) { prepared = next; chat.CompactionStatus = next.Notice; if (next.Summary is { } summary) chat.Compactions.Add(summary); return next; }
+        Take(await ChatCompactor.Prepare(client, Profile, "", chat, text, before ?? chat.Turns.Count, options, info, root, _ => { }, default));
         if (before is int at) chat.Turns.RemoveRange(at, chat.Turns.Count - at);
         var words = new StringBuilder();
         await ChatTools.Run(client, Profile, "", prepared.Messages, prepared.Plan.Output, chat.MaxTokens, options, info, chat.Tools,
-            new(root, (_, _) => Task.FromResult(ChatApprovalAnswer.No)), _ => { }, piece => words.Append(piece), null, () => { }, default);
+            new(root, (_, _) => Task.FromResult(page.Length > 0 ? ChatApprovalAnswer.Once : ChatApprovalAnswer.No))
+            {
+                Resolve = (_, _) => Task.FromResult<IPAddress[]>([IPAddress.Parse("93.184.216.34")]),
+                Send = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page, Encoding.UTF8, "text/plain") })
+            },
+            _ => { }, piece => words.Append(piece), null, () => { }, default, shorter: async (refusal, added) => Take(await prepared.Shorter!(refusal, added, default)));
         chat.Turns.Add(new() { Text = text, RequestText = text }); chat.Turns.Add(new() { Role = "assistant", Text = words.ToString() });
-        return (words.ToString(), prepared.Notice);
+        return (words.ToString(), chat.CompactionStatus);
+    }
+    /// <summary>What a message fails with; empty when it is answered.</summary>
+    static async Task<string> Fails(ScriptedModelServer server, ChatConversation chat, string text, string root)
+    {
+        try { await Ask(server, chat, text, root); return ""; }
+        catch (Exception e) when (e is not NullReferenceException) { return e.Message; }
     }
     static ChatConversation Chat() => new() { Tools = new() { Web = false, Skills = false } };
     static ChatConversation Grown(int exchanges, int words)
@@ -42,6 +55,12 @@ static class ChatShorteningChecks
         for (int i = 1; i <= exchanges; i++) { chat.Turns.Add(new() { Text = $"Question {i}. Part {1000 + i}. " + Prose(i, words / 4), RequestText = "" }); chat.Turns.Add(new() { Role = "assistant", Text = Prose(-i, words) }); }
         return chat;
     }
+
+    const string Alone = "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, or load a larger context. Nothing was removed.";
+    const string Off = "Chat context is full and automatic compaction is off. Originals are retained; start a new chat or load a larger context.";
+    const string DidNotFit = "The earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation.";
+    const string SomeDidNotFit = "Some earlier messages did not fit beside this one, so it was sent without them. They stay in the conversation.";
+    const string NoSummary = "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation.";
 
     public static async Task Run(string root, Action<bool, string> check)
     {
@@ -60,6 +79,7 @@ static class ChatShorteningChecks
                 try { notices.Add((await Ask(server, chat, $"Question {i}. Part {1000 + i}. " + (i == 1 ? "I am Zoë Müller. " : "") + Prose(i, 40), root)).Notice); }
                 catch (Exception e) when (e is not NullReferenceException) { return (chat, server, notices, most, "question " + i + ": " + e.Message); }
                 most = Math.Max(most, server.Chats.Count - sent);
+                if (server.Chats.Skip(sent).Count(c => Asks(c, Notes)) > 1) return (chat, server, notices, most, "question " + i + ": more than one request for a summary");
             }
             return (chat, server, notices, most, null);
         }
@@ -84,7 +104,7 @@ static class ChatShorteningChecks
             var (chat, server, notices, most, problem) = await Twenty(new((c, n) => Asks(c, Notes) ? broken() : Good(c, n)) { Context = 8192 }, Chat());
             var last = All(server.Chats[^1]);
             check(problem == null && chat.Turns.Count == 40 && most <= 2 && Within(server), $"a model that {name} for a summary still answers all twenty: {problem ?? "one more request at most"}");
-            check(Enumerable.Range(1012, 9).All(n => last.Contains("Part " + n)) && notices.Any(n => n == "The model wrote no summary of the older messages, so it got only what you wrote in them. They stay in the conversation."), $"  the user's own words stand in for it, and Mason says so");
+            check(Enumerable.Range(1012, 9).All(n => last.Contains("Part " + n)) && notices.Any(n => n == NoSummary), $"  the user's own words stand in for it, and Mason says so");
         }
         {
             // The next summary starts again from the first message, so nothing is lost to a summary that was missing once.
@@ -98,9 +118,16 @@ static class ChatShorteningChecks
             var (answer, notice) = await Ask(server, chat, big, root);
             check(answer.Length > 0 && server.Chats.Count == 1 && All(server.Chats[0]).EndsWith(big) && Within(server) && notice == "This message fills most of the context, so it was sent without the earlier ones. They stay in the conversation.",
                 $"a message that fills {Tokens(server.Chats[0]) * 100 / 8192}% of the context by itself is sent alone, without a request for a summary");
-            var tooBig = Prose(6, 6000);
-            try { await Ask(server, chat, tooBig, root); check(false, "a message that cannot fit is refused"); }
-            catch (ArgumentException e) { check(e.Message.StartsWith("The current message, attachments or custom output limit cannot fit even without older history.") && server.Chats.Count == 1, "a message that cannot fit even alone is refused before anything is sent: " + e.Message); }
+            var said = await Fails(server, chat, Prose(6, 6000), root);
+            check(said == Alone && server.Chats.Count == 1, "a message that cannot fit even alone is refused before anything is sent: " + said);
+            chat.MaxTokens = 4000; said = await Fails(server, chat, Prose(6, 6000), root);
+            check(said == Alone.Replace("attachments, or", "attachments, choose Automatic output, or"), "with a limit for the answer that is named too: " + said);
+        }
+        {
+            // The limit counts what is sent, so letters outside English reach it earlier.
+            var server = new ScriptedModelServer(Good) { Props = false }; var most = new string('a', 4 * 1024 * 1024); var (answer, notice) = await Ask(server, Chat(), most, root);
+            var said = await Fails(server, Chat(), most + "a", root); var umlauts = await Fails(server, Chat(), new string('ü', 2 * 1024 * 1024 + 1), root);
+            check(answer.Length > 0 && notice.Length == 0 && server.Chats.Count == 1 && said == "That message is too long for a chat." && umlauts == said, "a message of 4 MB is sent, and a longer one is refused in plain words: " + said);
         }
         {
             var server = new ScriptedModelServer(Good) { Context = 8192 }; var chat = Grown(8, 150); chat.Turns.Add(new() { Text = "Write it all out.", RequestText = "Write it all out." }); chat.Turns.Add(new() { Role = "assistant", Text = Prose(9, 2600) + " The end." });
@@ -112,10 +139,17 @@ static class ChatShorteningChecks
             var (answer, _) = await Ask(server, chat, "Short question.", root);
             check(answer.Length > 0 && server.Chats[^1].GetProperty("max_tokens").GetInt32() == 4000 && Tokens(server.Chats[^1]) + 4000 <= 8192, "the output limit the user chose keeps its room");
         }
+        foreach (int limit in new[] { 8192, 200_000 })
         {
-            var server = new ScriptedModelServer(Good) { Context = 8192 }; var chat = Grown(40, 200); chat.AutomaticCompaction = false;
-            try { await Ask(server, chat, "Go on.", root); check(false, "with compaction off a full chat stops"); }
-            catch (ArgumentException e) { check(server.Chats.Count == 0 && e.Message.Contains("leaving no room for an answer") && e.Message.Contains("Nothing was removed"), "with automatic compaction off nothing is shortened: " + e.Message); }
+            // A quarter of the context is kept for the answer at most: a chat is shortened when it is three quarters full, and the answer gets what is left.
+            var chat = Chat(); chat.MaxTokens = limit; var (_, server, notices, most, problem) = await Twenty(new(Good) { Context = 8192 }, chat);
+            var answers = server.Chats.Where(c => !Asks(c, Notes)).ToArray(); int[] room = [.. answers.Select(c => c.GetProperty("max_tokens").GetInt32())];
+            check(problem == null && notices.All(n => n.Length == 0) && most <= 2, $"a limit of {limit:N0} tokens in a context of 8,192 never sends a message alone: {problem ?? "twenty answers"}");
+            check(answers.Length == 20 && answers.Select((c, i) => Prompt(c) + room[i] <= 8192 && room[i] >= 2048).All(fits => fits) && answers.Max(Tokens) > 8192 / 2 && All(answers[^1]).Contains(chat.Turns[^3].Text), $"  each request leaves its answer {room.DefaultIfEmpty().Min():N0} to {room.DefaultIfEmpty().Max():N0} tokens, and prompt and answer fit together");
+        }
+        {
+            var server = new ScriptedModelServer(Good) { Context = 8192 }; var chat = Grown(40, 200); chat.AutomaticCompaction = false; var said = await Fails(server, chat, "Go on.", root);
+            check(said == Off && server.Chats.Count == 0, "with automatic compaction off nothing is shortened: " + said);
         }
 
         // ── another model, another window ─────────────────────────────────────────────────────────────
@@ -154,6 +188,73 @@ static class ChatShorteningChecks
             chat = Grown(30, 30); (_, notice) = await Ask(server, chat, "Go on.", root); check(notice.Length == 0 && server.Chats[^1].GetProperty("messages").GetArrayLength() == 62, "  a shorter chat goes whole");
         }
 
+        // ── a server that says how large its context is, and counts nothing ───────────────────────────
+        {
+            var (chat, server, notices, most, problem) = await Twenty(new(Good) { Props = false, Named = 8192, Context = 8192 }, Chat());
+            check(problem == null && most <= 2 && Within(server) && notices.All(n => n.Length == 0) && server.Chats.Any(c => Asks(c, Notes)) && Enumerable.Range(1001, 20).All(n => All(server.Chats[^1]).Contains("Part " + n)),
+                $"where the server counts nothing Mason's own estimate shortens in time: {problem ?? "twenty answers, none refused"}");
+        }
+
+        // ── a prompt the model's server finds too long ────────────────────────────────────────────────
+        const string Exceeds = "the request exceeds the available context size, try increasing it";
+        static HttpResponseMessage Refuses(object answer, int status = 400) => new((HttpStatusCode)status) { Content = new StringContent(JsonSerializer.Serialize(answer), Encoding.UTF8, "application/json") };
+        static HttpResponseMessage Sizes(int prompt, int context) => Refuses(new { error = new { code = 400, message = Exceeds, type = "exceed_context_size_error", n_prompt_tokens = prompt, n_ctx = context } });
+        foreach (var (name, says) in new (string, Func<int, HttpResponseMessage>)[]
+        {
+            ("with both sizes", prompt => Sizes(prompt, 8192)),
+            ("in words with both sizes", prompt => Refuses(new { @object = "error", message = $"This model's maximum context length is 8,192 tokens. However, your request has {prompt:N0} input tokens." })),
+            ("in words without a size", _ => Refuses(new { error = "Prompt is too long for the context" }, 413)),
+            ("inside a reply that had begun", _ => Stream("data: " + JsonSerializer.Serialize(new { error = new { message = Exceeds } }) + "\n\n"))
+        })
+        {
+            var server = new ScriptedModelServer((c, n) => Tokens(c) > 8192 ? says(Tokens(c)) : Good(c, n)) { Props = false }; var chat = Grown(40, 200); var (answer, notice) = await Ask(server, chat, "And now?", root);
+            check(answer.Length > 0 && notice.Length == 0 && server.Chats.Count == 3 && Asks(server.Chats[1], Notes) && All(server.Chats[2]).EndsWith("And now?") && All(server.Chats[2]).Contains("Part 1040") && All(server.Chats[2]).Contains("Part 1001"),
+                $"a server that says it {name}: the chat is shortened and asked once more, with a summary of the older messages");
+            (answer, _) = await Ask(server, chat, "Next one.", root); check(answer.Length > 0 && server.Chats.Count == 4 && All(server.Chats[3]).Contains("And now?"), "  the next message goes with that summary at once");
+        }
+        {
+            ScriptedModelServer server = null!; server = new((c, n) => Tokens(c) > 4096 ? Sizes(Tokens(c), 4096) : Good(c, n)) { Context = 16384 }; var chat = Grown(20, 200); var (answer, notice) = await Ask(server, chat, "And now?", root);
+            check(answer.Length > 0 && notice.Length == 0 && server.Chats.Count == 3 && Tokens(server.Chats[0]) is > 4096 and < 16384 * 3 / 4 && Tokens(server.Chats[2]) * 100 <= 4096 * 90, "a server that came back with a smaller context is asked with what fits that one");
+        }
+        {
+            // Its own count is twice what it tells Mason beforehand.
+            var (_, server, _, most, problem) = await Twenty(new((c, n) => Tokens(c) * 2 > 8192 ? Sizes(Tokens(c) * 2, 8192) : Good(c, n)) { Context = 8192 }, Chat());
+            check(problem == null && most <= 4 && Enumerable.Range(1001, 20).All(n => All(server.Chats[^1]).Contains("Part " + n)), $"a server that takes twice as much as it said still answers all twenty: {problem ?? "at most " + most + " requests for one"}");
+        }
+        {
+            // Refused again: the message goes without the earlier ones, and nothing more is tried after that.
+            ScriptedModelServer Only(int messages) => new((c, n) => Asks(c, Notes) || c.GetProperty("messages").GetArrayLength() <= messages ? Good(c, n) : Sizes(9000, 8192)) { Props = false };
+            var server = Only(2); var chat = Grown(20, 100); var (answer, notice) = await Ask(server, chat, "And now?", root);
+            check(answer.Length > 0 && notice == DidNotFit && server.Chats.Count == 4 && server.Chats.Count(c => Asks(c, Notes)) == 1 && server.Chats[3].GetProperty("messages").GetArrayLength() == 2 && All(server.Chats[3]).EndsWith("And now?"), "refused twice, the message goes without the earlier ones, and Mason says so: " + notice);
+            check(ChatCompactionHistory.Note(chat) == DidNotFit, "  the line over the message box says the same");
+            server = Only(0); chat = Grown(20, 100); var said = await Fails(server, chat, "And now?", root);
+            check(said.StartsWith(Alone + " ") && said.Contains(Exceeds) && server.Chats.Count == 4, "refused alone too, the chat ends with what to do and the server's own words: " + said);
+            server = Only(0); said = await Fails(server, Chat(), "Hello.", root); check(said.StartsWith(Alone + " ") && said.Contains(Exceeds) && server.Chats.Count == 1, "a first message is not sent twice");
+            server = Only(0); chat = Grown(20, 100); chat.AutomaticCompaction = false; said = await Fails(server, chat, "And now?", root);
+            check(said.StartsWith(Off + " ") && said.Contains(Exceeds) && server.Chats.Count == 1, "with automatic compaction off nothing is shortened: " + said);
+            server = new((_, _) => Refuses(new { error = new { message = "messages must alternate in this context" } })) { Props = false }; said = await Fails(server, Grown(20, 100), "And now?", root);
+            check(said.Contains("messages must alternate in this context") && !said.Contains(Alone) && server.Chats.Count == 1, "any other error is only shown: " + said);
+        }
+        {
+            var server = new ScriptedModelServer((c, n) => Asks(c, Notes) ? Nothing() : Tokens(c) > 8192 ? Sizes(Tokens(c), 8192) : Good(c, n)) { Props = false }; var chat = Grown(40, 200); var (answer, notice) = await Ask(server, chat, "And now?", root);
+            check(answer.Length > 0 && notice == NoSummary && server.Chats.Count == 3 && All(server.Chats[2]).Contains("Part 1038"), "without a summary the user's own words stand in for it here too");
+        }
+        {
+            // The reply had begun, so it is on the screen: asking again would write it twice.
+            var server = new ScriptedModelServer((_, _) => Stream(Event(new { content = "The first" }) + "data: " + JsonSerializer.Serialize(new { error = new { message = Exceeds } }) + "\n\n")) { Props = false };
+            var said = await Fails(server, Grown(20, 100), "And now?", root); check(server.Chats.Count == 1 && said.EndsWith(Exceeds), "a reply that had begun to arrive is not asked for again: " + said);
+        }
+
+        // ── the line over the message box ─────────────────────────────────────────────────────────────
+        {
+            var server = new ScriptedModelServer(Good) { Context = 8192 }; var chat = Grown(3, 60); await Ask(server, chat, "Go on.", root); check(ChatCompactionHistory.Note(chat).Length == 0, "nothing is said while the model reads the whole conversation");
+            chat.CompactionStatus = "Compaction validation failed · the digest did not confirm the model."; check(ChatCompactionHistory.Note(chat).Length == 0, "  nor what an earlier version left there");
+            chat = Grown(20, 200); await Ask(server, chat, "Go on.", root); check(ChatCompactionHistory.Note(chat) == "The 36 oldest messages are summarized for the model. They stay in the conversation.", "with a summary it says how many messages that stands for: " + ChatCompactionHistory.Note(chat));
+            // A summary far longer than it was asked for.
+            server = new((c, n) => Asks(c, Notes) ? Words("Exact facts: " + Prose(3, 2600)) : Good(c, n)) { Context = 8192 }; chat = Grown(20, 600); var (_, notice) = await Ask(server, chat, "Go on.", root);
+            check(notice == SomeDidNotFit && ChatCompactionHistory.Note(chat) == notice && Within(server) && All(server.Chats[^1]).Contains(chat.Turns[^3].Text), "when only some were left out beside the summary it says that: " + notice);
+        }
+
         // ── tools take room too ───────────────────────────────────────────────────────────────────────
         {
             var home = Path.Combine(root, "tools"); Directory.CreateDirectory(home);
@@ -166,6 +267,24 @@ static class ChatShorteningChecks
                 new(home, (_, _) => Task.FromResult(ChatApprovalAnswer.Once)) { Resolve = (_, _) => Task.FromResult<IPAddress[]>([IPAddress.Parse("93.184.216.34")]), Send = (_, _) => { fetches++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Prose(1, 6000), Encoding.UTF8, "text/plain") }); } },
                 _ => { }, _ => { }, null, () => { }, default);
             check(fetches == 1 && result is { } got && Said(got, "tool") is { Length: > 2000 and <= 4300 } page && page.Contains("(more: call web_fetch with offset "), "a long page is read in parts that fit the context, in Chat too");
+
+            // A model that reads six long pages for one answer, after a conversation that fills more than half of the context.
+            static int Read(JsonElement chat) => chat.GetProperty("messages").EnumerateArray().Count(m => m.GetProperty("role").GetString() == "tool");
+            HttpResponseMessage Reader(JsonElement c, int n) => Asks(c, Notes) ? Good(c, n) : Read(c) < 6 ? Calls("tool_calls", Call("web_fetch", new { url = "https://pages.example.com/" + Read(c) })) : Words("Read all six.");
+            ChatConversation Reading(int exchanges) { var chat = Grown(exchanges, 150); chat.Tools = new() { Web = true, Skills = false }; return chat; }
+            foreach (int? limit in new int?[] { null, 8192 })
+            {
+                server = new(Reader) { Context = 8192 }; chat = Reading(14); chat.MaxTokens = limit; string answer = "", failed = "";
+                try { (answer, _) = await Ask(server, chat, "Read them.", home, page: Prose(1, 3000)); } catch (Exception e) when (e is not NullReferenceException) { failed = e.Message; }
+                var steps = server.Chats.Where(c => !Asks(c, Notes)).ToArray();
+                check(answer == "Read all six." && steps.Length == 7 && Within(server) && server.Chats.Count - steps.Length <= 1, $"the older messages give way to what the model reads for its answer{(limit == null ? "" : ", with a limit for the answer too")}: {(failed.Length > 0 ? failed : steps.Length + " requests")}");
+                check(steps.Select((c, i) => Read(c) == i).All(whole => whole) && Said(steps[^1], "user").EndsWith("Read them.") && steps.All(c => c.GetProperty("max_tokens").GetInt32() * 100 >= 8192 * 9), $"  every page it read stays, and each step has room for {steps.Min(c => c.GetProperty("max_tokens").GetInt32()):N0} tokens or more");
+            }
+            // The server holds half of what it said, and finds that out between two pages.
+            server = new((c, n) => Tokens(c) > 8192 ? Sizes(Tokens(c), 8192) : Reader(c, n)) { Context = 16384 }; chat = Reading(18); var (read, _) = await Ask(server, chat, "Read them.", home, page: Prose(1, 3000));
+            check(read == "Read all six." && server.Chats.Count(c => Asks(c, Notes)) <= 1 && Read(server.Chats[^1]) == 6 && server.Chats.Count(c => Tokens(c) > 8192) is > 0 and <= 2, "a prompt that is refused after some pages is shortened too, and no page is read again");
+            server = new((c, n) => Read(c) > 0 ? Sizes(Tokens(c), 2048) : Reader(c, n)) { Context = 8192 }; var why = await Fails(server, Reading(0), "Read them.", home);
+            check(why.Contains(Exceeds) && !why.Contains(Alone) && server.Chats.Count == 2, "with nothing left to give way the server's own words are shown: " + why);
         }
     }
 }

@@ -122,7 +122,7 @@ static class CutOffReplyChecks
             var information = await client.ChatServer(Profile, "", default);
             var tools = new ChatTools.Session(home, (_, _) => { asked++; return Task.FromResult(ChatApprovalAnswer.No); });
             var answer = await ChatTools.Run(client, Profile, "", [new("system", "Answer."), new("user", "Look it up.")], 256, 256, new(), information, new(), tools, steps.Add, _ => { }, null, () => { }, default);
-            check(answer.Characters > 0 && asked == 0 && steps is [{ Failed: true, Tool: "web_search" }] && Said(chat.Chats[1], "tool") == CodeCutCallException.Words,
+            check(answer.Characters > 0 && asked == 0 && steps is [{ Failed: true, Tool: "web_search" }] && Said(chat.Chats[1], "tool") is { } heard && heard == CodeCutCallException.InChat && !heard.Contains("write_file"),
                 "in Chat too, a call the reply stopped inside of is not run and the model reads why");
         }
     }

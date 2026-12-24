@@ -990,7 +990,9 @@ public final class Agent {
         catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
         let input = resuming ? session.turns[session.turns.count - 1].request : Review.request(request, comments: comments)
         guard !input.isEmpty, input.count <= 16_000 else {
-            session.state = "Failed"; session.detail = "Describe a request in 1–16,000 characters."; end("failed", &session); return
+            session.detail = input.isEmpty ? "Describe a request in 1–16,000 characters."
+                : "A message has at most 16,000 characters, and this one has \(ResultBudget.grouped(input.count)). Put the long part in a file and name the file instead."
+            session.state = "Failed"; end("failed", &session); return
         }
         session.comments = nil
         // Start a design marks this request as design work: the design skill and view_design from its first step (run-fixes.md §6).
