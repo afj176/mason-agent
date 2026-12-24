@@ -2,6 +2,8 @@
 
 #include "util.hpp"
 
+#include <charconv>
+
 namespace mason {
 
 namespace {
@@ -66,7 +68,41 @@ bool begins(const std::string& text) {
     return true;
 }
 
+/// Whether the text is JSON, with its broken characters mended when it has some.
+bool reads(std::string& text) {
+    if (json::accept(text)) return true;
+    if (text.find("\\u") == kNowhere) return false;
+    std::string better = WrittenJson::mended(text);
+    if (!json::accept(better)) return false;
+    text = std::move(better);
+    return true;
+}
+
 }  // namespace
+
+std::string WrittenJson::mended(const std::string& json_text) {
+    // Written with the replacement character for the bytes that are no text, and read back.
+    using Json = mason::json;  // here `json` is the member
+    std::string text = Json::parse(Json(json_text).dump(-1, ' ', false, Json::error_handler_t::replace)).get<std::string>();
+    // What a \uXXXX stands for, or 0.
+    const auto unit = [&](size_t at) {
+        unsigned value = 0;
+        if (at + 6 > text.size() || text[at] != '\\' || text[at + 1] != 'u') return 0U;
+        const char* const end = text.data() + at + 6;
+        return std::from_chars(end - 4, end, value, 16).ptr == end ? value : 0U;
+    };
+    for (size_t at = 0; at < text.size(); at++) {
+        if (text[at] != '\\') continue;
+        const unsigned first = unit(at), second = unit(at + 6);
+        if (first < 0xD800 || first > 0xDFFF) at++;  // what follows a backslash belongs to it
+        else if (first < 0xDC00 && second >= 0xDC00 && second <= 0xDFFF) at += 11;
+        else {
+            text.replace(at, 6, "\\ufffd");
+            at += 5;
+        }
+    }
+    return text;
+}
 
 WrittenJson WrittenJson::read(const std::string& text, size_t start) {
     WrittenJson made;
@@ -97,10 +133,10 @@ WrittenJson WrittenJson::read(const std::string& text, size_t start) {
             made.end = at + 1;
             // Read as it was written when it can be, so nothing in it is rewritten.
             std::string own = text.substr(start, made.end - start);
-            if (json::accept(own)) {
+            if (reads(own)) {
                 made.state = State::Whole;
                 made.json = std::move(own);
-            } else if (json::accept(written)) {
+            } else if (reads(written)) {
                 made.state = State::Whole;
                 made.json = std::move(written);
             }
@@ -124,7 +160,7 @@ WrittenJson WrittenJson::read(const std::string& text, size_t start) {
     const std::string closers(open.rbegin(), open.rend());
     if (quote == kNowhere && (at == text.size() || text[at] == '<' || text[at] == '`')) {
         std::string closed = written.substr(0, comma) + closers;
-        if (json::accept(closed)) {
+        if (reads(closed)) {
             made.state = State::Closed;
             made.json = std::move(closed);
             return made;
@@ -134,7 +170,7 @@ WrittenJson WrittenJson::read(const std::string& text, size_t start) {
     if ((at < text.size() && quote == kNowhere) || !begins(written.substr(0, quote))) return made;
     std::string part = written.substr(0, complete) + closers;
     made.state = State::Cut;
-    made.json = json::accept(part) ? std::move(part) : closers.back() == ']' ? "[]" : "{}";
+    made.json = reads(part) ? std::move(part) : closers.back() == ']' ? "[]" : "{}";
     return made;
 }
 

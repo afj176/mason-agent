@@ -85,6 +85,8 @@ static class ModelReplyChecks
             ("an error in the middle of a reply", () => Stream(Event(new { content = "Let me" }) + "data: " + Json(new { error = new { code = 500, message = own, type = "server_error" } }) + "\n\n"), "The model server reported: " + own),
             ("an error an older llama.cpp sends", () => Stream("error: " + Json(new { code = 500, message = own }) + "\n\n"), "The model server reported: " + own),
             ("an error in plain text", () => Stream("data: " + Json(new { error = own }) + "\n\n"), "The model server reported: " + own),
+            ("an error alone, without a line break after it", () => Stream(Json(new { error = new { message = "CUDA out of memory" } })), "The model server reported: CUDA out of memory"),
+            ("an error object in place of the reply", () => Failure(HttpStatusCode.OK, Json(new { error = new { message = "CUDA out of memory" } })), "The model server reported: CUDA out of memory"),
             ("a refused request", () => Failure(HttpStatusCode.BadRequest, Json(new { error = new { code = 400, message = "the request exceeds the available context size" } })), "The model server returned HTTP 400. the request exceeds the available context size"),
             ("a refused request in plain text", () => Failure(HttpStatusCode.NotFound, "model 'x' not found", "text/plain"), "The model server returned HTTP 404. model 'x' not found"),
         })

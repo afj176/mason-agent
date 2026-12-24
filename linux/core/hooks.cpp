@@ -117,7 +117,7 @@ const std::vector<std::string>& events() {
 std::vector<Command> parse(const std::string& text, const std::string& source, bool project) {
     std::vector<Command> commands;
     if (trim(text).empty()) return commands;
-    const json root = json::parse(text, nullptr, false);
+    const json root = outside_json(text);
     if (!root.is_object()) return commands;
     const json& hooks = root.contains("hooks") && root["hooks"].is_object() ? root["hooks"] : root;
     for (const std::string& event : events()) {
@@ -199,7 +199,7 @@ Outcome run(const std::vector<Command>& commands, const std::string& event, cons
             outcome.reason += (outcome.reason.empty() ? "" : "\n") + trim(ran.err.empty() ? ran.out : ran.err);
             continue;
         }
-        const json reply = json::parse(trim(ran.out), nullptr, false);
+        const json reply = outside_json(trim(ran.out));
         if (reply.is_object()) {
             std::string decision = word(reply, "decision");
             std::string reason = word(reply, "reason");

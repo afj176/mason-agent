@@ -380,7 +380,7 @@ std::pair<std::vector<json>, size_t> frames(const std::string& output) {
         const long length = std::atol(output.c_str() + header + 15);
         if (length <= 0) { at = blank + 4; continue; }
         if (blank + 4 + static_cast<size_t>(length) > output.size()) break;
-        const json message = json::parse(output.substr(blank + 4, static_cast<size_t>(length)), nullptr, false);
+        const json message = outside_json(output.substr(blank + 4, static_cast<size_t>(length)));
         if (message.is_object()) found.push_back(message);
         at = blank + 4 + static_cast<size_t>(length);
     }

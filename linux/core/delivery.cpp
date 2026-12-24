@@ -211,7 +211,7 @@ std::string publish(const Workspace& workspace, const DeliveryDraft& draft, cons
     // No force: a retry can only publish the same commit again.
     experiments::git(workspace, {"push", "https://github.com/" + draft.repository + ".git", draft.commit + ":refs/heads/" + draft.branch}, {.use = own_git::Use::Push});
     std::string url;
-    const json earlier = json::parse(gh(workspace, {"pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"}), nullptr, false);
+    const json earlier = outside_json(gh(workspace, {"pr", "list", "--repo", draft.repository, "--head", draft.branch, "--base", draft.base, "--state", "all", "--json", "url,headRefOid"}));
     if (earlier.is_array() && !earlier.empty()) {
         if (field(earlier[0], "headRefOid") != draft.commit) throw Error("A pull request already uses this branch with other content.");
         url = field(earlier[0], "url");
@@ -235,9 +235,9 @@ DeliveryFeedback feedback(const Workspace& workspace, const DeliveryDraft& draft
 }
 
 DeliveryFeedback parse_feedback(const std::string& state, const std::string& comments) {
-    const json root = json::parse(state, nullptr, false);
+    const json root = outside_json(state);
     if (!root.is_object()) throw Error("GitHub's answer about the pull request could not be read.");
-    const json notes = json::parse(comments, nullptr, false);
+    const json notes = outside_json(comments);
     DeliveryFeedback found;
     auto add = [&](const std::string& text) {
         if (!trim(text).empty() && found.observations.size() < 64) found.observations.push_back(utf8_length(text) > 1200 ? utf8_prefix(text, 1200) : text);

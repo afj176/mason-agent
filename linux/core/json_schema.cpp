@@ -62,18 +62,18 @@ std::vector<std::string> problems(const json& value, const json& schema) {
 }
 
 json parse_answer(const std::string& answer) {
-    json parsed = json::parse(trim(answer), nullptr, false);
+    json parsed = outside_json(trim(answer));
     if (!parsed.is_discarded()) return parsed;
     const size_t fence = answer.find("```");
     if (fence != std::string::npos) {
         const size_t start = answer.find('\n', fence), end = start == std::string::npos ? start : answer.find("```", start);
         if (end != std::string::npos) {
-            parsed = json::parse(answer.substr(start + 1, end - start - 1), nullptr, false);
+            parsed = outside_json(answer.substr(start + 1, end - start - 1));
             if (!parsed.is_discarded()) return parsed;
         }
     }
     const size_t open = answer.find_first_of("{["), close = answer.find_last_of("}]");
-    if (open != std::string::npos && close != std::string::npos && close > open) return json::parse(answer.substr(open, close - open + 1), nullptr, false);
+    if (open != std::string::npos && close != std::string::npos && close > open) return outside_json(answer.substr(open, close - open + 1));
     return json::value_t::discarded;
 }
 

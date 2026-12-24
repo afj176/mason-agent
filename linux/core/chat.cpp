@@ -532,7 +532,7 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
         }
         const std::string tool = text("tool");
         if (!server->allows_tool(tool)) throw Error("Choose one of the tools allowed for " + server->name + ": " + join(server->tools, ", "));
-        const json given = json::parse(text("arguments_json").empty() ? "{}" : text("arguments_json"), nullptr, false);
+        const json given = outside_json(text("arguments_json").empty() ? "{}" : text("arguments_json"));
         if (!given.is_object()) throw Error("arguments_json must be a JSON object.");
         if (!permitted({"mcp_call", "Call " + server->name + " / " + tool, server->transport() + "\n" + given.dump(2), server->name + "/" + tool})) {
             step.subject += " · denied";

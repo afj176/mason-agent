@@ -10534,7 +10534,9 @@ static void test_small_model_harness() {
 #include "chat_shortening_tests.inc"
 #include "saved_file_tests.inc"
 #include "odd_reply_tests.inc"
+#include "stream_end_tests.inc"
 #include "written_value_tests.inc"
+#include "deep_json_tests.inc"
 #include "exec_settings_tests.inc"
 #include "copy_choices_tests.inc"
 
@@ -10628,7 +10630,9 @@ int main(int argc, char** argv) {
         {"a file saved while its card is open", test_saved_while_waiting}, {"apply_patch: places, endings and sections", test_patches}, {"apply_patch: a file that can't be written", test_partly_written_patch}, {"edits keep line endings", test_edits_keep_line_endings}, {"the question for a long edit", test_long_edit_questions}, {"applying a background run file by file", test_background_files_whole},
         {"applying a background run byte for byte", test_background_files_as_bytes}, {"applying a background run after you went on working", test_background_files_meanwhile}, {"applying a background run: your Git settings for diffs", test_diff_settings_change_nothing},
         {"odd replies", test_odd_replies}, {"odd replies: in runs", test_odd_replies_in_runs},
+        {"odd replies: how a stream ends", test_stream_ends},
         {"calls as text: values that are text", test_written_values},
+        {"JSON that nests too deep", test_deep_json},
         {"mason exec: your settings", test_settings_in_exec},
         {"a background run's copy: the project's choices", test_choices_in_a_copy},
     };

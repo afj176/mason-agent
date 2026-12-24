@@ -733,7 +733,7 @@ bool Controller::open_handed_off(const std::string& file) {
         std::ifstream in(file, std::ios::binary);
         if (!in) throw Error("Cannot read " + file + ".");
         const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        const json parsed = json::parse(data, nullptr, false);
+        const json parsed = outside_json(data);
         std::string id;
         if (parsed.is_object()) {
             const json& inner = parsed.contains("session") && parsed["session"].is_object() ? parsed["session"] : parsed;

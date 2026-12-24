@@ -60,7 +60,7 @@ std::string export_session(const Session& session, bool sanitize) {
 
 Session import_session(const std::string& data, SessionStore& store, const std::string& workspace) {
     if (data.size() > kMaxBytes) throw Error("The session file is larger than 24 MiB.");
-    const json exported = json::parse(data, nullptr, false);
+    const json exported = outside_json(data);
     if (!exported.is_object() || !exported.contains("session") || !exported["session"].is_object()) throw Error("That file is not a Mason session export.");
     if (exported.value("format", 0) != kFormat) throw Error("That session export is in a format this version does not read.");
     Session source;

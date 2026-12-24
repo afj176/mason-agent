@@ -305,6 +305,12 @@ long http_post_lines(const std::string& url, const std::vector<std::string>& hea
     if (sink.failure) std::rethrow_exception(sink.failure);
     if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
     if (code != CURLE_OK) {
+        // The last line may lack only its line break: the reason why the server ended, or the end of its reply.
+        try {
+            if (!sink.buffer.empty()) on_line(sink.buffer);
+        } catch (const ModelUnavailable&) {
+            // It stopped in the middle, which is said below.
+        }
         ModelUnavailable failure("The model server did not answer: " + std::string(error[0] ? error : curl_easy_strerror(code)));
         // Reached, then lost: worth asking again. Nothing listening, or no such host: not.
         failure.dropped = code != CURLE_COULDNT_CONNECT && code != CURLE_COULDNT_RESOLVE_HOST && code != CURLE_COULDNT_RESOLVE_PROXY && code != CURLE_UNSUPPORTED_PROTOCOL && code != CURLE_URL_MALFORMAT;
@@ -952,7 +958,7 @@ std::string server_words(const json& answer) {
 /// The same from an answer as it came. A web page says nothing.
 std::string server_words(const std::string& answer) {
     const std::string said = trim(answer);
-    const json value = json::parse(said, nullptr, false);
+    const json value = outside_json(said);
     const std::string words = !value.is_discarded() ? server_words(value) : starts_with(said, "<") ? "" : said;
     return utf8_length(words) > 600 ? utf8_prefix(words, 600) + "…" : words;
 }
@@ -980,15 +986,32 @@ std::string StreamAssembler::split_thinking(const std::string& piece, std::strin
 
 std::string StreamAssembler::feed(const std::string& line, const StreamSink* sink) {
     const auto failed = [](const std::string& words) { throw Error("The model server reported: " + (words.empty() ? std::string("an error") : words)); };
-    // Older versions of llama.cpp send an error on a line of its own kind.
+    // An object with an error, or with a message and no part of a reply, is the server's error.
+    const auto check = [&](const json& object) {
+        const bool error = object.contains("error") && !object["error"].is_null();
+        if (!error && object.contains("choices") && object["choices"].is_array()) return;
+        if (const std::string words = server_words(object); error || !words.empty()) failed(words);
+    };
+    // Older versions of llama.cpp send an error on a line of its own kind, and some servers send the object alone.
     if (starts_with(line, "error:")) failed(server_words(line.substr(6)));
+    if (starts_with(line, "{")) {
+        if (const json object = outside_json(line); object.is_object()) check(object);
+    }
     if (!starts_with(line, "data:")) return "";
     const std::string payload = trim(line.substr(5));
     if (payload == "[DONE]") ended_ = true;
-    if (payload == "[DONE]" || payload.empty()) return "";
-    const json object = json::parse(payload, nullptr, false);
-    if (!object.is_object()) return "";
-    if (object.contains("error") && !object["error"].is_null()) failed(server_words(object));
+    // Anything but an object is a sign of life, not a part of the reply.
+    if (!starts_with(payload, "{")) return "";
+    json object = outside_json(payload);
+    if (object.is_discarded()) object = outside_json(WrittenJson::mended(payload));
+    if (object.is_discarded()) {
+        if (ended_) return "";
+        // Half a call must not pass for a whole one, so the reply counts as one that was cut off: it is asked for again.
+        ModelUnavailable failure("A part of the model server's reply could not be read.", 0);
+        failure.dropped = true;
+        throw failure;
+    }
+    check(object);
     if (object.contains("usage") && object["usage"].is_object() && object["usage"].contains("prompt_tokens") && object["usage"]["prompt_tokens"].is_number()) {
         reply_.prompt_tokens = object["usage"]["prompt_tokens"].get<int>();
     }
@@ -996,51 +1019,22 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
     if (object.contains("timings") && object["timings"].is_object() && object["timings"].contains("predicted_per_second") && object["timings"]["predicted_per_second"].is_number()) {
         reply_.tokens_per_second = object["timings"]["predicted_per_second"].get<double>();
     }
-    if (!object.contains("choices") || !object["choices"].is_array()) {
-        if (const std::string words = server_words(object); !words.empty()) failed(words);
-        return "";
-    }
-    if (object["choices"].empty()) return "";
+    if (!object.contains("choices") || !object["choices"].is_array() || object["choices"].empty()) return "";
     const json& choice = object["choices"][0];
-    if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
+    if (choice.contains("finish_reason") && choice["finish_reason"].is_string() && !choice["finish_reason"].get<std::string>().empty()) {
         reply_.finish_reason = choice["finish_reason"].get<std::string>();
         ended_ = true;
     }
     if (!choice.contains("delta") || !choice["delta"].is_object()) return "";
     const json& delta = choice["delta"];
     std::string thought;
-    // Servers that separate the reasoning send it as reasoning_content (llama.cpp, LM Studio) or reasoning (Ollama).
+    // Servers that separate the reasoning send it as reasoning_content (llama.cpp, LM Studio) or reasoning (Ollama), and
+    // some send the same words as both.
     for (const char* field : {"reasoning_content", "reasoning"}) {
-        if (delta.contains(field) && delta[field].is_string()) thought += delta[field].get<std::string>();
+        if (thought.empty() && delta.contains(field) && delta[field].is_string()) thought = delta[field].get<std::string>();
     }
     if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-        for (const json& call : delta["tool_calls"]) {
-            const size_t index = call.value("index", size_t{0});
-            if (index > 16) continue;
-            if (partial_.size() <= index) {
-                partial_.resize(index + 1);
-                lines_.resize(index + 1, 0);
-            }
-            ToolCall& current = partial_[index];
-            if (call.contains("id") && call["id"].is_string() && !call["id"].get<std::string>().empty()) current.id = call["id"].get<std::string>();
-            if (call.contains("function") && call["function"].is_object()) {
-                const json& function = call["function"];
-                if (function.contains("name") && function["name"].is_string()) {
-                    const bool first = current.name.empty();
-                    current.name += function["name"].get<std::string>();
-                    if (first && !current.name.empty() && sink && sink->tool_call_started) sink->tool_call_started(index, current.name);
-                }
-                if (function.contains("arguments") && function["arguments"].is_string()) {
-                    const std::string piece = function["arguments"].get<std::string>();
-                    // A line break inside a JSON string travels as the two characters \ and n.
-                    const size_t from = current.arguments.empty() ? 0 : current.arguments.size() - 1;
-                    current.arguments += piece;
-                    for (size_t at = current.arguments.find("\\n", from); at != std::string::npos; at = current.arguments.find("\\n", at + 2)) lines_[index]++;
-                    if (sink && sink->tool_args && !piece.empty()) sink->tool_args(index, current.arguments.size(), lines_[index], current.arguments.substr(0, 400));
-                    if (sink && sink->tool_partial && !piece.empty()) sink->tool_partial(index, current.name, current.arguments);
-                }
-            }
-        }
+        for (const json& piece : delta["tool_calls"]) add_call(piece, sink);
     }
     std::string text;
     if (delta.contains("content") && delta["content"].is_string()) text = split_thinking(delta["content"].get<std::string>(), thought);
@@ -1052,15 +1046,57 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
     return text;
 }
 
+void StreamAssembler::add_call(const json& piece, const StreamSink* sink) {
+    if (!piece.is_object()) return;
+    const auto text = [](const json& from, const char* field) { return from.contains(field) && from[field].is_string() ? from[field].get<std::string>() : std::string(); };
+    const json function = piece.contains("function") && piece["function"].is_object() ? piece["function"] : json::object();
+    const std::string id = text(piece, "id"), name = text(function, "name");
+    // Some servers send the arguments as an object instead of its text.
+    const std::string arguments = function.contains("arguments") && function["arguments"].is_object() ? function["arguments"].dump() : text(function, "arguments");
+    std::optional<int64_t> number;
+    if (piece.contains("index") && piece["index"].is_number_integer()) number = piece["index"].get<int64_t>();
+    // Most servers number the calls. Some give every call the same number or none, some a new id with every piece, some no
+    // id, and all of that can still be read (docs/design/review-fixes.md §7).
+    const auto last = std::find_if(calls_.rbegin(), calls_.rend(), [&](const Streamed& known) { return !number || known.number == number; });
+    const auto continues = [&](const Streamed& known) {
+        // A piece without a name carries on with the call, whatever id it has. A name begins a new one, unless it is said
+        // again with every piece or comes in pieces itself.
+        if (name.empty() || known.call.name.empty()) return true;
+        if (!id.empty() && !known.call.id.empty()) return id == known.call.id;
+        if (!number || (name != known.call.name && !known.call.arguments.empty())) return false;
+        // Both whole: the same tool twice.
+        return !starts_with(trim(arguments), "{") || !json::accept(known.call.arguments);
+    };
+    size_t place = calls_.size();
+    if (last != calls_.rend() && continues(*last)) place = static_cast<size_t>(calls_.rend() - last) - 1;
+    else calls_.push_back({number, {}, 0});
+    Streamed& current = calls_[place];
+    // What no longer runs is not shown either.
+    const StreamSink* shown = place < ModelReply::kMostCalls ? sink : nullptr;
+    if (current.call.id.empty()) current.call.id = id;
+    if (name != current.call.name) {
+        const bool first = current.call.name.empty();
+        current.call.name += name;
+        if (first && shown && shown->tool_call_started) shown->tool_call_started(place, name);
+    }
+    if (arguments.empty()) return;
+    // A line break inside a JSON string travels as the two characters \ and n.
+    const size_t from = current.call.arguments.empty() ? 0 : current.call.arguments.size() - 1;
+    current.call.arguments += arguments;
+    for (size_t at = current.call.arguments.find("\\n", from); at != std::string::npos; at = current.call.arguments.find("\\n", at + 2)) current.lines++;
+    if (shown && shown->tool_args) shown->tool_args(place, current.call.arguments.size(), current.lines, current.call.arguments.substr(0, 400));
+    if (shown && shown->tool_partial) shown->tool_partial(place, current.call.name, current.call.arguments);
+}
+
 ModelReply StreamAssembler::finish() {
     // A cut tag that never completed was text after all.
     if (!held_.empty()) {
         (in_think_ ? reply_.reasoning : reply_.text) += held_;
         held_.clear();
     }
-    for (size_t index = 0; index < partial_.size(); index++) {
-        ToolCall call = partial_[index];
-        if (call.name.empty()) continue;
+    for (size_t index = 0; index < calls_.size() && reply_.tool_calls.size() < ModelReply::kMostCalls; index++) {
+        ToolCall call = calls_[index].call;
+        if (trim(call.name).empty()) continue;
         if (call.id.empty()) call.id = "call_" + std::to_string(index);
         reply_.tool_calls.push_back(std::move(call));
     }
@@ -1163,12 +1199,18 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     while (true) {
         error_body.clear();
         reply_headers.clear();
-        status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
-                                 [&](const std::string& line) {
-                                     const std::string text = assembler.feed(line, &sink);
-                                     if (!text.empty() && sink.text) sink.text(text);
-                                 },
-                                 cancel, &error_body, &reply_headers);
+        try {
+            status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
+                                     [&](const std::string& line) {
+                                         const std::string text = assembler.feed(line, &sink);
+                                         if (!text.empty() && sink.text) sink.text(text);
+                                     },
+                                     cancel, &error_body, &reply_headers);
+        } catch (const ModelUnavailable&) {
+            // A reply that has said it is over is whole, however the connection ended.
+            if (!assembler.ended()) throw;
+            status = 200;
+        }
         if (status != 503 || std::chrono::steady_clock::now() >= patience) break;
         for (int waited = 0; waited < 10; waited++) {
             check_cancel(cancel);
@@ -1212,7 +1254,7 @@ std::string OpenAIClient::chat_template_text() {
     std::string model_path;
     try {
         const HttpResponse response = http_get(base_ + "props", key_headers(base_, endpoint_.key), 3);
-        const json object = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
+        const json object = response.status == 200 ? outside_json(response.body) : json();
         if (object.is_object() && object.contains("chat_template") && object["chat_template"].is_string() && !object["chat_template"].get<std::string>().empty()) return object["chat_template"].get<std::string>();
         if (object.is_object() && object.contains("model_path") && object["model_path"].is_string()) model_path = object["model_path"].get<std::string>();
     } catch (const std::exception&) {
@@ -1221,7 +1263,7 @@ std::string OpenAIClient::chat_template_text() {
         std::vector<std::string> headers = key_headers(base_, endpoint_.key);
         headers.push_back("Content-Type: application/json");
         const HttpResponse shown = http_send("POST", base_ + "api/show", headers, json{{"model", endpoint_.model}}.dump(), 3, 4 * 1024 * 1024);
-        const json object = shown.status == 200 ? json::parse(shown.body, nullptr, false) : json();
+        const json object = shown.status == 200 ? outside_json(shown.body) : json();
         if (object.is_object() && object.contains("template") && object["template"].is_string() && !object["template"].get<std::string>().empty()) return object["template"].get<std::string>();
     } catch (const std::exception&) {
     }
@@ -1249,7 +1291,7 @@ int OpenAIClient::context_window() {
     try {
         const HttpResponse response = http_get(base_ + "props", key_headers(base_, endpoint_.key), 3);
         if (response.status != 200) return 0;
-        const json object = json::parse(response.body, nullptr, false);
+        const json object = outside_json(response.body);
         if (!object.is_object()) return 0;
         if (object.contains("default_generation_settings") && object["default_generation_settings"].is_object()) {
             const json& settings = object["default_generation_settings"];
@@ -1298,7 +1340,7 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
         if (!local_port_open(url)) return std::nullopt;
         const HttpResponse response = http_get(validated_endpoint(url) + "v1/models", key_headers(url, key), timeout_seconds);
         if (response.status != 200) return std::nullopt;
-        const json object = json::parse(response.body, nullptr, false);
+        const json object = outside_json(response.body);
         std::vector<std::string> ids;
         if (object.is_object() && object.contains("data") && object["data"].is_array()) {
             for (const json& item : object["data"]) {

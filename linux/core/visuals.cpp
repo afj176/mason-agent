@@ -186,7 +186,7 @@ std::string svg(const Drawing& drawing, const Palette& palette) {
 
 std::optional<Chart> parse_chart(const std::string& source, std::string& problem) {
     problem.clear();
-    const json value = json::parse(source, nullptr, false);
+    const json value = outside_json(source);
     if (value.is_discarded()) { problem = "it isn't valid JSON"; return std::nullopt; }
     if (!value.is_object()) { problem = "it should be one JSON object"; return std::nullopt; }
     Chart chart;

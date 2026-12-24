@@ -93,7 +93,7 @@ const char* const kArm = "window.__masonPicker && window.__masonPicker.arm();";
 const char* const kDisarm = "window.__masonPicker && window.__masonPicker.disarm();";
 
 std::optional<PreviewPick> pick(const std::string& message, const std::string& page) {
-    const json object = json::parse(message, nullptr, false);
+    const json object = outside_json(message);
     if (!object.is_object() || !object.contains("selector") || !object["selector"].is_string()) return std::nullopt;
     auto text = [&](const char* key, size_t limit) {
         const std::string value = object.contains(key) && object[key].is_string() ? object[key].get<std::string>() : "";

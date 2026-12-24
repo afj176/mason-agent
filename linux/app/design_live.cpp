@@ -1841,7 +1841,7 @@ void MainWindow::design_capture_drawing() {
     const design::Frame* found = snapshot ? snapshot->find(frame) : nullptr;
     const int width = found ? found->width : 1440;
     run_script(view, "window.__masonOutline && window.__masonOutline([]); window.__masonElements ? window.__masonElements() : '[]'", [this, view, frame, width](std::string elements) {
-        const json list = json::parse(elements.empty() ? "[]" : elements, nullptr, false);
+        const json list = outside_json(elements.empty() ? "[]" : elements);
         design_draw_elements_ = json{{"frame", frame}, {"width", width}, {"elements", list.is_array() ? list : json::array()}}.dump();
         snapshot_view(view, [this](std::string png) { design_draw_png_ = png; });
     });

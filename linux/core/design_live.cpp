@@ -857,7 +857,7 @@ std::string Comparison::text() const {
 std::string launch_address(const std::string& project) {
     for (const char* name : {".mason/launch.json", ".claude/launch.json"}) {
         try {
-            const json file = json::parse(read_file(fs::path(project) / name), nullptr, false);
+            const json file = outside_json(read_file(fs::path(project) / name));
             if (!file.is_object() || !file.contains("configurations") || !file["configurations"].is_array()) continue;
             for (const json& item : file["configurations"]) {
                 if (!item.is_object()) continue;
@@ -1652,7 +1652,7 @@ std::optional<std::pair<std::vector<Proposal>, std::string>> load_proposal(const
     std::vector<Proposal> items;
     std::string sources;
     if (fs::is_regular_file(folder / "proposal.json", failure)) {
-        const json data = json::parse(read_file(folder / "proposal.json"), nullptr, false);
+        const json data = outside_json(read_file(folder / "proposal.json"));
         if (data.is_object() && data.contains("items") && data["items"].is_array()) {
             sources = data.value("sources", "");
             for (const json& row : data["items"]) {

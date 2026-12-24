@@ -207,7 +207,7 @@ private:
     // ---- calls ----
 
     std::string arguments(const std::string& tool, const std::string& text) const {
-        const json node = json::parse(text, nullptr, false);
+        const json node = outside_json(text);
         if (node.is_object() || node.is_array()) return clean(node, "", writes_file(tool)).dump(-1, ' ', false, json::error_handler_t::replace);
         // A call that writes a file and cannot be read is all file text, as far as anyone can tell.
         return writes_file(tool) && !text.empty() ? json{{"content", left_out(text)}}.dump() : clean(text);

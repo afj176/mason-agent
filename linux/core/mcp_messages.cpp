@@ -48,7 +48,7 @@ std::string message_text(const std::string& method, const json& parameters, int 
 }
 
 std::vector<json> read_messages(const std::string& text) {
-    const json parsed = json::parse(text, nullptr, false);
+    const json parsed = outside_json(text);
     if (parsed.is_object()) return {parsed};
     std::vector<json> messages;
     if (parsed.is_array()) std::copy_if(parsed.begin(), parsed.end(), std::back_inserter(messages), [](const json& item) { return item.is_object(); });

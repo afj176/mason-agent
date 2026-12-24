@@ -811,16 +811,20 @@ public static class CodeProtocol
         if (root.GetProperty("version").GetInt32() != 1) throw new InvalidDataException("Unsupported agent protocol.");
         var message = root.GetProperty("message").GetString() ?? "";
         var tool = root.GetProperty("tool");
-        if (tool.ValueKind == JsonValueKind.Null)
+        if (tool.ValueKind == JsonValueKind.Null || Nameless(tool))
         {
             if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         return Call(tool, message);
     }
+    /// <summary>docs/design/review-fixes.md §7: a call without a name is left out, so a reply with no other says its answer.</summary>
+    static bool Nameless(JsonElement tool) => tool.ValueKind == JsonValueKind.Object && tool.TryGetProperty("name", out var name) &&
+        (name.ValueKind == JsonValueKind.Null || name.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(name.GetString()));
     static CodeAction Call(JsonElement tool, string message)
     {
         Exact(tool, "name", "arguments");
+        if (tool.GetProperty("name").ValueKind != JsonValueKind.String) throw new InvalidDataException("A tool's name must be text.");
         if (tool.GetProperty("arguments").ValueKind != JsonValueKind.Object) throw new InvalidDataException("Tool arguments must be an object.");
         if (tool.GetProperty("name").GetString() == "finish")
         {
@@ -830,21 +834,21 @@ public static class CodeProtocol
             if (string.IsNullOrWhiteSpace(summary)) throw new InvalidDataException("finish requires a final summary.");
             return new(summary, null, default);
         }
-        return new(message, tool.GetProperty("name").GetString() ?? "", tool.GetProperty("arguments").Clone());
+        return new(message, tool.GetProperty("name").GetString()!, tool.GetProperty("arguments").Clone());
     }
     static CodeAction ParseTwo(JsonElement root)
     {
         Exact(root, "version", "message", "tools");
         var message = root.GetProperty("message").ValueKind == JsonValueKind.String ? root.GetProperty("message").GetString() ?? "" : throw new InvalidDataException("message must be text.");
         var tools = root.GetProperty("tools");
-        if (tools.ValueKind == JsonValueKind.Null || tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() == 0)
+        if (tools.ValueKind == JsonValueKind.Null || tools.ValueKind == JsonValueKind.Array && tools.EnumerateArray().All(Nameless))
         {
             if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException(NothingSaid);
             return new(message, null, default);
         }
         if (tools.ValueKind != JsonValueKind.Array) throw new InvalidDataException("tools must be a list of {\"name\",\"arguments\"} calls.");
         if (tools.GetArrayLength() > MaxCallsPerReply) throw new InvalidDataException($"tools holds {tools.GetArrayLength()} calls; send at most {MaxCallsPerReply} in one reply, and the rest in the next.");
-        var calls = tools.EnumerateArray().Select((call, i) => Call(call, i == 0 ? message : "")).ToArray();
+        var calls = tools.EnumerateArray().Where(call => !Nameless(call)).Select((call, i) => Call(call, i == 0 ? message : "")).ToArray();
         if (calls.Any(c => c.Tool == null))
         {
             if (calls.Length > 1) throw new InvalidDataException("finish must be the only call in tools, because the run ends with it; send the other calls first.");

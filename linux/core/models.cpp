@@ -647,7 +647,7 @@ std::optional<Release> build_release(const json& release, const std::string& suf
 }  // namespace
 
 std::optional<Release> parse_releases(const std::string& body, const std::string& suffix) {
-    const json releases = json::parse(body, nullptr, false);
+    const json releases = outside_json(body);
     if (!releases.is_array()) return std::nullopt;
     std::optional<Release> best;
     for (const auto& release : releases) {
@@ -660,7 +660,7 @@ std::optional<Release> parse_releases(const std::string& body, const std::string
 namespace {
 Release resolve_stable(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch) {
     const std::string api = "https://api.github.com/repos/ggml-org/llama.cpp/releases/";
-    const json stable = json::parse(fetch(api + "latest", 0), nullptr, false);
+    const json stable = outside_json(fetch(api + "latest", 0));
     if (!stable.is_object() || stable.value("draft", false) || stable.value("prerelease", false))
         throw Error("GitHub did not return a stable llama.cpp release.");
     if (auto direct = build_release(stable, suffix)) return *direct;
@@ -676,7 +676,7 @@ Release resolve_stable(const std::string& suffix, const std::function<std::strin
     const std::string tag = trim(bytes);
     if (bytes.size() != static_cast<size_t>(pointer->size) || hash.hex() != pointer->sha256 || !rx::regex_match(tag, rx::regex("b[0-9]{1,9}")))
         throw Error("Could not verify the llama.cpp build reference for " + version + ".");
-    const json build = json::parse(fetch(api + "tags/" + tag, 0), nullptr, false);
+    const json build = outside_json(fetch(api + "tags/" + tag, 0));
     if (auto result = build_release(build, suffix, tag)) return *result;
     throw Error("llama.cpp " + version + " points to " + tag + ", but it has no verified " + suffix + " download.");
 }
@@ -685,7 +685,7 @@ Release resolve_stable(const std::string& suffix, const std::function<std::strin
 Release resolve_release(const std::string& suffix, const std::function<std::string(const std::string&, int64_t)>& fetch, int beyond) {
     Release stable = resolve_stable(suffix, fetch);
     if (beyond <= 0 || stable.build() > beyond) return stable;
-    const json releases = json::parse(fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", 0), nullptr, false);
+    const json releases = outside_json(fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", 0));
     if (!releases.is_array()) return stable;
     std::optional<Release> newest;
     for (const auto& release : releases) {
@@ -1076,7 +1076,7 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
             const HttpResponse response = http_send("POST", endpoint.url + "v1/chat/completions", headers, body.dump(), std::min(120.0, std::max(1.0, left())), 1 << 20, nullptr, cancel);
             if (response.status == 200) return;
             if (response.status != 503) {
-                const json reply = json::parse(response.body, nullptr, false);
+                const json reply = outside_json(response.body);
                 std::string message = reply.is_object() && reply.contains("error") && reply["error"].is_object() ? reply["error"].value("message", "") : "";
                 throw ModelUnavailable("The test reply failed (HTTP " + std::to_string(response.status) + ")" + (message.empty() ? "." : ": " + utf8_prefix(message, 300)), static_cast<int>(response.status));
             }
@@ -1714,7 +1714,7 @@ json hub_get(const std::string& path, const CancelToken& cancel) {
     if (response.status == 404) throw Error("Hugging Face has no such repository.");
     if (response.status == 429) throw HubBusy("Hugging Face asked Mason to wait a few minutes.");
     if (response.status != 200) throw Error("Hugging Face returned HTTP " + std::to_string(response.status) + ".");
-    return json::parse(response.body, nullptr, false);
+    return outside_json(response.body);
 }
 
 bool gated_flag(const json& item) { return item.contains("gated") && (item["gated"].is_string() || (item["gated"].is_boolean() && item["gated"].get<bool>())); }

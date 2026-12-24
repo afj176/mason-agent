@@ -119,13 +119,13 @@ json get_json(const std::string& url) {
     check_secure(url, "address");
     const HttpResponse response = http_send("GET", url, {"Accept: application/json"}, "", 15, 256 * 1024);
     if (response.status != 200) return json();
-    return json::parse(response.body, nullptr, false);
+    return outside_json(response.body);
 }
 
 json post(const std::string& url, const std::string& type, const std::string& body) {
     check_secure(url, "address");
     const HttpResponse response = http_send("POST", url, {"Content-Type: " + type, "Accept: application/json"}, body, 15, 256 * 1024);
-    const json parsed = json::parse(response.body, nullptr, false);
+    const json parsed = outside_json(response.body);
     if (response.status < 200 || response.status >= 300) {
         const std::string detail = parsed.is_object() ? parsed.value("error_description", parsed.value("error", "")) : "";
         throw Error(url + " answered HTTP " + std::to_string(response.status) + (detail.empty() ? "." : ": " + detail));

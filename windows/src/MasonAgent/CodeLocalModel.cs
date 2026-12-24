@@ -221,7 +221,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             Status("Generating response");
         },ct,part=>
         {
-            thinking.Append(part);if(thinking.Length>100_000)throw new CodeResponseException("Native reasoning exceeded the retained resource bound.","");
+            thinking.Append(part);
             sink?.Reasoning(part);
             Status("Reasoning before the next action");
         },options,server,count=>Status($"Generating tool arguments · {count:N0} characters"),

@@ -428,7 +428,7 @@ std::vector<SearchResult> parse_search(const std::string& html) {
 }
 
 std::optional<std::vector<SearchResult>> parse_search_json(const std::string& provider, const std::string& body) {
-    const json parsed = json::parse(body, nullptr, false);
+    const json parsed = outside_json(body);
     if (!parsed.is_object()) return std::nullopt;
     const json* list = nullptr;
     if (provider == search_settings::kBrave) {

@@ -712,7 +712,7 @@ std::pair<std::string, bool> launch_browser(const std::string& program, const st
 json result_of(const std::string& dom) {
     const size_t start = dom.find("MASON:");
     const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
-    return end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+    return end == std::string::npos ? json() : outside_json(unbase64(dom.substr(start + 6, end - start - 6)));
 }
 
 namespace {

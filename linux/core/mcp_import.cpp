@@ -84,7 +84,9 @@ std::vector<Entry> entries(const std::string& project, std::string& problem) {
     if (fs::file_size(file, failure) > 262144) { problem = "This project's .mcp.json is larger than 256 KiB."; return {}; }
     json parsed;
     try {
-        parsed = json::parse(read_file(file), nullptr, true, true);
+        const std::string text = read_file(file);
+        if (nests_too_deep(text)) throw Error("It nests too deep.");
+        parsed = json::parse(text, nullptr, true, true);
     } catch (const std::exception&) {
         problem = "This project's .mcp.json can't be read.";
         return {};

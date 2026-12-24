@@ -20,7 +20,7 @@ namespace workflows {
 std::map<std::string, ProjectWorkflow> load(const Workspace& workspace) {
     std::map<std::string, ProjectWorkflow> found;
     if (!workspace.exists("mason.workflows.json")) return found;
-    const json parsed = json::parse(workspace.read("mason.workflows.json"), nullptr, false);
+    const json parsed = outside_json(workspace.read("mason.workflows.json"));
     if (!parsed.is_object() || parsed.value("version", 0) != 1 || !parsed.contains("workflows") || !parsed["workflows"].is_object() || parsed["workflows"].size() > 24) {
         throw Error("mason.workflows.json must be version 1 with at most 24 workflows.");
     }

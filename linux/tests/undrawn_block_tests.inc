@@ -101,8 +101,9 @@ static void test_block_limits() {
     // From next to nothing to a large number, the change in percent has no number.
     CHECK(chart("number", "1e-300,1e15") && chart("number", "5") && drawn_or_source("chart", R"({"kind":"number","x":["a","b","c","d"],"values":[1,2]})"));
     CHECK(!drawn_or_source("chart", R"({"kind":"number","series":[[],[1]]})") && !drawn_or_source("chart", R"({"kind":["bar"],"type":7,"values":[]})") && drawn_or_source("chart", R"({"kind":null,"type":"line","values":[1,2]})"));
-    // Nested deeper than any function could follow; a label that is no text stays empty.
-    CHECK(!drawn_or_source("chart", repeated("[", 200000)) && drawn_or_source("chart", "{\"x\":" + repeated("[", 200000) + repeated("]", 200000) + ",\"values\":[1]}"));
+    // Nested deeper than any function could follow: its source. A label that is no text stays empty.
+    CHECK(!drawn_or_source("chart", repeated("[", 200000)) && !drawn_or_source("chart", "{\"x\":" + repeated("[", 200000) + repeated("]", 200000) + ",\"values\":[1]}"));
+    CHECK(drawn_or_source("chart", "{\"x\":" + repeated("[", 500) + repeated("]", 500) + ",\"values\":[1]}"));
     CHECK(drawn_or_source("chart", "{\"title\":\"" + repeated("long ", 100000) + "\",\"unit\":\"" + repeated("u", 100000) + "\",\"x\":[\"" + repeated("x", 100000) + "\"],\"values\":[1]}"));
 
     // Diagrams: loops, labels of any length, and more boxes or arrows than a picture can hold.

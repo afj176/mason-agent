@@ -1212,7 +1212,7 @@ std::string MainWindow::design_mode_script() const {
 }
 
 void MainWindow::design_message(const std::string& message) {
-    const json parsed = json::parse(message, nullptr, false);
+    const json parsed = outside_json(message);
     if (!parsed.is_object() || design_focus_.empty()) return;
     const std::string kind = parsed.value("kind", "");
     if (kind == "text") {

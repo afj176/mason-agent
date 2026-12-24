@@ -83,7 +83,7 @@ std::string pdf_text(const std::string& file, const CancelToken& cancel) {
 }
 
 std::string notebook_text(const std::string& bytes) {
-    const json notebook = json::parse(bytes, nullptr, false);
+    const json notebook = outside_json(bytes);
     if (!notebook.is_object() || !notebook.contains("cells") || !notebook["cells"].is_array()) throw Error("This .ipynb file is not a notebook Mason can read.");
     std::string out;
     int number = 0;

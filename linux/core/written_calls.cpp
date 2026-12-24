@@ -338,7 +338,7 @@ struct Reader {
         if (!value.empty() && value.front() == '\n') value.erase(0, 1);
         if (!value.empty() && value.back() == '\n') value.pop_back();
         if (is_text) return value;
-        json read = json::parse(value, nullptr, false);
+        json read = outside_json(value);
         return read.is_number() || read.is_boolean() || read.is_array() || read.is_object() ? read : json(value);
     }
 
@@ -485,6 +485,7 @@ WrittenCalls written_calls(const std::string& text, const std::vector<ToolSpec>&
         result.why.clear();
         result.cut = false;
     }
+    if (result.calls.size() > ModelReply::kMostCalls) result.calls.resize(ModelReply::kMostCalls);
     return result;
 }
 
@@ -501,7 +502,11 @@ std::vector<std::string> read_arguments(ModelReply& reply) {
             continue;
         }
         const auto read = WrittenJson::arguments(call.arguments, length_limit);
-        if (!read) continue;
+        if (!read) {
+            // It would go back to the server with every request from now on, and be read there.
+            if (nests_too_deep(call.arguments)) call.arguments = "\"\"";
+            continue;
+        }
         call.cut = read->cut;
         if (!read->cut && read->json != trim(call.arguments)) repaired.push_back(call.name);
         call.arguments = read->json;

@@ -30,6 +30,9 @@ struct WrittenJson {
 
     /// Reads the value that begins at `start`, which has to be a "{" or a "[".
     static WrittenJson read(const std::string& text, size_t start = 0);
+    /// The same JSON with "�" for what can't be read as text: bytes that are none, and half of a character pair (\ud83d
+    /// without its \ude00). A broken character ends no reply (§7).
+    static std::string mended(const std::string& json);
 
     /// What a tool call's arguments say, and whether the reply stopped inside them. Nothing when they are not a JSON object.
     struct Arguments {

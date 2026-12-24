@@ -766,8 +766,8 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     if (call.name == "check_page" || (call.name == "browse_page" && !(arguments.contains("task") && !arguments.contains("steps") && !arguments.contains("url")))) {
         const auto path = call.name == "check_page" ? text("path") : text("url") ? text("url") : text("path");
         if (!path) throw Error(call.name == "check_page" ? "check_page needs the path of an HTML file in the project." : "browse_page needs url, the path of an HTML file in the project.");
-        json steps = call.name == "check_page" ? json::parse(text("steps_json").value_or("[]"), nullptr, false) : arguments.contains("steps") ? arguments["steps"] : json::array();
-        if (steps.is_string()) steps = json::parse(steps.get<std::string>(), nullptr, false);
+        json steps = call.name == "check_page" ? outside_json(text("steps_json").value_or("[]")) : arguments.contains("steps") ? arguments["steps"] : json::array();
+        if (steps.is_string()) steps = outside_json(steps.get<std::string>());
         if (!steps.is_array()) throw Error(call.name == "check_page" ? "steps_json must be a JSON array of steps." : "steps must be a list of steps.");
         steps = browser::offered_steps(steps);
         // The page's scripts run in a browser outside the command sandbox, so outside Auto this asks like a command.
@@ -1321,7 +1321,7 @@ ToolCall Agent::as_offered(const ToolCall& call) {
         made.name = "browse_page";
         move("path", "url");
         if (arguments.contains("steps_json")) {
-            const json steps = arguments["steps_json"].is_string() ? json::parse(arguments["steps_json"].get<std::string>(), nullptr, false) : arguments["steps_json"];
+            const json steps = arguments["steps_json"].is_string() ? outside_json(arguments["steps_json"].get<std::string>()) : arguments["steps_json"];
             arguments.erase("steps_json");
             // Steps that cannot be read go on as written, so browse_page says what is wrong with them.
             arguments["steps"] = steps.is_discarded() ? json(parsed["steps_json"]) : steps;
@@ -2670,7 +2670,7 @@ std::string Agent::ask_readonly(const json& arguments, const Workspace& workspac
     };
     const std::string reply = trim(model_.complete(ask, {}, [](const std::string&) {}, cancel).text);
     const size_t open = reply.find('{'), close = reply.rfind('}');
-    const json parsed = open == std::string::npos || close == std::string::npos || close < open ? json() : json::parse(reply.substr(open, close - open + 1), nullptr, false);
+    const json parsed = open == std::string::npos || close == std::string::npos || close < open ? json() : outside_json(reply.substr(open, close - open + 1));
     if (!parsed.is_object() || !parsed.contains("findings") || !parsed["findings"].is_array()) throw Error("The read-only helper did not answer in the expected form, so nothing it said was used.");
     if (parsed["findings"].size() > 8) throw Error("The read-only helper gave more than 8 findings, so nothing it said was used.");
     std::string answer;
@@ -3732,7 +3732,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (call.name == "mcp_call") {
                 const std::string tool = text("tool").value_or("");
                 if (!server->allows_tool(tool)) throw Error("Choose one of the tools allowed for " + server->name + ": " + join(server->tools, ", "));
-                const json parsed_arguments = json::parse(text("arguments_json").value_or("{}"), nullptr, false);
+                const json parsed_arguments = outside_json(text("arguments_json").value_or("{}"));
                 if (!parsed_arguments.is_object()) throw Error("arguments_json must be a JSON object.");
                 if (!allowed(exactly({call.name, "Call " + server->name + " / " + tool, server->transport() + "\n" + parsed_arguments.dump(2), server->name + "/" + tool}, server->name + "/" + tool + "\n" + written(parsed_arguments)), session)) {
                     return finish("denied", "The user declined this MCP call. Do not retry it; ask what they want instead.");

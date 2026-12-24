@@ -342,7 +342,7 @@ MemoryProfile read_transformers_profile(const fs::path& folder) {
             header_budget -= static_cast<int64_t>(size);
             std::string header(static_cast<size_t>(size), '\0');
             in.read(header.data(), static_cast<std::streamsize>(size));
-            if (!in) throw Invalid{};
+            if (!in || nests_too_deep(header)) throw Invalid{};
             const json tensors = json::parse(header);
             if (!tensors.is_object()) throw Invalid{};
             for (const auto& [name, tensor] : tensors.items()) {

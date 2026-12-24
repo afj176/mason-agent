@@ -304,7 +304,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             if (!file) throw Error("The output schema file could not be read.");
             std::ostringstream content;
             content << file.rdbuf();
-            schema = json::parse(content.str(), nullptr, false);
+            schema = outside_json(content.str());
             if (schema->is_discarded() || !schema->is_object()) throw Error("The output schema is not a JSON object.");
             prompt += "\n\nEnd with a final answer that is only a JSON value following this JSON Schema, with no other text:\n" + schema->dump(2);
         }

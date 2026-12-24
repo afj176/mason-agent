@@ -112,6 +112,8 @@ struct ToolSpec {
 };
 
 struct ModelReply {
+    /// The most calls of one reply that run (docs/design/review-fixes.md §7).
+    static constexpr size_t kMostCalls = 32;
     std::string text;
     std::vector<ToolCall> tool_calls;
     int prompt_tokens = 0;
@@ -197,12 +199,19 @@ public:
     /// Whether the stream said it was over ([DONE] or a finish_reason). One that stopped without it was cut off.
     bool ended() const { return ended_; }
 private:
+    /// A tool call as it arrives: the number the server gave it, if it gave one, and how many line breaks its texts hold.
+    struct Streamed {
+        std::optional<int64_t> number;
+        ToolCall call;
+        size_t lines = 0;
+    };
     bool ended_ = false;
     /// Splits content into answer text and <think> reasoning, holding back a tag cut in two by the stream.
     std::string split_thinking(const std::string& piece, std::string& reasoning);
+    /// Takes one piece of a tool call.
+    void add_call(const json& piece, const StreamSink* sink);
     ModelReply reply_;
-    std::vector<ToolCall> partial_;
-    std::vector<size_t> lines_;
+    std::vector<Streamed> calls_;
     bool in_think_ = false;
     std::string held_;
 };

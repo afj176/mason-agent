@@ -227,6 +227,9 @@ public sealed partial class LocalAiClient
 {
     /// <summary>The longest reply that is kept: thinking, answer and tool calls together.</summary>
     public const int ChatTextLimit = 4 * 1024 * 1024;
+    /// <summary>What one event of a reply may hold. A server can send a call's whole arguments in one, and written as JSON a
+    /// text is longer than itself. Like the limit above it only keeps a broken server from filling the memory.</summary>
+    const int EventLimit = 8 * ChatTextLimit;
     /// <summary>A guard for this computer's memory, far above what any model reads. How much a request may hold is the model's
     /// context alone, which is measured on its own (docs/design/review-fixes.md §9).</summary>
     public const int RequestTextLimit = 64 * 1024 * 1024;
@@ -466,8 +469,12 @@ public sealed partial class LocalAiClient
                     throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {status}).");
                 throw failure;
             }
-            if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
-                throw new InvalidDataException("The endpoint did not return an event stream.");
+            if (response.Content.Headers.ContentType?.MediaType is var kind && kind != "text/event-stream")
+            {
+                // Some servers answer with an error object alone, under a status that says all is well.
+                var said = kind?.EndsWith("json", StringComparison.Ordinal) == true ? ServerWords(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false)) : "";
+                throw new InvalidDataException(said.Length > 0 ? Mason.Code.CodePromptRefusal.Reported + said : "The endpoint did not return an event stream.");
+            }
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             double headersSeconds = requestClock.Elapsed.TotalSeconds;
             var answer = options.ToolDefinitions.HasValue ? new StringBuilder() : null;
@@ -529,8 +536,7 @@ public sealed partial class LocalAiClient
             // A sign of life, not a part of the reply.
             if (!payload.StartsWith('{')) return;
             using var json = Read(payload);
-            var root = json.RootElement;
-            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
+            var root = json.RootElement; Problem(root);
             if (root.TryGetProperty("timings", out var timings) && timings.ValueKind == JsonValueKind.Object &&
                 timings.TryGetProperty("predicted_per_second", out var rate) && rate.ValueKind == JsonValueKind.Number && rate.TryGetDouble(out double perSecond) && double.IsFinite(perSecond) && perSecond > 0)
                 generationRate = perSecond;
@@ -540,11 +546,7 @@ public sealed partial class LocalAiClient
                 if (usage.TryGetProperty("completion_tokens", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var cn) && cn >= 0) completionTokens = cn;
             }
             if (observedModel == null && root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.String) observedModel = model.GetString();
-            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
-            {
-                if (ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + words);
-                return;
-            }
+            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array) return;
             if (choices.GetArrayLength() == 0 || choices[0] is not { ValueKind: JsonValueKind.Object } choice) return; // Optional usage-only event.
             if (choice.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
             {
@@ -576,6 +578,28 @@ public sealed partial class LocalAiClient
             }
             if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: > 0 } why) finish = why;
         }
+        // What the server says about an error of its own: some send an object with an error, some only a message.
+        static void Problem(JsonElement root)
+        {
+            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + (ServerWords(error) is { Length: > 0 } said ? said : "an error"));
+            if ((!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array) && ServerWords(root) is { Length: > 0 } words) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + words);
+        }
+        void Line()
+        {
+            var line = pending.ToString().TrimEnd('\r'); pending.Clear();
+            if (line.Length == 0) Event();
+            else if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (data.Length > 0) data.Append('\n');
+                var value = line[5..]; if (value.StartsWith(' ')) value = value[1..];
+                data.Append(value);
+            }
+            // Older llama.cpp servers send an error as a field of its own, and some servers answer with an error object alone.
+            else if (line.StartsWith("error:", StringComparison.Ordinal)) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + ServerWords(line[6..]));
+            else if (line.StartsWith('{'))
+                try { using var json = JsonDocument.Parse(line); Problem(json.RootElement); }
+                catch (JsonException) { /* Neither an error nor a part of the reply. */ }
+        }
         // Half a call must not pass for a whole one, so a part that can't be read counts as a reply that was cut off.
         static JsonDocument Read(string part)
         {
@@ -596,6 +620,10 @@ public sealed partial class LocalAiClient
             var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
             if (read == 0)
             {
+                // The last line may come without its line break. When the reply was cut off in the middle of it, it says nothing.
+                try { if (pending.Length > 0) Line(); Event(); }
+                catch (Mason.Code.CodeModelStreamCutException) { }
+                if (ended) break;
                 // The reason it finished is as good as the closing marker.
                 if (finish != null) { End(); break; }
                 throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
@@ -604,17 +632,8 @@ public sealed partial class LocalAiClient
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);
             for (int i = 0; i < decoded; i++)
             {
-                if (chars[i] != '\n') { if (pending.Length + data.Length >= 256 * 1024) throw new InvalidDataException("A single stream event exceeded 256 Ki-characters."); pending.Append(chars[i]); continue; }
-                var line = pending.ToString().TrimEnd('\r'); pending.Clear();
-                if (line.Length == 0) Event();
-                else if (line.StartsWith("data:", StringComparison.Ordinal))
-                {
-                    if (data.Length > 0) data.Append('\n');
-                    var value = line[5..]; if (value.StartsWith(' ')) value = value[1..];
-                    data.Append(value);
-                }
-                // Older llama.cpp servers send an error as a field of its own.
-                else if (line.StartsWith("error:", StringComparison.Ordinal)) throw new InvalidDataException(Mason.Code.CodePromptRefusal.Reported + ServerWords(line[6..]));
+                if (chars[i] != '\n') { if (pending.Length + data.Length >= EventLimit) throw new InvalidDataException("A single event of the reply is larger than Mason can read."); pending.Append(chars[i]); continue; }
+                Line();
                 if (ended) break;
             }
         }

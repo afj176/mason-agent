@@ -248,7 +248,7 @@ std::string sum_for(const std::string& sums, const std::string& name) {
 }
 
 std::optional<Release> parse_release(const std::string& body) {
-    const json value = json::parse(body, nullptr, false);
+    const json value = outside_json(body);
     if (!value.is_object() || !value.contains("tag_name") || !value["tag_name"].is_string()) return std::nullopt;
     const std::string tag = trim(value["tag_name"].get<std::string>());
     if (!parse(tag)) return std::nullopt;

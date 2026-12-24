@@ -172,7 +172,7 @@ std::optional<json> Reader::ask(const std::string& path, Budget& budget, const C
         // That something isn't there, or isn't open, is an answer.
         if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
         if (reply.status != 200) return std::nullopt;
-        json read = json::parse(reply.body, nullptr, false);
+        json read = outside_json(reply.body);
         if (read.is_discarded()) budget.missed = true;
         return read.is_discarded() ? std::nullopt : std::optional(std::move(read));
     } catch (const Cancelled&) {

@@ -92,7 +92,7 @@ Defaults defaults(const ModelEndpoint& endpoint, const std::string& path, const 
     std::string file = path;
     try {
         const HttpResponse response = http_get(validated_endpoint(endpoint.url) + "props", key_headers(endpoint.url, endpoint.key), 3, cancel);
-        const json props = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
+        const json props = response.status == 200 ? outside_json(response.body) : json();
         found.server = parse_props(props);
         // The path another computer names means nothing here.
         if (file.empty() && !is_remote_url(endpoint.url) && props.is_object() && props.contains("model_path") && props["model_path"].is_string()) file = props["model_path"].get<std::string>();

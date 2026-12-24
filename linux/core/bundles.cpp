@@ -28,7 +28,7 @@ std::optional<InstalledBundle> manifest(const fs::path& folder) {
     std::error_code failure;
     const fs::path file = folder / "bundle.json";
     if (!fs::is_regular_file(file, failure) || fs::file_size(file, failure) > 64 * 1024) return std::nullopt;
-    const json value = json::parse(read_file(file), nullptr, false);
+    const json value = outside_json(read_file(file));
     if (!value.is_object()) return std::nullopt;
     InstalledBundle found{value.value("name", ""), value.value("version", ""), value.value("description", ""), folder};
     if (!rx::regex_match(found.name, kName) || !rx::regex_match(found.version, rx::regex("^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$"))) return std::nullopt;

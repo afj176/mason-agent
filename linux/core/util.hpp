@@ -77,6 +77,14 @@ size_t utf8_length(const std::string& text);
 std::string utf8_prefix(const std::string& text, size_t count);
 std::string utf8_suffix(const std::string& text, size_t count);
 
+/// The most brackets inside each other that JSON from outside may have. Copying or writing a value goes one call deeper for
+/// each, so a text of nothing but brackets would fill the stack.
+constexpr size_t kDeepestJson = 512;
+bool nests_too_deep(const std::string& text);
+/// JSON that Mason did not write itself: from a model, a server, a page, another program or the project's files. Discarded
+/// when it is not JSON, and when it nests deeper than that.
+json outside_json(const std::string& text);
+
 /// Incremental SHA-256.
 class Sha256 {
 public:

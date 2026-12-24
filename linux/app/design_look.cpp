@@ -489,7 +489,7 @@ bool MainWindow::design_look_key(guint key) {
 void MainWindow::design_parts_measured(GtkWidget* view, const std::string& report) {
     for (const auto& [path, card] : design_board_.cards) {
         if (card.tile.view != view || card.drawing) continue;
-        const std::optional<design::Parts> parts = design::parts_of(json::parse(report, nullptr, false));
+        const std::optional<design::Parts> parts = design::parts_of(outside_json(report));
         if (!parts) return;
         design_parts_[path] = *parts;
         // Pages finish loading together: the findings are worked out once for all of them.

@@ -47,7 +47,7 @@ void check(BrowseOutcome& outcome, const Workspace& workspace, const std::string
     const RequestPurpose purpose("review");
     const ModelReply reply = reviewer.complete({ChatMessage{"system", kReviewInstructions, {}, ""}, message}, {}, [](const std::string&) {}, cancel);
     const size_t start = reply.text.find('{'), end = reply.text.rfind('}');
-    const json verdict = start != std::string::npos && end != std::string::npos && start < end ? json::parse(reply.text.substr(start, end - start + 1), nullptr, false) : json();
+    const json verdict = start != std::string::npos && end != std::string::npos && start < end ? outside_json(reply.text.substr(start, end - start + 1)) : json();
     if (!verdict.is_object() || !verdict.contains("supported") || !verdict["supported"].is_boolean()) {
         outcome.review = "The check gave no usable verdict.";
         return;
@@ -98,7 +98,7 @@ BrowseOutcome run(const Workspace& workspace, const std::string& page, const std
         }
         const ModelReply reply = model.complete({ChatMessage{"system", kInstructions, {}, ""}, ChatMessage{"user", shown, {}, ""}}, {}, [](const std::string&) {}, cancel);
         const size_t start = reply.text.find('{'), end = reply.text.rfind('}');
-        const json chosen = start != std::string::npos && end != std::string::npos && start < end ? json::parse(reply.text.substr(start, end - start + 1), nullptr, false) : json();
+        const json chosen = start != std::string::npos && end != std::string::npos && start < end ? outside_json(reply.text.substr(start, end - start + 1)) : json();
         if (!chosen.is_object() || !chosen.contains("action") || !chosen["action"].is_string()) {
             notes.push_back("Your last reply was not one of the JSON objects asked for.");
             continue;

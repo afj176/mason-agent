@@ -51,7 +51,10 @@ std::string text(const fs::path& path) {
     return first == std::string::npos ? "" : all.substr(first, all.find_last_not_of(nothing) - first + 1);
 }
 
-json parsed(const std::string& text) { return text.empty() ? json() : json::parse(text); }
+json parsed(const std::string& text) {
+    if (nests_too_deep(text)) throw Error("It nests too deep.");
+    return text.empty() ? json() : json::parse(text);
+}
 
 void tried(const fs::path& path, bool well) {
     std::lock_guard<std::mutex> guard(known().lock);

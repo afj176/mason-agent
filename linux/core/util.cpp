@@ -221,6 +221,27 @@ std::string utf8_suffix(const std::string& text, size_t count) {
     return text.substr(utf8_prefix(text, total - count).size());
 }
 
+bool nests_too_deep(const std::string& text) {
+    size_t open = 0;
+    bool quoted = false;
+    for (size_t at = 0; at < text.size(); at++) {
+        const char c = text[at];
+        if (quoted) {
+            if (c == '\\') at++;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '{' || c == '[') {
+            if (++open > kDeepestJson) return true;
+        } else if ((c == '}' || c == ']') && open > 0) {
+            open--;
+        }
+    }
+    return false;
+}
+
+json outside_json(const std::string& text) { return nests_too_deep(text) ? json(json::value_t::discarded) : json::parse(text, nullptr, false); }
+
 // ---- SHA-256 ---------------------------------------------------------------------------------------------------
 
 namespace {

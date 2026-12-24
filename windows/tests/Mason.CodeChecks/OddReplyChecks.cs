@@ -61,10 +61,40 @@ static class OddReplyChecks
         await Same(Event(new { content = "Hel" }), "CodeModelStreamCutException: The chat stream disconnected before its completion marker. Partial output is incomplete.", "one that didn't was cut off");
         await Same(Calls(Call("0", "a", "read_file", Read) + "," + Call("1", "b", "write_file", "{\"path\":\"b.txt\""), "length") + Done, "a:read_file" + Read + " b:write_file{\"path\":\"b.txt\"}!||length", "the length limit still cuts the call it falls into");
 
+        // The last line without its line break.
+        const string Reason = "{\"error\":{\"message\":\"CUDA out of memory\"}}", Shown = "InvalidDataException: The model server reported: CUDA out of memory", Cut = "CodeModelStreamCutException: The chat stream disconnected before its completion marker. Partial output is incomplete.";
+        foreach (var (line, how) in new[] { (Reason, "an error alone"), ("data: " + Reason, "an error as an event"), ("error: {\"message\":\"CUDA out of memory\"}", "an error as an older llama.cpp sends it"), ("{\"detail\":\"CUDA out of memory\"}", "a message alone") })
+            foreach (var after in new[] { "", "\n", "\r\n\r\n" }) await Same(line + after, Shown, how + (after.Length == 0 ? " is read when no line break follows it" : after == "\n" ? "  with one line break" : "  with an empty line after it"));
+        await Same(Event(new { content = "Hel" }) + Event(new { content = "lo." }, "stop").TrimEnd(), "|Hello.|stop", "the text and the finish word of the last event count without a line break");
+        await Same(Event(new { content = "Hello." }) + "data: [DONE]", "|Hello.|stop", "so does the closing marker");
+        const string Counts = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}";
+        check((await Of(Event(new { content = "Hello." }, "stop") + Counts)).Result is { PromptTokens: 7, CompletionTokens: 3 }, "and what the server counted");
+        // Cut off at any character, a reply is whole only once the reason it finished has come.
+        var whole = Event(new { content = "Hel" }) + Event(new { content = "lo é." }) + Calls(Call("0", "a", "read_file", Read)); var said = Event(new { }, "stop").TrimEnd(); var stream = Encoding.UTF8.GetBytes(whole + said + "\n\n" + Counts + "\n\n" + Done);
+        int reached = Encoding.UTF8.GetByteCount(whole + said); var wrong = new List<string>();
+        for (int cut = 0; cut <= stream.Length; cut++)
+        {
+            string seen; try { var part = await Of(stream[..cut]); seen = part.Text + "|" + part.Result.ToolCalls.Count + "|" + part.Result.FinishReason; } catch (Exception error) { seen = error.GetType().Name + ": " + error.Message; }
+            if (seen != (cut < reached ? Cut : "Hello é.|1|tool_calls")) wrong.Add(cut + ": " + seen);
+        }
+        check(wrong.Count == 0, "a reply that stops in the middle of a line was cut off, wherever that is" + (wrong.Count == 0 ? "" : ": " + wrong.Count + " wrong, first " + wrong[0]));
+
         // The shape of the pieces.
         await Same(Wire("{\"delta\":null}") + Wire("null") + "data: ping\n\n" + "data: \"\"\n\n" + Wire("{\"delta\":{\"content\":\"Hello.\",\"tool_calls\":{}},\"finish_reason\":\"stop\"}") + Done, "|Hello.|stop", "empty pieces and signs of life are passed over");
         await Same(Event(new { content = "Hel" }) + Event(new { content = "lo." }, "stop", "scripted-7b-q4") + Done, "|Hello.|stop", "a model that is named in two ways is one model");
         await Same(Event(new { content = "Hel" }) + "data: {\"model\":\"scripted\",\"choices\":[{\"index\":0,\"del\n\n" + Event(new { content = "lo." }, "stop") + Done, "CodeModelStreamCutException: A part of the model server's reply could not be read.", "a piece that can't be read is never skipped: the reply is asked for again");
+
+        // Long replies: a long thought, and a call whose arguments come in one piece.
+        string page = string.Concat(Enumerable.Repeat("<p>\"a line\"</p>\n", 20_000)); var whole = JsonSerializer.Serialize(new { path = "page.html", content = page });
+        var large = await Seen(Event(new { reasoning_content = new string('m', 300_000) }) + Calls(Call("0", "a", "write_file", whole)) + end);
+        check(large == "a:write_file" + whole + "||tool_calls", "a reply is read whatever its length: " + (large.Length > 200 ? large.Length + " characters" : large));
+
+        // The format for models without tools: a call without a name is no call.
+        string Written(string reply) { try { var read = CodeProtocol.Parse(reply); return string.Join(",", new[] { read }.Concat(read.More).Select(a => a.Tool ?? "answer")) + "|" + read.Message; } catch (Exception e) { return e.Message; } }
+        const string list = "{\"name\":\"list_files\",\"arguments\":{}}", nameless = "{\"name\":null,\"arguments\":{}}", blank = "{\"name\":\" \",\"arguments\":{}}";
+        check(Written("{\"version\":1,\"message\":\"All done.\",\"tool\":" + nameless + "}") == "answer|All done." && Written("{\"version\":2,\"message\":\"All done.\",\"tools\":[" + blank + "]}") == "answer|All done.", "a call without a name is left out of the JSON format too: " + Written("{\"version\":1,\"message\":\"All done.\",\"tool\":" + nameless + "}"));
+        check(Written("{\"version\":2,\"message\":\"Looking.\",\"tools\":[" + nameless + "," + list + "]}") == "list_files|Looking.", "the others keep the words before them: " + Written("{\"version\":2,\"message\":\"Looking.\",\"tools\":[" + nameless + "," + list + "]}"));
+        check(Written("{\"version\":1,\"message\":\"\",\"tool\":" + nameless + "}") == CodeProtocol.NothingSaid && Written("{\"version\":1,\"message\":\"x\",\"tool\":{\"name\":7,\"arguments\":{}}}") == "A tool's name must be text.", "nothing but that is an empty reply");
 
         // Broken characters.
         await Same(Wire("{\"index\":0,\"delta\":{\"content\":\"hi \\ud83d\"}}") + Wire("{\"index\":0,\"delta\":{\"content\":\"\\ude00 \\ud83d\\ude00 \\\\ud83d\"},\"finish_reason\":\"stop\"}") + Done, "|hi �� 😀 \\ud83d|stop", "half a character becomes �; a whole one and a written escape stay");
@@ -83,6 +113,9 @@ static class OddReplyChecks
         await new CodeEngine(store, new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(server)), (_, _) => Task.FromResult(true), () => { }).Run(session, "Write b.txt.", default);
         check(session.State == "Completed" && session.Turns.Last().Text == "Written." && string.Join(",", session.Activities.Select(a => a.Tool + ":" + a.State)) == "read_file:Completed,list_files:Completed,write_file:Completed" && File.ReadAllText(Path.Combine(root, "work", "b.txt")) == "x � y\n",
             "a run goes on through all of it: " + session.State + " · " + session.Detail + " · " + string.Join(",", session.Activities.Select(a => a.Tool + ":" + a.State)));
+        var thinker = new Server(Event(new { reasoning_content = new string('m', 150_000) }) + Calls(Call("0", "a", "write_file", "{\"path\":\"c.txt\",\"content\":\"thought\\n\"}")) + end, Event(new { content = "Done." }, "stop") + Done);
+        await new CodeEngine(store, new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(thinker)), (_, _) => Task.FromResult(true), () => { }).Run(session, "Think about c.txt.", default);
+        check(File.Exists(Path.Combine(root, "work", "c.txt")) && thinker.Asked("/v1/chat/completions") == 2, "a call after a long thought runs, and the reply isn't asked for again: " + thinker.Asked("/v1/chat/completions"));
         check(server.Asked("/v1/models") == 2, "a reply under another name has Mason look whether the model is still there: " + server.Asked("/v1/models"));
     }
 

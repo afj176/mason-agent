@@ -339,12 +339,12 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
     const std::vector<std::string> headers = key_headers(base, endpoint.key);
     try {
         const HttpResponse props = http_get(base + "props", headers, 3);
-        const json object = props.status == 200 ? json::parse(props.body, nullptr, false) : json();
+        const json object = props.status == 200 ? outside_json(props.body) : json();
         if (object.is_object() && (object.contains("modalities") || object.contains("chat_template_caps") || object.contains("default_generation_settings"))) {
             json models;
             try {
                 const HttpResponse listed = http_get(base + "v1/models", headers, 3);
-                if (listed.status == 200) models = json::parse(listed.body, nullptr, false);
+                if (listed.status == 200) models = outside_json(listed.body);
             } catch (const std::exception&) {
             }
             declared = parse_llama(object, models);
@@ -356,14 +356,14 @@ DeclaredAbilities read_server(const ModelEndpoint& endpoint, const fs::path& hom
             std::vector<std::string> sent = headers;
             sent.push_back("Content-Type: application/json");
             const HttpResponse shown = http_send("POST", base + "api/show", sent, json{{"model", endpoint.model}}.dump(), 3, 4 * 1024 * 1024);
-            if (shown.status == 200) declared = parse_ollama(json::parse(shown.body, nullptr, false));
+            if (shown.status == 200) declared = parse_ollama(outside_json(shown.body));
         } catch (const std::exception&) {
         }
     }
     if (declared.source.empty()) {
         try {
             const HttpResponse listed = http_get(base + "api/v0/models", headers, 3);
-            if (listed.status == 200) declared = parse_lmstudio(json::parse(listed.body, nullptr, false), endpoint.model);
+            if (listed.status == 200) declared = parse_lmstudio(outside_json(listed.body), endpoint.model);
         } catch (const std::exception&) {
         }
     }
@@ -568,7 +568,7 @@ std::string folder_templates(const fs::path& folder) {
     };
     std::string all = read("chat_template.jinja", 1024 * 1024);
     for (const char* name : {"chat_template.json", "tokenizer_config.json"}) {
-        const json object = json::parse(read(name, 64 * 1024 * 1024), nullptr, false);
+        const json object = outside_json(read(name, 64 * 1024 * 1024));
         if (!object.is_object() || !object.contains("chat_template")) continue;
         const json& given = object["chat_template"];
         if (given.is_string()) all += "\n" + given.get<std::string>();
