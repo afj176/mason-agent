@@ -28,6 +28,20 @@ public sealed partial class MainWindow
         return (gate, gate == CodeModelGate.Stopped ? FileOf(profile) : null);
     }
 
+    /// <summary>The line above a message box while its message waits for the model (updates-models.md board 5): the sentence,
+    /// then Cancel, which gives the message back and stops the load.</summary>
+    Border HoldLine(Action giveBack)
+    {
+        var text = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var cancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
+        cancel.Click += (_, _) => { giveBack(); CancelModelLoad(); };
+        AutomationProperties.SetName(cancel, "Cancel the waiting message");
+        var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        var box = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        box.Child = Columns("auto * auto", 8, ring, text, cancel);
+        return box;
+    }
+
     /// <summary>The line above a message box while nothing can answer: "No model is running." with Load and Open Models,
     /// or "Choose a model to start." with Open Models. <c>Show</c> hides it when the gate allows sending.</summary>
     (Border Box, Action<CodeModelGate, LocalModel?> Show) ModelGateLine()

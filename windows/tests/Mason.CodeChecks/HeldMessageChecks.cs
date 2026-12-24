@@ -46,6 +46,8 @@ static class HeldMessageChecks
         held.Add(new(first, "Fix the menu")); draft = held.Draft(first, "");
         check(held.Taken(held.Next!, draft) == "" && held.Next == null, "and nothing when nothing was typed");
         check(held.Taken(new(second, "Try again"), "half a thought") == "half a thought", "a message that did not wait takes nothing out of the box");
+        check(CodeHeldMessages.Rest("Fix the menu", "Fix the menu") == "" && CodeHeldMessages.Rest("Fix the menu and the footer", "Fix the menu") == " and the footer", "what is typed after a message that is on its way stays in the box");
+        check(CodeHeldMessages.Rest("Write the tests", "Fix the menu") == "Write the tests" && CodeHeldMessages.Rest("Write the tests", "") == "Write the tests", "and so does another text");
         Func<CodeEngine, CodeSession, CancellationToken, Task> work = (_, _, _) => Task.CompletedTask;
         held.Add(new(first, "", Work: work)); held.Add(new(first, "Then this"));
         bool own = held.Next?.Work == work && held.Draft(first, "") == "Then this"; held.Remove(held.Next!);

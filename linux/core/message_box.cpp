@@ -111,6 +111,11 @@ void Waiting::give_back(Drafts& drafts, const std::optional<std::string>& box) {
     else waiting_.clear();
 }
 
+void Waiting::give_back(Drafts& drafts, const Outgoing& message) {
+    give_back(drafts, message.box);
+    drafts.put_back(message);
+}
+
 std::string saved(const Drafts& drafts, const Waiting& held) {
     std::map<std::string, std::string> texts;
     for (const auto& [box, message] : drafts.all()) texts[box] = message.text;

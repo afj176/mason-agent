@@ -58,8 +58,9 @@ struct AskPanel: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.accent.opacity(0.35), lineWidth: 1))
         .onAppear {
             highlighted = Asks.highlighted(ask)
-            // After the message box has taken focus on appearing, so the keys reach the panel.
-            DispatchQueue.main.async { focused = true }
+            // After the message box has taken focus on appearing, so the keys reach the panel. Not while a message is being
+            // written: the rest of it would go into the answer.
+            DispatchQueue.main.async { if model.draft.isEmpty { focused = true } }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Asks.title(ask))

@@ -83,6 +83,7 @@ public sealed partial class MainWindow
         var designCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         var held = new CodeHeldMessages(); bool sendingHeld = false; // messages waiting for the model to finish loading (review-fixes.md §18)
+        var onItsWay = new Dictionary<Guid, string>(); // by session, the text of its box that a run is about to get
         Border holdLine = null!;
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
         Border modelLine = null!; Action<CodeModelGate, LocalModel?> showModelGate = (_, _) => { };
@@ -355,7 +356,7 @@ public sealed partial class MainWindow
         // the "When Mason changes files" chip, a gap, the context count and a 28 px Send square.
         composerTools = new Grid { ColumnSpacing = 6, Padding = new Thickness(8, 6, 8, 8) };
         agentMode.Fit(28, 12);
-        followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
+        followUpButtons=Row(Button("Steer",(_,_)=>{if(!OnItsWay())SubmitFollowUp(true);}),Button("Queue",(_,_)=>{if(!OnItsWay())SubmitFollowUp(false);}));
         followUpButtons.Spacing = 6; followUpButtons.Visibility=Visibility.Collapsed;
         foreach (var control in followUpButtons.Children.OfType<Button>()) control.Style = Token("MasonToolButton");
         foreach (var control in new Control[] { accessChip, toolsChip, runBackground })
@@ -557,17 +558,7 @@ public sealed partial class MainWindow
         draft.MinHeight = 52; draft.MaxHeight = 200; draft.FontSize = 14; draft.Padding = new Thickness(14, 12, 14, 0);
         draft.PlaceholderText = "Ask for a change, or @ a file";
         // The model is still loading: the message waits, and says so in the session it was sent in.
-        // updates-models.md board 5: its own box above the request box, the sentence, then a Cancel button.
-        var holdText = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
-        var holdCancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
-        holdCancel.Click += (_, _) => { GiveBack(session?.Id); CancelModelLoad(); };
-        AutomationProperties.SetName(holdCancel, "Cancel the waiting message");
-        var holdRow = new Grid { ColumnSpacing = 8 };
-        holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); holdRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var holdRing = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
-        holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
-        holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
-        holdLine.Child = holdRow;
+        holdLine = HoldLine(() => GiveBack(session?.Id));
         (modelLine, showModelGate) = ModelGateLine();
         modelServing.StateChanged += () => DispatcherQueue.Later(Enable);
         ModelsChanged += Enable;
@@ -3299,8 +3290,18 @@ public sealed partial class MainWindow
                 liveEngine.SendWhileRunning(session,text??Typed(draft),steer,includeReview: true);if(text==null)draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
             }catch(Exception error){Tell(error.Message);}
         }
+        // The text a run is about to get stays in the box of its session until the run has it: Mason looks at the project first.
+        // Pressing Enter once more meanwhile sends it only once.
+        bool OnItsWay() => session != null && onItsWay.TryGetValue(session.Id, out var text) && draft.Text == text;
+        async Task SendOnce(Func<Task> work)
+        {
+            if (OnItsWay()) return;
+            Guid? from = session is { } owner && onItsWay.TryAdd(owner.Id, draft.Text) ? owner.Id : null;
+            try { await work(); } finally { if (from is { } done) onItsWay.Remove(done); }
+        }
+        Task SendBackground(bool sameFolder = false) => SendOnce(() => StartBackground(sameFolder));
         // B1: the request runs in the background, in its own worktree, through the task worker. A folder without Git asks once.
-        async Task SendBackground(bool sameFolder = false)
+        async Task StartBackground(bool sameFolder)
         {
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (BackgroundLive(session) || dialogOpen) return;
@@ -3328,14 +3329,31 @@ public sealed partial class MainWindow
                 owner.Model = profile.Id; var models = BackgroundModels(owner, profile.Id);
                 new LocalTasks(Store.Root).Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), place.Workspace, input, models.Main.Endpoint, models.Main.Model, permission, models.Main.Lifetime,
                     models: models, place: place, connection: profile.Id);
-                if (owner == session) LeaveBox(boxed); else owner.Draft = held.Draft(owner.Id, "");
-                Save();
-                state.Text = CodeBackground.Title(input) + (place.Branch != null ? " · in worktree " + place.Branch : " · " + (place.Warning ?? "in the project folder"));
+                if (owner == session) { LeaveBox(boxed); Save(); }
+                else
+                {
+                    owner.Draft = held.Sent(owner.Id, owner.Draft, input);
+                    try { store.Save(owner); } catch (Exception error) { owner.SaveWarning = "Session save failed · " + error.Message; }
+                }
+                Say(owner, CodeBackground.Title(input) + (place.Branch != null ? " · in worktree " + place.Branch : " · " + (place.Warning ?? "in the project folder")));
                 RefreshSessionChips(owner);
                 if (owner == session) OpenTab("tasks", "", true);
             }
-            catch (Exception error) { state.Text = error.Message; }
+            catch (Exception error) { Say(owner, error.Message); }
             finally { Enable(); }
+        }
+        // A step never closes a comment that is being typed (§25): Compare opens once it is done, unless something else was
+        // sent or opened by then.
+        async Task CompareBuilt(CodeSession built, string frame, string? page)
+        {
+            int turns = built.Turns.Count;
+            while (panelMode == "changes" && changesPanel.Commenting() || panelMode == "design" && designPanel.Commenting())
+            {
+                await Task.Delay(500);
+                if (session != built || built.Turns.Count != turns) return;
+            }
+            OpenPanel("design");
+            designPanel.Compare(frame, page);
         }
         // Continue on the step-limit card (harness-speed §8): the same request resumes with a fresh step budget. It goes
         // through the one send path, so held models, follow-ups and records behave exactly as for a typed message.
@@ -3383,7 +3401,11 @@ public sealed partial class MainWindow
         void LeaveBox(string? sent)
         {
             if (session == null) return;
-            if (sent != null && draft.Text == sent) { updating = true; draft.Text = ""; updating = false; }
+            if (CodeHeldMessages.Rest(draft.Text, sent ?? "") is var rest && rest.Length < draft.Text.Length)
+            {
+                int caret = Math.Max(0, draft.SelectionStart - (draft.Text.Length - rest.Length));
+                updating = true; draft.Text = rest; updating = false; draft.SelectionStart = caret;
+            }
             session.Draft = held.Draft(session.Id, Typed(draft));
         }
         // The box says what the session's draft says, without what waits for a model. The caret stays at its place in the text.
@@ -3440,7 +3462,8 @@ public sealed partial class MainWindow
         // session (design variants, design-tools.md §4.5), one that waited for the model. What is typed in the box then stays.
         // A message goes to its own session, which need not be the open one (§18): the page, the box and the panels are the
         // open session's.
-        async Task Send(CodeOutgoing? message = null)
+        Task Send(CodeOutgoing? message = null) => message == null ? SendOnce(() => SendNow(null)) : SendNow(message);
+        async Task SendNow(CodeOutgoing? message)
         {
             bool resume = message?.Resume == true, boxed = message == null; var custom = message?.Work;
             var owner = message == null || message.Session == session?.Id ? session : store.Find(message.Session);
@@ -3450,9 +3473,10 @@ public sealed partial class MainWindow
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (owner == null) { state.Text = "Open a workspace folder first."; return; }
             if (boxed && await BoxCommand(Typed(draft).Trim())) return;
-            if (CurrentModel() is not { } profile) { Enable(); return; }
+            // The first model of all is in use only once it has loaded. A message sent before that waits for it as for any other.
+            if (CurrentModel() == null && ModelReady) { Enable(); return; }
             // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
-            if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
+            if (ModelGateFor(CurrentModel()) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string sent = draft.Text, input = message?.Text ?? Typed(draft).Trim(); if (custom == null && input.Length == 0 && owner.ReviewComments.Count == 0 && owner.DesignComments.Count == 0 && CodeDesign.Live(owner.Id).Marks().Count == 0) return;
             // A folder that isn't trusted yet is asked about before anything is read; on Cancel the message stays in the box.
             if (!await TrustFolder(owner.Workspace)) { if (owner != session) Say(owner, "Not sent, because this folder isn't trusted. Send it again to trust it."); return; }
@@ -3477,6 +3501,7 @@ public sealed partial class MainWindow
                 ShowHold(); Enable(); Save();
                 return;
             }
+            if (CurrentModel() is not { } profile) { Enable(); return; }
             // §7: the marks go with the message as a picture of the frame with them, and in words by element.
             var drawnMarks = custom == null ? CodeDesign.Live(owner.Id).Marks() : new Dictionary<string, IReadOnlyList<DesignMark>>();
             if (drawnMarks.Count > 0)
@@ -3496,7 +3521,8 @@ public sealed partial class MainWindow
             if (codeOperation != null || aiOperation != null || closing?.Begun == true) { if (boxed) RunInTheWay(); return; } // something else started meanwhile
             var active = owner; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; working = active; untold.Remove(active.Id);
             if (active == session) { followTail = true; pendingTranscriptTail = true; draftSave.Stop(); }
-            Enable(); if (active == session) designPanel.Reload(null);
+            // Enable comes with the engine below. Before that it would switch the box off for a moment, and the keyboard would leave it.
+            if (active == session) designPanel.Reload(null);
             // The model stays loaded until this request ends; the session remembers which one answered.
             var answering = modelServing.Hold(profile.Id); active.Model = profile.Id;
             // The model's record (model-records.json) gets this run when it ends, however it ends.
@@ -3510,7 +3536,7 @@ public sealed partial class MainWindow
                 // The engine has the message once its turn is there. What was sent leaves the box then; anything else typed stays.
                 void Taken()
                 {
-                    if (message != null) active.Draft = held.Taken(message, active.Draft);
+                    if (message != null) active.Draft = held.Taken(message, active.Draft); else onItsWay.Remove(active.Id);
                     if (active == session) LeaveBox(boxed ? sent : null);
                     ShowHold(); RenderReferences();
                 }
@@ -3542,8 +3568,7 @@ public sealed partial class MainWindow
                     && built.Edits.Any(e => !CodeDesign.InDesign(e.Path)) && CodeDesign.BuiltFrame(input) is { } builtFrame)
                 {
                     var builtPage = built.Edits.Select(e => CodeDesign.Normalize(e.Path)).FirstOrDefault(p => !CodeDesign.InDesign(p) && CodeWebsite.IsPage(p));
-                    OpenPanel("design");
-                    designPanel.Compare(builtFrame, builtPage);
+                    _ = WindowWork.Run(() => CompareBuilt(active, builtFrame, builtPage));
                 }
                 // Another session of the same project that is open has the changed files too.
                 try

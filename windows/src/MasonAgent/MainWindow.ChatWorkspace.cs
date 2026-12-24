@@ -78,6 +78,7 @@ public sealed partial class MainWindow
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
         var (chatModelLine, showChatGate) = ModelGateLine();
+        var held = new HeldChatMessage<ChatTurn>(); Border holdLine = null!; // a message sent while a model loads (review-fixes.md §18)
         Grid libraryPanel = null!, previewPanel = null!;
         // Preview's width: 0 follows the window (27%, 300–420 px); dragging its left edge keeps the width chosen.
         double previewWidth = preferences.ChatPreviewWidth;
@@ -356,7 +357,7 @@ public sealed partial class MainWindow
             attachmentRow.Children.Clear();
             foreach (var file in conversation.BoxAttachments.ToArray())
             {
-                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.BoxAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy;
+                var remove = ChatIcon("Remove " + file.Name, "\uE711", (_, _) => { conversation.BoxAttachments.Remove(file); RenderDraft(); RefreshArtifacts(); Save(); }); remove.IsEnabled = !busy && !message.IsReadOnly;
                 attachmentRow.Children.Add(ChatSurface(Row(Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))), remove), new Thickness(3)));
             }
             attachmentRow.Visibility = conversation.BoxAttachments.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -473,8 +474,15 @@ public sealed partial class MainWindow
         {
             var profile = CurrentModel();
             var (gate, gateModel) = ModelGateFor(profile);
-            showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate);
+            showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate) && !message.IsReadOnly;
         }
+        void ShowHeld()
+        {
+            holdLine.Visibility = held.In(conversation.Id) ? Visibility.Visible : Visibility.Collapsed;
+            message.IsReadOnly = held.InBox(conversation.Id); attach.IsEnabled = !busy && !message.IsReadOnly;
+            RenderDraft(); ProfileState();
+        }
+        void GiveBack() { held.Stop(); ShowHeld(); }
         refreshNativeChatProfiles = () =>
         {
             if (busy) return;
@@ -486,7 +494,8 @@ public sealed partial class MainWindow
             Sync(); conversation = selected; saved.Selected = selected.Id; loading = true;
             state.Text = "Ready · draft context is counted by the selected local server; generation starts when you choose Send.";
             title.Text = conversation.Title; message.Text = conversation.Box; system.Text = conversation.SystemPrompt; LoadSettings(); loading = false;
-            refreshNativeChatProfiles(); RenderTranscript(); RenderDraft(); RefreshArtifacts(); History(); Save();
+            refreshNativeChatProfiles(); RenderTranscript(); ShowHeld(); RefreshArtifacts(); History(); Save();
+            SendHeld();
         }
         void New()
         {
@@ -622,14 +631,16 @@ public sealed partial class MainWindow
         attach = ChatIcon("Attach file", "\uE723", async (_, _) => await AttachFile());
         async Task AttachFile()
         {
-            if (busy) return;
+            if (busy || message.IsReadOnly) return;
+            var chat = conversation; // the file goes to the chat it was picked in, also when another one is open by then
             try
             {
-                if (conversation.BoxAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
+                if (chat.BoxAttachments.Count >= 6) throw new ArgumentException("Attach up to six files per message.");
                 var picker = new FileOpenPicker(AppWindow.Id); foreach (var ext in new[] { ".md", ".txt", ".csv", ".tsv", ".json", ".html", ".docx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".cs", ".py", ".js", ".ts", ".sql", ".xml", ".log" }) picker.FileTypeFilter.Add(ext);
                 var file = await picker.PickSingleFileAsync(); if (file == null) return;
-                var attachment = await Task.Run(() => library.Import(file.Path)); conversation.BoxAttachments.Add(attachment);
-                RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); Save();
+                var attachment = await Task.Run(() => library.Import(file.Path)); chat.BoxAttachments.Add(attachment);
+                if (chat == conversation) { RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); }
+                Save();
             }
             catch (Exception error) { state.Text = "Attachment: " + error.Message; }
         }
@@ -643,7 +654,7 @@ public sealed partial class MainWindow
             ServerControls();
         }
         // The box shows the message being edited, or the one being written.
-        void ShowBox() { if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
+        void ShowBox() { if (message.IsReadOnly) GiveBack(); if (Typed(message) != conversation.Box) message.Text = conversation.Box; RenderDraft(); RefreshArtifacts(); }
         cancelEdit.Click += (_, _) => CancelEdit();
         answeredChat = () => busy ? conversation.Title : null;
         void CancelEdit() { if (busy || conversation.Edit == null) return; conversation.Edit = null; ShowBox(); message.Focus(FocusState.Programmatic); message.SelectionStart = message.Text.Length; }
@@ -651,6 +662,7 @@ public sealed partial class MainWindow
         async Task Send(ChatTurn? again = null)
         {
             if (busy || aiOperation != null) { state.Text = "Finish or cancel the active AI request first."; return; }
+            if (!ModelReady) { if (again != null || message.Text.Trim().Length > 0) { held.Hold(conversation.Id, again); ShowHeld(); } return; }
             if (CurrentModel() is not AiEndpointProfile profile) { ProfileState(); return; }
             if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showChatGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             var input = (again?.Text ?? message.Text.Trim()).ReplaceLineEndings("\n"); if (string.IsNullOrWhiteSpace(input)) return;
@@ -789,6 +801,16 @@ public sealed partial class MainWindow
             if (busy) return; int index = conversation.Turns.FindLastIndex(t => t.Role == "user"); if (index < 0) return;
             await Send(conversation.Turns[index]);
         }
+        void SendHeld() => _ = WindowWork.Run(async () =>
+        {
+            if (busy || closing?.Begun == true) return;
+            var step = held.Next(conversation.Id, !ModelReady, modelLoaded && ModelGateFor(CurrentModel()).Gate == CodeModelGate.Ready, aiOperation != null);
+            if (step == HeldChatMessage<ChatTurn>.Step.Wait) return; // the end of the load or of the other work brings it here again
+            var again = held.Again; GiveBack();
+            if (step == HeldChatMessage<ChatTurn>.Step.Send) await Send(again);
+        });
+        ModelReadyChanged += () => DispatcherQueue.Later(SendHeld);
+        AiIdle += () => DispatcherQueue.Later(SendHeld);
         OnEnter(message, (_, shift) => shift ? null : Send());
         message.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape && !busy && conversation.Edit != null) { e.Handled = true; CancelEdit(); } };
         // Growing content (streaming, final Markdown) moves the end away without the reader scrolling.
@@ -818,7 +840,7 @@ public sealed partial class MainWindow
         var settingsItem = PlusItem("Conversation settings…", "\uE713", () => settingsButton.Flyout.ShowAt(plus));
         plusMenu.Items.Add(new MenuFlyoutSeparator());
         var referenceItem = PlusItem("Preview", "\uE8A5", () => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
-        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show Preview" : "Hide Preview"; };
+        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; if (message.IsReadOnly) attachItem.IsEnabled = false; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show Preview" : "Hide Preview"; };
         plus.Flyout = plusMenu;
         // Context as "16k / 32k"; the full reading, the budget and the compaction note are in its tooltip.
         var contextShort = new TextBlock { Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
@@ -880,7 +902,8 @@ public sealed partial class MainWindow
         var hintRow = Row(attachmentHint, cancelEdit);
         attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => hintRow.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
-        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(hintRow); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
+        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(hintRow); compose.Children.Add(chatModelLine);
+        holdLine = HoldLine(GiveBack); compose.Children.Add(holdLine); compose.Children.Add(composer);
         // The model in use is shared: when it changes, this page follows.
         Guid? asked = null;
         ModelsChanged += () => { ProfileState(); var now = ModelInUseNow()?.Id ?? CurrentModel()?.Id; if (now != asked) { asked = now; _ = RefreshServer(); } else ServerControls(); }; compose.Children.Add(state); compose.Children.Add(unreadChats);

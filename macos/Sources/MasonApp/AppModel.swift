@@ -8,7 +8,8 @@ struct ChatPendingApproval: Identifiable {
     let id = UUID()
     /// The chat that asks: only there is it shown and answered.
     let chat: UUID
-    let asked = Date()
+    /// Since when its card is on screen.
+    var since = Date()
     let request: ApprovalRequest
     let answer: CheckedContinuation<ChatApproval, Never>
 }
@@ -114,7 +115,7 @@ final class AppModel: ObservableObject {
         // Chats mason chat saved since are picked up when the Chat page is shown.
         didSet {
             if pane == .chat, oldValue != .chat { reloadChats() }
-            if pane != oldValue { previewItem = nil; previewSheet = false; questions?.opened() }
+            if pane != oldValue { previewItem = nil; previewSheet = false; questions?.opened(); chatOpened() }
         }
     }
     /// The observer that reloads chats when Mason becomes the active app.
@@ -132,7 +133,7 @@ final class AppModel: ObservableObject {
     /// Bumped when files are kept or undone, so the Changes panel reads the files again.
     @Published var reviewRevision = 0
     @Published var chats: [ChatConversation] = []
-    @Published var chatSelection: UUID? { didSet { if chatSelection != oldValue { previewItem = nil; previewSheet = false } } }
+    @Published var chatSelection: UUID? { didSet { if chatSelection != oldValue { previewItem = nil; previewSheet = false; chatOpened() } } }
     @Published var chatRunning = false
     /// The chat whose answer is being written. Another chat can be open meanwhile.
     @Published var runningChat: UUID?
@@ -662,10 +663,13 @@ final class AppModel: ObservableObject {
 
     /// Answers the question a chat is waiting on, once it has been on screen for a moment.
     func answerChat(_ pending: ChatPendingApproval, _ answer: ChatApproval) {
-        guard chatApproval?.id == pending.id, Date().timeIntervalSince(pending.asked) >= QuestionLine.glance, !keyHeldDown else { return }
+        guard let asked = chatApproval, asked.id == pending.id, Date().timeIntervalSince(asked.since) >= QuestionLine.glance, !keyHeldDown else { return }
         chatApproval = nil
-        pending.answer.resume(returning: answer)
+        asked.answer.resume(returning: answer)
     }
+
+    /// A chat was brought into view: its card is on screen only from now.
+    private func chatOpened() { if chatApproval != nil { chatApproval?.since = Date() } }
 
     /// Whether the running model can be offered tools in Chat.
     var chatCanCallTools: Bool {

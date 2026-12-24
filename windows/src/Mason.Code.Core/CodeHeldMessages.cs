@@ -46,8 +46,18 @@ public sealed class CodeHeldMessages
         waiting.Remove(message);
         return Draft(message.Session, box);
     }
+    /// <summary>What stays in the draft of a session that isn't open any more, when <paramref name="text"/> went from its box
+    /// another way: what waits there, and what was typed since.</summary>
+    public string Sent(Guid session, string draft, string text)
+    {
+        string box = Box(session, draft);
+        return Draft(session, box.Trim() == text.Trim() ? "" : box);
+    }
     /// <summary>What waits in one session, or everywhere, is not sent. The text goes back to its box: the draft says it already.</summary>
     public void GiveBack(Guid? session = null) => waiting.RemoveAll(m => session == null || m.Session == session);
+
+    /// <summary>What stays in a message box when <paramref name="sent"/> has gone from it: what was typed after it.</summary>
+    public static string Rest(string box, string sent) => sent.Length > 0 && box.StartsWith(sent, StringComparison.Ordinal) ? box[sent.Length..] : box;
 
     static string Join(string first, string then) => then.Trim().Length == 0 ? first : first.Length == 0 ? then : first + "\n\n" + then;
 }

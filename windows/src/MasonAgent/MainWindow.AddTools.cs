@@ -65,11 +65,13 @@ public sealed partial class MainWindow
                 AddToolsSection.Extensions => Stack(Muted("An extension bundles skills, connectors and commands. Installing one adds them all, each still switchable on its own.", 14), ExtensionsSection(Say, Fail, closing.Token)),
                 _ => Stack(Muted("Mason hands each edited file to its language's server and gives the errors it reports back to the model. Install uses that language's own tool.", 14), LanguagesSection(scope, Say, Fail, closing.Token)),
             };
+            // A look at another section leaves what was typed in this one (docs/design/review-fixes.md §25).
+            var panes = new Dictionary<AddToolsSection, FrameworkElement>();
             list.SelectionChanged += (_, _) =>
             {
                 if (list.SelectedIndex < 0) return;
-                status.IsOpen = false;
-                try { host.Content = Section(AddToolsSections[list.SelectedIndex].Section); }
+                status.IsOpen = false; var section = AddToolsSections[list.SelectedIndex].Section;
+                try { host.Content = panes.TryGetValue(section, out var pane) ? pane : panes[section] = Section(section); }
                 catch (Exception e) { Fail(e); }
             };
             list.SelectedIndex = Array.FindIndex(AddToolsSections, s => s.Section == start);

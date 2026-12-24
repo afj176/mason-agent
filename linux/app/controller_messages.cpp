@@ -78,12 +78,12 @@ void Controller::send_held() {
     while (!running) {
         const auto message = held.next(false);
         if (!message) break;
-        if (!begin(*message)) drafts.put_back(*message);
+        if (!begin(*message)) held.give_back(drafts, *message);
     }
     while (!chat_running) {
         const auto message = held.next(true);
         if (!message) break;
-        if (!begin_chat(*message)) drafts.put_back(*message);
+        if (!begin_chat(*message)) held.give_back(drafts, *message);
     }
 }
 

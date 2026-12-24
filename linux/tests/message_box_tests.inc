@@ -118,6 +118,20 @@ void test_message_boxes() {
         held.give_back(drafts);
         CHECK(drafts[one].text == "typed before\n\ntyped after" && drafts[one].pictures.size() == 1);
     }
+    // One that can't go, as when its session is open in another mason, goes back with what else waits there; the next one
+    // has its turn.
+    {
+        Drafts drafts;
+        Waiting held;
+        held.hold({one, {"fix the header"}});
+        held.hold({two, {"add a test"}});
+        held.hold({one, {"/fix the footer"}});
+        drafts[one].text = "typed since";
+        held.give_back(drafts, *held.next(false));
+        CHECK(drafts[one].text == "fix the header\n\n/fix the footer\n\ntyped since" && !held.holds(one));
+        const auto second = held.next(false);
+        CHECK(second && second->box == two && second->message.text == "add a test" && !held.next(false));
+    }
     // Closing Mason keeps what is typed, and what waits for a model in front of it; not the box of a deleted session.
     {
         Drafts drafts;

@@ -48,6 +48,8 @@ public sealed partial class MainWindow
         public required FrameworkElement AdjustBar { get; init; }
         /// <summary>§2: Compare for a frame (the page the run named, or null for the matching one).</summary>
         public required Action<string, string?> Compare { get; init; }
+        /// <summary>A comment on an element is open.</summary>
+        public required Func<bool> Commenting { get; init; }
         /// <summary>§4: the review list of the proposed design system, when there is one.</summary>
         public required Action OpenReview { get; init; }
         /// <summary>§5, §7, §8 for review captures: open History, choose a draw tool, open Play.</summary>
@@ -851,30 +853,36 @@ public sealed partial class MainWindow
                 });
             Overlays();
         }
-        void AddComment(CodeSession s, CodeDesignComment item)
+        bool AddComment(CodeSession s, CodeDesignComment item)
         {
             s.DesignComments.Add(item);
-            try { host.Store.Save(s); } catch (Exception e) when (CodeSavedFile.Failed(e)) { s.DesignComments.Remove(item); host.Say(e.Message); return; }
-            panel.Reload(null); host.Changed();
+            try { host.Store.Save(s); } catch (Exception e) when (CodeSavedFile.Failed(e)) { s.DesignComments.Remove(item); host.Say(e.Message); return false; }
+            panel.Reload(null); host.Changed(); return true;
         }
+        // A click beside a comment closes it. Its words are there again when the same element is chosen (docs/design/review-fixes.md §25).
+        var unfinished = new Dictionary<(Guid Session, string Frame, string Selector), string>(); Flyout? commenting = null;
         (FrameworkElement, FlyoutBase)? Popover(string frame, string selector, string text, string description, double x, double y, double cx, double cy)
         {
             if (host.Current() is not { } s) return null;
             var note = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 64, MaxHeight = 140, MaxLength = 2000, Width = 280 };
             AutomationProperties.SetName(note, Words.CommentOn(description));
             var cancel = new Button { Content = Words.Cancel, Style = Token("MasonToolButton"), Height = 28 };
-            var add = new Button { Content = Words.Add, Style = Token("MasonPrimaryButton"), Height = 28, IsEnabled = false };
+            var about = (s.Id, frame, selector); note.Text = unfinished.GetValueOrDefault(about, ""); bool done = false;
+            var add = new Button { Content = Words.Add, Style = Token("MasonPrimaryButton"), Height = 28, IsEnabled = note.Text.Trim().Length > 0 };
             note.TextChanged += (_, _) => add.IsEnabled = note.Text.Trim().Length > 0;
             var buttons = Row(cancel, add); buttons.HorizontalAlignment = HorizontalAlignment.Right;
             var content = new StackPanel { Spacing = 10 };
             content.Children.Add(new TextBlock { Text = Words.CommentOn(description), Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap, MaxWidth = 280 });
             content.Children.Add(note); content.Children.Add(buttons);
             var flyout = new Flyout { Content = content, Placement = FlyoutPlacementMode.Bottom };
-            cancel.Click += (_, _) => flyout.Hide();
-            void Add() { if (note.Text.Trim().Length == 0) return; flyout.Hide(); AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, Typed(note).Trim())); }
+            void Close() { done = true; flyout.Hide(); }
+            cancel.Click += (_, _) => Close();
+            void Add() { if (note.Text.Trim().Length > 0 && AddComment(s, new(Guid.NewGuid(), frame, selector, text, description, x, y, Typed(note).Trim()))) Close(); }
             add.Click += (_, _) => Add();
             OnEnter(note, (control, _) => { if (!control) return null; Add(); return Task.CompletedTask; });
-            flyout.Opened += (_, _) => note.Focus(FocusState.Programmatic);
+            flyout.Opened += (_, _) => { note.Focus(FocusState.Programmatic); note.SelectionStart = note.Text.Length; };
+            commenting = flyout;
+            flyout.Closed += (_, _) => { if (commenting == flyout) commenting = null; if (done || note.Text.Trim().Length == 0) unfinished.Remove(about); else unfinished[about] = note.Text; };
             flyout.ShowAt(canvas, new FlyoutShowOptions { Position = new Windows.Foundation.Point(Math.Max(0, cx), Math.Max(0, cy + 6)), Placement = FlyoutPlacementMode.Bottom });
             return (content, flyout);
         }
@@ -1201,7 +1209,7 @@ public sealed partial class MainWindow
             Reload = Reload, Focus = Focus, Show = Show, Theme = SendTheme, Focused = Focused,
             OpenKnobs = open => { knobsOpen = open; Look(knobsToggle, open); RenderKnobs(); },
             Mode = next => { mode = next; if (next != "select") selected.Clear(); SendMode(); if (next == "draw") Post(new { tool = drawTool }); RenderRows(); RenderKnobs(); RenderProps(); },
-            Compare = (frame, page) => _ = OpenCompare(frame, page),
+            Compare = (frame, page) => _ = OpenCompare(frame, page), Commenting = () => commenting != null,
             OpenReview = () => { reviewOpen = panel.State?.Proposal != null; RenderReview(); },
             History = open => { historyOpen = open; shownVersion = null; versionNow = false; if (open && Focused() is { } f && shown != null) shownVersion = DesignVersions.List(shown.Workspace, f).Skip(1).FirstOrDefault()?.File; SendHistory(); RenderRows(); },
             Flow = enabled => SetView(enabled), Arrange = kind => { canvasView = kind; SetView(false); }, PlayFrom = PlayFrom,

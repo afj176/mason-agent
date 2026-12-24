@@ -73,6 +73,9 @@ public:
     void forget(const std::string& box);
     /// The load failed or was cancelled: every message goes back where it was typed. With `box`, only what waits there.
     void give_back(Drafts& drafts, const std::optional<std::string>& box = std::nullopt);
+    /// A message that was taken to be sent and could not go, as when its session is open in another mason: it goes back
+    /// where it was typed, in front of what else waits for that box, and the next box has its turn.
+    void give_back(Drafts& drafts, const Outgoing& message);
     const std::vector<Outgoing>& all() const { return waiting_; }
 
 private:
