@@ -100,13 +100,14 @@ sessions and internal host actions, but offers only these to the model.
 ## 5. Compaction that costs one call
 
 - The trigger stays at 75% of the loaded context.
-- Windows adopts the macOS/Linux digest: keep the system message and the last 6 messages, and summarise the middle
-  in **one** tool-less call from a clipped transcript:
+- Windows adopts the macOS/Linux digest: keep the system message and the last 6 messages (fewer when they take more than a
+  third of the context), and summarise the middle in **one** tool-less call from a clipped transcript:
   - each message clipped to 1,400 head + 500 tail characters
   - file bodies in tool results replaced by "[read <path>, N lines]"
   - call arguments clipped to 600
   - 48,000 characters in total
-- The deterministic ledger stays: user requests verbatim, last command receipts, changed files.
+- The deterministic ledger stays: user requests verbatim, last command receipts, changed files. In a very small context the
+  longest of the older requests give up their middle, and the oldest are left out.
 - Batching remains only as the fallback when the clipped transcript still does not fit.
 
 ## 6. Sandbox: the harness asks, Codex-style

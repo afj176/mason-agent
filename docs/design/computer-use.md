@@ -159,15 +159,17 @@ Kind comes from what the operating system records about the app, never a list of
 
 The level is checked against the app **under the point** (for clicks, scrolls, drags) and the app **with focus** (for
 `type` and `key`) before each action. An action that would land in an app not allowed, or above its level, is not
-run, and the result says which app is there.
+run, and the result says which app is there. Right before every press, click, drag and piece of text Mason looks once more:
+the same app is still in front, nobody pressed Stop, and the computer is still this session's. If not, it stops there and
+says how much was typed (`review-fixes.md`, section 23).
 
 ### 4.3 Never
 
 These are refused for every app, at every access level (C14):
 
 - Mason's own windows.
-- Typing into a **password field**: UIA `IsPassword`, AX `AXSecureTextField`, AT-SPI `ROLE_PASSWORD_TEXT`. The result
-  asks the model to have the user type it.
+- Typing into a **password field**: UIA `IsPassword`, AX `AXSecureTextField`, AT-SPI `ROLE_PASSWORD_TEXT`. Keys
+  other than Enter, Tab and Esc are refused there too. The result asks the model to have the user type it.
 - Windows running with **higher privileges** than Mason (an elevated app, the Windows consent prompt, the macOS
   authorisation dialog, a polkit agent). Windows blocks this input anyway; Mason says why instead of failing quietly.
 
@@ -184,8 +186,9 @@ refused, not clamped (kept).
 - While computer use runs, a strip shows at the top of the active display: **Mason is using Paint · Esc to stop**
   (§7 board C). Esc anywhere stops the run (Windows `RegisterHotKey`, macOS an event tap, X11 `XGrabKey`,
   Wayland the GlobalShortcuts portal). The CLI shows the same words in its status line.
-- Only one session uses the computer at a time. A second asks: "Another session is using the computer." with **Wait**
-  / **Stop it and continue**. The lock lives in the settings folder with the owner's process id, so a crash frees it.
+- Only one session uses the computer at a time. A second asks: "Another session is using the computer." with
+  **Stop it and continue** / **Wait**; Esc and closing the question mean Wait. The lock lives in the settings folder
+  with the owner's process id, so a crash frees it.
 - Moving the mouse or typing while Mason acts does not stop it, as in Claude; Esc does.
 
 ### 4.6 Clipboard and displays (C15)
@@ -311,6 +314,7 @@ Refusal texts (also the thread's words, §11.4):
 | Password field | Didn't type into a password box. Ask the user to type it, then continue. |
 | Elevated / Mason itself | {App} can't be used: it runs with administrator rights. / Mason can't use its own window. |
 | Screen changed | The screen changed under ({x}, {y}). Take a new screenshot. |
+| Another app in front | {Other app} is in front now, not {App}. Take a new screenshot. |
 | Outside | ({x}, {y}) is outside the screenshot. |
 | Stopped | Stopped: the user pressed Esc. |
 | Busy | Another session is using the computer. |
@@ -342,9 +346,11 @@ Refusal texts (also the thread's words, §11.4):
 - Before click/drag start/scroll: compare a 64×64 patch around the point in the last screenshot (scaled frame) with a
   fresh capture; mean absolute difference over 12/255 → "Screen changed".
 - Checks run per action: computer use on → app under point / focused app allowed → level allows the action →
-  not password / elevated / Mason → patch check → act.
-- While a `computer` call runs: lock file `computer-use.lock` (settings folder, JSON {pid, session}); Esc hotkey;
-  strip shown; other apps hidden at the first action of the turn and restored at its end when `showHiddenAppsAfter`.
+  not password / elevated / Mason → patch check → same app in front → act, looked at again before every piece of text
+  and press.
+- From a session's first use of the computer until its request ends: lock file `computer-use.lock` (settings folder, JSON
+  {pid, session}). While a `computer` call runs: Esc hotkey; strip shown; other apps hidden at the first action of the turn
+  and restored at its end when `showHiddenAppsAfter`.
 - Old tools `desktop_observe`, `desktop_visual`, `desktop_act` and session `desktop`/attached window are removed;
   stored sessions that carry an attached window load without it.
 - Records: the existing Computer use job counts each action (worked / failed).

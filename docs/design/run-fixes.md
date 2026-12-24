@@ -70,6 +70,8 @@ model for a summary:
 2. If that brings the prompt under 60% of the window, stop there. No summary call, and the thread shows
    `Cleared old tool results to make room`.
 3. Otherwise compact as today (summary plus kept recent turns). The thread shows the existing compaction line.
+4. If there is still no room, clear the results further and, when the newest alone is too long, leave out its middle
+   (`review-fixes.md`, section 9).
 
 Record cleared-only and summary compactions separately in the model record.
 

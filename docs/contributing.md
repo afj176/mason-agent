@@ -48,4 +48,4 @@ meson setup builddir && meson compile -C builddir && meson test -C builddir
 
 Every pull request merged into `main` is released. Its label sets the version: `release: patch` (the default), `release: minor`, `release: major`, or `release: skip` for changes that ship nothing.
 
-Releases run one at a time, in the order they were merged. Windows, macOS and Linux are built side by side, and the release stays a draft until all of its files are in it. GitHub sometimes has no Mac free and drops the job after 15 minutes; `try-again.yml` then starts the run again by itself, up to five times.
+Releases run one at a time; the others wait in line. Windows, macOS and Linux are built side by side, and the release stays a draft until all of its files are in it. GitHub sometimes has no Mac free and drops the job after 15 minutes; `try-again.yml` then starts the run again by itself, up to five times. A release that failed for another reason goes on when you re-run its failed jobs. GitHub gives a pull request from a fork no right to write the new version, so its changes go out with the next release.

@@ -2,7 +2,7 @@
 
 Mason Agent is under the [MIT License](LICENSE). Its downloads also contain the work of others. This page names each part, its licence and where to find the full terms inside the download.
 
-Models, llama.cpp and Python packages are not part of any download. You choose and fetch those yourself, and they keep their own licences.
+Models, llama.cpp and the Python packages that run Transformers weights are not part of any download. You choose and fetch those yourself, and they keep their own licences.
 
 ## In every download
 

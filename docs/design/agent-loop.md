@@ -53,7 +53,7 @@ There is no time limit by default; Settings can set one. Time spent waiting for 
 
 ## 9. Cheap bookkeeping
 
-- **Undo snapshots:** in a git repository they come from git. Outside one, they come from the files the run touched, checked by size and time. No whole-tree walk per request.
+- **Undo snapshots:** in a git repository they come from git. Outside one, the project's files are listed, and only those whose size or time changed since the last snapshot are read. A snapshot also notes what the ignore rules hide, and in a repository the commit that was current ([review-fixes.md](review-fixes.md), sections 2 and 3).
 - **Knowing what the model has read:** that carries across requests in a session. It is reset for a file only when the file changed outside the model's own tools.
 - **No automatic page checks:** writing an HTML file does not start a browser check by itself.
 
@@ -63,8 +63,9 @@ There is no time limit by default; Settings can set one. Time spent waiting for 
 
 - the files the run changed, including files its commands changed
 - never unrelated edits the user made meanwhile
+- nothing of a file that held other uncommitted changes: it stays out and is named
 
-The message is a short summary of what changed, written from the run's own answer and file list. The user's git settings, signing included, are respected.
+What the request changed before a pause is in the commit too. The message is a short summary of what changed, written from the run's own answer and file list. A project that is a folder inside a repository is committed too, with only its own files. The user's git settings are respected, signing and hooks included, from the global or the computer's settings and never from the project's. What a hook makes of the run's files is in the commit. What became of the commit stands after the run's result. The rules and words are in [review-fixes.md](review-fixes.md), section 3.
 
 ## 11. The answer is the answer
 
@@ -92,4 +93,4 @@ The model's reasoning is shown to the user and kept in the session, but it is no
 
 ## 17. When compaction fails
 
-A failed compaction never ends the run with a half-finished line as the answer. Mason retries with a smaller summary. If that also fails, it keeps the newest steps that fit and goes on. The run ends only when the model says it is done. When the model's closing summary is incomplete, Mason keeps the work and the last complete answer, and says the summary was cut short. The run does not end as Failed for that.
+A failed compaction never ends the run with a half-finished line as the answer. Mason retries with a smaller summary; an empty one is asked for once more. If that also fails, the run goes on with the whole conversation while it fits, and otherwise with the newest steps that fit. The run ends only when the model says it is done. When the model's closing summary is incomplete, Mason keeps the work and the last complete answer, and says the summary was cut short. The run does not end as Failed for that. Stopping a compaction leaves the conversation as it was, and Mason says so.

@@ -9,10 +9,10 @@
     <name>Mason Agent</name>
   </developer>
   <description>
-    <p>Add a project, decide what the agent may do, and review every change before you keep it. Mason Agent talks only to models running on this computer.</p>
+    <p>Add a project, decide what the agent may do, and review every change before you keep it. The models run on this computer, or on a server in your own network that you add.</p>
     <ul>
       <li>Sessions per project, with each tool call shown as it finishes</li>
-      <li>Read-only, review, workspace-edit and sandboxed Auto permission modes</li>
+      <li>Five access levels, from Plan, which changes nothing, to Auto in a sandbox and Full access</li>
       <li>Diffs of every change, with undo and redo of a request's edits</li>
       <li>Finds, downloads and runs GGUF models with llama.cpp</li>
     </ul>

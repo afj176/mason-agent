@@ -59,8 +59,8 @@ A session with no shell runs one program with its own word list. Those words are
 
 - An **allow** rule matches a part when its words are the part's first words. All parts must be allowed.
 - The program is compared as the file that would run. A bare name in a rule matches the bare name, or the full path of
-  the program that name runs from PATH. `./git`, `/tmp/git` and a `git` inside the project are other programs. A rule
-  can name such a program by the same path (`./gradlew test`).
+  the program that name runs from PATH. `./git`, `/tmp/git` and a `git` inside the project are other programs, also when
+  PATH leads to the one in the project first. A rule can name such a program by the same path (`./gradlew test`).
 - Command Prompt looks in the current folder first. When the project has a file by that name and PATH has one too, no
   rule answers.
 - A **deny** rule matches when its words are the part's first words, whatever folder the program is in. After an
@@ -89,7 +89,8 @@ choices stay the same.
   the same on Windows and macOS.
 - Every file an edit touches is looked up: each file of a patch, both names of a move. One denied file refuses the whole
   edit; without a question only when all are allowed.
-- "Always allow" suggests the file's folder, or the file itself when it is in the project folder. Never an empty rule.
+- "Always allow" suggests the file's folder, or the file itself when it is in the project folder. Never an empty rule, and
+  nothing for a file behind a link that the rule would not answer for.
 - Deny rules hold at every access level, for every tool that writes a file. What a command writes is not an edit.
 
 ### Workflows, sites, pages and tools of MCP servers
@@ -97,12 +98,14 @@ choices stay the same.
 - A rule that allows is for exactly what it names, upper and lower case included. With `/` at the end it is for everything
   below, but not for a name that leads out again (`site/../private.html`).
 - A rule that refuses also holds for longer names. The list shows it as "Starts with …".
+- A site a rule refuses is not read at any access level, and nobody is asked.
+- An old rule that allows without naming anything allows nothing any more. The list marks it as no longer used.
 
 ### Refused by a rule
 
 The model is told `A saved rule for this project says never to run "git push". Don't try it another way. If the request
 needs it, ask the user.`, or for an edit `A saved rule for this project says never to change secrets/. …` with the same
-ending. The step shows `Denied by project rule · git push`.
+ending. The step shows `Denied by project rule · git push`, and for a site its name.
 
 ### Making a rule
 
@@ -132,7 +135,20 @@ and when a run starts, and never writes over it.
 - Rewind, and a fork that also returns the files, go back request by request, newest first, each with Undo's own rule:
   what you did between two requests stays, and is named.
 - In the list of changed files a file's change begins at the version you last edited yourself. `Undo file` goes back to
-  that version, never past it.
+  that version, never past it. `Undo this part` is refused, as `Undo file` is, when the file changed since.
+- When you save a file yourself while a run works, the request's change of it begins at your version too. `Undo file`,
+  `Undo all`, `Undo run` and Rewind go back to that version, never past it. All but `Undo file` say so: `a.txt went back to
+  the version you saved during the run.` (`a.txt and b.txt went back to the versions you saved during the run.`) Redo brings
+  back what the run left. Files only you touched meanwhile are no part of the run.
+- The only part of a file goes back as `Undo file` does it: a file the run made is removed.
+- A change in the Design tab is your own. `Undo run` and Rewind leave that page as it is and name it; `Undo file` and
+  `Undo all` take it back too. What Mason does to the file after it begins at that version.
+- One that needs a page Mason can't read, because it isn't UTF-8 text or is too large, changes nothing in any file. The tab
+  says why: `design/home.html is not UTF-8 text.`
+- What a hook makes of a file Mason just edited, a formatter for example, belongs to the request like the edit itself. A
+  file keeps its executable bit through Undo, Redo and an applied run.
+- Putting files back leaves the conversation as it is. A summary that waits for your next message after `/compact` still
+  waits, and the sentence about the files comes after it.
 
 ## 3. When the run makes its own commits
 
@@ -143,6 +159,28 @@ and when a run starts, and never writes over it.
 - **Also commit after each run** builds on the commit that is current when it runs and holds the files as the run left
   them. Changes the model already committed are not committed again. When nothing is left, there is no commit and no
   error. It holds every file the run changed, made, moved or deleted, whichever tool did it, under the names Git knows.
+  Files that a program started with `start_job` or `start_terminal` writes are not among them.
+- Files that hold somebody else's uncommitted changes stay out of it and are named: the ones Git lists as changed when the
+  request begins, and the ones you save while it works and a step of it changes after that. What an earlier request of the
+  same session left uncommitted is Mason's, unless you changed it since or it stayed out before. When a commit the run made
+  itself has taken such a file in, it is free again; an `--amend` is such a commit, what a pull or a rebase brings is none.
+  One that the run moves stays out under its new name too. A file you save after the run's last step on it is committed as
+  the run left it, and your version stays in the folder.
+- A Git LFS file that only looks changed, because it is the one its pointer names, holds nobody's changes. A file the run
+  added itself with `git add --force` goes in although the repository ignores it.
+- A project may be a folder inside a repository. The commit then holds only files in that folder, named from there, and what
+  you staged beside it stays staged. A folder the repository ignores counts as none. **Commit & pull request** offers the
+  same files, with their names from the repository's top, as the pull request shows them.
+- Stop, a limit and **Continue** are parts of one request: what it changed before the pause is in its commit too.
+- What became of the commit stands after the run's result: under the result line in the terminal, at the end of the thread
+  in the app, and in `detail` of `run.finished` in `mason exec`. `Committed 2 files.`, and what stayed out: `a.txt stays
+  out: it had other uncommitted changes.`, `a.txt and b.txt stay out: they had other uncommitted changes.`, with more than
+  three `a.txt, b.txt and 3 more stay out: …`. Or why there is none: `Not committed: a.txt had other uncommitted changes.`,
+  `… Git couldn't say which files had other changes.`, `… the project's check did not pass.`, `… the project's check was not
+  run.`, `… files changed after the project's check.`, `… a JSON file the run changed can't be read.`, `… you stopped the
+  run.`, `… this project isn't a Git repository.`, `… a merge or rebase is not finished yet.`, `… another Git program
+  is working in this repository.`, after two seconds of waiting for it; on Linux also `… Mason couldn't tell whether files
+  changed after the project's check.`; when Git or a hook of yours refuses, `Couldn't commit:` and the last line it said.
 - A file whose version can't be read any more (the commit is gone) is left alone and named.
 
 ## 4. Trust this folder
@@ -173,11 +211,32 @@ These hold in trusted folders too:
   never a protected file (`.env`, private keys, Git's own files). The line stays as written, with a note why it was not
   read. A personal instructions file may name files in the user's own folders, but no protected ones.
 - Every Git call Mason makes for itself runs with the repository's hooks, file monitor and filter programs off, and does
-  not enter submodules. Filter names are passed in a way that survives any character in them.
+  not enter submodules. Filter names are passed in a way that survives any character in them. What your own Git settings
+  say still counts where you asked for a commit: the commit after a run uses your hooks and signs with your program, both
+  from your global or the computer's settings, never from the repository's. A draft's commits are unsigned, and publishing
+  one runs no hooks.
 - Starting the project's server for Compare or a preview shows the command and follows the access level, as a command
   does.
+- Programs Mason starts for itself (`rg`, `git`, `gh`, `node`, `python3`, `llama-server`, `bwrap`, `unzip`, `pdftotext` and the
+  like) never come out of the project, the repository around it or the folder a worktree was made from, wherever PATH
+  leads. The home folder and a whole drive are nobody's project. A program you chose by its path stays as chosen, and what
+  a command of the model finds doesn't change.
+- A name the file tools refuse (`.env`, keys, Git's own files) is refused through a link as well. The project's list of
+  design versions, and links in its `.mason` folder, can't lead Mason to files outside.
+- Pages shown in Preview, in the Design tab and in replies reach only this computer: no other address, by no way out a page
+  has, and no name is looked up for them.
+- A background run, a helper's copy and an experiment begin with what you chose for the project: its trust, saved rules,
+  notes, sandbox choices, internet setting, and the tools, skills and workflows you switched off. What is hidden in the
+  project is hidden in the copy. When one of these files can't be read, no experiment is made and the file is named.
+- A saved rule answers for a milestone's workflow too, and in a folder that isn't trusted none is started. Folders that don't
+  exist are not asked about.
 - In the macOS and Linux sandbox a command can't write the files that tell Git where to look or what to run:
   `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git/hooks`, and `.git` itself when it is a file.
+  One way stays open: a command can make a new repository inside the project, put a file monitor in its settings and add it
+  with `git add`. The next `git status` you run yourself in the project then starts that program.
+- Commands in the sandbox don't see Mason's data, where the copies of background runs are, and Git takes a worktree it
+  can't see for gone. Such a copy is locked for them, so a command's `git worktree prune` leaves it alone. On Linux that
+  holds for each of your own worktrees that a command can't see, too.
 
 ## 5. An approval belongs to its session
 
@@ -186,6 +245,12 @@ These hold in trusted folders too:
 - "Always allow" is saved for the project of the session that asked.
 - Another session shows no question of its own and says nothing is waiting there. The session list marks the one that
   asks.
+- In the apps an answer counts once the question has been on screen for 0.4 seconds, each time it comes into view: in
+  sessions, chats and background runs. The second click of a double click never answers the next question.
+- An answer goes to the question that was shown. When something else is asked by then, nothing is answered.
+- In the terminal a question takes its keys only when it has been in view for 0.7 seconds without another key: a letter
+  typed for the next message never answers it. What was typed goes back to the message when the question is answered, and
+  when a run ends.
 
 ## 6. A reply cut off at its length limit
 
@@ -206,7 +271,16 @@ These hold in trusted folders too:
 - An empty reply, or one with only thinking, is asked again up to two times: `Your reply was empty. Continue the request
   with a tool call, or answer in plain text.` After that the run pauses with **Continue** and says `The model sent an
   empty reply three times.` It never ends as completed without an answer.
-- An error the model's server sends is shown with the server's own words.
+- An error the model's server sends is shown with the server's own words, wherever it writes it: as the whole answer, as an
+  object on a line of its own, or on a last line without a line break. Data nested deeper than 512 levels can't be read.
+- A page that opens another one is checked on: the step names the page it is now, and what the first page reported stays.
+  A page that leaves the project is the failure of the step that led there: `The page navigated away from the project.`
+- The questions Mason asks the server besides the reply (its context size, how long a prompt is) are tried again like the
+  reply, and so is a connection that was reset. Then the run pauses with **Continue**; it doesn't fail.
+- An odd reply doesn't end a run when it can be read: a call without a name is left out, one without an id gets one, the
+  first 32 calls run, a finish word Mason doesn't know means the reply is complete, a broken character becomes `�`.
+- A `mason.workflows.json` that can't be read leaves the workflows out, and the run says which file and why. Fields Mason
+  doesn't know are ignored.
 
 ## 8. After you say no
 
@@ -219,11 +293,27 @@ These hold in trusted folders too:
 The size of the model's context decides, on every platform: old tool results are cleared, then the conversation is
 summarized, when the prompt reaches 75% of the loaded context. No count of messages or characters does it earlier.
 
+- What counts is the next prompt: the server's count of the last one, and an estimate of what came since, with what you
+  wrote while the run worked. For a server that sends no counts, everything Mason sends is reckoned at three bytes a token,
+  the descriptions of the tools included.
+- One reply may read more than the context holds. When there is still no room, the results are cleared one after another,
+  the oldest first. Those the model has not read yet go last, and the newest gives up its middle when it alone is too long.
+  Every call keeps its result.
+- A single message that is too long is summarized like any other, so it never stops the requests after it.
+- A prompt the server refuses as larger than its context is shortened with the sizes the server names, and asked once more.
+- An empty summary is asked for once more. While the conversation still fits, the run goes on without one.
+- Chat: every message stays in the conversation, and only what the model reads is shortened, with one extra request for a
+  message at most. When older messages are left out, or only some of them, a line over the message box says so. The room kept
+  for the answer is a quarter of the context at most. A message that fits by itself is always sent; one that can't fit goes
+  back into the box. When pages read for an answer fill the context, older messages give way, and then the model answers
+  with what it has read.
+
 ## 10. Blocks that can't be drawn
 
 A chart, diagram, table or other block that can't be read or drawn is shown as its source in a code box, with the muted
-line `This block could not be drawn.` under it. The rest of the reply is as usual. Nothing in a reply, saved or
-arriving, can close Mason or blank a conversation. Numbers that are not finite, or beyond ±1e15, can't be drawn.
+line `This block could not be drawn.` under it. A kind of diagram Mason doesn't draw says `This kind of diagram isn't
+drawn yet` instead. The rest of the reply is as usual. Nothing in a reply, saved or arriving, can close Mason or blank a
+conversation. Numbers that are not finite, or beyond ±1e15, can't be drawn.
 
 ## 11. Calls written as text
 
@@ -233,21 +323,31 @@ arriving, can close Mason or blank a conversation. Numbers that are not finite, 
 
 ## 12. Sanitized export
 
-- The value of a key that names a secret is hidden in every way it can be written: quoted or not, with `:` or `=`, in
+- The value of a key that names a secret is hidden in the usual ways of writing it: quoted or not, with `:` or `=`, in
   JSON, in JSON inside JSON, as a header, in a connection address, on the line after its name. The key and the rest stay.
 - Whole file contents from changes are left out; the paths and line counts stay.
+- In `/export FILE sanitized` the word may stand before or after the name, and the name may have spaces. The word alone is
+  never taken for a name.
 
 ## 13. A file you save while its card is open
 
 Right before an approved edit is written, the file is compared with the one the card was made from. When it differs,
 nothing is written, your version stays, and the model gets the current text with `PATH changed while the edit was waiting
-for approval, so nothing was written.` Undo never brings back the older text.
+for approval, so nothing was written.` Undo never brings back the older text, and neither does it when you save while no
+card is open (section 2).
 
 ## 14. One session, one program
 
 A session is open in one program at a time. `mason` holds a lock on its session; a second `mason` in the same folder
 starts a new one instead of sharing an unused session. Naming a session that is open elsewhere says `That session is
-open in another mason. Close it there, or start a new one with mason.`
+open in another mason. Close it there, or start a new one with mason.` `/resume` marks such a session, and `mason`
+neither opens nor deletes it.
+`mason chat` starts a chat of its own, which is saved with its first message; saving never removes a chat another
+program has added.
+
+On macOS and Linux `mason` and Mason Agent share their sessions. While the app works in the session `mason` has open,
+`mason` refuses requests and every command that would change the session or the project. Commands that only show something,
+`/new`, `/resume` and `/import` go on working.
 
 ## 15. Rewind and fork cut where the message is
 
@@ -257,8 +357,13 @@ it is and Mason says so.
 
 ## 16. Several helpers asking at once
 
-Questions wait in line, one card at a time, in the order they came. Answering one shows the next. Stop answers all of
-them with no.
+Questions wait in line, one card at a time, in the order they came. Answering one shows the next. A no also answers the
+same question of another helper, and so does an answer that was kept: a saved rule or `all commands this session`. A
+rewind that removes a request takes its questions with it.
+
+Stop takes all of them back, the one about the project's check too, and the request ends there. That is no "no": the step
+says that it was stopped, and the model doesn't read that you declined. A question about a site also goes when the command
+that wanted it has ended; the next command asks again.
 
 ## 17. Schedules
 
@@ -266,11 +371,15 @@ them with no.
   other schedule.
 - Each run's time is saved before the run starts, so nothing runs twice.
 - Turning off and removing always work.
+- A list that can't be read is said, `The list of schedules could not be read: schedules.json.`, and never written over.
 
 ## 18. A message held while a model loads
 
 It belongs to the session it was sent in, with the text it had. When the model is ready it is sent there, whatever is
-open. When loading fails or is cancelled, the text goes back to that session's box.
+open. When loading fails or is cancelled, the text goes back to that session's box. When one message can't be sent, it goes
+back with whatever else waited there, in the order it was typed, and the next session's message has its turn. A chat message
+waits in its chat in the same way, also while the first model loads. On Windows it stays in its chat's box until then, and
+goes once that chat is open.
 
 ## 19. What you do while a run works
 
@@ -286,6 +395,8 @@ open. When loading fails or is cancelled, the text goes back to that session's b
 - Mason offers the newest protocol version it knows and goes on with any version it knows that the server answers with.
 - A tool that reports an error keeps its server running. The error is the tool's result.
 - A server may send any number of replies; only a single reply has a size limit.
+- The servers are asked for their tools side by side, so one that doesn't answer holds up nothing else. The next time it is
+  waited for 2 seconds at most.
 
 ## 21. Model servers and downloads
 
@@ -303,11 +414,12 @@ open. When loading fails or is cancelled, the text goes back to that session's b
 ## 22. What a terminal shows
 
 - Text from the model or a project is printed with its control characters made visible (`␛[2K`, a lone carriage return as
-  `␍`; line breaks and tabs stay), and so are
-  the marks that turn text around (U+202A–202E, U+2066–2069). Colours come only from Mason. The apps show the same in
-  the question for a command.
+  `␍`; line breaks and tabs stay), and so are the marks that turn text around (U+202A–202E, U+2066–2069). Colours come
+  only from Mason. The apps show the same in the question for a command.
 - The question for a command shows all of it. If something can't be shown, it says how much is missing. The question for
   an edit does the same: `… 240 more changed lines`.
+- Lines pasted together at the prompt are one request. A message holds at most 16,000 characters; a longer one isn't
+  sent, and the reason names its length.
 
 ## 23. Questions about the computer
 
@@ -316,11 +428,13 @@ open. When loading fails or is cancelled, the text goes back to that session's b
 
 ## 24. Applying a background run
 
-A file is written only when every change in it applies. When one does not, the file stays as it was and is named, with
-the true reason: that it changed in the project only when it did. A file the project still has as the run found it, or
+A file is written only when every change in it applies, each at the one place where it can go: where two places look the
+same, it doesn't. When one does not, the file stays as it was and is named, with the true reason: that it changed in the
+project only when it did. A file the project still has as the run found it, or
 doesn't have, is taken over byte for byte, whatever its encoding. Your own Git settings for diffs change nothing.
 `apply_patch`: a hunk with no context adds at the end of the file, line endings stay as they are, and two sections for
-one file are applied in order. When a later file of a patch can't be written, the model hears which ones were.
+one file are applied in order. When a later file of a patch can't be written, the model hears which ones were. A patch may
+change only the capitals of a file's name, on a Mac too, where both names open the same file; Windows still refuses that one.
 
 ## 25. One platform at a time
 
@@ -329,17 +443,25 @@ one file are applied in order. When a later file of a patch can't be written, th
 - Files: one damaged session or project file is left out and named (`1 session could not be read: NAME.json`); every
   other one shows. A session that got too large drops its oldest pictures from the saved file; New session, switching
   and adding a project never depend on saving the old one.
-- Commands: output of any size is read, and the first and last 32 KiB are kept. Command Prompt's letters arrive as they
-  are.
+- Commands: output of any size is read, and the first and last 32 KiB are kept. A line that isn't UTF-8 is read in the
+  code page its letters fit, and Python is told to write UTF-8 unless PYTHONIOENCODING is set. Command Prompt takes one
+  line: a command of several lines isn't run, and the result says how to write it.
 - Replies: the time limit counts silence, not the whole reply. A badly asked question goes back to the model. Missing
   folders are ordinary failures.
 - Chat: a message keeps its line breaks. Long chats are shortened and go on. A chat that can't be read is left out and
   named. At most 8 stop sequences, checked where they are typed.
 - Window: closing during a run asks `Stop the run and close Mason?` with `Keep working` and `Stop and close`, and
   closing ends the program. A run starts without a taskbar. Typed text survives a refused name, a retry and a file
-  picked for a note. A step of the run does not move the session list or the comment being typed.
-- Models: a folder on the network works for downloads. One slow model leaves the rest of Discover in place.
-- Terminal: `/bg allow 1 2` answers both.
+  picked for a note, and so does what is typed in Add tools, in a comment on a design and right after Enter. A step of the
+  run does not move the session list or the comment being typed, and Compare waits until that comment is done. One dialog is
+  open at a time; while one is, the question about the run comes under the close button. Chat's box has the keyboard again
+  when an answer ends.
+- Models: a folder on the network works for downloads. One slow model leaves the rest of Discover in place. An
+  installation of llama.cpp that was cut off is removed once nothing in it has changed for a day.
+- Terminal: `/bg allow 1 2` answers both. Leaving names the programs the model left running; `/bg` lists them and `/bg
+  stop N` ends them. `/models connections add URL [MODEL]` saves a server with its model. A schedule is added only for a
+  saved connection; `--endpoint` and `--model` count when they match one.
+- Pages: a script that runs for 10 seconds without a pause is stopped, and the step says so.
 - Updates: they install for any user name, are offered as a ZIP to a ZIP copy, and are looked for once a day while Mason
   stays open.
 - `crash.txt` keeps the last ten crashes with date and version.
@@ -347,8 +469,11 @@ one file are applied in order. When a later file of a patch can't be written, th
 **macOS**
 
 - Commands find what the user's own terminal finds: Mason reads PATH from the login shell once.
-- A command that leaves a server running ends when the command does, and Stop always works.
-- Pictures in a reply load only when the session may use the internet; otherwise the address shows as a link.
+- A command that leaves a program running (`server &`) ends when the command itself does, and the program is ended half a
+  second later. Stop always works.
+- A picture on the web in a reply loads only from a site Mason may read without asking: any site with Full access,
+  otherwise one you always allow, while the internet is on. Any other shows its address as a link.
+- Pages in Preview and in the Design tab load only from this computer.
 - Design export never overwrites: `Name 2.png`.
 - Writing to a program that has gone is an ordinary error.
 - Another chat never shows the running chat's answer, Stop or question.
@@ -363,12 +488,17 @@ one file are applied in order. When a later file of a patch can't be written, th
 - A command that runs again after the sandbox question keeps its folder and time limit.
 - "Restart now" comes back. Removing the connected server in Settings is safe. Knobs write numbers with a point,
   whatever the language.
+- A chat that version 2.38.2 shortened shows its older messages again.
+- Pages in Preview and in the Design tab load only from this computer.
 
 **Releases**
 
 - A release is a draft until every file is in it. No job runs without a time limit. A closed pull request that releases
   nothing never replaces a waiting release. A job that never got a machine is started again by itself, up to five times.
-- Windows builds beside macOS and Linux. On a pull request, packaging runs beside the checks.
+- Windows builds beside macOS and Linux. On a pull request, the Windows package is built beside the checks; macOS and
+  Linux build theirs after the tests, on the same machine.
+- A merge that lands while a version is being written never blocks a release: the commit and its tag reach `main`
+  together or not at all. A release that is published is never filled again.
 - The licence notices cover everything a package holds, and every package holds them.
 
 ## 26. A saved file that can't be read
@@ -380,9 +510,19 @@ This holds on every platform, for everything Mason keeps in its data folder and 
   notes and Settings. The change is refused and the file is named and stays as it is:
   `The saved connections could not be read, so nothing was changed. Repair or remove this file first: PATH`.
 - Where such a list is shown, it says so instead of looking empty: `The saved connections could not be read: NAME.json.`
-- An "Always" that can't be saved still counts for the message or the session it was given in.
-- What Mason only remembers for itself, such as its records of the models, the versions of a design or how Mason looks, is
-  put aside as `NAME.damaged.json`, and a new file begins.
-- An empty file, or one of only zero bytes as a power cut can leave it, counts as no file. A file that another program has
-  open is tried again for a moment.
+- An "Always" that can't be saved still counts for the message or the session it was given in, and a line says that it wasn't
+  saved. When Windows can't save the list of projects, the session opens all the same: `The project list could not be saved:
+  NAME.json. Mason may open another session next time.`
+- What Mason only remembers for itself, such as its records of the models, the versions of a design, the folders you trust or
+  how Mason looks, is put aside as `NAME.damaged.json`, and a new file begins.
+- An empty file, or one of only zero bytes as a power cut can leave it, counts as no file.
+- On Windows a file that another program has open is tried again: for a moment when Mason reads it, for about two seconds
+  when it saves. One marked read-only is refused at once, and an empty entry in a list counts as none.
+- A damaged extension on Windows hides only itself: every other one, and your own MCP servers, stay in use. It is named where
+  extensions are listed, and can be uninstalled there or installed again.
+- A list of language servers with a mistake in it is named by `/languages`, in Add tools, and once in a run that looks for
+  one: `The list of language servers could not be read: language-servers.json.` What is right in it still counts.
+- The internet setting of this computer counts as off while it can't be read: `The internet setting of this computer could not
+  be read: network.json. It counts as off.` A session's own choice still counts. The settings for updates say it too: `The
+  settings for updates could not be read: update-check.json.`
 - Once the file is right again, everything goes on without a restart.

@@ -28,14 +28,16 @@ Cairo). Header: title · **Copy image** · **Save** (PNG/SVG) · **Open**. A blo
 ```` ```mermaid ```` blocks of kind `flowchart`/`graph` (LR/TD), `sequenceDiagram` are drawn inline with native
 drawing (boxes, arrows, labels; monospace node text). Header: `Diagram` · **Show source** (toggles to the code) ·
 **Copy image** · **Open**. Unsupported kinds show as code with "Show source" pressed and a note
-"This kind of diagram isn't drawn yet".
+"This kind of diagram isn't drawn yet". One that is too large to draw shows as code with "This block could not be drawn."
 
 ## 5. Code, pictures, files, web pages
 
 - Code: header shows the file and lines when the block names a project file (` ```js path=src/checkout.js:18-22 `
   or a path on the line before), else the language. **Copy** everywhere; **Open file** when it is a project file
   (opens it in the Files panel at that line). Colours by language (keywords, strings, numbers, comments).
-- Pictures: Markdown images and image files the run made show inline (max 480 px wide); **Open** for full size.
+- Pictures: Markdown images and image files the run made show inline (max 480 px wide); **Open** for full size. A picture
+  on the web shows its address as a link. macOS loads one from a site Mason may read without asking (`review-fixes.md`,
+  section 25).
 - Files the reply made or names (HTML, PDF, images, CSV): a file row (badge, name, "new file · N lines") with
   **Open**.
 

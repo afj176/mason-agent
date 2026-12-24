@@ -102,8 +102,8 @@ public struct ModelEndpoint: Codable, Equatable {
         return bare.hasSuffix(".local") || (!bare.isEmpty && !bare.contains(".") && bare.range(of: #"^[a-z0-9-]+$"#, options: .regularExpression) != nil)
     }
 
-    /// Mason talks to models on this computer, and to a server on the local network the user added (Engines ›
-    /// Add server…, or mason --endpoint): http(s) on localhost, a literal loopback address, or an added address.
+    /// Mason talks to models on this computer, and to a server on the local network the user added (Engine ›
+    /// Add a server…, or mason --endpoint): http(s) on localhost, a literal loopback address, or an added address.
     public static func validated(_ text: String, added: [String]? = nil) throws -> URL {
         guard var parts = URLComponents(string: text.trimmingCharacters(in: .whitespaces)), let scheme = parts.scheme, scheme == "http" || scheme == "https",
               let host = parts.host, parts.user == nil, parts.query == nil, parts.fragment == nil else {
@@ -114,7 +114,7 @@ public struct ModelEndpoint: Codable, Equatable {
             guard isLocalNetwork(bare) else { throw MasonError("Model servers must be on this computer or the local network.") }
             let known = (added ?? Connections.load()).compactMap { hostPort($0) }
             guard let here = hostPort(text), known.contains(here) else {
-                throw MasonError("\(host) is on another computer. Add it first (Models › Engines › Add server…, or mason --endpoint) to use it.")
+                throw MasonError("\(host) is on another computer. Add it first (Models › Engine › Add a server…, or mason --endpoint) to use it.")
             }
         }
         guard ["", "/", "/v1", "/v1/"].contains(parts.path) else { throw MasonError("Use the server's root URL or its /v1 base URL.") }

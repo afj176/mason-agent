@@ -95,6 +95,8 @@ and Claude Code has bypass mode; both stop asking for a whole session. Mason doe
 - The chip turns amber (amber border, light amber fill, shield icon) while Full access is on.
 - It belongs to the session. New sessions start at Ask before changes; a forked session drops it to Ask before
   changes as Auto does; request_access never offers it; background runs and schedules never start in it.
+- The session after `/new`, or after the open one was deleted, keeps the level it had, but Full access goes back to Ask
+  before changes. The rest, such as "Review changes when done", comes from Settings.
 - The web tools are on at Full access even when Internet is Off, and the menu's Internet line reads "Allowed by Full access".
 - The model is told: `Access level: Full access. Edits, runs any command and opens any site without asking. ...`
 - Finished steps say **Allowed by Full access** where they say "Allowed once".
@@ -103,7 +105,8 @@ and Claude Code has bypass mode; both stop asking for a whole session. Mason doe
 
 - The command ask (Run this command?) gains a second button, **Allow all commands this session**, between
   **Allow once** and **Always allow…**. The CLI's choices are 1. Yes, 2. Yes, all commands this session,
-  3. Always allow "…" in this project, 4. No.
+  3. Always allow "…" in this project, 4. No. Always allow is there only when a saved rule could answer for the
+  command the next time ([review-fixes.md](review-fixes.md) §1); the other numbers stay the same without it.
 - Picking it allows this command and every later command in that session without asking, at any level that runs
   commands. Sites, edits under Ask before changes and other asks still ask. Deny rules still refuse.
 - It lives in memory only: closing the app or the CLI clears it, nothing is written, and background runs started

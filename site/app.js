@@ -94,8 +94,8 @@
       var megabytes = asset.size / 1048576;
       var size = megabytes >= 10 ? Math.round(megabytes) + " MB" : megabytes.toFixed(1) + " MB";
       document.querySelectorAll("[data-size]").forEach(function (el) {
-        // The macOS and Linux buttons have no static size, so theirs follows the label after a separator.
-        if (el.getAttribute("data-size") === asset.name) el.textContent = (/macos|linux/.test(asset.name) ? " · " : "") + size;
+        // The page names no size of its own, so it follows the label after a separator.
+        if (el.getAttribute("data-size") === asset.name) el.textContent = " · " + size;
       });
       document.querySelectorAll("a[data-asset]").forEach(function (el) {
         if (el.getAttribute("data-asset") === asset.name && asset.browser_download_url.indexOf("https://github.com/afj176/mason-agent/releases/download/") === 0) el.href = asset.browser_download_url;

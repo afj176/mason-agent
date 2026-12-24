@@ -64,7 +64,9 @@ sitting in the thread with no reply and no error. Now the composer says so befor
   - stopped model Mason knows: `No model is running.` · primary button `Load <model name>` · button `Open Models`
   - no model chosen: `Choose a model to start.` · button `Open Models`
 - **Load** starts that model the way Models does (its remembered context and device) and the line turns into the existing
-  "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running.
+  "Your message will send when the model is ready." hold. Send is enabled again once it is loading or running. The message
+  is sent in its own session, whatever is open by then, and goes back to that session's box when loading fails or is
+  cancelled ([review-fixes.md](review-fixes.md), section 18).
 - **The line updates by itself** when a model starts or stops anywhere in the app (Models page, title-bar chip, CLI).
 - **Interactive CLI.** Coding and Chat check the selected model ID before a new request. If an automatically chosen
   local model disappears, the CLI can use a single available local replacement, even when it reuses the same port.
