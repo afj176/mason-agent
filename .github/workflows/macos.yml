@@ -10,7 +10,7 @@ on:
     branches: [cross-platform]
     paths: ['macos/**', '.github/workflows/macos.yml']
   pull_request:
-    paths: ['macos/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/Poses/running.png', 'shared/tests/**', '.github/workflows/macos.yml']
+    paths: ['macos/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/**', 'windows/scripts/language-tools/**', 'windows/scripts/Serve-Transformers.py', 'windows/scripts/ModelAdapters.json', 'shared/tests/**', '.github/workflows/macos.yml']
   workflow_dispatch:
     inputs:
       machine:

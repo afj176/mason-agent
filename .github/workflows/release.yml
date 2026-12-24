@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to build (for example 1.2.3)
+        description: Version whose tag to build again, when its release did not finish (for example 1.2.3)
         required: true
   workflow_call:
     inputs:
@@ -37,7 +37,7 @@ jobs:
     uses: ./.github/workflows/packages.yml
     with:
       version: ${{ inputs.version || github.ref_name }}
-      ref: ${{ inputs.ref }}
+      ref: ${{ inputs.ref || (inputs.version && format('v{0}', inputs.version)) || '' }}
 
   windows:
     runs-on: windows-latest
@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || (inputs.version && format('v{0}', inputs.version)) || '' }}
 
       - uses: actions/setup-dotnet@v6
         with:
@@ -120,7 +120,8 @@ jobs:
           ls -la && cat SHA256SUMS.txt
 
       # A draft until every file is in it: "latest" is what the website and every installed Mason download, and it must
-      # never point at a release that is still being filled. A run that starts again goes on with the draft it left.
+      # never point at a release that is still being filled. A run that starts again goes on with the draft it left, and
+      # leaves a release that is out already as it is.
       - name: Fill the release, then publish it
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,14 +131,14 @@ jobs:
           draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)"
           if [ -z "$draft" ]; then
             gh release create "$tag" --draft --title "$APP $version" --generate-notes --target "$GITHUB_SHA"
-            draft=true
+          elif [ "$draft" = false ]; then
+            echo "::notice::$APP $version is published already. Its files stay as they are."
+            exit 0
           fi
           gh release upload "$tag" release/* --clobber
-          if [ "$draft" = true ]; then
-            # A release that had to wait for a machine can end after a newer one: "latest" stays with the highest version.
-            newest="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
-            latest=true
-            if [ "$(printf '%s\n' "$newest" "$tag" | sort -V | tail -1)" != "$tag" ]; then latest=false; fi
-            gh release edit "$tag" --draft=false --latest="$latest"
-          fi
+          # A release that had to wait for a machine can end after a newer one: "latest" stays with the highest version.
+          newest="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          latest=true
+          if [ "$(printf '%s\n' "$newest" "$tag" | sort -V | tail -1)" != "$tag" ]; then latest=false; fi
+          gh release edit "$tag" --draft=false --latest="$latest"
           gh release view "$tag" --json url,isDraft,assets --jq '.url, (if .isDraft then "still a draft" else "published" end), (.assets | length | tostring) + " files"'

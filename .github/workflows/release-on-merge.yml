@@ -45,14 +45,22 @@ jobs:
             *",release: major,"*) part=major ;;
             *",release: minor,"*) part=minor ;;
           esac
-          before="$(bash scripts/version.sh)"
-          next="$(bash scripts/version.sh bump "$part")"
-          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then echo "::error::Tag v$next already exists."; exit 1; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Version $next" -m "Released by #$NUMBER ($TITLE): $part bump from $before."
-          git tag -a "v$next" -m "Mason Agent $next"
-          git push origin HEAD:main "v$next"
+          for try in 1 2 3; do
+            before="$(bash scripts/version.sh)"
+            next="$(bash scripts/version.sh bump "$part")"
+            if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then echo "::error::Tag v$next already exists."; exit 1; fi
+            git commit -am "Version $next" -m "Released by #$NUMBER ($TITLE): $part bump from $before."
+            git tag -a "v$next" -m "Mason Agent $next"
+            # Both or neither: a tag without its commit on main would stop every later release.
+            if git push --atomic origin HEAD:main "v$next"; then break; fi
+            if [ "$try" = 3 ]; then echo "::error::Version $next could not be pushed."; exit 1; fi
+            # Another merge reached main in the meantime. The version goes on top of it.
+            git tag -d "v$next"
+            git fetch origin main
+            git reset --hard origin/main
+          done
           echo "version=$next" >> "$GITHUB_OUTPUT"
           echo "### Mason Agent $next" >> "$GITHUB_STEP_SUMMARY"
           echo "#$NUMBER, $part bump from $before. Tagged v$next; the release builds next." >> "$GITHUB_STEP_SUMMARY"

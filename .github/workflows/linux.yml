@@ -6,7 +6,7 @@ on:
     branches: [cross-platform]
     paths: ['linux/**', '.github/workflows/linux.yml']
   pull_request:
-    paths: ['linux/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/Poses/running.png', 'shared/tests/**', '.github/workflows/linux.yml']
+    paths: ['linux/**', 'shared/discover/**', 'shared/models/**', 'windows/src/MasonAgent/Assets/**', 'windows/scripts/language-tools/**', 'windows/scripts/Serve-Transformers.py', 'windows/scripts/ModelAdapters.json', 'shared/tests/**', '.github/workflows/linux.yml']
   workflow_dispatch:
 
 permissions:

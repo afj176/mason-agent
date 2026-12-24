@@ -26,7 +26,8 @@ for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/v1/models"
 
 echo "--- command line, Auto ---"
 cd "$WORK/project"
-printf 'use the shell to make a file\n/status\n/exit\n' | mason --auto --endpoint "http://127.0.0.1:$PORT" --model stub | tee "$WORK/cli.txt"
+# --trust: the app opens this folder's session later, and asks before it works in a folder nobody trusts yet.
+printf 'use the shell to make a file\n/status\n/exit\n' | mason --trust --auto --endpoint "http://127.0.0.1:$PORT" --model stub | tee "$WORK/cli.txt"
 [ "$(cat made.txt)" = "built" ] || { echo "The sandboxed command did not write made.txt."; exit 1; }
 grep -q "Done." "$WORK/cli.txt" || { echo "The request did not finish with the model's answer."; exit 1; }
 

@@ -14,7 +14,12 @@ permissions:
 
 jobs:
   again:
-    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    # The first attempt, and one a person started: what this starts itself, it goes on watching.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.triggering_actor.login != 'github-actions[bot]')
+    # One watches a run at a time. The next one waits, and then finds how it ended.
+    concurrency: again-${{ github.event.workflow_run.id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -27,8 +32,15 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
         run: |
-          # GitHub's answer to one question. A network error is not an answer, so it asks again.
-          ask() { for _ in 1 2 3 4 5; do gh api "$@" && return 0; sleep 20; done; return 1; }
+          # GitHub's answer to one question. An error is not an answer, so it asks again.
+          ask() {
+            local answer
+            for _ in 1 2 3 4 5; do
+              if answer="$(gh api "$@")"; then printf '%s\n' "$answer"; return 0; fi
+              sleep 20
+            done
+            return 1
+          }
 
           # Waits for the newest attempt to end, and goes on only if it failed for want of a machine.
           last=0
@@ -39,13 +51,13 @@ jobs:
               sleep 60
             done
             if [ "$conclusion" != failure ]; then echo "Attempt $attempt ended: $conclusion."; exit 0; fi
-            never_started="$(ask "$RUN/jobs?filter=latest&per_page=100" --jq '
+            until never_started="$(ask "$RUN/jobs?filter=latest&per_page=100" --jq '
               [.jobs[] | select(.conclusion | IN("success", "skipped", "neutral") | not)]
-              | length > 0 and all(.[]; (.runner_id // 0) == 0 and (.steps | length) == 0)')"
+              | length > 0 and all(.[]; (.runner_id // 0) == 0 and (.steps | length) == 0)')"; do sleep 60; done
             if [ "$never_started" != true ]; then echo "In attempt $attempt a job started and then failed. That needs a person."; exit 0; fi
             # The checks of a pull request are of no use once it is merged, closed or changed. A release always is.
             if [ "$NAME" = macOS ]; then
-              open="$(ask --method GET "$REPO/pulls" -f state=open -f head="$HEAD" --jq "any(.[]; .head.sha == \"$SHA\")")"
+              until open="$(ask --method GET "$REPO/pulls" -f state=open -f head="$HEAD" --jq "any(.[]; .head.sha == \"$SHA\")")"; do sleep 60; done
               if [ "$open" != true ]; then echo "The pull request has moved on, so its checks are left as they are."; exit 0; fi
             fi
           }
