@@ -66,8 +66,11 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var helper: HelperTrace? = nil
     /// For check_page: the labels of the controls its steps clicked, in order, so the step can say what was tried.
     public var clicked: [String]? = nil
-    /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session".
+    /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session", or the
+    /// saved rule that did: "Denied by project rule · git push".
     public var allowedBy: String? = nil
+    /// The saved rule that refused the call; nil when the user said no.
+    public var refusedBy: String? { state == .denied ? allowedBy : nil }
     /// For computer, app_act and request_app_access: one line per action as the thread shows it.
     public var computer: [ComputerStep]? = nil
     /// The app those actions were in, for "Used Paint · 4 steps".
@@ -302,6 +305,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var answering: [ReviewComment]?
     /// Set when parts of the project were left out because its folder isn't trusted: the thread says Trust.leftOut.
     public var leftOut: Bool?
+    /// What the thread says when the project's saved rules couldn't be read as this request began.
+    public var rulesUnread: String?
     /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
     public var unread: [UnreadFile]?
 

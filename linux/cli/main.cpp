@@ -226,6 +226,19 @@ public:
     }
 
 private:
+    /// Saved rules that can't be read are said where a run starts: a line of its own in a terminal; a script reads it once,
+    /// on stderr, apart from the answers.
+    static bool say_rules_unread(const live::Item& item) {
+        if (item.state != kNoteState || item.text.find(ApprovalRules::kUnheld) == std::string::npos) return false;
+        static std::set<std::string> said;
+        if (term::interactive) {
+            for (const std::string& row : term::fold("── " + item.text + " ──", std::max(20, term::width() - 4))) term::line(paint(term::dim, "  " + row));
+        } else if (said.insert(item.text).second) {
+            std::cerr << item.text << std::endl;
+        }
+        return true;
+    }
+
     /// Prints, in order, what has ended since the last look.
     void settle() {
         for (const live::Item& item : turn_.items) {
@@ -255,6 +268,7 @@ private:
                 case live::ItemKind::Check: {
                     if (item.running()) break;
                     printed_.insert(item.id);
+                    if (say_rules_unread(item)) break;
                     // A compaction is one muted line, as on Windows (small-model-harness.md §6).
                     if (item.state == kNoteState) {
                         term::line(paint(term::dim, "  ── " + item.text + " ──"));
@@ -1416,9 +1430,14 @@ private:
                 return true;
             }
             term::line("always");
-            if (request.tool == "network") {
+            if (request.tool == saved_rules::kHosts) {
                 // A host is kept exactly as named, in the project's one list of always-allowed hosts.
-                ApprovalRules(store_.home(), session_.listed_under()).add("network", request.subject);
+                try {
+                    ApprovalRules(store_.home(), session_.listed_under()).add(saved_rules::kHosts, request.subject);
+                } catch (const std::exception& error) {
+                    term::line(paint(term::red, std::string("  ") + error.what()));
+                    continue;
+                }
                 term::line(paint(term::green, "  Saved: always allow " + request.subject + " for this project") + paint(term::dim, "  ·  /rules lists and removes them"));
                 return true;
             }
@@ -2728,6 +2747,10 @@ private:
         const std::string verb = to_lower(text.substr(0, gap)), given = gap == std::string::npos ? "" : trim(text.substr(gap));
         ApprovalRules saved(store_.home(), session_.listed_under());
         if (verb.empty()) {
+            if (const std::string problem = saved.problem(); !problem.empty()) {
+                term::line(paint(term::red, "  " + problem));
+                return;
+            }
             if (saved.rules().empty()) {
                 term::line(paint(term::dim, "  No saved rules. Add one with /rules allow COMMAND or /rules deny COMMAND; for changes to files, /rules allow edits PATH or /rules deny edits PATH."));
                 return;
@@ -2742,6 +2765,7 @@ private:
             return;
         }
         if (verb == "revoke") {
+            saved.may_change();
             const bool number = !given.empty() && given.size() < 6 && given.find_first_not_of("0123456789") == std::string::npos;
             const size_t index = number ? static_cast<size_t>(std::atoi(given.c_str())) : 0;
             if (index < 1 || index > saved.rules().size()) throw Error("Use /rules revoke NUMBER from the /rules list.");

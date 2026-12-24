@@ -64,7 +64,7 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                 default:
                     if (!done) return;
                     var found = item.Activity is { } id ? activity?.Invoke(id) : null;
-                    if (found is { Tool: CodeTrust.LeftOutTool }) { Interactive.SayLeftOut(); closed.Add(item.Id); break; }
+                    if (found != null && Interactive.SayAboutRun(found)) { closed.Add(item.Id); break; }
                     // A command that ran and exited nonzero is a result, "Exit N"; ✗ is for calls that could not run (harness-speed §6).
                     var exit = found == null ? null : NonzeroExit(found);
                     var mark = exit != null ? Term.Paint(Term.Yellow, "•") : item.Failed ? Term.Paint(Term.Red, "✗") : Term.Paint(Term.Green, "✓");

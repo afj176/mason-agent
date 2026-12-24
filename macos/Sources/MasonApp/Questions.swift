@@ -64,8 +64,8 @@ extension AppModel {
         guard let asking, asking.id != before else { return }
         NSApp.requestUserAttention(.informationalRequest)
         switch asking.kind {
-        case .approval(let request): notify("Mason needs your approval", request.title)
-        case .choice(let request): notify("Mason needs your answer", request.title)
+        case .approval(let request): notify("Mason needs your approval", Visible.line(request.title))
+        case .choice(let request): notify("Mason needs your answer", Visible.line(request.title))
         case .images(let card): notify("Mason needs your answer", card.title)
         }
     }

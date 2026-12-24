@@ -25,7 +25,7 @@ internal sealed partial class Interactive
     /// <summary>"Always allow…": what was offered, or what the user types instead. True when the rule is saved.</summary>
     bool SaveRule(CodeApproval request)
     {
-        string what = request.Files != null ? "Allow changes to" : "Allow " + request.Tool.Replace('_', ' ') + " when it starts with";
+        string what = request.Files != null ? "Allow changes to" : "Allow " + request.Tool.Replace('_', ' ') + (CodeCommandRules.IsCommandTool(request.Tool) ? " when it starts with" : " for");
         Term.Write($"  {what} [{Term.Paint(Term.Cyan, request.Offer ?? "")}] (Enter keeps it, a single - cancels): ");
         var typed = Console.ReadLine();
         if (typed is null || typed.Trim() == "-") return false;
@@ -44,12 +44,13 @@ internal sealed partial class Interactive
     void Rules(string rest)
     {
         string home = CodeApprovalRules.Home(session);
-        var rules = CodeApprovalRules.Load(host, home).ToList();
+        var (rules, unreadable) = CodeApprovalRules.Read(host, home);
         var words = rest.Trim().Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
         string verb = words.Length > 0 ? words[0].ToLowerInvariant() : "", given = words.Length > 1 ? words[1].Trim() : "";
         switch (verb)
         {
             case "":
+                if (unreadable != null) { Term.Line(Term.Paint(Term.Red, "  " + unreadable)); return; }
                 if (rules.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  No saved rules. Add one with /rules allow COMMAND or /rules deny COMMAND; for changes to files, /rules allow edits PATH or /rules deny edits PATH.")); return; }
                 Term.Line();
                 for (int i = 0; i < rules.Count; i++)
@@ -57,6 +58,7 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
                 return;
             case "revoke":
+                rules = CodeApprovalRules.ToChange(host, home);
                 if (!int.TryParse(given, out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");
                 CodeApprovalRules.Remove(host, home, rules[number - 1]);
                 Term.Line(Term.Paint(Term.Dim, "  Revoked: " + rules[number - 1].Label)); return;

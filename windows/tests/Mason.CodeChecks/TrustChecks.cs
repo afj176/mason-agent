@@ -23,6 +23,7 @@ static class TrustChecks
             Imports(Folder(area, "imports"), check);
             await NobodyAsked(Folder(area, "untrusted"), check);
             await BeforeACheck(Folder(area, "workflows"), check);
+            Milestone(Folder(area, "milestone"), check);
             await Compare(Folder(area, "compare"), check);
         }
         finally { CodeInstructions.Home = priorHome; CodeHooks.Runner = priorRunner; }
@@ -254,6 +255,29 @@ static class TrustChecks
         model = new Model(); await new CodeEngine(store, model, Yes, () => { }).Run(trusted, Question, default);
         check(Ran(trusted) == 1 && hooks == 1 && model.System.Contains("STYLE-RULE") && trusted.Activities.All(a => a.Tool != CodeTrust.LeftOutTool) && trusted.Verification == "Project verification passed",
             "trusted: its workflow, hook and imports are used: " + Ran(trusted) + " " + hooks + " " + trusted.Verification);
+    }
+
+    // ── the workflow of a milestone ──────────────────────────────────────────────────────────────────────
+    static void Milestone(string area, Action<bool, string> check)
+    {
+        using var store = new CodeStore(Path.Combine(area, "data"));
+        var project = Folder(area, "project"); var file = Path.Combine(project, "mason.workflows.json");
+        Write(file, JsonSerializer.Serialize(new { version = 1, workflows = new { tests = new { executable = "git", arguments = new[] { "status" } } } }));
+        var scope = new CodeWorkspace(project); var session = store.New(project);
+        string May(string name)
+        {
+            try { return CodeProjectCommand.MayCheck(store.SettingsRoot, scope, session, name) ? "runs" : "needs Auto"; }
+            catch (UnauthorizedAccessException e) { return e.Message; }
+        }
+        string AtEachLevel() => string.Join(", ", Enum.GetValues<CodePermission>().Order().Select(level => { CodeAccess.Apply(session, level); return May("tests"); }));
+        void Rule(string tool, string subject, bool allow) => CodeApprovalRules.Add(store.SettingsRoot, project, new(tool, subject, allow, DateTimeOffset.UtcNow));
+        check(AtEachLevel() == "needs Auto, needs Auto, needs Auto, runs, runs", "a milestone's check: its workflow runs at Auto and Full access: " + AtEachLevel());
+        Rule("run_command", "git status", true);
+        check(AtEachLevel() == "runs, runs, runs, runs, runs", "a milestone's check: a saved allow for the command answers at every level: " + AtEachLevel());
+        Rule("run_workflow", "tests", false); const string refused = "A saved rule for this project says never to run this command.";
+        check(AtEachLevel() == string.Join(", ", Enumerable.Repeat(refused, 5)), "a milestone's check: a saved refusal holds at every level: " + AtEachLevel());
+        Write(file, "{"); CodeAccess.Apply(session, CodePermission.Auto);
+        check(May("") == "runs", "a milestone's check: what the user checks by eye doesn't need the file");
     }
 
     // ── a workflow that runs before a check ──────────────────────────────────────────────────────────────

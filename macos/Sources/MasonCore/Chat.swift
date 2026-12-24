@@ -372,7 +372,7 @@ public enum Chat {
                     throw MasonError("No MCP server named \(arguments["server"] as? String ?? "") is switched on. Switched on: " + Mcp.enabled(home: home).map(\.name).joined(separator: ", "))
                 }
                 if call.name == "mcp_tools" {
-                    if server.executable != nil, !chatRules(home).rules.contains(where: { $0.tool == "mcp_tools" && $0.prefix == server.name }) {
+                    if server.executable != nil, !chatRules(home).rules.contains(where: { $0.tool == "mcp_tools" && $0.prefix == server.name && $0.deny != true }) {
                         let answer = await tools.approve(ApprovalRequest(tool: "mcp_tools", title: "Start \(server.name) to list what it offers", detail: server.transport, subject: server.name))
                         if answer == .no { return (.denied, "The user declined. Do not retry it.") }
                         if answer == .always { var rules = chatRules(home); try? rules.add(tool: "mcp_tools", prefix: server.name) }
@@ -382,7 +382,7 @@ public enum Chat {
                 guard let tool = arguments["tool"] as? String, server.tools.contains(tool) else { throw MasonError("Choose one of the tools allowed for \(server.name): " + server.tools.joined(separator: ", ")) }
                 guard let parsed = try? JSONSerialization.jsonObject(with: Data(((arguments["arguments_json"] as? String) ?? "{}").utf8)) as? [String: Any] else { throw MasonError("arguments_json must be a JSON object.") }
                 let subject = server.name + "/" + tool
-                if !chatRules(home).rules.contains(where: { $0.tool == "mcp_call" && $0.prefix == subject }) {
+                if !chatRules(home).rules.contains(where: { $0.tool == "mcp_call" && $0.prefix == subject && $0.deny != true }) {
                     let shown = String(decoding: (try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self)
                     let answer = await tools.approve(ApprovalRequest(tool: "mcp_call", title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: subject))
                     if answer == .no { return (.denied, "The user declined this MCP call. Do not retry it.") }

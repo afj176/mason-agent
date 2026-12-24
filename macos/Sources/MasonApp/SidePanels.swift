@@ -543,8 +543,8 @@ struct WebsitePanel: View {
             if let asked = state.question?.ask {
                 VStack(alignment: .leading, spacing: 8) {
                     CommandBox(text: asked.title)
-                    if !asked.place.isEmpty { Text(asked.place).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle) }
-                    Text(asked.detail).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    if !asked.place.isEmpty { Text(Visible.line(asked.place)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle) }
+                    Text(Visible.text(asked.detail)).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button("Allow once") { state.answer(allow: true) }.buttonStyle(ShellButtonStyle(primary: true, size: 13))
                         Button("Decline") { state.answer(allow: false) }.buttonStyle(ShellButtonStyle(size: 13))

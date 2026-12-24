@@ -2,7 +2,8 @@ using System.Text;
 
 namespace Mason.Code;
 
-/// <summary>How the words of a command are read. None: one program with its own word list. Unknown: never plain.</summary>
+/// <summary>How the words of a command are read. None: one program with its own word list. Unknown: any of the shells may
+/// read it, or something else, so it is never plain.</summary>
 public enum CodeRuleShell { None, Posix, PowerShell, CommandPrompt, Unknown }
 
 /// <summary>A command the saved rules are asked about: its text, the shell that reads it, the folder it runs in and the
@@ -97,8 +98,15 @@ public static class CodeCommandRules
     public static bool IsCommandTool(string tool) => CodeSchema.Canonical(tool) is "run_command" or "run_shell" or "start_job" or "start_terminal";
 
     /// <summary>What the saved rules say about a command, deny first.</summary>
-    public static CodeRuleVerdict Judge(IEnumerable<CodeApprovalRule> rules, string tool, CodeRuleCommand command, CodeRuleLookups? lookups = null) =>
-        new Question(command, lookups ?? CodeRuleLookups.Here).Answer(rules, CodeSchema.Canonical(tool));
+    public static CodeRuleVerdict Judge(IEnumerable<CodeApprovalRule> rules, string tool, CodeRuleCommand command, CodeRuleLookups? lookups = null)
+    {
+        CodeRuleVerdict As(CodeRuleShell shell) => new Question(command with { Shell = shell }, lookups ?? CodeRuleLookups.Here).Answer(rules, CodeSchema.Canonical(tool));
+        // What one shell reads past, another may run.
+        if (command.Shell == CodeRuleShell.Unknown)
+            foreach (var shell in new[] { CodeRuleShell.Posix, CodeRuleShell.PowerShell, CodeRuleShell.CommandPrompt })
+                if (As(shell) is { Answer: CodeRuleAnswer.Deny } refused) return refused;
+        return As(command.Shell);
+    }
 
     /// <summary>A rule's words: blanks separate them and quotes of either kind hold one together. The same in every shell.</summary>
     public static List<string> Words(string rule)
@@ -698,6 +706,9 @@ public static class CodeCommandRules
             int equals = words[at].IndexOf('=');
             if (equals >= 0 && (text || equals == 0 && Posix))
                 foreach (var ruled in rules[Name(words[at][(equals + 1)..])]) if (Follows(ruled.Words, words, at)) return ruled.Rule;
+            // Many programs give what follows ! to a shell: !git push.
+            if (text && words[at].LastIndexOfAny(['!', '=']) is >= 0 and var sign)
+                foreach (var ruled in rules[Name(words[at][(sign + 1)..])]) if (Follows(ruled.Words, words, at)) return ruled.Rule;
             // "del.\x" and "del/s" are Command Prompt's own del.
             if (Prompt && words[at].AsSpan().IndexOfAny("./\\:+[]") is > 0 and var end)
                 foreach (var ruled in rules[words[at][..end].ToLowerInvariant()]) if (Follows(ruled.Words, words, at)) return ruled.Rule;

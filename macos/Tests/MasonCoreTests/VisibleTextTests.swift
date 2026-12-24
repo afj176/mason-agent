@@ -71,6 +71,32 @@ final class VisibleTextTests: XCTestCase {
         XCTAssertEqual(Visible.print("e\u{301}\u{E123}[31mx", mark: mark), "e\u{301}\u{1B}[31mx")
     }
 
+    /// A question shows all of a command, or says how much it leaves out.
+    func testAQuestionShowsAllOfACommand() async throws {
+        let long = "echo " + String(repeating: "x", count: 90) + "; git status"
+        let blocked = SandboxBlock.internet(host: "example.com").question(command: long, internetOff: true)
+        XCTAssertTrue(blocked.detail.hasSuffix("from the sandbox.\n\n" + long), blocked.detail)
+        XCTAssertFalse(SandboxBlock.read(path: "/x").question(command: "npm ci", internetOff: true).detail.contains("\n"), "a short one is in the sentence")
+
+        // A background run puts its question in a file that another Mason reads.
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-shown-" + UUID().uuidString), id = "0123456789abcdef", place = BackgroundTasks.folder(id, home)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let record = BackgroundTasks.StatusRecord(TaskStatus(state: "Running", detail: "", pid: getpid(), started: Date()), place.appendingPathComponent("status.json"))
+        let line = QuestionLine(session: UUID())
+        let asker = Task { await BackgroundTasks.ask(line, record: record, place: place, log: { _, _ in }) }
+        async let answer = line.approve(ApprovalRequest(tool: "run_command", title: long, detail: String(repeating: "y", count: 4100), subject: long, place: "zsh · in src"))
+        var shown: TaskApproval?
+        for _ in 0..<500 where shown == nil { shown = (try? BackgroundTasks.status(id, home: home))?.approval; try await Task.sleep(nanoseconds: 10_000_000) }
+        let approval = try XCTUnwrap(shown)
+        XCTAssertEqual([approval.title, String(approval.detail.suffix(24)), approval.request.place], [long, "yy\n… 100 more characters", "zsh · in src"])
+        try BackgroundTasks.decide(id, request: approval.id, allow: true, home: home)
+        let allowed = await answer
+        XCTAssertTrue(allowed)
+        asker.cancel()
+        await asker.value
+    }
+
     /// A program can print a lot at once.
     func testALongTextIsReadAtOnce() {
         let long = String(repeating: "one line of a program's output\u{1B}[0m\n", count: 30_000)

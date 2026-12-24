@@ -3170,7 +3170,7 @@ public sealed partial class MainWindow
                 always.Content = new TextBlock { Text = "Always for this project" };
                 always.Click += (_, _) =>
                 {
-                    try { Answer(() => { if (owner != null) CodeNetworkSettings.Allow(store.SettingsRoot, owner.Workspace, request.RuleSubject); return true; }); }
+                    try { Answer(() => { if (owner != null) CodeNetworkSettings.Allow(store.SettingsRoot, CodeApprovalRules.Home(owner), request.RuleSubject); return true; }); }
                     catch (Exception e) { ToolTipService.SetToolTip(always, e.Message); }
                 };
                 allow.Content = Row(Glyph(""), new TextBlock { Text = "Once" });

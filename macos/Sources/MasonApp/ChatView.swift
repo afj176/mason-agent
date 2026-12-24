@@ -269,10 +269,10 @@ struct ChatApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(pending.request.title, systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
+            Label(Visible.text(pending.request.title), systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
             if !pending.request.detail.isEmpty {
                 ScrollView {
-                    Text(pending.request.detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(Visible.text(pending.request.detail)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 120)

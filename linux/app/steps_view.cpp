@@ -186,6 +186,9 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
             const TurnNote& note = turn.notes[next_note];
             if (note.kind != "check" || note.state != kNoteState) continue;
             auto* line = words(note.text, "step-note");
+            // A long note wraps rather than widening the window.
+            line->set_wrap(true);
+            line->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
             line->add_css_class("dim-label");
             line->set_margin_start(30);
             line->set_margin_top(4);

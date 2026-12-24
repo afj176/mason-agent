@@ -125,13 +125,14 @@ public enum NetworkSettings {
 
     /// The hosts the user chose to always allow for this project. A rule names one host exactly.
     public static func alwaysAllowed(home: URL, workspace: String) -> Set<String> {
-        Set(ApprovalRules(home: home, workspace: workspace).rules.filter { $0.tool == "network" }.map { $0.prefix.lowercased() })
+        Set(ApprovalRules(home: home, workspace: workspace).rules.filter { $0.tool == "network" && $0.deny != true }.map { $0.prefix.lowercased() })
     }
 
     /// Removes a host from a project's always-allowed list.
     public static func forget(_ host: String, home: URL = DataHome.url, workspace: String) throws {
         var rules = ApprovalRules(home: home, workspace: workspace)
-        while let index = rules.rules.firstIndex(where: { $0.tool == "network" && $0.prefix.lowercased() == host.lowercased() }) { try rules.remove(at: index) }
+        try rules.mayChange()
+        while let index = rules.rules.firstIndex(where: { $0.tool == "network" && $0.deny != true && $0.prefix.lowercased() == host.lowercased() }) { try rules.remove(at: index) }
     }
 
     // MARK: the hosts Chat may read without asking, for the whole computer
@@ -182,8 +183,9 @@ public enum NetworkSettings {
         var said = "This session: " + describe(current)
         if current != "off" { said += " An answer lasts for that request; Always keeps a host for this project." }
         said += "\nThe computer's setting is " + mode(home: home) + "."
-        let allowed = alwaysAllowed(home: home, workspace: session.workspace).sorted()
+        let allowed = alwaysAllowed(home: home, workspace: session.listedProject).sorted()
         if !allowed.isEmpty { said += "\nAlways allowed in this project: " + allowed.joined(separator: ", ") }
+        if let problem = ApprovalRules(home: home, workspace: session.listedProject).problem { said += "\n" + problem }
         return said
     }
 

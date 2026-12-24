@@ -118,7 +118,8 @@ try{
     void Progress(){
         while(emitted<session.Activities.Count && session.Activities[emitted].State is not ("Pending" or "Running")){
             var a=session.Activities[emitted++];
-            if(a.Tool==CodeTrust.LeftOutTool){leftOut=a.Result;Console.Error.WriteLine(a.Result);continue;}
+            if(a.Tool==CodeTrust.LeftOutTool)leftOut=a.Result;
+            if(a.Tool is CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool){Console.Error.WriteLine(a.Result);continue;}
             Event("tool.result",new{a.Id,a.Tool,a.State,a.Result});
         }
     }

@@ -12,8 +12,10 @@ public struct HelperStep: Codable, Equatable {
     /// Lines an edit added and removed, when it was an edit.
     public var added: Int?
     public var removed: Int?
-    public init(tool: String, subject: String, state: Activity.State, added: Int? = nil, removed: Int? = nil) {
-        self.tool = tool; self.subject = subject; self.state = state; self.added = added; self.removed = removed
+    /// "Denied by project rule · git push" when a saved rule refused it.
+    public var refusedBy: String?
+    public init(tool: String, subject: String, state: Activity.State, added: Int? = nil, removed: Int? = nil, refusedBy: String? = nil) {
+        self.tool = tool; self.subject = subject; self.state = state; self.added = added; self.removed = removed; self.refusedBy = refusedBy
     }
 }
 
@@ -84,7 +86,7 @@ public enum HelperWords {
         if let added = step.added, let removed = step.removed { text += " +\(added) −\(removed)" }
         switch step.state {
         case .failed: text += " · failed"
-        case .denied: text += " · declined"
+        case .denied: text += " · " + (step.refusedBy ?? "declined")
         case .skipped: text += " · skipped"
         default: break
         }
@@ -210,7 +212,7 @@ extension Agent {
             case .activityStarted:
                 tell(progress.trace)
             case .activityFinished(let call):
-                var step = HelperStep(tool: call.tool, subject: call.subject, state: call.state)
+                var step = HelperStep(tool: call.tool, subject: call.subject, state: call.state, refusedBy: call.refusedBy)
                 if ActivityScenes.kind(of: call.tool) == .edit, call.state == .completed, let counts = Agent.lineCounts(in: call.result) { step.added = counts.added; step.removed = counts.removed }
                 tell(progress.change { $0.steps.append(step) })
             case .caught(let entry):
@@ -231,6 +233,8 @@ extension Agent {
         child.userHome = userHome; child.trustHome = trustHome
         child.snapshot = snapshot
         var helper = Session(workspace: session.workspace)
+        // The project's saved rules hold for its helpers, also in a background run's copy.
+        helper.project = session.project
         helper.title = "Helper: " + HelperWords.firstLine(task, limit: 50)
         helper.permission = session.permission
         // "Allow all commands this session" covers the helper's commands too, for as long as it runs.

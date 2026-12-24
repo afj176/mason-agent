@@ -62,8 +62,8 @@ public sealed partial class MainWindow
     {
         if (request.Offer is not { } offer) return null;
         var toolName = request.Tool.Replace('_', ' '); bool command = CodeCommandRules.IsCommandTool(request.Tool);
-        var rule = RuleText(offer); rule.Header = request.Files != null ? "Allow changes to" : "Allow when it starts with"; rule.MinWidth = 320;
-        var note = new TextBlock { Text = command ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Harness settings." : "Saved for this project in your Mason profile. Remove it in Harness settings.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
+        var rule = RuleText(offer); rule.Header = request.Files != null ? "Allow changes to" : command ? "Allow when it starts with" : "Only for"; rule.MinWidth = 320;
+        var note = new TextBlock { Text = command ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Harness settings." : (request.Files == null && offer.Contains('/') ? "With / at the end it is for everything below. " : "") + "Saved for this project in your Mason profile. Remove it in Harness settings.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
         var always = new Button { Content = Row(Glyph("\uE8FB"), new TextBlock { Text = "Always allow…" }) };
         void Save()
         {

@@ -329,10 +329,10 @@ final class TrustTests: XCTestCase {
         XCTAssertEqual([asked.count, ran(session)], [0, 0], "a request that changed nothing isn't worth the question")
         session = try fresh(.workspaceEdits); try rule(session, "run_command", "sh")
         _ = await run(&session)
-        XCTAssertEqual([asked.count, ran(session)], [0, 1], "a saved allow answers for it")
+        XCTAssertEqual([asked.count, ran(session)], [1, 0], "a shell with a command of its own could run anything: no saved allow answers for it")
         session = try fresh(.workspaceEdits); try rule(session, "run_workflow", "workflow tests")
         _ = await run(&session)
-        XCTAssertEqual([asked.count, ran(session)], [0, 1], "so does one saved for the workflow by its name")
+        XCTAssertEqual([asked.count, ran(session)], [0, 1], "one saved for the workflow by its name does")
         session = try fresh(.workspaceEdits); SessionAllow.allowCommands(session.id)
         _ = await run(&session)
         XCTAssertEqual([asked.count, ran(session)], [0, 1], "commands allowed for the session include it")
@@ -354,6 +354,27 @@ final class TrustTests: XCTestCase {
         _ = try Policies.command("hooks off", workspace: try Workspace(path: session.workspace), home: home)
         _ = await run(&session)
         XCTAssertEqual([asked.count, ran(session)], [0, 0], "and not while the user's policy keeps the project's hooks off")
+    }
+
+    func testAMilestonesCheckFollowsTheSavedRules() throws {
+        try put("app/mason.workflows.json", #"{"version": 1, "workflows": {"tests": {"executable": "git", "arguments": ["status"]}}}"#)
+        let workspace = try Workspace(path: area.appendingPathComponent("app").path)
+        var session = Session(workspace: workspace.root.path)
+        func may(_ name: String) -> String {
+            do { return try ProjectCommand.mayCheck(name, in: workspace, session: session, home: home) ? "runs" : "needs Auto" } catch { return error.localizedDescription }
+        }
+        func atEachLevel() -> [String] {
+            [Permission.readOnly, .reviewEdits, .workspaceEdits, .auto, .fullAccess].map { session.permission = $0; return may("tests") }
+        }
+        XCTAssertEqual(atEachLevel(), ["needs Auto", "needs Auto", "needs Auto", "runs", "runs"])
+        var rules = ApprovalRules(home: home, workspace: workspace.root.path)
+        try rules.add(tool: "run_command", prefix: "git status")
+        XCTAssertEqual(atEachLevel(), Array(repeating: "runs", count: 5), "a saved allow for the command answers")
+        try rules.add(tool: "run_workflow", prefix: "workflow tests", deny: true)
+        XCTAssertEqual(atEachLevel(), Array(repeating: ProjectCommand.refusedWords, count: 5), "a saved refusal holds at every level")
+        try put("app/mason.workflows.json", "{")
+        session.permission = .auto
+        XCTAssertEqual(may(""), "runs", "what the user checks by eye doesn't need the file")
     }
 
     // MARK: mason exec

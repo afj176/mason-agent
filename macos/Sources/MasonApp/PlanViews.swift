@@ -80,7 +80,8 @@ extension AppModel {
     func checkMilestone(_ id: UUID, observation: String) {
         guard milestoneBusy == nil, let current = editable(), let plan = current.milestones, let item = plan.first(where: { $0.id == id }),
               let workspace = try? Workspace(path: current.workspace) else { return }
-        let allowed = current.permission.allowsAuto || ApprovalRules(workspace: current.workspace).allows(tool: "run_workflow", subject: "workflow " + item.workflow)
+        let allowed: Bool
+        do { allowed = try ProjectCommand.mayCheck(item.workflow, in: workspace, session: current) } catch { notice = describe(error); return }
         milestoneBusy = id
         Task {
             do {

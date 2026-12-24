@@ -110,7 +110,7 @@ public sealed partial class MainWindow
     }
 
     /// <summary>The Internet block: the computer's setting, the hosts always allowed for this project and for Chat.</summary>
-    StackPanel InternetSection(CodeWorkspace scope, Action<string> say, Action<Exception> fail)
+    StackPanel InternetSection(string project, Action<string> say, Action<Exception> fail)
     {
         var host = new StackPanel { Spacing = 4 };
         void Render()
@@ -126,9 +126,10 @@ public sealed partial class MainWindow
                 catch (Exception e) { fail(e); Render(); }
             };
             host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
-            foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, scope.Root))
-                host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(scope.Root),
-                    SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, scope.Root, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));
+            if (CodeApprovalRules.Read(Store.Root, project).Problem is { } unreadable) host.Children.Add(SettingsCard("\uE7BA", unreadable, CodeApprovalRules.Folder(Store.Root)));
+            foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, project))
+                host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(project),
+                    SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, project, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));
             if (CodeNetworkSettings.ChatHostsProblem(Store.Root) is { } unread) host.Children.Add(SettingsCard("\uE8BD", unread, Store.Root));
             foreach (var allowed in CodeNetworkSettings.ChatHosts(Store.Root))
                 host.Children.Add(SettingsCard("\uE8BD", allowed, "Always allowed in Chat",

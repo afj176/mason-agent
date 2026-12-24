@@ -98,7 +98,7 @@ final class FullAccessTests: XCTestCase {
         let refused = try XCTUnwrap(denied.activities.first { $0.tool == "run_command" })
         XCTAssertEqual(refused.state, .denied)
         XCTAssertFalse(refused.result.contains("should-not-run"))
-        XCTAssertNil(refused.allowedBy)
+        XCTAssertEqual(refused.refusedBy, "Denied by project rule · echo")
 
         // Project hooks still ask; a forked session drops to Ask before changes.
         let hooks = ApprovalRequest(tool: "hooks", title: "Run this project's hooks", detail: "", subject: "hooks:x")

@@ -1,46 +1,109 @@
 import SwiftUI
 import MasonCore
 
-/// Saved approvals for the current project.
+/// The saved rules of the current project (docs/design/review-fixes.md §1): a row to add one, then the list.
 struct ApprovalsPane: View {
     @EnvironmentObject var model: AppModel
     @State private var rules: [ApprovalRules.Rule] = []
-
-    var workspace: String? { model.session?.workspace }
+    /// What the list says when its file can't be read.
+    @State private var unread: String?
+    @State private var refuses = false
+    @State private var edits = false
+    @State private var text = ""
+    /// What is wrong with the rule in the row.
+    @State private var problem: String?
 
     var body: some View {
         Form {
             Section {
-                if workspace == nil {
+                if model.session == nil {
                     Text("Open a project to see the rules saved for it.").foregroundStyle(.secondary)
-                } else if rules.isEmpty {
-                    Text("No saved rules. Choose Always Allow… on an approval to save one for this project.").foregroundStyle(.secondary)
+                } else {
+                    addRow
+                    if let unread {
+                        Text(unread).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+                    } else if rules.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("No saved rules")
+                            Text("Add one here, or choose Always allow… on a question to stop being asked for that command, folder or MCP tool in this project.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                ForEach(Array(rules.enumerated()), id: \.offset) { index, rule in
+                ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
                     LabeledContent {
-                        Button("Revoke") { revoke(index) }
+                        Button("Revoke") { revoke(rule) }
                     } label: {
                         Text((rule.deny == true ? "Deny " : "Allow ") + rule.tool.replacingOccurrences(of: "_", with: " "))
-                        Text("when it starts with  \(rule.prefix)").font(.system(.caption, design: .monospaced))
+                        Text(rule.covers).font(.system(.caption, design: .monospaced))
                     }
                 }
             } header: {
-                Text("Saved approvals")
+                Text("Saved rules")
             } footer: {
-                Text("Things Mason may do in this project without asking. Rules only skip the question; they never widen the sandbox.")
+                Text("What Mason may do in this project without asking, and what it never does. Rules never widen the sandbox.")
             }
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
-        .onChange(of: model.selection) { _, _ in load() }
+        .onChange(of: model.selection) { _, _ in problem = nil; load() }
+        // The file may have been put right in another program.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in load() }
     }
 
-    func load() { rules = workspace.map { ApprovalRules(workspace: $0).rules } ?? [] }
-    func revoke(_ index: Int) {
-        guard let workspace else { return }
-        var current = ApprovalRules(workspace: workspace)
-        guard index < current.rules.count else { return }
-        do { try current.remove(at: index) } catch { model.notice = model.describe(error) }
+    /// One row: what the rule does, what it is for, its text and Add rule. What is wrong with it shows under them.
+    var addRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker("What the rule does", selection: $refuses) {
+                    Text("Always allow").tag(false)
+                    Text("Always deny").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Picker("What the rule is for", selection: $edits) {
+                    Text("Commands").tag(false)
+                    Text("Edits").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                TextField(edits ? "A file or a folder in the project" : "The start of a command", text: $text, prompt: Text(edits ? "secrets/" : "git push"))
+                    .textFieldStyle(.roundedBorder).labelsHidden().autocorrectionDisabled()
+                    .font(.system(size: Size.ui, design: .monospaced))
+                    .onSubmit(add)
+                Button("Add rule", action: add)
+            }
+            if let problem {
+                Text(problem).font(.callout).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: text) { _, now in if !now.isEmpty { problem = nil } }
+        .onChange(of: edits) { _, _ in problem = nil }
+    }
+
+    func load() {
+        let saved = model.session.map { ApprovalRules(workspace: $0.listedProject) }
+        rules = saved?.rules ?? []
+        unread = saved?.problem
+    }
+
+    func add() {
+        guard let session = model.session else { return }
+        do {
+            let rule = try ApprovalRules.make(tool: edits ? EditRules.tool : "run_command", allow: !refuses, typed: text, project: session.workspace)
+            var saved = ApprovalRules(workspace: session.listedProject)
+            try saved.add(rule)
+            text = ""; problem = nil
+        } catch { problem = model.describe(error) }
+        load()
+    }
+
+    func revoke(_ rule: ApprovalRules.Rule) {
+        guard let session = model.session else { return }
+        // `mason` changes the same list, so the rule is looked up again.
+        var saved = ApprovalRules(workspace: session.listedProject)
+        do {
+            try saved.mayChange()
+            if let index = saved.rules.firstIndex(of: rule) { try saved.remove(at: index) }
+        } catch { model.notice = model.describe(error) }
         load()
     }
 }
@@ -100,6 +163,8 @@ struct ToolsPane: View {
     @State private var off: Set<String> = []
     @State private var internet = "ask"
     @State private var projectHosts: [String] = []
+    /// What the list of sites says when the project's saved rules can't be read.
+    @State private var unread: String?
     @State private var chatHosts: [String] = []
     @State private var sandbox = ProjectSandbox()
     @State private var blockHomeReads = false
@@ -135,7 +200,9 @@ struct ToolsPane: View {
                     }
                 }
                 Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
-                if projectHosts.isEmpty && chatHosts.isEmpty {
+                if let unread {
+                    Text(unread).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+                } else if projectHosts.isEmpty && chatHosts.isEmpty {
                     Text("No host is always allowed.").foregroundStyle(.secondary)
                 }
                 ForEach(projectHosts, id: \.self) { host in
@@ -233,7 +300,8 @@ struct ToolsPane: View {
     func load() {
         off = workspace.map { ToolCatalogue.disabled($0, home: home) } ?? []
         internet = NetworkSettings.mode(home: home)
-        projectHosts = model.session.map { NetworkSettings.alwaysAllowed(home: home, workspace: $0.workspace).sorted() } ?? []
+        projectHosts = model.session.map { NetworkSettings.alwaysAllowed(home: home, workspace: $0.listedProject).sorted() } ?? []
+        unread = model.session.flatMap { ApprovalRules(home: home, workspace: $0.listedProject).problem }
         chatHosts = NetworkSettings.chatHosts(home: home)
         sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
         blockHomeReads = SandboxSettings.blockHomeReads(home: home)
@@ -272,7 +340,7 @@ struct ToolsPane: View {
     func forget(_ host: String, chat: Bool) {
         do {
             if chat { try NetworkSettings.removeChatHost(host, home: home) }
-            else if let session = model.session { try NetworkSettings.forget(host, home: home, workspace: session.workspace) }
+            else if let session = model.session { try NetworkSettings.forget(host, home: home, workspace: session.listedProject) }
         } catch { model.notice = model.describe(error) }
         load()
     }

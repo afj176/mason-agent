@@ -57,7 +57,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     async Task<bool> AskUser(CodeApproval request, CancellationToken token, Func<bool?>? settled = null)
     {
         waits.Start(); HelperOf?.waits.Start();
-        try { return await (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(request, token), token); }
+        CodeApproval Now() => activeSession is { } session ? CodeApprovalRules.Asked(store.SettingsRoot, session, request) : request;
+        try { return await (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(Now(), token), token); }
         finally { waits.Stop(); HelperOf?.waits.Stop(); }
     }
     /// <summary>Offers to switch to a model that reads images (models-page.md, "When the model can't read images"): the host
@@ -322,6 +323,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         modelRequest = hookedRequest;
         var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
         if (hookRun.LeftOut || scope.ImportsLeftOut) LeftOut(session);
+        RulesNotRead(session);
         if(queueIndex >= 0) { session.PendingInput.RemoveAt(queueIndex); session.Live?.SteerTaken(followUp!.Text); }
         string? handoff = newTask ? "The user explicitly started a new task. The current request defines its requirements." : session.State is "Blocked" or "Interrupted" or "Failed" or "Stopped"
             ? $"Previous run: {session.State}. Current workspace root: '.'. Use the current file inventory to resume. " +
@@ -1196,10 +1198,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!session.Terminals.Contains(id) || !string.Equals(tasks.Spec(id).Workspace,scope.Root,StringComparison.OrdinalIgnoreCase))throw new UnauthorizedAccessException("Unknown terminal in this session.");
                 if(tool=="terminal_stop")tasks.Cancel(id);
                 if(tool=="terminal_input"){
-                    // A line typed into a shell is a command like any other (docs/design/review-fixes.md §1).
-                    if(!a.GetProperty("eof").GetBoolean() && tasks.Spec(id).Terminal is {} typed && CodeShells.Reads(typed.Executable) is {} reads)
-                        Refuse(new(tool,"",""){Command=new(S(a,"line"),reads,scope.Root,scope.Root)});
-                    tasks.SendLine(id,a.GetProperty("eof").GetBoolean()?null:S(a,"line"));
+                    var line=a.GetProperty("eof").GetBoolean()?null:S(a,"line");
+                    // A typed line is a command like any other. What reads it is not known: the terminal's program may have
+                    // started another (docs/design/review-fixes.md §1).
+                    if(line!=null)Refuse(new(tool,"",""){Command=new(line,CodeRuleShell.Unknown,scope.Root,scope.Root)});
+                    tasks.SendLine(id,line);
                 }
                 if(tool=="terminal_status"){
                     // Waiting here lets a model watch a long build without spinning through its steps.
@@ -1231,11 +1234,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!CodeNetworkSettings.WebOffered(session))throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask.");
                 var web=new CodeWeb(async (host,token)=>{
                     if(services.WebAllowed.Contains(host))return true;
-                    if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host)){services.WebAllowed.Add(host);return true;}
+                    bool Kept()=>CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,CodeApprovalRules.Home(session)).Contains(host);
+                    if(Kept()){services.WebAllowed.Add(host);return true;}
                     if(CodeAccess.IsFull(session)){services.WebAllowed.Add(host);return true;}
-                    var question=new CodeApproval("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request; Always adds it to this project's allowed hosts."){Subject=host};
+                    var question=new CodeApproval("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request"+(CodeApprovalRules.Read(store.SettingsRoot,CodeApprovalRules.Home(session)).Problem==null?"; Always adds it to this project's allowed hosts.":".")){Subject=host};
                     if(Answers.Given(question)==null){session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();}
-                    bool allowed=await AskOncePerRun(question,token,()=>CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host)?true:null);
+                    bool allowed=await AskOncePerRun(question,token,()=>Kept()?true:null);
                     token.ThrowIfCancellationRequested();session.State="Running";
                     if(allowed)services.WebAllowed.Add(host);
                     return allowed;

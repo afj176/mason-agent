@@ -57,7 +57,7 @@ public final class QuestionLine: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Answer, Never>) in
                 lock.lock()
-                let known: Answer? = closed || Task.isCancelled ? .no : covered(kind) ? .yes : nil
+                let known: Answer? = closed || Task.isCancelled ? .no : covered(kind)
                 if known == nil {
                     if line.isEmpty { since = Date() }
                     line.append((question, continuation))
@@ -84,9 +84,12 @@ public final class QuestionLine: @unchecked Sendable {
         guard let index = line.firstIndex(where: { $0.question.id == id }) else { lock.unlock(); return false }
         let before = line.first?.question.id
         var answered: [(waiting: CheckedContinuation<Answer, Never>, answer: Answer)] = [(line.remove(at: index).answer, answer)]
-        // "Allow all commands this session" answers the commands behind it too.
-        for entry in line where covered(entry.question.kind) { answered.append((entry.answer, .yes)) }
-        line.removeAll { covered($0.question.kind) }
+        // "Allow all commands this session" answers the commands behind it too, and a rule saved with it what it names.
+        line = line.filter { entry in
+            guard let known = covered(entry.question.kind) else { return true }
+            answered.append((entry.answer, known))
+            return false
+        }
         if line.first?.question.id != before { since = Date() }
         lock.unlock()
         for item in answered { item.waiting.resume(returning: item.answer) }
@@ -105,11 +108,12 @@ public final class QuestionLine: @unchecked Sendable {
         if !left.isEmpty { changed() }
     }
 
-    /// A command, while every command of the session is allowed. A helper asks as its own session, so the engine does
-    /// not know it for one that was already running.
-    private func covered(_ kind: Kind) -> Bool {
-        guard case .approval(let request) = kind else { return false }
-        return SessionAllow.isCommand(request.tool) && SessionAllow.commands(session)
+    /// What answers a question without the user: a saved rule, or for a command that every command of the session is
+    /// allowed. A helper asks as its own session, so the engine does not know it for one that was already running.
+    private func covered(_ kind: Kind) -> Answer? {
+        guard case .approval(let request) = kind else { return nil }
+        if let said = request.settled?() { return said ? .yes : .no }
+        return SessionAllow.isCommand(request.tool) && SessionAllow.commands(session) ? .yes : nil
     }
 
     // MARK: as the engine asks

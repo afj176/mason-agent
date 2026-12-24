@@ -316,8 +316,10 @@ bool refuses_tools(const std::exception& error) {
 
 namespace {
 
-/// Always-allow rules for MCP calls made in Chat, kept for the whole computer apart from every project's.
+/// Always-allow rules for MCP calls made in Chat, kept for the whole computer apart from every project's, and what they are
+/// called when they can't be read.
 const char* const kChatRules = "mason-chat:";
+const char* const kChatList = "The list of tools Chat may call";
 
 json name_schema(const std::vector<std::string>& names) {
     json properties = json::object();
@@ -360,7 +362,8 @@ std::string describe_tools(const ChatConversation& conversation, const ChatTools
 namespace {
 
 /// Carries out one tool call in a chat. Returns the result for the model; sets the step's subject and state.
-std::string perform(const ToolCall& call, ChatConversation& conversation, const ChatTools& tools, std::unique_ptr<web::Access>& access, Activity& step, const CancelToken& cancel) {
+/// `access` and `allowed` last for one message: the hosts and the MCP calls it may use without asking again.
+std::string perform(const ToolCall& call, ChatConversation& conversation, const ChatTools& tools, std::unique_ptr<web::Access>& access, std::set<std::string>& allowed, Activity& step, const CancelToken& cancel) {
     // docs/design/review-fixes.md §6: a call the reply stopped inside of holds half of what it was to say.
     if (call.cut) {
         step.state = "failed";
@@ -376,11 +379,17 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
         step.state = "failed";
         return "Unknown tool " + call.name + ". Use one of: " + (names.empty() ? std::string("none") : join(names, ", "));
     }
-    auto ask = [&](const ApprovalRequest& request) { return tools.approve ? tools.approve(request) : ChatAnswer::No; };
+    const auto ask = [&tools](const ApprovalRequest& request) { return tools.approve ? tools.approve(request) : ChatAnswer::No; };
+    /// An "Always" that can't be saved still counts for this message (docs/design/review-fixes.md §26); the step says why.
+    struct Unsaved {
+        Activity& step;
+        std::string why = "";
+        ~Unsaved() { if (!why.empty()) step.subject += " · “Always” was not saved: " + why; }
+    } unsaved{step};
     try {
         if (call.name == "web_fetch" || call.name == "web_search") {
             if (!access) {
-                access = std::make_unique<web::Access>([&](const std::string& host) {
+                access = std::make_unique<web::Access>([&tools, ask](const std::string& host) {
                     if (network_settings::chat_hosts(tools.home).count(host)) return true;
                     const ChatAnswer answer = ask({"network", "Allow Mason to read " + host + "?", "Chat reads pages from " + host + " over HTTPS: a GET with no cookies or passwords. Always keeps " + host + " for every chat on this computer.", host});
                     if (answer == ChatAnswer::Always) network_settings::allow_in_chat(tools.home, host);
@@ -429,11 +438,21 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
             for (const McpServer& item : servers) registered.push_back(item.name);
             throw Error("No MCP server named " + wanted + " is in use. In use: " + join(registered, ", "));
         }
-        ApprovalRules rules(tools.home, kChatRules);
         auto permitted = [&](const ApprovalRequest& request) {
-            if (rules.allows(request.tool, request.subject)) return true;
+            const std::string asked = request.tool + "\n" + request.subject;
+            const ApprovalRules saved(tools.home, kChatRules, kChatList);
+            // A rule from Chat names one call, not every call that starts like it.
+            const auto named = [&](const ApprovalRules::Rule& rule) { return rule.allow && rule.tool == request.tool && rule.prefix == request.subject; };
+            if (allowed.count(asked) || std::any_of(saved.rules().begin(), saved.rules().end(), named)) return true;
             const ChatAnswer answer = ask(request);
-            if (answer == ChatAnswer::Always) rules.add(request.tool, request.subject);
+            if (answer == ChatAnswer::Always) {
+                allowed.insert(asked);
+                try {
+                    ApprovalRules(tools.home, kChatRules, kChatList).add(request.tool, request.subject);
+                } catch (const std::exception& error) {
+                    unsaved.why = error.what();
+                }
+            }
             return answer != ChatAnswer::No;
         };
         if (call.name == "mcp_tools") {
@@ -601,6 +620,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         thinking_to.reset();
     };
     std::unique_ptr<web::Access> access;
+    std::set<std::string> allowed;
     for (int round = 0;; round++) {
         // After eight rounds of tools the model is sent none, and told to answer.
         const bool last = round >= kMaxToolRounds;
@@ -650,7 +670,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
                 step.subject = address ? to_lower(address->host) : !field("query").empty() ? field("query") : !field("name").empty() ? field("name") : field("server");
             }
             if (tools->step) tools->step(step);
-            const std::string result = perform(call, conversation, *tools, access, step, cancel);
+            const std::string result = perform(call, conversation, *tools, access, allowed, step, cancel);
             if (step.state == "running") step.state = "completed";
             step.result = utf8_prefix(result, 2000);
             conversation.steps.push_back(step);

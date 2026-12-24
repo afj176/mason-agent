@@ -44,6 +44,10 @@ public struct TaskApproval: Codable, Equatable {
     public var title: String
     public var detail: String
     public var subject: String
+    /// For a command: its shell and folder.
+    public var place: String?
+    /// The question, to show it as one that is asked here.
+    public var request: ApprovalRequest { ApprovalRequest(tool: tool, title: title, detail: detail, subject: subject, place: place ?? "") }
 }
 
 public struct TaskStatus: Codable, Equatable {
@@ -271,7 +275,7 @@ public enum BackgroundTasks {
             parts.append("step \(status.step ?? 0)")
             if let caught { parts.append(caught) }
         case needsOK:
-            parts.append("wants to: " + (status.approval?.title ?? "continue"))
+            parts.append("wants to: " + (status.approval.map { Visible.line($0.title) } ?? "continue"))
         case "Done":
             let files = status.filesChanged ?? 0
             parts.append("\(files) file\(files == 1 ? "" : "s") changed")
@@ -282,9 +286,12 @@ public enum BackgroundTasks {
         }
         if outcome.discarded { parts.append("discarded") }
         else if !outcome.applied.isEmpty { parts.append("applied \(outcome.applied.count) file\(outcome.applied.count == 1 ? "" : "s")") }
-        parts.append(task.branch.map { "in worktree " + $0 } ?? "in the project folder")
+        parts.append(workplace(task))
         return parts.joined(separator: " · ")
     }
+
+    /// Where a run works: "in worktree mason/fix-the-form".
+    public static func workplace(_ task: BackgroundTask) -> String { task.branch.map { "in worktree " + $0 } ?? "in the project folder" }
 
     /// One numbered row of `/bg`: "1  Running  Fix the login form" and its state line below.
     public static func listRow(_ number: Int, _ task: BackgroundTask, _ status: TaskStatus, outcome: TaskOutcome = TaskOutcome()) -> String {
@@ -295,7 +302,7 @@ public enum BackgroundTasks {
     public static func notification(_ task: BackgroundTask, _ status: TaskStatus) -> (title: String, body: String)? {
         switch pill(status) {
         case "Done": return ("\(task.title) is done", stateLine(task, status))
-        case needsOK: return ("\(task.title) needs your OK", status.approval?.title ?? "It is waiting for your answer.")
+        case needsOK: return ("\(task.title) needs your OK", status.approval.map { Visible.line($0.title) } ?? "It is waiting for your answer.")
         default: return nil
         }
     }
@@ -425,7 +432,8 @@ public enum BackgroundTasks {
         while !Task.isCancelled {
             guard let question = questions.current else { try? await Task.sleep(nanoseconds: 50_000_000); continue }
             guard case .approval(let request) = question.kind else { questions.resolve(question.id, .no); continue }
-            let approval = TaskApproval(id: String(UUID().uuidString.lowercased().prefix(8)), tool: request.tool, title: request.title, detail: String(request.detail.prefix(4000)), subject: request.subject)
+            let left = request.detail.count - 4000
+            let approval = TaskApproval(id: String(UUID().uuidString.lowercased().prefix(8)), tool: request.tool, title: request.title, detail: String(request.detail.prefix(4000)) + (left > 0 ? "\n… \(left) more characters" : ""), subject: request.subject, place: request.place.isEmpty ? nil : request.place)
             record.change { $0.state = needsOK; $0.approval = approval }
             log("approval.required", ["id": approval.id, "tool": approval.tool, "title": approval.title, "subject": approval.subject])
             var allowed = false
@@ -605,7 +613,7 @@ public enum BackgroundTasks {
         case .open:
             let run = try numbered(command.runs.first ?? 0)
             var lines = [listRow(run.number, run.task, run.status, outcome: outcome(run.task.id, home: home))]
-            if let approval = run.status.approval, !approval.detail.isEmpty { lines.append(approval.detail) }
+            if let approval = run.status.approval { lines += [approval.place, approval.detail].compactMap { $0 }.filter { !$0.isEmpty } }
             for line in try tail(run.task.id, lines: 16, home: home) {
                 guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let type = object["type"] as? String, let data = object["data"] as? [String: Any] else { continue }
                 switch type {
@@ -693,7 +701,7 @@ public enum BackgroundTasks {
         case "show":
             let state = try status(argument, home: home), found = try task(argument, home: home)
             var lines = [row(found, state)]
-            if let approval = state.approval, !approval.detail.isEmpty { lines.append(approval.detail) }
+            if let approval = state.approval { lines += [approval.place, approval.detail].compactMap { $0 }.filter { !$0.isEmpty } }
             for line in try tail(argument, lines: 12, home: home) {
                 guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let type = object["type"] as? String, let data = object["data"] as? [String: Any] else { continue }
                 switch type {

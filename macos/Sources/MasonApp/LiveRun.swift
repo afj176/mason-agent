@@ -70,7 +70,7 @@ extension AgentEvent {
     /// Events only the live tail shows. The others also change what the window knows: the calls, what Mason caught.
     var streamsOnly: Bool {
         switch self {
-        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan, .compacted, .leftOut: return true
+        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan, .compacted, .leftOut, .rulesUnread: return true
         case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress, .designChecks, .steered: return false
         }
     }

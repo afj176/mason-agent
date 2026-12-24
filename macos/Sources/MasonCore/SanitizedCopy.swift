@@ -71,11 +71,11 @@ public struct SanitizedCopy {
 
     private func activity(_ from: Activity) -> Activity {
         var made = Activity(tool: from.tool, subject: clean(from.subject), state: from.state, result: clean(from.result), at: from.at)
-        made.id = from.id; made.clicked = from.clicked?.map(clean); made.allowedBy = from.allowedBy; made.app = from.app
+        made.id = from.id; made.clicked = from.clicked?.map(clean); made.allowedBy = from.allowedBy.map(clean); made.app = from.app
         made.computer = from.computer?.map { ComputerStep(line: clean($0.line), ok: $0.ok) }
         if let helper = from.helper {
             var trace = HelperTrace(task: clean(helper.task), files: helper.files.map(clean), check: helper.check.map(clean), model: helper.model, contextTokens: helper.contextTokens)
-            trace.steps = helper.steps.map { HelperStep(tool: $0.tool, subject: clean($0.subject), state: $0.state, added: $0.added, removed: $0.removed) }
+            trace.steps = helper.steps.map { HelperStep(tool: $0.tool, subject: clean($0.subject), state: $0.state, added: $0.added, removed: $0.removed, refusedBy: $0.refusedBy.map(clean)) }
             trace.caught = helper.caught; trace.checks = helper.checks.map { HelperCheck(what: clean($0.what), passed: $0.passed) }
             trace.running = helper.running; trace.done = helper.done
             trace.summary = helper.summary.map(clean); trace.stoppedBecause = helper.stoppedBecause.map(clean)

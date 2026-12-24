@@ -565,7 +565,7 @@ void SettingsPage::refresh() {
 
     const std::optional<ProjectPolicy> policy = workspace.empty() ? std::nullopt : policies::load(home, workspace, true);
     const std::string network_mode = network_settings::mode(home);
-    const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, workspace);
+    const std::set<std::string> project_hosts = workspace.empty() ? std::set<std::string>{} : network_settings::always_allowed(home, rules_of);
     const std::set<std::string> chat_hosts = network_settings::chat_hosts(home);
     std::vector<Skill> skill_list;
     if (!workspace.empty()) {
@@ -592,6 +592,7 @@ void SettingsPage::refresh() {
     // The page is rebuilt only when what it lists changes, so typing in an entry is not interrupted.
     std::string print = workspace + "|" + rules_of + "|" + (session ? session->agent : "") + "|" + problem + "|" + c.mcp_busy;
     for (const auto& rule : rules.rules()) print += (rule.allow ? "+" : "-") + rule.tool + rule.prefix + "|";
+    print += rules.problem() + "|";
     print += policy ? policy->name + (policy->hooks ? "h" : "") + join(policy->disabled_tools, ",") + (policy->workflows ? join(*policy->workflows, ",") : "any") + std::to_string(policy->expires) + "|" : "nopolicy|";
     print += network_mode + "|";
     for (const InstalledBundle& bundle : installed) print += bundle.name + bundle.version + "|";
@@ -680,7 +681,8 @@ void SettingsPage::refresh() {
                 controller_.changed.emit();
             });
         }));
-        if (rules.rules().empty()) row(saved, "No saved rules", "Add one here, or choose Always Allow… on a question to stop being asked for that command, folder or MCP tool in this project.");
+        if (!rules.problem().empty()) row(saved, rules.problem(), ApprovalRules::folder(home).string());
+        else if (rules.rules().empty()) row(saved, "No saved rules", "Add one here, or choose Always Allow… on a question to stop being asked for that command, folder or MCP tool in this project.");
     }
     for (size_t index = 0; index < rules.rules().size(); index++) {
         const auto& rule = rules.rules()[index];
@@ -883,10 +885,12 @@ void SettingsPage::refresh() {
         adw_preferences_group_add(internet_group, choice);
     }
     if (!workspace.empty()) {
-        if (project_hosts.empty()) row(internet_group, "No hosts always allowed in " + project, "Choose Always Allow when Mason asks to read a host or a command asks to reach one.");
+        const std::string where = fs::path(rules_of).filename().string();
+        if (!rules.problem().empty()) row(internet_group, rules.problem(), ApprovalRules::folder(home).string());
+        else if (project_hosts.empty()) row(internet_group, "No hosts always allowed in " + where, "Choose Always Allow when Mason asks to read a host or a command asks to reach one.");
         for (const std::string& host : project_hosts) {
-            AdwActionRow* line = row(internet_group, host, "Always allowed in " + project);
-            button(line, "Remove", [report, home, workspace, host] { report([&] { network_settings::forget(home, workspace, host); }); });
+            AdwActionRow* line = row(internet_group, host, "Always allowed in " + where);
+            button(line, "Remove", [report, home, rules_of, host] { report([&] { network_settings::forget(home, rules_of, host); }); });
         }
     }
     for (const std::string& host : chat_hosts) {
@@ -898,6 +902,7 @@ void SettingsPage::refresh() {
     if (!workspace.empty()) {
         const sandbox::ProjectSettings box = sandbox::load(home, workspace);
         AdwPreferencesGroup* sandbox_group = group(content_, "Sandbox", "Commands in Auto write " + project + ", your cache folder and a private /tmp. Credential folders and Mason's data are hidden. When something is blocked, Mason asks and keeps your answer here.");
+        if (!box.problem.empty()) row(sandbox_group, box.problem, ApprovalRules::folder(home).string());
         for (const std::string& folder : box.writable) {
             AdwActionRow* line = row(sandbox_group, folder, "Commands may write here in " + project);
             button(line, "Remove", [report, home, workspace, folder] { report([&] { sandbox::forget_write(home, workspace, folder); }); });

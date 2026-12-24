@@ -14,6 +14,14 @@ public struct ApprovalRequest {
     /// What makes this the same question again within a run when the tool and the subject do not say it all: an edit's text,
     /// a command's folder, a call's arguments (SameQuestion, docs/design/review-fixes.md §8). Never shown.
     public var exact: String = ""
+    /// What the saved rules read (docs/design/review-fixes.md §1): a command, or the files an edit touches. Without
+    /// either, a rule is the start of `subject`.
+    public var command: RuleCommand?
+    public var files: [String]?
+    /// What "Always allow…" would save. Nil when no rule could answer this question, and then it isn't offered.
+    public var offer: String?
+    /// Whether a rule saved while this question waited in line answers it now; nil when it doesn't.
+    var settled: (() -> Bool?)?
 
     /// "zsh · in src", or "zsh · in the project" for the project folder.
     public static func place(shell: String, directory: String?) -> String {
@@ -65,6 +73,8 @@ public enum AgentEvent {
     case compacted(Compacted)
     /// The folder isn't trusted and nobody could be asked: parts of the project were left out (Trust.leftOut).
     case leftOut
+    /// The project's saved rules can't be read: what is said about it, once in a run (docs/design/review-fixes.md §1).
+    case rulesUnread(String)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -76,132 +86,39 @@ public struct ApprovalRules {
     }
     let file: URL
     public private(set) var rules: [Rule] = []
+    /// Set when the file is there but can't be read as rules. None answers then, none can be added, and the file stays as
+    /// it is (docs/design/review-fixes.md §1).
+    public private(set) var isUnreadable = false
 
     public init(home: URL = DataHome.url, workspace: String) {
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in workspace.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
         file = home.appendingPathComponent("approval-rules").appendingPathComponent(String(hash, radix: 16) + ".json")
-        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Rule].self, from: data) { rules = saved }
+        guard let data = try? Data(contentsOf: file) else {
+            isUnreadable = access(file.path, F_OK) == 0 || errno != ENOENT
+            return
+        }
+        // After a power cut a file can be there without its content: that is no file.
+        if data.allSatisfy({ [0, 9, 10, 13, 32].contains($0) }) { return }
+        if let saved = try? JSONDecoder().decode([Rule].self, from: data) { rules = saved } else { isUnreadable = true }
     }
-    public func allows(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == true }
-    /// True when a saved rule refuses this request: it is declined without asking.
-    public func denies(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == false }
     public mutating func add(tool: String, prefix: String, deny: Bool = false) throws {
         let trimmed = prefix.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.count <= 400 else { throw MasonError("A rule needs 1–400 characters to match.") }
-        rules.removeAll { $0.tool == tool && $0.prefix == trimmed }
-        rules.append(Rule(tool: tool, prefix: trimmed, deny: deny ? true : nil))
+        try add(Rule(tool: tool, prefix: trimmed, deny: deny ? true : nil))
+    }
+    /// Keeps a rule under the tool's current name. It replaces one for the same, also one saved under an older name.
+    public mutating func add(_ rule: Rule) throws {
+        let tool = Agent.offeredName(rule.tool)
+        rules.removeAll { Agent.offeredName($0.tool) == tool && $0.prefix == rule.prefix }
+        rules.append(Rule(tool: tool, prefix: rule.prefix, deny: rule.deny))
         try persist()
     }
     public mutating func remove(at index: Int) throws { rules.remove(at: index); try persist() }
     func persist() throws {
+        try mayChange()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(rules).write(to: file, options: .atomic)
-    }
-    /// The broadest sensible rule to offer for "Always allow": for a command, the first part's program and its first
-    /// argument when that is not an option ("dotnet build", "git status", "npm test"), never a cd; the folder for a file.
-    public static func suggestion(tool: String, subject: String) -> String {
-        if commandTools.contains(tool) {
-            guard let part = (parts(subject) ?? [words(subject)]).first(where: { !$0.isEmpty && !changesDirectory($0) }) else { return subject.trimmingCharacters(in: .whitespaces) }
-            let name = program(part[0])
-            return part.count > 1 && !part[1].hasPrefix("-") ? name + " " + part[1] : name
-        }
-        if let slash = subject.lastIndex(of: "/") { return String(subject[...slash]) }
-        return subject
-    }
-
-    // MARK: commands (small-model-harness.md §3)
-
-    /// Tools whose subject is a command line, matched part by part.
-    static let commandTools: Set<String> = ["run_shell", "run_command", "start_job", "start_terminal"]
-    /// Tools whose rules stand for one another: a rule saved for run_shell also answers run_command.
-    static let runTools: Set<String> = ["run_shell", "run_command"]
-
-    /// true: a rule allows it; false: a rule refuses it; nil: ask the user.
-    static func decide(_ rules: [Rule], tool: String, subject: String) -> Bool? {
-        guard commandTools.contains(tool) else {
-            // A rule saved under an older name answers for the tool that name now runs as (§3).
-            let applying = rules.filter { Agent.offeredName($0.tool) == Agent.offeredName(tool) && !$0.prefix.isEmpty && subject.hasPrefix($0.prefix) }
-            if applying.contains(where: { $0.deny == true }) { return false }
-            return applying.isEmpty ? nil : true
-        }
-        let mine = rules.filter { $0.tool == tool || (runTools.contains(tool) && runTools.contains($0.tool)) }
-        // A part with $( or a backtick could run anything: it always asks.
-        guard let parts = parts(subject) else { return nil }
-        // Any refused part refuses the command.
-        if parts.contains(where: { part in mine.contains { $0.deny == true && matches($0.prefix, part) } }) { return false }
-        // It runs without asking only when every part is allowed.
-        guard !parts.isEmpty else { return nil }
-        return parts.allSatisfy({ part in mine.contains { $0.deny != true && matches($0.prefix, part) } }) ? true : nil
-    }
-
-    /// A rule matches a part when its words start the part's words: "dotnet build" matches "dotnet build -c Release",
-    /// not "dotnet buildx". The program is compared by name, so "/usr/local/bin/dotnet build" is "dotnet build".
-    static func matches(_ rule: String, _ part: [String]) -> Bool {
-        let wanted = words(rule)
-        guard !wanted.isEmpty, wanted.count <= part.count else { return false }
-        for index in wanted.indices {
-            let have = index == 0 ? program(part[0]) : part[index], want = index == 0 ? program(wanted[0]) : wanted[index]
-            guard have == want else { return false }
-        }
-        return true
-    }
-
-    /// The program's own name, without its folder.
-    static func program(_ word: String) -> String {
-        let trimmed = word.hasSuffix("/") ? String(word.dropLast()) : word
-        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
-    }
-
-    static func changesDirectory(_ part: [String]) -> Bool { ["cd", "pushd", "popd"].contains(part.first.map(program) ?? "") }
-
-    /// The command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
-    /// cd parts dropped; nil when the command has $( or a backtick outside single quotes.
-    public static func parts(_ command: String) -> [[String]]? {
-        var parts: [[String]] = [], current = ""
-        var quote: Character?
-        let characters = Array(command)
-        func close() {
-            let found = words(current)
-            current = ""
-            if !found.isEmpty, !changesDirectory(found) { parts.append(found) }
-        }
-        var index = 0
-        while index < characters.count {
-            let character = characters[index]
-            let next: Character? = index + 1 < characters.count ? characters[index + 1] : nil
-            defer { index += 1 }
-            if quote == "'" { if character == "'" { quote = nil }; current.append(character); continue }
-            if character == "`" || (character == "$" && next == "(") { return nil }
-            if quote == "\"" { if character == "\"" { quote = nil }; current.append(character); continue }
-            if character == "\\", let next { current.append(character); current.append(next); index += 1; continue }
-            if character == "\"" || character == "'" { quote = character; current.append(character); continue }
-            if character == ";" || character == "\n" || character == "\r" || character == "\r\n" { close(); continue }
-            if character == "|" { close(); if next == "|" { index += 1 }; continue }
-            if character == "&" {
-                // 2>&1 and &> are redirections, not separators.
-                let previous: Character? = index > 0 ? characters[index - 1] : nil
-                if previous == ">" || previous == "<" || next == ">" { current.append(character); continue }
-                close(); if next == "&" { index += 1 }; continue
-            }
-            current.append(character)
-        }
-        close()
-        return parts
-    }
-
-    /// A part's words, with quotes taken off.
-    static func words(_ text: String) -> [String] {
-        var words: [String] = [], current = ""
-        var quote: Character?, started = false
-        for character in text {
-            if let open = quote { if character == open { quote = nil } else { current.append(character) }; continue }
-            if character == "\"" || character == "'" { quote = character; started = true; continue }
-            if character.isWhitespace { if started || !current.isEmpty { words.append(current); current = ""; started = false }; continue }
-            current.append(character)
-        }
-        if started || !current.isEmpty { words.append(current) }
-        return words
     }
 }
 
@@ -435,7 +352,7 @@ public final class Agent {
     }
     /// The user's home, where ~/.mason/AGENTS.md, ~/.mason/hooks.json and ~/.claude live. Tests give their own.
     public var userHome = URL(fileURLWithPath: NSHomeDirectory())
-    /// The data folder with the user's trusted folders; nil is the one the session is kept in.
+    /// The data folder with the user's trusted folders and saved rules; nil is the one the session is kept in.
     public var trustHome: URL?
     /// Whether this request's folder is trusted (docs/design/review-fixes.md §4). Without that, the parts of the project
     /// that act by themselves are left out.
@@ -444,12 +361,16 @@ public final class Agent {
     var imports = Imports(project: "/", trusted: false)
     /// Set once the user was told that something was left out.
     var saidLeftOut = false
+    /// Set once the user was told that the saved rules can't be read.
+    var saidRulesUnread = false
     /// This request's hooks (harness-parity §12): the user's, and the project's once allowed.
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.
     var hookAllows = false, hookDenied = false, hookContext = ""
     /// Set when Mason answered the running call's ask itself (Full access, all commands this session): its step note.
     var allowedNote: String?
+    /// The saved rule that refused the current call: what its step shows, and what the model hears.
+    var refusal: (shown: String, said: String)?
     /// Times a Stop hook sent the model back to work in this request (at most three).
     var stopBlocks = 0
     /// Pictures read_file returned in this step, sent after the step's results (harness-parity §13).
@@ -643,8 +564,11 @@ public final class Agent {
         guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: home) else { return nil }
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
-            let always = NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace)
+            let home = rulesHome, project = session.listedProject, always = NetworkSettings.alwaysAllowed(home: home, workspace: project)
             network = try? NetworkRelay(approve: { [weak self] host in
+                let rules = ApprovalRules(home: home, workspace: project)
+                if rules.denies(tool: "network", subject: host) { return false }
+                let offer = rules.offer(host)
                 // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
                 if always.contains(host) { return true }
                 // A host refused earlier in this run is not asked about again (agent-loop.md §12).
@@ -659,7 +583,7 @@ public final class Agent {
                     let name = host.split(separator: ":").first.map(String.init) ?? host
                     let request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
                                                   detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
-                                                  subject: host)
+                                                  subject: host, offer: offer)
                     answer.allowed = await self?.waitingForUser { await ask(request) } ?? false
                     answered.signal()
                 }
@@ -1096,7 +1020,7 @@ public final class Agent {
             hooks = found
         }
         if unattended, session.permission == .workspaceEdits, hooks.isEmpty, !SessionAllow.commands(session.id),
-           ApprovalRules(home: home, workspace: session.workspace).rules.isEmpty {
+           !savedRules(session).rules.contains(where: { $0.deny != true && !$0.isIdle && ($0.tool == "*" || CommandRules.isCommandTool($0.tool)) }) {
             runOffered.removeAll { SessionAllow.isCommand($0.name) }
             runAllowed.removeAll { SessionAllow.isCommand($0.name) }
             offeredNames.removeAll { SessionAllow.isCommand($0) }
@@ -1167,6 +1091,7 @@ public final class Agent {
             session.turns.append(started)
         }
         if leftOut { sayLeftOut(&session) }
+        sayRulesUnread(&session)
         session.state = "Running"; session.detail = ""
         persist(session)
         do {
@@ -1867,12 +1792,14 @@ public final class Agent {
         session.activities.append(activity)
         emit(.activityStarted(activity))
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
-        allowedNote = nil
+        allowedNote = nil; refusal = nil
         func finish(_ state: Activity.State, _ message: String) -> String {
+            // Refused by a saved rule: the model hears which one, and the step names it.
+            let ruled = state == .denied ? refusal : nil, message = ruled?.said ?? message
             let result = unattended && state == .denied && message.hasPrefix("The user ")
                 ? "Approval unavailable in this unattended run. Do not retry." : message
             activity.state = state; activity.result = String(result.prefix(8000))
-            if state != .denied { activity.allowedBy = allowedNote }
+            activity.allowedBy = state == .denied ? ruled?.shown : allowedNote
             session.activities[session.activities.count - 1] = activity
             emit(.activityFinished(activity))
             return state == .completed ? result : "Error: " + result
@@ -2002,6 +1929,7 @@ public final class Agent {
             case "edit_file", "write_file":
                 if readOnly { throw MasonError(AccessLevel.planWrite) }
                 guard let path = text("path") else { throw MasonError("\(call.name) needs a path.") }
+                if let said = refused(files: [Agent.scopePath(path, workspace: workspace)], session) { return finish(.denied, said) }
                 if let written = text(call.name == "edit_file" ? "new_text" : "content"), Agent.escapedTwice(path, written) { throw MasonError(Agent.escapedTwiceMessage) }
                 let key = Agent.scopePath(path, workspace: workspace)
                 let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
@@ -2034,7 +1962,7 @@ public final class Agent {
                 }
                 if session.permission == .reviewEdits {
                     let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: (before == nil ? "Create " : "Edit ") + path, detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                         return finish(.denied, "The user declined this edit. Do not retry it; ask what they want instead.")
                     }
                 }
@@ -2065,17 +1993,19 @@ public final class Agent {
                 let limit = Shell.timeout(arguments)
                 // The approval shows where it runs and its real time limit (agent-loop.md §11).
                 let folder = workspace.root.path + (text("directory").map { $0.isEmpty || $0 == "." ? "" : "/" + $0 } ?? "")
+                let asked = RuleCommand(command, shell: .of(Shell.path), folder: folder, project: workspace.root.path)
+                if let said = refused(asked, session) { return finish(.denied, said) }
                 // The title is the command as the model wrote it; the shell and the folder go on the line under it.
                 let place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: text("directory"))
                 let same = SameQuestion.command(command, in: text("directory"), workspace: workspace)
                 if outside {
                     let detail = StepOut.detail(text("reason") ?? "", directory: folder, limit: limit)
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place, exact: same), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + command, detail: detail, subject: command, place: place, exact: same, command: asked), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 } else if !sandboxed {
                     let detail = "Runs with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
-                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place, exact: same), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: command, detail: detail, subject: command, place: place, exact: same, command: asked), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 }
@@ -2194,16 +2124,16 @@ public final class Agent {
         return labels.isEmpty ? nil : labels
     }
 
-    /// Asks the user unless a saved project rule already allows it.
+    /// Asks the user unless a saved project rule already answers. One that refuses comes before everything else.
     func allowed(_ request: ApprovalRequest, session: inout Session) async -> Bool {
+        let rules = judged(request, session)
+        if rules.answer == .deny { return false }
         // A PreToolUse hook that allowed the call answers for the user.
         if hookAllows, request.tool != "hooks" { return true }
-        let saved = ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace)
-        if saved.denies(tool: request.tool, subject: request.subject) { return false }
         // Full access answers every ask but a project's hooks, which come from the project's files (board A); "Allow
         // all commands this session" answers the asks that run a command (board B). Deny rules refused above.
         if let note = Agent.answeredWithoutAsking(request, session: session) { allowedNote = note; return true }
-        if saved.allows(tool: request.tool, subject: request.subject) { return true }
+        if rules.answer == .allow, let rule = rules.rule { allowedNote = rule.allowed; return true }
         // What was answered in this run is not asked again, and nobody is told they are needed.
         let key = RunAnswers.key(request)
         if let key, let known = runAnswers[key] { return known }
@@ -2213,8 +2143,17 @@ public final class Agent {
         }
         session.state = "Awaiting review"
         persist(session)
-        let answer = await waitingForUser { await approve(request) }
+        var question = request
+        question.offer = rules.offer
+        // While it waits in line, a rule saved on the card before it can answer.
+        let project = session.listedProject, workspace = session.workspace, home = rulesHome, settled = SettledByRule()
+        question.settled = { settled.answer(ApprovalRules(home: home, workspace: project).judge(request, project: workspace)) }
+        let answer = await waitingForUser { [question] in await approve(question) }
         session.state = "Running"
+        if let rule = settled.rule {
+            if rule.deny == true { refuse(rule, request) } else { allowedNote = rule.allowed }
+            return answer
+        }
         if let key, !answer || unattended { runAnswers[key] = answer }
         return answer
     }
@@ -2230,11 +2169,12 @@ public final class Agent {
     /// apply_patch (harness-parity §6): every file is worked out and checked before any is written; the same
     /// staleness check, review and undo as edit_file.
     func applyPatch(_ patch: String, workspace: Workspace, session: inout Session) async throws -> (Activity.State, String) {
+        if let said = refused(files: PatchPlan.named(patch).map { Agent.scopePath($0, workspace: workspace) }, session) { return (.denied, said) }
         let planned = try PatchPlan(patch, workspace: workspace, seen: &seen).files
         if session.permission == .reviewEdits {
             let rows = EditRows.of(planned.map { ($0.title, $0.before, $0.after) })
             let title = planned.count == 1 ? planned[0].title : "Patch \(planned.count) files"
-            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch)), session: &session)) {
+            if !(await allowed(ApprovalRequest(tool: "edit_file", title: title, detail: rows.joined(separator: "\n"), subject: planned.map(\.path).joined(separator: ", "), exact: SameQuestion.patch(patch), files: planned.map(\.key)), session: &session)) {
                 return (.denied, "The user declined this patch. Do not retry it; ask what they want instead.")
             }
         }

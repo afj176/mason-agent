@@ -345,6 +345,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             session->pending_images.push_back(documents::data_url(image, content.str()));
         }
         event("run.started", {{"id", session->id}, {"workspace", workspace.root()}, {"profile", profile.string()}, {"model", values.count("model") ? values["model"] : ""}, {"mode", automatic ? "build" : edits_only ? "edits" : "ask"}});
+        if (const std::string unread = Agent::rules_unread(*session, data_home()); !unread.empty()) std::cerr << unread << std::endl;
         std::atomic<int> approvals_unavailable{0};
         Agent agent(store, *model,
                     [&](const ApprovalRequest& request) {
@@ -355,7 +356,7 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                     [&](const AgentEvent& change) {
                         if (change.kind != AgentEvent::Kind::ActivityFinished) return;
                         event("tool.result", {{"tool", change.activity.tool}, {"subject", change.activity.subject}, {"state", change.activity.state}, {"result", change.activity.result}});
-                    });
+                    }, data_home());
         {
             const Preferences chosen = Preferences::load();
             // mason exec (§1): no step limit unless the user saved one, or gives --max-steps N.

@@ -53,6 +53,10 @@ fs::path& home_slot() {
     static fs::path chosen;
     return chosen;
 }
+fs::path& choices_slot() {
+    static fs::path chosen;
+    return chosen;
+}
 
 bool inside(const std::string& path, const std::string& folder) {
     if (folder.empty()) return false;
@@ -86,6 +90,7 @@ void add_rule(const fs::path& home, const std::string& workspace, const std::str
 
 void remove_rule(const fs::path& home, const std::string& workspace, const std::string& tool, const std::string& value) {
     ApprovalRules rules(home, workspace);
+    rules.may_change();
     bool found = false;
     for (size_t index = rules.rules().size(); index-- > 0;) {
         if (rules.rules()[index].tool == tool && rules.rules()[index].prefix == value) {
@@ -173,15 +178,25 @@ const fs::path& settings_home() {
     return home_slot();
 }
 
-void use_home(const fs::path& home) {
+void use_home(const fs::path& home, const fs::path& choices) {
     std::lock_guard<std::mutex> guard(home_lock);
     home_slot() = home;
+    choices_slot() = choices;
 }
+
+namespace {
+fs::path choices_home() {
+    const fs::path& home = settings_home();
+    std::lock_guard<std::mutex> guard(home_lock);
+    return choices_slot().empty() ? home : choices_slot();
+}
+}  // namespace
 
 ProjectSettings load(const fs::path& home, const std::string& workspace) {
     ProjectSettings settings;
     if (workspace.empty()) return settings;
     const ApprovalRules rules(home, workspace);
+    settings.problem = rules.problem();
     for (const auto& rule : rules.rules()) {
         if (rule.tool == kWrite) settings.writable.push_back(rule.prefix);
         else if (rule.tool == kRead) settings.deny_read.push_back(rule.prefix);
@@ -193,6 +208,7 @@ ProjectSettings load(const fs::path& home, const std::string& workspace) {
 }
 
 void allow_write(const fs::path& home, const std::string& workspace, const std::string& folder) {
+    ApprovalRules(home, workspace).may_change();
     const std::string user_home = normal(home_dir());
     const std::string path = expand(folder, user_home, workspace);
     if (refused_folder(path, user_home)) throw Error(path + " cannot be made writable for sandboxed commands: it is the home folder, the root, Mason's own data or a folder that runs code later.");
@@ -224,11 +240,13 @@ void pass_env(const fs::path& home, const std::string& workspace, const std::str
 void forget_env(const fs::path& home, const std::string& workspace, const std::string& name) { remove_rule(home, workspace, kEnv, trim(name)); }
 
 void set_hide_home(const fs::path& home, const std::string& workspace, bool on) {
+    ApprovalRules(home, workspace).may_change();
     if (on) add_rule(home, workspace, kOption, kHideHome);
     else if (load(home, workspace).hide_home) remove_rule(home, workspace, kOption, kHideHome);
 }
 
 void set_local_servers(const fs::path& home, const std::string& workspace, bool on) {
+    ApprovalRules(home, workspace).may_change();
     if (on) add_rule(home, workspace, kOption, kLocalServers);
     else if (load(home, workspace).local_servers) remove_rule(home, workspace, kOption, kLocalServers);
 }
@@ -280,6 +298,7 @@ std::string command(const std::string& rest, const fs::path& home, const std::st
             said += " (" + join(listed, ", ") + ")";
         }
     }
+    if (!settings.problem.empty()) said += "\n" + settings.problem;
     return said;
 }
 
@@ -337,11 +356,7 @@ Policy policy_for(const std::string& workspace) {
     policy.home = normal(home_dir());
     policy.cache = cache_root(policy.home);
     policy.data_folder = normal(data_home().string());
-    try {
-        policy.project = load(settings_home(), workspace);
-    } catch (const std::exception&) {
-        // Unreadable choices leave the defaults, which are the strictest.
-    }
+    policy.project = load(choices_home(), workspace);
     std::error_code ignored;
     policy.executable = fs::read_symlink("/proc/self/exe", ignored).string();
     policy.process_limit = process_limit;

@@ -251,6 +251,7 @@ bool web(const Session& session, const fs::path& home) { return (session.permiss
 
 void forget(const fs::path& home, const std::string& workspace, const std::string& host) {
     ApprovalRules saved(home, workspace);
+    saved.may_change();
     for (size_t index = saved.rules().size(); index-- > 0;) {
         if (saved.rules()[index].tool == "network" && to_lower(saved.rules()[index].prefix) == to_lower(host)) saved.remove(index);
     }
@@ -319,8 +320,9 @@ std::string session_command(const std::string& rest, Session& session, const fs:
     std::string said = "This session: " + describe(now);
     if (now != "off") said += " An answer lasts for that request; Always keeps a host for this project.";
     said += "\nThe computer's setting is " + mode(home) + ".";
-    const std::set<std::string> allowed = always_allowed(home, session.workspace);
+    const std::set<std::string> allowed = always_allowed(home, session.listed_under());
     if (!allowed.empty()) said += "\nAlways allowed in this project: " + join(std::vector<std::string>(allowed.begin(), allowed.end()), ", ");
+    if (const std::string problem = ApprovalRules(home, session.listed_under()).problem(); !problem.empty()) said += "\n" + problem;
     return said;
 }
 

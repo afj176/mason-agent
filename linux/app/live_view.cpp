@@ -440,6 +440,10 @@ void LiveView::refresh(Row& row, const live::Item& item) {
         row.mark->set_visible(!running && !note && item.kind != live::ItemKind::Thinking);
         if (note) row.label->add_css_class("dim-label");
         else row.label->remove_css_class("dim-label");
+        // It is read to its end: a long one wraps.
+        row.label->set_ellipsize(note ? Pango::EllipsizeMode::NONE : Pango::EllipsizeMode::MIDDLE);
+        row.label->set_wrap(note);
+        row.label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
         for (const char* tone : {"success", "error", "warning"}) row.mark->remove_css_class(tone);
         const bool skipped = item.state == "skipped", denied = item.state == "denied";
         row.mark->set_from_icon_name(item.state == "completed" ? "emblem-ok-symbolic" : denied ? "action-unavailable-symbolic" : skipped ? "view-refresh-symbolic" : "dialog-error-symbolic");

@@ -48,6 +48,8 @@ static class SavedRulesChecks
         Steps(check);
         await Shell(root, check);
         await Engine(root, check);
+        await Unread(root, check);
+        await Hosts(root, check);
     }
 
     // ── the cases every platform runs ──────────────────────────────────────────────────────────
@@ -105,6 +107,25 @@ static class SavedRulesChecks
             if (offer != c.GetProperty("suggest").GetString()) wrong.Add(c.GetRawText() + " -> " + (offer ?? "null"));
         }
         check(wrong.Count == 0, "Always allow offers the folder of an edit, or the file itself: " + string.Join("\n", wrong));
+        ran = 0;
+        foreach (var c in file.GetProperty("names").EnumerateArray().Where(Here))
+        {
+            ran++;
+            var (tool, name) = (c.GetProperty("tool").GetString()!, c.GetProperty("name").GetString()!);
+            CodeApprovalRule[] rules = [.. List(c, "allow").Select(r => Rule(tool, r, true)), .. List(c, "deny").Select(r => Rule(tool, r, false))];
+            var said = Said(CodeApprovalRules.Judge(rules, new(tool, "Go on?", "") { Subject = name }, project));
+            if (said != c.GetProperty("expect").GetString()) wrong.Add(c.GetRawText() + " -> " + said);
+        }
+        check(ran > 10 && wrong.Count == 0, "a rule for a workflow or a server's tool answers for what it names, in the " + ran + " shared cases: " + string.Join("\n", wrong));
+        ran = 0;
+        foreach (var c in file.GetProperty("typed").EnumerateArray().Where(Here))
+        {
+            ran++;
+            CodeApprovalRule[] rules = [.. List(c, "allow").Select(r => Rule("run_command", r, true)), .. List(c, "deny").Select(r => Rule("run_command", r, false))];
+            var said = Said(CodeCommandRules.Judge(rules, "terminal_input", new(c.GetProperty("line").GetString()!, CodeRuleShell.Unknown, project, project), Computer(c)));
+            if (said != c.GetProperty("expect").GetString()) wrong.Add(c.GetRawText() + " -> " + said);
+        }
+        check(ran > 10 && wrong.Count == 0, "a rule that refuses finds its command in the " + ran + " shared lines typed into a terminal: " + string.Join("\n", wrong));
 
         // Older names and other tools.
         var sheet = new Sheet(programs, project, [], variables);
@@ -155,11 +176,12 @@ static class SavedRulesChecks
         check(Rule("run_command", "", true).Label == "Always allow run command (any, no longer used)" && Rule("edit_file", "", true).Idle && !Rule("edit_file", "", false).Idle && Rule("edit_file", "", false).Label == "Always deny edit file (any)"
             && !Rule("mcp_call", "", true).Idle && Rule("mcp_call", "", true).Label == "Always allow mcp call (any)" && Rule(CodeEditRules.Tool, "src/", true).Label == "Always allow edits · src/",
             "an old rule that names nothing still shows as any, and says when it no longer allows");
-        // Everything that is neither a command nor an edit keeps its own match.
-        CodeApprovalRule[] others = [Rule("mcp_call", "github/", true), Rule("mcp_call", "github/delete", false), Rule("web_fetch", "example.com", true)];
-        check(CodeApprovalRules.Match(others, "mcp_call", "GitHub/list")?.Allow == true && CodeApprovalRules.Match(others, "mcp_call", "github/delete_repo")?.Allow == false && CodeApprovalRules.Match(others, "web_fetch", "example.com")?.Allow == true
-            && CodeApprovalRules.Match(others, "web_fetch", "other.com") == null, "a rule for another tool still matches the start of what it names");
-        check(CodeApprovalRules.Judge(others, new("mcp_call", "Call it?", "") { Subject = "jira/list" }, ".").Offer == "jira/list", "and its ask still offers what it names");
+        CodeApprovalRule[] others = [Rule("mcp_call", "", true), Rule("mcp_call", "github/delete", false), Rule("*", "docs/", true)];
+        check(CodeApprovalRules.Match(others, "mcp_call", "github/list")?.Allow == true && CodeApprovalRules.Match(others, "mcp_call", "GitHub/delete_repo")?.Allow == false && CodeApprovalRules.Match(others, "browse_page", "docs/a.html")?.Allow == true
+            && CodeApprovalRules.Match(others, "browse_page", "index.html") == null, "an old rule for any tool of a kind, or of every kind, still answers");
+        check(CodeApprovalRules.Judge([], new("mcp_call", "Call it?", "") { Subject = "jira/list" }, ".").Offer == "jira/list", "a question about a server's tool offers that tool");
+        check(new[] { Rule("run_command", "git push", true), Rule("mcp_call", "docs/search", true), Rule("mcp_call", "docs/", true), Rule("mcp_call", "docs/delete", false), Rule("edits", "src/", false) }.Select(r => r.Covers)
+            .SequenceEqual(["Starts with git push", "docs/search", "docs/", "Starts with docs/delete", "src/"]), "the list says what a rule is for");
     }
 
     static void Files(string root, Action<bool, string> check)
@@ -269,8 +291,7 @@ static class SavedRulesChecks
         var folder = Directory.CreateDirectory(Path.Combine(root, "shell")).FullName;
         var session = new CodeSession { Shell = CodeShellKind.GitBash, ShellExecutable = bash };
         check(CodeShells.Reads(session) == CodeRuleShell.Posix && CodeShells.Reads(new CodeSession { Shell = CodeShellKind.PowerShell }) == CodeRuleShell.PowerShell && CodeShells.Reads(new CodeSession { Shell = CodeShellKind.CommandPrompt }) == CodeRuleShell.CommandPrompt
-            && CodeShells.Reads("C:\\Program Files\\Git\\bin\\bash.exe") == CodeRuleShell.Posix && CodeShells.Reads("pwsh") == CodeRuleShell.PowerShell && CodeShells.Reads("CMD.EXE") == CodeRuleShell.CommandPrompt && CodeShells.Reads("python.exe") == null,
-            "a command is read as the shell it runs in reads it");
+            && CodeShells.Reads(new CodeSession { Shell = CodeShellKind.Direct }) == CodeRuleShell.Unknown, "a command is read as the shell it runs in reads it");
         var wrong = new List<string>();
         foreach (var (script, output) in new[]
         {
@@ -366,7 +387,8 @@ static class SavedRulesChecks
             (Tool("start_job", new { executable = "git", arguments = new[] { "-C", ".", "status" }, directory = "." }), "Denied", refusal),
             (Tool("start_terminal", new { executable = "cmd.exe", arguments = new[] { "/k", "git status" }, directory = "." }), "Denied", refusal),
             (Tool("terminal_input", new { id = shell.ToString(), line = "git status", eof = false }), "Denied", refusal),
-            (Tool("terminal_input", new { id = python.ToString(), line = "git status", eof = false }), "Failed", ""),
+            (Tool("terminal_input", new { id = python.ToString(), line = "git status", eof = false }), "Denied", refusal),
+            (Tool("terminal_input", new { id = python.ToString(), line = "print(1)", eof = false }), "Failed", ""), (Tool("terminal_input", new { id = python.ToString(), line = "git status", eof = true }), "Failed", ""),
             (Tool("run_workflow", new { name = "report" }), "Denied", refusal)
         };
         asked = 0;
@@ -374,6 +396,13 @@ static class SavedRulesChecks
         var steps2 = commands.Activities.ToList();
         var bad = steps2.Take(runs.Length).Select((a, i) => (a, runs[i])).Where(x => x.a.State != x.Item2.State || x.Item2.State == "Denied" && (x.a.Result != x.Item2.Result || x.a.Authorization != "Denied by project rule · git status")).Select(x => x.a.Tool + ": " + x.a.State + ", " + x.a.Authorization + ", " + x.a.Result).ToList();
         check(steps2.Count == runs.Length && bad.Count == 0 && asked == 0, "a deny rule for a command holds for commands, jobs, terminals, typed lines and workflows at Full access: " + steps2.Count + " steps, asked " + asked + ". " + string.Join("\n", bad));
+
+        // A workflow is not another one whose name starts like it.
+        var named = Fresh("workflow", CodePermission.Auto); Save(named, Rule("run_workflow", "rep", true)); answer = false; asked = 0;
+        File.Copy(Path.Combine(commands.Workspace, "mason.workflows.json"), Path.Combine(named.Workspace, "mason.workflows.json"));
+        CodeAction[] opened = [Tool("enable_tools", new { group = "workflows" }), Tool("run_workflow", new { name = "report" }), Done()];
+        await Mason(new StepModel(step => opened[step])).Run(named, "Report on it.", default);
+        check(asked == 1 && last is { Tool: "run_workflow", Offer: "report" } && named.Activities[^1].State == "Denied", "a rule for one workflow leaves another to the user: asked " + asked + ", " + named.Activities[^1].State + " " + named.Activities[^1].Result);
 
         // What the ask for a command offers.
         var auto = Fresh("offers", CodePermission.Auto); auto.Shell = commands.Shell; auto.ShellExecutable = commands.ShellExecutable; answer = false;
@@ -404,5 +433,113 @@ static class SavedRulesChecks
         }
         check(await Offers(Rule("run_command", "npm test", true)) && !await Offers(Rule("run_command", "git push", false)) && !await Offers(Rule(CodeEditRules.Tool, "src/", true)) && !await Offers(Rule("run_command", "", true)) && !await Offers(),
             "an unattended run is offered commands only when a rule could allow one");
+    }
+
+    // ── a file with the rules that can't be read ───────────────────────────────────────────────
+
+    static async Task Unread(string root, Action<bool, string> check)
+    {
+        using var store = new CodeStore(Path.Combine(root, "unread-profile")); var home = store.SettingsRoot;
+        var project = Directory.CreateDirectory(Path.Combine(root, "unread")).FullName; File.WriteAllText(Path.Combine(project, "notes.txt"), "alpha\n");
+        CodeApprovalRules.Add(home, project, Rule("run_command", "git status", false));
+        var file = Directory.GetFiles(CodeApprovalRules.Folder(home)).Single(); var good = File.ReadAllText(file); var session = store.New(project);
+        string problem = "This project's saved rules could not be read: " + Path.GetFileName(file) + ".", refused = "This project's saved rules could not be read, so nothing was changed. Repair or remove this file first: " + file;
+        static string? Thrown(Action change) { try { change(); return null; } catch (IOException e) { return e.Message; } }
+
+        // What each kind of question offers: a command, an edit, a host, the project's hooks and an MCP tool.
+        CodeApproval[] questions =
+        [
+            new("run_command", "git log -3", "") { Command = new("git log -3", CodeRuleShell.PowerShell, project, project) }, new("edit_file", "Edit src/a.txt", "") { Files = ["src/a.txt"] },
+            new("network", "Allow Mason to read good.example?", "") { Subject = "good.example" }, new("hooks", "Run this project's hooks", "") { Subject = "hooks:1" }, new("mcp_call", "Call it?", "") { Subject = "docs/search" }
+        ];
+        CodeRuleVerdict Said(CodeApproval question) => CodeApprovalRules.Judge(CodeApprovalRules.Load(home, project), question, project);
+        string Offered() => string.Join(", ", questions.Select(q => CodeApprovalRules.Asked(home, session, q with { Offer = Said(q).Offer }).Offer ?? "-"));
+        const string all = "git log, src/, good.example, hooks:1, docs/search";
+        var wrong = new List<string>();
+        foreach (var empty in new[] { "", "\n", "\0\0\0", "[]" })
+        {
+            File.WriteAllText(file, empty);
+            if (CodeApprovalRules.Read(home, project).Problem is { } said || Offered() != all) wrong.Add(JsonSerializer.Serialize(empty) + ": " + Offered());
+        }
+        check(wrong.Count == 0, "a file with nothing in it is a list without rules: " + string.Join("\n", wrong));
+
+        string[] damages =
+        [
+            "{ \"rules\": ", "{}", good[..^1], "[{\"Tool\":\"run_command\"}]", good[..^1] + ",{\"Subject\":\"git push\",\"Allow\":false}]", good.Replace("Tool", "tool").Replace("Subject", "subject"),
+            "[{\"Tool\":\"run_command\",\"Subject\":5,\"Allow\":false}]", "[{\"Tool\":\"run_command\",\"Subject\":\"git\",\"Allow\":\"no\"}]", "[\"git status\"]"
+        ];
+        foreach (var damaged in damages)
+        {
+            File.WriteAllText(file, damaged);
+            var (rules, said) = CodeApprovalRules.Read(home, project);
+            if (rules.Count > 0 || said != problem) wrong.Add(damaged + ": " + rules.Count + " rules, " + said);
+            if (Offered() != "-, -, -, -, -" || questions.Any(q => Said(q).Answer != CodeRuleAnswer.Ask)) wrong.Add(damaged + " offers " + Offered());
+            Action[] changes =
+            [
+                () => CodeApprovalRules.Add(home, project, Rule("run_command", "git log", true)), () => CodeApprovalRules.Remove(home, project, Rule("run_command", "git status", false)),
+                () => CodeNetworkSettings.Allow(home, project, "good.example"), () => CodeNetworkSettings.Forget(home, project, "good.example")
+            ];
+            foreach (var change in changes) if (Thrown(change) is var words && words != refused) wrong.Add(damaged + " is changed: " + words);
+            if (CodeNetworkSettings.SessionCommand("", session, home).Split('\n')[^1] != problem) wrong.Add(damaged + ": /network says nothing");
+            if (File.ReadAllText(file) != damaged) wrong.Add(damaged + " was written over");
+        }
+        check(wrong.Count == 0, "rules that can't be read answer nothing, nothing can be added to them, and their file stays as it is: " + string.Join("\n", wrong));
+        var choice = new CodeApproval("computer", "Use Paint?", "") { Choices = ["Allow", "Deny"], Subject = "paint" };
+        check(ReferenceEquals(CodeApprovalRules.Asked(home, session, choice), choice), "a question with its own choices stays the one its answer is read from");
+        File.WriteAllText(file, good);
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) check(CodeApprovalRules.Read(home, project).Problem == problem && CodeApprovalRules.Load(home, project).Count == 0, "one that another program keeps open can't be read either");
+        CodeApprovalRules.Add(home, project, Rule(CodeEditRules.Tool, "src/", true));
+        check(CodeApprovalRules.Load(home, project).Select(r => r.Label).SequenceEqual(["Always deny run command · git status", "Always allow edits · src/"]) && Said(questions[1]).Answer == CodeRuleAnswer.Allow && Offered().StartsWith("git log, ") && Offered().EndsWith("good.example, hooks:1, docs/search"),
+            "once it is right again it answers and can be changed: " + Offered());
+
+        // A run says so once, at every access level, and a helper leaves it to the run it works for.
+        var note = problem + " Rules that refuse don't apply until it is put right.";
+        foreach (var level in new[] { CodePermission.Auto, CodePermission.FullAccess })
+        {
+            File.WriteAllText(file, "[");
+            var run = store.New(project); CodeAccess.Apply(run, level); var asked = new List<CodeApproval>();
+            CodeAction[] steps =
+            [
+                Tool("delegate_task", new { task = "Look at notes.txt.", files = new[] { "notes.txt" } }), Done("Looked."), Done("One."), Done("Two."),
+                Tool("run_command", new { command = "git log -3" }), Tool("enable_tools", new { group = "web" }), Tool("web_fetch", new { url = "https://good.example/" }), Done("Three."), Tool("run_command", new { command = "git status" }), Done("Four.")
+            ];
+            var engine = new CodeEngine(store, new StepModel(step => steps[step]), (request, _) => { asked.Add(request); return Task.FromResult(false); }, () => { });
+            IEnumerable<CodeActivity> Notes() => run.Activities.Where(a => a.Tool == CodeApprovalRules.UnreadTool);
+            await engine.Run(run, "Look at it.", default); run.Live!.Sync(run.Activities, run.Turns); var live = run.Live.Snapshot();
+            check(live.Where(row => row.Note).Select(row => row.Label).SequenceEqual([note]), "while the run works it is a line of its own: " + string.Join("\n", live.Select(row => row.Kind + " " + row.Label)));
+            await engine.Run(run, "And again.", default);
+            check(run.State == "Completed" && Notes().Select(a => a.Result).SequenceEqual([note]) && run.Activities[0].Tool == CodeApprovalRules.UnreadTool && run.Turns.First(t => t.Role == "assistant").FirstActivity == 1,
+                "rules that can't be read are said once, before the run's first step, at " + CodeAccess.Change(level).Name + ": " + run.Detail + " " + string.Join("\n", run.Activities.Select(a => a.Tool + " " + a.Result)));
+            check(run.Helpers.Single().Activities.All(a => a.Tool != CodeApprovalRules.UnreadTool), "a helper doesn't say it again");
+            if (level == CodePermission.Auto)
+            {
+                await engine.Run(run, "Read a page.", default);
+                check(asked.Select(q => q.Tool).SequenceEqual(["run_command", "network"]) && asked.All(q => q.Offer == null && !q.Detail.Contains("Always")), "a command and a host are asked about without Always allow: " + string.Join(", ", asked.Select(q => q.Tool + " " + q.Offer)));
+            }
+            else steps = [.. steps[..4], .. steps[8..]];
+            File.WriteAllText(file, good); asked.Clear();
+            await engine.Run(run, "What changed?", default);
+            check(run.Activities[^1] is { State: "Denied", Authorization: "Denied by project rule · git status" } && asked.Count == 0 && Notes().Count() == 1, "once it is right again the same run follows it: " + run.Activities[^1].Tool + " " + run.Activities[^1].State);
+        }
+        var line = new CodeActivity { Tool = CodeApprovalRules.UnreadTool, State = "Completed", Result = note };
+        check(CodeCompactionLine.For(line) == note && !CodeLiveLabels.IsTool(line.Tool), "and after it too");
+    }
+
+    // ── a rule for a host ──────────────────────────────────────────────────────────────────────
+    static async Task Hosts(string root, Action<bool, string> check)
+    {
+        using var store = new CodeStore(Path.Combine(root, "hosts-profile")); var home = store.SettingsRoot;
+        string project = Directory.CreateDirectory(Path.Combine(root, "hosts")).FullName, copy = Directory.CreateDirectory(Path.Combine(root, "hosts-copy")).FullName;
+        // Names in .invalid exist nowhere, so nothing is reached.
+        CodeNetworkSettings.Allow(home, project, "kept.invalid");
+        check(CodeApprovalRules.Load(home, project).Single().Covers == "kept.invalid", "a rule for a host is for that host, not for what starts like it: " + CodeApprovalRules.Load(home, project).Single().Covers);
+        // A background run works in a copy of the project and follows the project's hosts.
+        var run = store.New(copy); CodeAccess.Apply(run, CodePermission.Auto); run.ListedUnder = project;
+        check(CodeNetworkSettings.SessionCommand("", run, home).Contains("kept.invalid"), "/network lists the hosts of the project in its copy too");
+        var asked = new List<CodeApproval>();
+        CodeAction[] steps = [Tool("enable_tools", new { group = "web" }), Tool("web_fetch", new { url = "https://kept.invalid/" }), Tool("web_fetch", new { url = "https://kept.invalid.example.invalid/" }), Done("Done.")];
+        await new CodeEngine(store, new StepModel(step => steps[step]), (request, _) => { asked.Add(request); return Task.FromResult(false); }, () => { }).Run(run, "Read the pages.", default);
+        check(asked.Select(q => q.Tool + " " + q.Subject + " " + q.Offer).SequenceEqual(["network kept.invalid.example.invalid kept.invalid.example.invalid"]),
+            "a host allowed in the project is not asked about in its copy, another one is, with Always: " + string.Join(", ", asked.Select(q => q.Tool + " " + q.Subject + " " + q.Offer)));
     }
 }

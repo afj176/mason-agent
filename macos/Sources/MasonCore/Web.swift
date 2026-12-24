@@ -306,18 +306,20 @@ extension Agent {
     /// The reader for this request, asking the user about each new host unless the project always allows it.
     func webReader(_ session: Session) -> WebReader {
         if let web { return web }
-        let ask = approve, home = home, workspace = session.workspace, remembered = runAnswers
+        let ask = approve, rulesHome = rulesHome, workspace = session.listedProject, remembered = runAnswers
         // Full access opens any site without asking (board A).
         let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { [weak self] host in
-            if full { return !ApprovalRules(home: home, workspace: workspace).denies(tool: "network", subject: host) }
-            if NetworkSettings.alwaysAllowed(home: home, workspace: workspace).contains(host) { return true }
+            let rules = ApprovalRules(home: rulesHome, workspace: workspace)
+            if rules.denies(tool: "network", subject: host) { return false }
+            if full { return true }
+            if NetworkSettings.alwaysAllowed(home: rulesHome, workspace: workspace).contains(host) { return true }
             // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
             let key = "network\n" + host
             if remembered[key] == false { return false }
             let request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                           detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
-                                          subject: host)
+                                          subject: host, offer: rules.offer(host))
             let answer = await self?.waitingForUser { await ask(request) } ?? false
             if !answer { remembered[key] = false }
             return answer

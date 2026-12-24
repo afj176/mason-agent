@@ -208,13 +208,17 @@ public enum SandboxBlock: Equatable {
     /// The question: its title, what happened in one line, and only the choices that would change something.
     /// Allowing a host or the internet is offered for a network failure while the session's commands have no
     /// internet; allowing a folder for a write outside the writable folders that has a sensible folder.
-    public func question(command: String, internetOff: Bool) -> ApprovalRequest {
+    /// `keepsHosts` is false while the project's saved rules can't be read: a host can't be added to them then.
+    public func question(command: String, internetOff: Bool, keepsHosts: Bool = true) -> ApprovalRequest {
         let shown = command.count > 80 ? String(command.prefix(80)) + "…" : command
-        let request: (String, String) -> ApprovalRequest = { ApprovalRequest(tool: "sandbox", title: $0, detail: $1, subject: command) }
+        // A yes runs all of it, so a long one follows whole (docs/design/review-fixes.md §22).
+        let whole = shown == command ? "" : "\n\n" + command
+        let request: (String, String) -> ApprovalRequest = { ApprovalRequest(tool: "sandbox", title: $0, detail: $1 + whole, subject: command) }
         switch self {
         case .internet(let host):
             var asked = request("This needs the internet", "`\(shown)` couldn't reach \(host ?? "the internet") from the sandbox.")
-            let allow = internetOff ? [host.map(SandboxBlock.allowHost) ?? SandboxBlock.allowInternet] : []
+            let named = keepsHosts ? host.map(SandboxBlock.allowHost) : nil
+            let allow = internetOff ? [named ?? SandboxBlock.allowInternet] : []
             asked.choices = allow + [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
             return asked
         case .write(let path, let folder):
@@ -266,7 +270,7 @@ extension Agent {
                              session: inout Session, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> (result: CommandResult?, outside: Bool, note: String)? {
         guard let block = SandboxBlock.find(failed, output: output, workspace: workspace.root.path, data: home.path) else { return nil }
         let internetOff = !NetworkSettings.asks(session, home: home)
-        let picked = await askSandbox(block.question(command: command, internetOff: internetOff), session: &session)
+        let picked = await askSandbox(block.question(command: command, internetOff: internetOff, keepsHosts: !savedRules(session).isUnreadable), session: &session)
         try Task.checkCancellation()
         func again() async throws -> CommandResult {
             emit(.status("Running sandboxed command"))
@@ -290,7 +294,7 @@ extension Agent {
         }
         if case .internet(let host?) = block, picked == SandboxBlock.allowHost(host) {
             internetOn()
-            var rules = ApprovalRules(home: home, workspace: session.workspace)
+            var rules = savedRules(session)
             try rules.add(tool: "network", prefix: host)
             return (try await again(), false, "\(host) allowed for this project's commands; it is listed in Settings › Tools under Internet.")
         }

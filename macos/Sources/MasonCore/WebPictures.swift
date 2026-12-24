@@ -14,8 +14,8 @@ public enum WebPictures {
     /// Whether a site may be read for this session without a question.
     public static func allows(_ host: String, in session: Session, home: URL = DataHome.url) -> Bool {
         guard NetworkSettings.webAllowed(session, home: home),
-              !ApprovalRules(home: home, workspace: session.workspace).denies(tool: "network", subject: host) else { return false }
-        return AccessLevel.of(session) == .full || NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace).contains(host)
+              !ApprovalRules(home: home, workspace: session.listedProject).denies(tool: "network", subject: host) else { return false }
+        return AccessLevel.of(session) == .full || NetworkSettings.alwaysAllowed(home: home, workspace: session.listedProject).contains(host)
     }
 
     /// The same for a chat, which has the web switched on or off for itself.

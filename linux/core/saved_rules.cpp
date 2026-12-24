@@ -799,7 +799,7 @@ bool Rule::idle() const { return allow && trim(prefix).empty() && (is_command(to
 
 std::string Rule::covers() const {
     if (prefix.empty()) return idle() ? "Any, no longer used" : "Any";
-    return is_edit(tool) ? prefix : "Starts with " + prefix;
+    return is_edit(tool) || tool == kHosts ? prefix : "Starts with " + prefix;
 }
 
 std::string Rule::label() const {

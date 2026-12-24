@@ -313,11 +313,20 @@ final class HarnessLikeCodexClaudeTests: XCTestCase {
 
     func testApprovalRulesSavedUnderOldNamesKeepWorking() {
         typealias Rule = ApprovalRules.Rule
-        XCTAssertEqual(ApprovalRules.decide([Rule(tool: "run_shell", prefix: "npm test")], tool: "run_command", subject: "npm test -- --watch"), true)
-        XCTAssertEqual(ApprovalRules.decide([Rule(tool: "apply_edits", prefix: "src/")], tool: "edit_file", subject: "src/a.js"), true)
-        XCTAssertEqual(ApprovalRules.decide([Rule(tool: "apply_patch", prefix: "src/", deny: true)], tool: "edit_file", subject: "src/a.js"), false)
-        XCTAssertEqual(ApprovalRules.decide([Rule(tool: "check_page", prefix: "index.html")], tool: "browse_page", subject: "index.html"), true)
-        XCTAssertNil(ApprovalRules.decide([Rule(tool: "write_file", prefix: "src/")], tool: "edit_file", subject: "src/a.js"), "another job's rule does not answer")
+        func said(_ rule: Rule, _ tool: String, _ subject: String) throws -> RuleAnswer {
+            // As a version that knew the tool by that name kept it.
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent("mason-old-names-" + UUID().uuidString), file = ApprovalRules(home: home, workspace: "/project").file
+            defer { try? FileManager.default.removeItem(at: home) }
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode([rule]).write(to: file)
+            let command = tool == "run_command" ? RuleCommand(subject, shell: .posix, folder: "/project", project: "/project") : nil
+            return ApprovalRules(home: home, workspace: "/project").judge(ApprovalRequest(tool: tool, title: "", detail: "", subject: subject, command: command, files: tool == "edit_file" ? [subject] : nil), project: "/project").answer
+        }
+        XCTAssertEqual(try said(Rule(tool: "run_shell", prefix: "npm test"), "run_command", "npm test -- --watch"), .allow)
+        XCTAssertEqual(try said(Rule(tool: "apply_edits", prefix: "src/"), "edit_file", "src/a.js"), .allow)
+        XCTAssertEqual(try said(Rule(tool: "apply_patch", prefix: "src/", deny: true), "edit_file", "src/a.js"), .deny)
+        XCTAssertEqual(try said(Rule(tool: "check_page", prefix: "index.html"), "browse_page", "index.html"), .allow)
+        XCTAssertEqual(try said(Rule(tool: "write_file", prefix: "src/"), "edit_file", "src/a.js"), .ask, "another job's rule does not answer")
     }
 
     func testAToolSwitchedOffUnderAnOldNameStaysOff() throws {

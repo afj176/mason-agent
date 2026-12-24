@@ -1105,20 +1105,29 @@ final class AppModel: ObservableObject {
         submit("/continue")
     }
 
-    func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil, allCommands: Bool = false) {
+    func answer(_ pending: PendingApproval, allow: Bool, allCommands: Bool = false) {
         guard answers(pending.id) else { return }
         // "Allow all commands this session": for the session whose request asked.
         if allow, allCommands {
             objectWillChange.send()
             SessionAllow.allowCommands(pending.session)
         }
-        // "Always allow": for the project of the session that asked (docs/design/review-fixes.md §5).
-        if allow, let prefix = alwaysPrefix, let current = sessions.first(where: { $0.id == pending.session }) {
-            var rules = ApprovalRules(workspace: current.workspace)
-            do { try rules.add(tool: pending.request.tool, prefix: prefix) } catch { notice = describe(error) }
-        }
         questions?.resolve(pending.id, allow ? .yes : .no)
         questionsChanged()
+    }
+
+    /// "Always allow": saves the rule for the project of the session that asked (docs/design/review-fixes.md §1 and §5),
+    /// then answers. Returns why the text can't be a rule; then the question stays.
+    func alwaysAllow(_ pending: PendingApproval, _ typed: String) -> String? {
+        guard answers(pending.id) else { return nil }
+        if let current = sessions.first(where: { $0.id == pending.session }) {
+            do {
+                var rules = ApprovalRules(workspace: current.listedProject)
+                try rules.add(ApprovalRules.make(pending.request, typed: typed, project: current.workspace))
+            } catch { return describe(error) }
+        }
+        answer(pending, allow: true)
+        return nil
     }
 
     /// Replaces the conversation so far with a summary from the model. The original messages stay in the session.

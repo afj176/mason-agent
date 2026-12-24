@@ -100,11 +100,23 @@ struct AgentEvent {
 /// The answers a user saved for one project. They only skip the prompt or refuse; they never widen the sandbox. What a
 /// rule answers for is in saved_rules.hpp for commands and edits; any other rule answers for its own tool, for every
 /// subject that starts with its text. A rule with `allow` false refuses and wins (saved as "allow": false).
+/// When their file can't be read there are none, so none allows anything, and it is never written over
+/// (docs/design/review-fixes.md §1, §26).
 class ApprovalRules {
 public:
     using Rule = saved_rules::Rule;
-    ApprovalRules(const fs::path& home, const std::string& workspace);
+    /// `what` is what the file holds, for the words when it can't be read.
+    ApprovalRules(const fs::path& home, const std::string& workspace, const std::string& what = "This project's saved rules");
     const std::vector<Rule>& rules() const { return rules_; }
+    /// Where the rules are listed: "This project's saved rules could not be read: 1f2e.json." Empty when they could.
+    std::string problem() const;
+    /// The same where a run starts, with what follows from it.
+    std::string warning() const;
+    static constexpr const char* kUnheld = "Rules that refuse don't apply until it is put right.";
+    /// Throws, naming the file, when it can't be read.
+    void may_change() const;
+    /// The folder with every project's rules.
+    static fs::path folder(const fs::path& home) { return home / "approval-rules"; }
     /// What the rules say about a request, and what "Always allow…" would save for it. The files of an edit are looked up
     /// in `folder`, which is the project's own unless the run works in a copy. A command given only as text can be refused
     /// but not allowed: nothing says how it is read.
@@ -116,9 +128,10 @@ public:
     void remove(size_t index);
 private:
     void persist() const;
-    std::string workspace_;
+    std::string workspace_, what_;
     fs::path file_;
     std::vector<Rule> rules_;
+    bool unread_ = false;
 };
 
 struct UndoResult {
@@ -219,8 +232,12 @@ public:
     using Approve = std::function<bool(const ApprovalRequest&)>;
     using Emit = std::function<void(const AgentEvent&)>;
 
-    /// `approve` and `emit` are called on the thread that calls `run`.
-    Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit);
+    /// What a run says when the project's saved rules can't be read; empty when they can.
+    static std::string rules_unread(const Session& session, const fs::path& rules_home);
+
+    /// `approve` and `emit` are called on the thread that calls `run`. `rules_home` is the data folder with what the user
+    /// chose for the project (saved rules, sandbox, internet), when the session is kept in another one.
+    Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
 
     static const std::vector<ToolSpec>& tools();
     /// About how many tokens a new code session's instructions and tool definitions take: the system prompt and the
@@ -310,6 +327,9 @@ private:
     std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session, std::optional<std::string>* offer = nullptr);
     /// What the project's saved rules say about a request.
     saved_rules::Verdict ruled(const ApprovalRequest& request, const Session& session) const;
+    /// A request whose saved rules can't be read says so once: those that refuse don't hold in it.
+    void say_rules_unread(Session& session);
+    bool rules_unread_said_ = false;
     /// A deny rule holds at every access level, also where nothing is asked (docs/design/review-fixes.md §1): these throw
     /// saved_rules::Refused when one names a file the tool would change, or the command it would run.
     void may_change(const std::string& tool, const std::vector<std::string>& files, const Session& session) const;
@@ -335,6 +355,7 @@ private:
     ChatModel& model_;
     Approve approve_;
     Emit emit_;
+    const fs::path rules_home_;
     /// The project as last read, so each command only re-reads the files that changed.
     snapshot::Map snapshot_;
     /// Background programs started during the current request.
@@ -439,8 +460,9 @@ private:
     void forget_answers();
     /// Asks the user. The wait never counts toward the time limit.
     bool ask(const ApprovalRequest& request);
-    /// Asks about a host. A "no" holds for the web tools, for commands and for helpers alike.
-    bool ask_about_host(const ApprovalRequest& request);
+    /// Asks about a host; "Always allow…" keeps it with the project's rules. A "no" holds for the web tools, for commands and
+    /// for helpers alike.
+    bool ask_about_host(ApprovalRequest request, const std::string& project);
     /// When the wait for the user in progress began (steady clock, milliseconds), or 0 when nobody is being waited for.
     std::atomic<long long> waiting_since_ms_{0};
     /// Adds the steering messages that arrived since the last model call to the conversation.

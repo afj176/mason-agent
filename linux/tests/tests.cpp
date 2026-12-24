@@ -10488,6 +10488,7 @@ static void test_small_model_harness() {
 #include "message_box_tests.inc"
 #include "session_list_tests.inc"
 #include "rules_in_runs_tests.inc"
+#include "unread_rules_tests.inc"
 #include "visible_tests.inc"
 #include "page_rules_tests.inc"
 #include "saved_prompt_tests.inc"
@@ -10504,6 +10505,8 @@ int main(int argc, char** argv) {
     if (const auto ended = maybe_on_screen(argc, argv)) return *ended;
     const std::pair<const char*, void (*)()> tests[] = {
         {"saved rules: the shared cases", test_saved_rules_shared}, {"saved rules: commands", test_saved_rules_commands}, {"saved rules: words", test_saved_rules_words}, {"saved rules: edits", test_saved_rules_edits}, {"saved rules: making one", test_saved_rules_making},
+        {"saved rules: a file that can't be read", test_unread_rules}, {"saved rules: that file in a run", test_unread_rules_in_runs}, {"saved rules: hosts", test_rules_for_hosts},
+        {"saved rules: in mason exec", test_choices_in_exec}, {"saved rules: Always in Chat", test_always_in_chat_not_saved},
         {"saved rules: edits in a run", test_rules_edits_in_runs}, {"saved rules: commands in a run", test_rules_commands_in_runs}, {"saved rules: a copy follows its project", test_rules_follow_the_project},
         {"visible text", test_visible_text}, {"visible text: a terminal", test_terminal_output},
         {"visible text: a background run's question", test_background_question},

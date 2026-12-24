@@ -542,7 +542,7 @@ internal sealed partial class Interactive
     }
     static void Show(CodeSession owner, CodeActivity activity)
     {
-        if (activity.Tool == CodeTrust.LeftOutTool) { SayLeftOut(); return; }
+        if (SayAboutRun(activity)) return;
         if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);
@@ -720,7 +720,7 @@ internal sealed partial class Interactive
             // A host is kept exactly, never as a prefix: one list per project for commands and the web tools.
             if (request.Tool == "network")
             {
-                try { CodeNetworkSettings.Allow(host, scope.Root, request.RuleSubject); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + request.RuleSubject + " in this project") + Term.Paint(Term.Dim, "  ·  /network lists them")); return true; }
+                try { CodeNetworkSettings.Allow(host, CodeApprovalRules.Home(session), request.RuleSubject); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + request.RuleSubject + " in this project") + Term.Paint(Term.Dim, "  ·  /network lists them")); return true; }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); continue; }
             }
             if (SaveRule(request)) return true;

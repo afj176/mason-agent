@@ -401,10 +401,9 @@ internal sealed partial class Interactive
     async Task Milestone(string rest)
     {
         bool check = rest.TrimStart().StartsWith("check", StringComparison.OrdinalIgnoreCase);
-        bool auto = session.Permission >= CodePermission.Auto && session.Mode != "ask";
         string said = check
-            ? await Busy("Checking the milestone", token => CodeMilestones.Command(rest, scope, session, auto, token))
-            : await CodeMilestones.Command(rest, scope, session, auto, CancellationToken.None);
+            ? await Busy("Checking the milestone", token => CodeMilestones.Command(rest, scope, session, store.SettingsRoot, token))
+            : await CodeMilestones.Command(rest, scope, session, store.SettingsRoot, CancellationToken.None);
         store.Save(session);
         Lines(said);
     }

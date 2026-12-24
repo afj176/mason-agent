@@ -71,6 +71,9 @@ A session with no shell runs one program with its own word list. Those words are
   dropped, the text is cut at `; | & ( ) { } < >`, `$(`, backticks and line breaks, and the rule's words may come
   anywhere in a piece. A match refuses. Otherwise Mason asks; at Full access, where nothing is asked, it runs.
 - Deny rules for commands hold for every tool that runs a command line: commands, background jobs and terminals.
+- Every line typed into a terminal is checked too, whatever runs there: read as each shell of the platform would read it,
+  and as plain text, where a command may also follow `!` or `=`. One match refuses it. Allow rules never answer for a
+  typed line.
 
 ### Always allow…
 
@@ -88,6 +91,12 @@ choices stay the same.
   edit; without a question only when all are allowed.
 - "Always allow" suggests the file's folder, or the file itself when it is in the project folder. Never an empty rule.
 - Deny rules hold at every access level, for every tool that writes a file. What a command writes is not an edit.
+
+### Workflows, sites, pages and tools of MCP servers
+
+- A rule that allows is for exactly what it names, upper and lower case included. With `/` at the end it is for everything
+  below, but not for a name that leads out again (`site/../private.html`).
+- A rule that refuses also holds for longer names. The list shows it as "Starts with …".
 
 ### Refused by a rule
 

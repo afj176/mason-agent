@@ -527,15 +527,15 @@ final class MasonCoreTests: XCTestCase {
 
     func testCommandAsksOnceThenASavedRuleAllowsIt() async throws {
         var (store, session) = try session(.workspaceEdits)
-        var asked = 0
+        var asked = 0, offer: String?
         let script = [call("run_shell", ["command": "echo hello"]), ModelReply(text: "Ran it.")]
-        await Agent(store: store, model: ScriptedModel(script), approve: { _ in asked += 1; return true }, emit: { _ in }).run(&session, request: "Say hello")
+        await Agent(store: store, model: ScriptedModel(script), approve: { asked += 1; offer = $0.offer; return true }, emit: { _ in }).run(&session, request: "Say hello")
         XCTAssertEqual(asked, 1)
+        XCTAssertEqual(offer, "echo hello")
         XCTAssertEqual(session.activities.last?.state, .completed)
         XCTAssertTrue(session.activities.last!.result.contains("hello"))
 
         var rules = ApprovalRules(home: home, workspace: session.workspace)
-        XCTAssertEqual(ApprovalRules.suggestion(tool: "run_shell", subject: "echo hello world"), "echo hello")
         try rules.add(tool: "run_shell", prefix: "echo hello")
         await Agent(store: store, model: ScriptedModel(script), approve: { _ in asked += 1; return true }, emit: { _ in }).run(&session, request: "Again")
         XCTAssertEqual(asked, 1, "the saved rule answers the second prompt")

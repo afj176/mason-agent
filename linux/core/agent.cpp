@@ -29,6 +29,7 @@
 #include "put_back.hpp"
 #include "turn_places.hpp"
 #include "sandbox.hpp"
+#include "saved_file.hpp"
 #include "rx.hpp"
 #include "tool_failure.hpp"
 #include "written_calls.hpp"
@@ -45,26 +46,39 @@ namespace mason {
 
 // ---- approval rules --------------------------------------------------------------------------------------------
 
-ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace) : workspace_(workspace) {
+ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace, const std::string& what) : workspace_(workspace), what_(what) {
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (unsigned char byte : workspace) hash = (hash ^ byte) * 0x100000001b3ULL;
     char name[32];
     std::snprintf(name, sizeof name, "%llx.json", static_cast<unsigned long long>(hash));
-    file_ = home / "approval-rules" / name;
+    file_ = folder(home) / name;
     try {
-        const json saved = json::parse(read_file(file_), nullptr, false);
-        if (saved.is_array()) {
-            for (const json& item : saved) {
-                if (item.is_object()) rules_.push_back({canonical_tool(item.value("tool", "")), item.value("prefix", ""), !item.contains("allow") || !item["allow"].is_boolean() || item["allow"].get<bool>()});
-            }
+        const json saved = saved_file::read(file_);
+        if (!saved.is_null() && !saved.is_array()) throw Error("Not a list of rules.");
+        for (const json& item : saved) {
+            const std::string tool = item.at("tool").get<std::string>();
+            // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
+            if (trim(tool).empty()) throw Error("A rule without its tool.");
+            rules_.push_back({canonical_tool(tool), item.at("prefix").get<std::string>(), item.value("allow", true)});
         }
-    } catch (const Error&) {
-        // No rules saved yet.
+    } catch (const std::exception&) {
+        rules_.clear();
+        unread_ = true;
     }
+}
+
+std::string ApprovalRules::problem() const { return unread_ ? saved_file::unread(what_, file_) : ""; }
+
+std::string ApprovalRules::warning() const { return unread_ ? problem() + " " + kUnheld : ""; }
+
+void ApprovalRules::may_change() const {
+    if (unread_) throw Error(saved_file::refusal(what_, file_));
 }
 
 saved_rules::Verdict ApprovalRules::judge(const ApprovalRequest& request, const std::string& folder) const {
     using saved_rules::Answer;
+    // "Always allow…" could not be saved, so it isn't offered.
+    if (unread_) return {};
     if (request.command || saved_rules::is_command(request.tool)) return saved_rules::judge_command(rules_, request.tool, request.command.value_or(saved_rules::Command{request.subject}));
     if (!request.files.empty() || saved_rules::is_edit(request.tool)) {
         return saved_rules::judge_edit(rules_, request.tool, folder.empty() ? workspace_ : folder, request.files.empty() ? std::vector<std::string>{request.subject} : request.files);
@@ -72,7 +86,9 @@ saved_rules::Verdict ApprovalRules::judge(const ApprovalRequest& request, const 
     const std::string tool = canonical_tool(request.tool);
     for (const bool allow : {false, true}) {
         for (const Rule& rule : rules_) {
-            if (rule.allow == allow && rule.tool == tool && !rule.prefix.empty() && starts_with(request.subject, rule.prefix)) return {allow ? Answer::Allow : Answer::Deny, rule};
+            if (rule.allow != allow || rule.tool != tool || rule.prefix.empty()) continue;
+            // A host is allowed by its whole name: "shop.example" says nothing about "shop.example.net".
+            if (allow && tool == saved_rules::kHosts ? to_lower(request.subject) == to_lower(rule.prefix) : starts_with(request.subject, rule.prefix)) return {allow ? Answer::Allow : Answer::Deny, rule};
         }
     }
     saved_rules::Verdict ask;
@@ -84,6 +100,7 @@ saved_rules::Verdict ApprovalRules::judge(const ApprovalRequest& request, const 
 bool ApprovalRules::allows(const std::string& tool, const std::string& subject) const { return judge({tool, "", "", subject}).answer == saved_rules::Answer::Allow; }
 
 ApprovalRules::Rule ApprovalRules::add(const std::string& tool, const std::string& prefix, bool allow) {
+    may_change();
     const Rule made = saved_rules::make(tool, allow, prefix, workspace_);
     rules_.erase(std::remove_if(rules_.begin(), rules_.end(), [&](const Rule& rule) { return rule.tool == made.tool && rule.prefix == made.prefix; }), rules_.end());
     rules_.push_back(made);
@@ -92,6 +109,7 @@ ApprovalRules::Rule ApprovalRules::add(const std::string& tool, const std::strin
 }
 
 void ApprovalRules::remove(size_t index) {
+    may_change();
     if (index >= rules_.size()) throw Error("There is no rule with that number.");
     rules_.erase(rules_.begin() + static_cast<std::ptrdiff_t>(index));
     persist();
@@ -137,10 +155,10 @@ std::string line(const std::string& program, const std::vector<std::string>& arg
 
 // ---- agent -----------------------------------------------------------------------------------------------------
 
-Agent::Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit)
-    : store_(store), model_(model), approve_(std::move(approve)), emit_(std::move(emit)) {
-    // The sandbox reads each project's choices (writable folders, hidden paths, variables) from this store.
-    sandbox::use_home(store_.home());
+Agent::Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home)
+    : store_(store), model_(model), approve_(std::move(approve)), emit_(std::move(emit)), rules_home_(rules_home.empty() ? store.home() : rules_home) {
+    // The sandbox reads each project's choices (writable folders, hidden paths, variables) from beside its saved rules.
+    sandbox::use_home(store_.home(), rules_home_);
 }
 
 const std::vector<ToolSpec>& Agent::tools() {
@@ -520,6 +538,7 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
     std::vector<ToolSpec> offered = tools();
     const std::vector<ToolSpec> extra = extra_tools(session, workspace, static_cast<bool>(present_), store_.home());
     offered.insert(offered.end(), extra.begin(), extra.end());
+    if (!network_settings::web(session, rules_home_)) std::erase_if(offered, [](const ToolSpec& tool) { return tool.name == "web_fetch" || tool.name == "web_search"; });
     // Computer use (docs/design/computer-use.md §11.2): only when it is on, and never for a helper.
     if (depth_ == 0) {
         const std::vector<ToolSpec> computer = computer_tools(session, store_.home(), computer_driver() != nullptr);
@@ -1614,6 +1633,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     session.detail.clear();
     store_.save(session);
     if (!resuming && depth_ == 0) snapshot::finish_interrupted_swap(store_.home(), *workspace);
+    if (!resuming) say_rules_unread(session);
 
     // Pin the workflow file before the first tool. A changed or unreadable gate cannot authorize a commit.
     const auto gate_config = [&]() -> std::optional<std::string> {
@@ -1663,7 +1683,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         // agent-loop.md §15: the tool list is fixed when the run starts and sent byte for byte on every step. Loading
         // a group later answers with the group's definitions as text; the model calls them by name from then on.
         const auto allows_commands = [&] {
-            const ApprovalRules saved(store_.home(), session.listed_under());
+            const ApprovalRules saved(rules_home_, session.listed_under());
             return std::any_of(saved.rules().begin(), saved.rules().end(), [](const ApprovalRules::Rule& rule) { return rule.allow && !rule.idle() && saved_rules::is_command(rule.tool); });
         };
         if (unattended && session.permission == Permission::WorkspaceEdits && hooks_.empty() &&
@@ -2378,17 +2398,18 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
 }
 
 NetworkRelay* Agent::relay(const Session& session) {
-    if (session.permission != Permission::Auto || session.ask_only || !network_settings::asks(session, store_.home())) return nullptr;
+    if (session.permission != Permission::Auto || session.ask_only || !network_settings::asks(session, rules_home_)) return nullptr;
     if (!network_) {
         try {
             // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
-            const std::set<std::string> always = network_settings::always_allowed(store_.home(), session.workspace);
-            network_ = std::make_unique<NetworkRelay>([this, always](const std::string& host) {
+            const std::string project = session.listed_under();
+            const std::set<std::string> always = network_settings::always_allowed(rules_home_, project);
+            network_ = std::make_unique<NetworkRelay>([this, project, always](const std::string& host) {
                 if (always.count(host)) return true;
                 const bool plain_port = host.find(':') != std::string::npos;
                 return ask_about_host(ApprovalRequest{"network", "Let this request's commands reach " + host,
                                                       "A sandboxed command is trying to connect to " + host + (plain_port ? "" : " on port 443 (HTTPS)") + ". Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer and your local network.",
-                                                      host});
+                                                      host}, project);
             });
         } catch (const std::exception&) {
         }
@@ -2404,19 +2425,19 @@ std::string Agent::network_note(size_t since) {
 }
 
 std::string Agent::perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state) {
-    if (!network_settings::web(session, store_.home())) throw Error("The internet is off for this session (/network). Answer without the web.");
+    if (!network_settings::web(session, rules_home_)) throw Error("The internet is off for this session (/network). Answer without the web.");
     if (!web_) {
         web_ = std::make_unique<web::Access>([this, &session](const std::string& host) {
             // A host kept for this project is not asked about again. The rule names it exactly.
-            if (network_settings::always_allowed(store_.home(), session.workspace).count(host)) return true;
+            if (network_settings::always_allowed(rules_home_, session.listed_under()).count(host)) return true;
             // A deny rule for the host refuses; Full access opens any other site without asking.
-            const ApprovalRequest request{"network", "Allow Mason to read " + host + "?",
-                                          "Mason reads pages from " + host + " over HTTPS for this request: a GET with no cookies or passwords. Always Allow keeps " + host + " for this project.", host};
+            ApprovalRequest request{"network", "Allow Mason to read " + host + "?", "Mason reads pages from " + host + " over HTTPS for this request: a GET with no cookies or passwords.", host};
             if (const std::optional<bool> answered = answered_unasked(request, session)) return *answered;
             if (run_answers_.declined(request)) return false;
+            if (ApprovalRules(rules_home_, session.listed_under()).problem().empty()) request.detail += " Always Allow keeps " + host + " for this project.";
             session.state = "Awaiting review";
             store_.save(session);
-            const bool answer = ask_about_host(request);
+            const bool answer = ask_about_host(request, session.listed_under());
             session.state = "Running";
             return answer;
         }, web_resolve_, web_fetch_, store_.home());
@@ -2489,7 +2510,22 @@ bool Agent::can_see(Session& session, const std::string& what) {
 
 saved_rules::Verdict Agent::ruled(const ApprovalRequest& request, const Session& session) const {
     // A background run works in a copy of the project and follows the project's rules.
-    return ApprovalRules(store_.home(), session.listed_under()).judge(request, session.workspace);
+    return ApprovalRules(rules_home_, session.listed_under()).judge(request, session.workspace);
+}
+
+std::string Agent::rules_unread(const Session& session, const fs::path& rules_home) {
+    const std::string warning = ApprovalRules(rules_home, session.listed_under()).warning();
+    // The sandbox's choices are kept with the rules, on Linux only.
+    return warning.empty() || session.permission != Permission::Auto || session.ask_only ? warning : warning + " Nor do this project's sandbox choices.";
+}
+
+void Agent::say_rules_unread(Session& session) {
+    // A helper's run is part of the one that started it.
+    const std::string warning = rules_unread_said_ || depth_ > 0 ? "" : rules_unread(session, rules_home_);
+    if (warning.empty()) return;
+    rules_unread_said_ = true;
+    end_check(&session, begin_check(warning), warning, kNoteState);
+    store_.save(session);
 }
 
 void Agent::may_change(const std::string& tool, const std::vector<std::string>& files, const Session& session) const {
@@ -2552,8 +2588,9 @@ bool Agent::ask(const ApprovalRequest& request) {
     return approve_ && approve_(request);
 }
 
-bool Agent::ask_about_host(const ApprovalRequest& request) {
+bool Agent::ask_about_host(ApprovalRequest request, const std::string& project) {
     if (run_answers_.declined(request)) return false;
+    request.offer = ApprovalRules(rules_home_, project).judge(request).offer;
     const bool answer = ask(request);
     if (!answer) run_answers_.keep(request, false);
     return answer;
@@ -2677,7 +2714,7 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
             Agent host(store_, model, approve_, [this](const AgentEvent& event) {
                 const std::lock_guard<std::mutex> hold(helpers_lock_);
                 if (emit_) emit_(event);
-            });
+            }, rules_home_);
             host.helper_approve_ = [this, &session, &cancel](const ApprovalRequest& asked) {
                 const QuestionLine::Place turn(questions_);
                 const std::lock_guard<std::mutex> hold(helpers_lock_);
@@ -2843,7 +2880,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
                 card.caught.push_back(event.caught);
                 show();
             }
-        });
+        }, rules_home_);
     helper.depth_ = 1;
     helper.scope_ = files;
     helper.helper_prompt_ = prompt;
@@ -2933,10 +2970,12 @@ void Agent::still_as_shown(const Workspace& workspace, const std::vector<std::pa
 std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
                                                                             const Workspace& workspace, Session& session, const CancelToken& cancel, double seconds, const std::vector<std::string>& refused) {
     using Outcome = std::pair<std::string, std::string>;
-    const std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root(), refused);
+    std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root(), refused);
     if (!found) return std::nullopt;
+    // A folder and a host are kept with the project's rules, so they are offered only while those can be read.
+    if (!ApprovalRules(rules_home_, session.listed_under()).problem().empty()) found->folder = found->host = "";
     ApprovalRequest request{"sandbox", found->title, found->line, shown};
-    request.choices = step_out::choices(*found, network_settings::asks(session, store_.home()));
+    request.choices = step_out::choices(*found, network_settings::asks(session, rules_home_));
     request.chosen = std::make_shared<int>(-1);
     session.state = "Awaiting review";
     store_.save(session);
@@ -2955,7 +2994,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
         // Allow writing: the folder joins the project's writable folders (listed in Settings and /sandbox), and the
         // command runs again in the sandbox.
         try {
-            sandbox::allow_write(store_.home(), workspace.root(), found->folder);
+            sandbox::allow_write(rules_home_, workspace.root(), found->folder);
         } catch (const std::exception& error) {
             return Outcome{"failed", output + "\n" + error.what()};
         }
@@ -2964,9 +3003,9 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
         // Allow the host (or the internet): this project's internet becomes Ask (kept for its later sessions too), the
         // host is kept with the project's allowed hosts, and the command runs again through the relay.
         try {
-            network_settings::set_project(store_.home(), session.project.empty() ? session.workspace : session.project, "ask");
+            network_settings::set_project(rules_home_, session.project.empty() ? session.workspace : session.project, "ask");
             if (!found->host.empty() && picked == step_out::allow_host(found->host)) {
-                ApprovalRules(store_.home(), session.workspace).add("network", found->host);
+                ApprovalRules(rules_home_, session.listed_under()).add(saved_rules::kHosts, found->host);
                 if (network_) network_->allow(found->host);
             }
         } catch (const std::exception&) {

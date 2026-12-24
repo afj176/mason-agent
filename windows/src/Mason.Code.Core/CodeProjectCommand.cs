@@ -22,14 +22,33 @@ public static class CodeProjectCommand
     /// <param name="workflow">The workflow's name, which a rule may allow as well: one saved when the model asked to run it.</param>
     internal static (bool Allowed, string Note)? Answered(string settingsRoot, CodeSession session, ref CodeApproval request, string? workflow = null)
     {
+        if (Ruled(settingsRoot, session, ref request, workflow) is { } rule)
+            return rule.Allow ? (true, "Allowed by project rule · " + (rule.Subject.Length == 0 ? "any" : rule.Subject)) : (false, CodeApprovalRules.Denied(rule));
+        if (CodeAccess.IsFull(session)) return (true, CodeFullAccess.Note);
+        return CodeSessionAllows.Commands(CodeEngine.Asking(session)) ? (true, CodeSessionAllows.Note) : null;
+    }
+
+    /// <summary>The saved rule for the command or for the workflow's name, when there is one. One that refuses wins.</summary>
+    static CodeApprovalRule? Ruled(string settingsRoot, CodeSession session, ref CodeApproval request, string? workflow)
+    {
         var rules = CodeApprovalRules.Load(settingsRoot, CodeApprovalRules.Home(session));
         var said = CodeApprovalRules.Judge(rules, request, request.Command!.Project);
         request = request with { Offer = said.Offer };
         CodeApprovalRule?[] saved = [said.Rule, workflow == null ? null : CodeApprovalRules.Match(rules, "run_workflow", workflow)];
-        if (saved.FirstOrDefault(r => r is { Allow: false }) is { } denied) return (false, CodeApprovalRules.Denied(denied));
-        if (saved.FirstOrDefault(r => r != null) is { } rule) return (true, "Allowed by project rule · " + (rule.Subject.Length == 0 ? "any" : rule.Subject));
-        if (CodeAccess.IsFull(session)) return (true, CodeFullAccess.Note);
-        return CodeSessionAllows.Commands(CodeEngine.Asking(session)) ? (true, CodeSessionAllows.Note) : null;
+        return saved.FirstOrDefault(r => r is { Allow: false }) ?? saved.FirstOrDefault(r => r != null);
+    }
+
+    /// <summary>Whether the workflow of a milestone may run now: a saved rule answers before the access level. Throws when a
+    /// rule refuses it. A milestone without a workflow, which the user checks by eye, needs no answer.</summary>
+    public static bool MayCheck(string settingsRoot, CodeWorkspace scope, CodeSession session, string name)
+    {
+        if (name.Length > 0 && ProjectWorkflows.Load(scope).Workflows.TryGetValue(name, out var workflow))
+        {
+            var request = Question(scope.Root, workflow.Directory, workflow.Executable, workflow.Arguments, "");
+            if (Ruled(settingsRoot, session, ref request, name) is { } rule)
+                return rule.Allow ? true : throw new UnauthorizedAccessException("A saved rule for this project says never to run this command.");
+        }
+        return session.Mode != "ask" && session.Permission >= CodePermission.Auto;
     }
 
     static readonly ConcurrentDictionary<(Guid Session, string Command), bool> allowed = new();
@@ -42,7 +61,7 @@ public static class CodeProjectCommand
         var request = Question(session.Workspace, ".", executable, arguments, "The project's own server, from its launch.json. Compare opens the built page there. It runs with your Windows account until Mason closes.");
         if (Answered(settingsRoot, session, ref request) is { } known) return known.Allowed;
         if (allowed.ContainsKey((session.Id, request.RuleSubject))) return true;
-        if (!await ask(request, token)) return false;
+        if (!await ask(CodeApprovalRules.Asked(settingsRoot, session, request), token)) return false;
         allowed[(session.Id, request.RuleSubject)] = true;
         return true;
     }

@@ -11,6 +11,8 @@ inline constexpr size_t kMaxRule = 400;
 /// The tool a rule for edits is kept under. It answers for every tool that writes a file; a rule kept under one of those
 /// tools allows only that one.
 inline constexpr const char* kEdits = "edits";
+/// The tool of a rule for a host. It names the whole host.
+inline constexpr const char* kHosts = "network";
 
 /// Whether the tool runs a command line, and whether it writes files.
 bool is_command(const std::string& tool);

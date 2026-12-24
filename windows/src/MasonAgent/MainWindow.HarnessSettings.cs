@@ -28,8 +28,9 @@ public sealed partial class MainWindow
         {
             rulesHost.Children.Clear();
             rulesHost.Children.Add(AddRuleRow(scope.Root, rule => { CodeApprovalRules.Add(Store.Root, rulesHome, rule); RenderRules(); Say("Rule saved."); }));
-            var rules = CodeApprovalRules.Load(Store.Root, rulesHome).ToArray();
-            if (rules.Length == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved rules", "Add one here, or choose Always allow… on a question to stop being asked for that command, folder or MCP tool in this project.")); return; }
+            var (rules, unreadable) = CodeApprovalRules.Read(Store.Root, rulesHome);
+            if (unreadable != null) { rulesHost.Children.Add(SettingsCard("\uE7BA", unreadable, CodeApprovalRules.Folder(Store.Root))); return; }
+            if (rules.Count == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved rules", "Add one here, or choose Always allow… on a question to stop being asked for that command, folder or MCP tool in this project.")); return; }
             foreach (var rule in rules)
             {
                 var revoke = SubtleButton("Revoke", (_, _) => { try { CodeApprovalRules.Remove(Store.Root, rulesHome, rule); RenderRules(); Say("Rule revoked."); } catch (Exception e) { Fail(e); } }, "\uE711");
@@ -217,7 +218,7 @@ public sealed partial class MainWindow
 
         var (skillActions, skillsHost) = SkillsSection(scope, message => Say(message), Fail);
         var toolsHost = ToolCatalogSection(scope, message => Say(message), Fail);
-        var internetHost = InternetSection(scope, message => Say(message), Fail);
+        var internetHost = InternetSection(rulesHome, message => Say(message), Fail);
         var mcpHeading = new TextBlock { Text = "MCP servers", Style = Token("MasonBodyStrong"), Margin = new Thickness(1, 12, 0, 2) };
 
         var page = SettingsPage(

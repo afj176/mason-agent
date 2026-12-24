@@ -246,6 +246,7 @@ struct ThreadTurn: View {
                     }
                     // While the run goes, its own view shows this line.
                     if !live, turn.leftOut == true { Text(Trust.leftOut).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true) }
+                    if !live, let unread = turn.rulesUnread { Text(unread).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true) }
                     // The thinking stays in the conversation, folded, above the reply it led to (run-fixes.md §1).
                     if !live, let thought = turn.reasoning, !thought.isEmpty {
                         ThoughtView(text: thought, seconds: turn.thought)

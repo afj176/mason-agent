@@ -14,11 +14,13 @@ struct ProjectSettings {
     std::vector<std::string> env_pass;   ///< §5 variables passed through although their names look secret
     bool hide_home = false;              ///< §4 Block reading outside the project
     bool local_servers = false;          ///< §7 a server one command starts is reachable by later commands and the browser
+    std::string problem = "";            ///< why there are none, when their file can't be read
 };
 
-/// Where the project choices are kept: Mason's data folder unless the engine was given another (tests, the app's store).
+/// The folder of the engine's own store, hidden from commands: Mason's data folder unless it was given another (tests, the
+/// app's store, the journal of mason exec). `choices` is where the project choices are kept, when that is not there.
 const fs::path& settings_home();
-void use_home(const fs::path& home);
+void use_home(const fs::path& home, const fs::path& choices = {});
 
 ProjectSettings load(const fs::path& home, const std::string& workspace);
 /// Each adds or removes one entry; adding an existing one changes nothing. A writable folder is created when missing,

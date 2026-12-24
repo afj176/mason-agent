@@ -47,8 +47,9 @@ public static class CodeMilestones
         "/milestone remove N                         Drop one";
 
     /// <summary>The CLI's /milestone over the session's plan: list, add, check and remove. A check runs the
-    /// milestone's workflow only when <paramref name="allowWorkflow"/> is set (Auto), as the app does.</summary>
-    public static async Task<string> Command(string rest, CodeWorkspace workspace, CodeSession session, bool allowWorkflow, CancellationToken token)
+    /// milestone's workflow as the app does: in Auto, or when a saved rule allows it.</summary>
+    /// <param name="settingsRoot">Mason's data folder, with the saved rules.</param>
+    public static async Task<string> Command(string rest, CodeWorkspace workspace, CodeSession session, string settingsRoot, CancellationToken token)
     {
         rest = rest.Trim();
         int space = rest.IndexOf(' ');
@@ -102,7 +103,7 @@ public static class CodeMilestones
             int index = Numbered(gap < 0 ? after : after[..gap]);
             string observation = gap < 0 ? "" : after[(gap + 1)..];
             var item = plan[index];
-            var receipt = await Check(workspace, item, plan, allowWorkflow, observation, token);
+            var receipt = await Check(workspace, item, plan, CodeProjectCommand.MayCheck(settingsRoot, workspace, session, item.Workflow), observation, token);
             session.Milestones = plan.Select(m => m.Id == item.Id ? m with { Receipt = receipt } : m).ToArray();
             return item.Title + ": " + Inspect(workspace, session.Milestones)[index].State + ".";
         }

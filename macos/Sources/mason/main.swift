@@ -32,6 +32,7 @@ final class RunFeed: @unchecked Sendable {
 
     func push(_ event: AgentEvent) {
         if case .leftOut = event, !Term.interactive { CLI.sayLeftOut(); return }
+        if case .rulesUnread(let words) = event, !Term.interactive { CLI.sayRulesUnread(words); return }
         screen.push(event)
         lock.lock(); defer { lock.unlock() }
         switch event {
@@ -416,15 +417,24 @@ final class CLI: ModelSelection {
     /// A background run has the access level this session has; a run started at Plan only reads.
     var backgroundPermission: Permission { session.askOnly ? .readOnly : session.permission }
     /// What the background runs said since the last prompt: "Background: Fix the form is done".
-    let backgroundNotices = Box<[String]>([])
-    lazy var backgroundWatch = BackgroundWatch { [backgroundNotices] _, title, body in backgroundNotices.value.append(title + "  ·  " + body) }
+    let backgroundNotices = Box<[(run: String, line: String)]>([])
+    lazy var backgroundWatch = BackgroundWatch { [backgroundNotices] run, title, body in backgroundNotices.value.append((run, title + "  ·  " + body)) }
 
     /// Before each prompt: the runs of this project that became Done or need an OK.
     func showBackgroundNotices() {
-        backgroundWatch.poll(BackgroundTasks.all(workspace: workspace, home: home))
+        let runs = BackgroundTasks.all(workspace: workspace, home: home)
+        backgroundWatch.poll(runs)
         let said = backgroundNotices.value
         backgroundNotices.value = []
-        for line in said { Term.line("  " + Term.paint(Term.accent, "◆ ") + Term.clip(line, max(20, Term.width - 12)) + Term.paint(Term.dim, "  ·  /bg")) }
+        for (run, line) in said {
+            // The run that asks is named, and its question is shown as one asked here.
+            if let at = runs.firstIndex(where: { $0.task.id == run }), BackgroundTasks.pill(runs[at].status) == BackgroundTasks.needsOK, let waiting = runs[at].status.approval {
+                Term.line(Term.paint(Term.yellow, "  Approval for " + runs[at].task.title) + Term.paint(Term.dim, "  ·  /bg allow \(at + 1) or /bg deny \(at + 1)  ·  /bg open \(at + 1) goes to it"))
+                show(waiting.request)
+                continue
+            }
+            Term.line("  " + Term.paint(Term.accent, "◆ ") + Term.clip(line, max(20, Term.width - 12)) + Term.paint(Term.dim, "  ·  /bg"))
+        }
     }
 
     /// /bg: starts a run in its own worktree, lists runs and acts on one by number. It asks before making a folder a
@@ -670,7 +680,7 @@ final class CLI: ModelSelection {
             return out
         }
         // The same words the row had while it ran, now with how it ended.
-        let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
+        let note = activity.state == .denied ? "  " + (activity.refusedBy ?? "declined") : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
         let subject = Visible.text(activity.subject).components(separatedBy: .newlines).joined(separator: " ")
         // A finished frame reads `Drew home.html` (design-live.md §0).
         let words = LiveWords.finished(activity.tool, subject: subject, state: activity.state) ?? LiveWords.tool(activity.tool, subject: subject, lines: written)
@@ -803,32 +813,18 @@ final class CLI: ModelSelection {
         let tool = request.tool.replacingOccurrences(of: "_", with: " "), bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         Term.line(bar + Term.paint(Term.bold, "Review " + tool))
-        // The command as the model wrote it, wrapped, up to eight lines; then the shell and the folder
-        // (small-model-harness.md §4).
-        let width = max(20, Term.width - 6)
-        var shown: [String] = []
-        for line in request.title.split(separator: "\n", omittingEmptySubsequences: false) {
-            var rest = Substring(line)
-            repeat { shown.append(String(rest.prefix(width))); rest = rest.dropFirst(width) } while !rest.isEmpty
-        }
-        for line in shown.prefix(8) { Term.line(bar + line) }
-        if shown.count > 8 { Term.line(bar + Term.paint(Term.dim, "… \(shown.count - 8) more lines")) }
-        if !request.place.isEmpty { Term.line(bar + Term.paint(Term.dim, Term.clip(request.place, width))) }
-        let detail = request.detail.split(separator: "\n", omittingEmptySubsequences: false)
-        for line in detail.prefix(40) {
-            Term.line(bar + Term.paint(line.hasPrefix("+") ? Term.green : line.hasPrefix("-") ? Term.red : Term.dim, Term.clip(String(line), Term.width - 6)))
-        }
-        if detail.count > 40 { Term.line(bar + Term.paint(Term.dim, "… \(detail.count - 40) more lines")) }
+        show(request)
         guard Term.interactive else { Term.line(bar + "Declined: there is no terminal to ask."); return false }
         let command = SessionAllow.isCommand(request.tool)
         while true {
             if command {
-                let suggested = Term.clip(ApprovalRules.suggestion(tool: request.tool, subject: request.subject), 40)
-                Term.line("  " + [("1", "Yes"), ("2", SessionAllow.cliChoice), ("3", "Always allow \"\(suggested)\" in this project"), ("4", "No")]
-                    .map { Term.paint(Term.accent, $0.0) + ". " + $0.1 }.joined(separator: "   "))
+                // Without a rule that could answer, 3 is left out and the others keep their numbers.
+                let always = request.offer.map { "Always allow \"\($0)\" in this project" }
+                let choices: [(String, String?)] = [("1", "Yes"), ("2", SessionAllow.cliChoice), ("3", always), ("4", "No")]
+                Term.line("  " + choices.compactMap { number, words in words.map { Term.paint(Term.accent, number) + ". " + $0 } }.joined(separator: "   "))
                 Term.write("  \(Term.paint(Term.bold, "Allow?"))  › ")
             } else {
-                Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) always for this project…   \(Term.paint(Term.accent, "n")) decline  › ")
+                Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(request.offer == nil ? "" : Term.paint(Term.accent, "a") + " always for this project…   ")\(Term.paint(Term.accent, "n")) decline  › ")
             }
             Term.drainKeys()
             var choice: Character = " "
@@ -840,6 +836,7 @@ final class CLI: ModelSelection {
                 if key == 3 || key == 27 { choice = "n" } else if let scalar = Unicode.Scalar(UInt32(key)) {
                     let typed = Character(Character(scalar).lowercased())
                     if let mapped = keys[typed] { choice = mapped } else if "yan".contains(typed) { choice = typed }
+                    if choice == "a", request.offer == nil { choice = " " }
                 }
             }
             if choice == "n" { Term.line(Term.paint(Term.yellow, "declined")); return false }
@@ -850,18 +847,7 @@ final class CLI: ModelSelection {
                 return true
             }
             Term.line("always")
-            let suggested = ApprovalRules.suggestion(tool: request.tool, subject: request.subject)
-            Term.raw(false)
-            Term.write("  Allow \(tool) when it starts with [\(Term.paint(Term.cyan, suggested))] (Enter keeps it, a single - cancels): ")
-            let typed = readLine()?.trimmingCharacters(in: .whitespaces)
-            Term.raw(true)
-            guard let typed, typed != "-" else { continue }
-            var rules = ApprovalRules(workspace: session.workspace)
-            do {
-                try rules.add(tool: request.tool, prefix: typed.isEmpty ? suggested : typed)
-                Term.line(Term.paint(Term.green, "  Saved: always allow \(tool) · \(typed.isEmpty ? suggested : typed)") + Term.paint(Term.dim, "  ·  /rules lists and revokes"))
-                return true
-            } catch { Term.line(Term.paint(Term.red, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
+            if saveRule(request) { return true }
         }
     }
 
@@ -870,13 +856,12 @@ final class CLI: ModelSelection {
     func choose(_ request: ApprovalRequest, while waits: () -> Bool = { true }) -> Int? {
         let bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
-        for (index, line) in request.title.split(separator: "\n").prefix(6).enumerated() {
-            Term.line(bar + (index == 0 ? Term.paint(Term.bold, String(line)) : Term.clip(String(line), Term.width - 6)))
-        }
-        for line in request.detail.split(separator: "\n").prefix(12) {
+        let width = max(20, Term.width - 6)
+        for (index, line) in Visible.wrap(request.title, width: width).enumerated() { Term.line(bar + (index == 0 ? Term.paint(Term.bold, line) : line)) }
+        for line in Visible.lines(request.detail) where !line.isEmpty {
             // The app ask's warning is amber (board D).
-            let warning = request.tool == "request_app_access" && ComputerWords.warnings.contains(String(line))
-            Term.line(bar + Term.paint(warning ? Term.yellow : Term.dim, Term.clip(String(line), Term.width - 6)))
+            let warning = request.tool == "request_app_access" && ComputerWords.warnings.contains(line)
+            for row in Visible.wrap(line, width: width) { Term.line(bar + Term.paint(warning ? Term.yellow : Term.dim, row)) }
         }
         guard Term.interactive, !request.choices.isEmpty else { Term.line(bar + "Kept blocked: there is no terminal to ask."); return nil }
         if request.tool == "request_app_access" {
@@ -1084,15 +1069,7 @@ final class CLI: ModelSelection {
             if !result.left.isEmpty { said += Term.paint(Term.yellow, "  ·  could not be put back: " + NotPutBack.list(result.left)) }
             Term.line(said)
         case "/rules":
-            var rules = ApprovalRules(workspace: session.workspace)
-            if rest.lowercased().hasPrefix("revoke"), let number = Int(rest.dropFirst(6).trimmingCharacters(in: .whitespaces)), number >= 1, number <= rules.rules.count {
-                let removed = rules.rules[number - 1]; try rules.remove(at: number - 1)
-                Term.line(Term.paint(Term.dim, "  Revoked: \(removed.tool.replacingOccurrences(of: "_", with: " ")) · \(removed.prefix)"))
-            } else if rules.rules.isEmpty { Term.line(Term.paint(Term.dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")) }
-            else {
-                for (index, rule) in rules.rules.enumerated() { Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(rule.deny == true ? Term.paint(Term.red, "deny ") : Term.paint(Term.green, "allow"))  \(rule.tool.replacingOccurrences(of: "_", with: " "))  \(Term.paint(Term.cyan, rule.prefix))") }
-                Term.line(Term.paint(Term.dim, "  Remove one with /rules revoke NUMBER. Rules never widen the sandbox."))
-            }
+            try rules(rest)
         case "/compact" where rest.lowercased() == "auto" || rest.lowercased().hasPrefix("auto "):
             let said = try Compaction.autoText(String(rest.dropFirst(4)).trimmingCharacters(in: .whitespaces), current: session.compactsAutomatically)
             if said.on != session.compactsAutomatically { session.automaticCompaction = said.on; try store.save(session) }
@@ -1429,7 +1406,9 @@ final class CLI: ModelSelection {
             ("/mcp add NAME --env X=VALUE PROGRAM", "Give the program an environment variable; ${X} is read when it starts"),
             ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
-            ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
+            ("/rules [revoke NUMBER]", "Saved rules for this project, or remove one"),
+            ("/rules allow|deny COMMAND", "Never ask about commands that start with it, or never run them: /rules deny git push"),
+            ("/rules allow|deny edits PATH", "The same for changes to a file or a folder: /rules deny edits secrets/"),
             ("/model [NUMBER|NAME]", "List the loaded and connected models, or use one"),
             ("/models", "The model in use, other loaded models and the files on this computer"),
             ("/models folders", "List folders or use add PATH, remove PATH, downloads PATH, common on|off"),

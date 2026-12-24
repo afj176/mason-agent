@@ -91,7 +91,7 @@ GtkWidget* add_rule_row(NewRule& rule, std::function<void(const std::string& typ
 Gtk::Widget* always_allow(const ApprovalRequest& request, std::function<void(const std::string& typed)> save) {
     if (!request.offer) return nullptr;
     const bool edit = !request.files.empty();
-    auto* title = Gtk::make_managed<Gtk::Label>(edit ? "Always allow changes to" : "Always allow " + label_of(request.tool) + " when it starts with");
+    auto* title = Gtk::make_managed<Gtk::Label>(edit ? "Always allow changes to" : request.tool == saved_rules::kHosts ? "Always allow this host" : "Always allow " + label_of(request.tool) + " when it starts with");
     title->set_xalign(0);
     auto* text = Gtk::make_managed<Gtk::Entry>();
     text->set_text(*request.offer);

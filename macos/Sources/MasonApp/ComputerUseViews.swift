@@ -12,7 +12,7 @@ struct AppAccessCard: View {
     @EnvironmentObject var model: AppModel
     let pending: PendingChoice
 
-    var lines: [String] { pending.request.detail.components(separatedBy: "\n").filter { !$0.isEmpty } }
+    var lines: [String] { Visible.lines(pending.request.detail).filter { !$0.isEmpty } }
     /// "Let Mason use Paint?" names the app; the letter square falls back to it.
     var appName: String {
         let title = pending.request.title
@@ -24,7 +24,7 @@ struct AppAccessCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
                 AppIcon(id: pending.request.subject, name: appName, size: 28)
-                Text(pending.request.title).font(.system(size: Size.ui + 1, weight: .semibold))
+                Text(Visible.line(pending.request.title)).font(.system(size: Size.ui + 1, weight: .semibold))
             }
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                 if ComputerWords.warnings.contains(line) {

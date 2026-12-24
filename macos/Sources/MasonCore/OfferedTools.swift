@@ -145,6 +145,7 @@ extension Agent {
     func createDirectory(_ arguments: [String: Any], in workspace: Workspace, session: Session) throws -> (Activity.State, String) {
         if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.planWrite) }
         guard let path = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespaces), !path.isEmpty else { throw MasonError("create_directory needs a path.") }
+        if let said = refused(files: [Agent.scopePath(path, workspace: workspace)], session) { return (.denied, said) }
         let url = try workspace.resolve(path)
         if workspace.exists(path) {
             guard workspace.isFolder(path) else { throw MasonError("\(path) is a file.") }

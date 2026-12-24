@@ -30,8 +30,11 @@ final class SavedRulesTests: XCTestCase {
         struct Suggestion: Decodable { var shell: String?; var command: String; var suggest: String?; var windows: Bool? }
         struct Edit: Decodable { var paths: [String]; var allow: [String]?; var deny: [String]?; var expect: String; var windows: Bool? }
         struct EditSuggestion: Decodable { var path: String; var suggest: String }
+        struct Name: Decodable { var tool: String; var name: String; var allow: [String]?; var deny: [String]?; var expect: String; var windows: Bool? }
+        struct Typed: Decodable { var line: String; var allow: [String]?; var deny: [String]?; var expect: String; var windows: Bool? }
         var root: [String: String]; var programs: Programs; var variables: [String]
         var commands: [Command]; var suggestions: [Suggestion]; var edits: [Edit]; var edit_suggestions: [EditSuggestion]
+        var names: [Name]; var typed: [Typed]
     }
 
     private let project = "/home/me/project"
@@ -261,11 +264,61 @@ final class SavedRulesTests: XCTestCase {
         // An old rule that names nothing still shows as any, and says when it no longer allows.
         XCTAssertEqual(allow("")[0].label, "Always allow run command (any, no longer used)")
         XCTAssertEqual(deny("", "edit_file")[0].label, "Always deny edit file (any)")
-        XCTAssertEqual(allow("", "mcp_call")[0].label, "Always allow mcp call (any)")
+        XCTAssertEqual(allow("", "mcp_call")[0].label, "Always allow mcp call (any, no longer used)")
         XCTAssertEqual(allow("src/", EditRules.tool)[0].label, "Always allow edits · src/")
-        XCTAssertEqual([allow("src/", EditRules.tool), allow("git status"), allow(""), deny(""), allow("", "mcp_call")].map { $0[0].covers }, ["src/", "Starts with git status", "Any, no longer used", "Any", "Any"])
-        for command in ["bash", "cd x && /usr/bin/zsh -i", "env A=1 sh"] { XCTAssertTrue(CommandRules.startsShell(command), command) }
-        for command in ["python3 -i", "node repl.js", "npm run dev", ""] { XCTAssertFalse(CommandRules.startsShell(command), command) }
+        XCTAssertEqual(allow("shop.example", "network")[0].covers, "shop.example", "a site is named whole")
+        XCTAssertEqual([allow("src/", EditRules.tool), allow("git status"), allow(""), deny(""), allow("", "mcp_call")].map { $0[0].covers }, ["src/", "Starts with git status", "Any, no longer used", "Any", "Any, no longer used"])
+        XCTAssertEqual([allow("docs/", "mcp_call"), allow("workflow test", "run_workflow"), deny("docs/delete", "mcp_call"), deny("bad.example", "network"), deny("src/", EditRules.tool)].map { $0[0].covers },
+                       ["docs/", "workflow test", "Starts with docs/delete", "Starts with bad.example", "src/"])
+    }
+
+    /// What the rules in a project's file say about something that is no command and no edit.
+    private func said(_ rules: [Rule], _ tool: String, _ name: String) throws -> RuleAnswer {
+        var saved = ApprovalRules(home: folder.appendingPathComponent("home"), workspace: "/" + UUID().uuidString)
+        for rule in rules { try saved.add(rule) }
+        return saved.judge(ApprovalRequest(tool: tool, title: "", detail: "", subject: name), project: project).answer
+    }
+
+    func testARuleForAWorkflowOrATool() throws {
+        for item in try shared().names where item.windows != true {
+            XCTAssertEqual(try said(rules(item.tool, item.allow, item.deny), item.tool, item.name).rawValue, item.expect, "\(item)")
+        }
+        // Capitals count for a rule that allows, except in the name of a site, and not for one that refuses.
+        XCTAssertEqual(try said(allow("srv/get", "mcp_call"), "mcp_call", "SRV/get"), .ask)
+        XCTAssertEqual(try said(deny("srv/get", "mcp_call"), "mcp_call", "SRV/get"), .deny)
+        XCTAssertEqual(try said(allow("Shop.example", "network"), "network", "shop.example"), .allow)
+        // A name that leads out again is not below the folder.
+        for name in ["site/../private.html", "site/a/../../private.html", "site/%2E%2e/private.html", "site/..?a", "site/%2e./%zz"] { XCTAssertEqual(try said(allow("site/", "browse_page"), "browse_page", name), .ask, name) }
+        for name in ["site/", "site/a..b/index.html", "site/a%20b.html?to=1"] { XCTAssertEqual(try said(allow("site/", "browse_page"), "browse_page", name), .allow, name) }
+        XCTAssertEqual(try said(allow("", "mcp_call"), "mcp_call", "srv/get"), .ask, "a rule that names nothing allows nothing")
+        XCTAssertEqual(try said(deny("", "mcp_call"), "mcp_call", "srv/get"), .deny)
+    }
+
+    /// A line typed into a terminal: what reads it is not known. A rule can refuse it, and never allows it.
+    func testALineTypedIntoATerminal() throws {
+        let sheet = try sheet()
+        func said(_ rules: [Rule], _ line: String) -> RuleAnswer {
+            CommandRules.judge(rules, tool: "terminal_input", command: RuleCommand(line, shell: .unknown, folder: project, project: project), lookups: sheet).answer
+        }
+        for item in try shared().typed where item.windows != true {
+            XCTAssertEqual(said(rules("run_command", item.allow, item.deny), item.line).rawValue, item.expect, "\(item)")
+        }
+        // Only a shell takes the quotes as one word, and only the plain text shows what another program runs.
+        XCTAssertEqual(said(deny("node \"my script.js\""), "node 'my script.js'"), .deny)
+        XCTAssertEqual(said(deny("git push"), "!'git push'"), .deny)
+    }
+
+    func testTheWordsBesideAlwaysAllow() {
+        func words(_ tool: String, _ offer: String, command: RuleCommand? = nil, files: [String]? = nil) -> [String] {
+            let request = ApprovalRequest(tool: tool, title: "", detail: "", subject: offer, command: command, files: files, offer: offer)
+            return [request.ruleWords, request.ruleNote]
+        }
+        let kept = "Saved for this project in your Mason profile. Remove it in Settings › Approvals."
+        XCTAssertEqual(words("run_command", "git status", command: RuleCommand("git status", shell: .posix, folder: project, project: project)),
+                       ["Allow when it starts with", "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Settings › Approvals."])
+        XCTAssertEqual(words("edit_file", "src/", files: ["src/a.txt"]), ["Allow changes to", kept])
+        XCTAssertEqual(words("mcp_call", "docs/search"), ["Only for", "With / at the end it is for everything below. " + kept])
+        XCTAssertEqual(words("run_workflow", "workflow test"), ["Only for", kept])
     }
 
     func testMakingARule() throws {
@@ -306,7 +359,7 @@ final class SavedRulesTests: XCTestCase {
 
     /// What the rules ask the computer when no test answers.
     func testTheComputersOwnAnswers() throws {
-        let place = folder.resolvingSymlinksInPath().path, files = FileManager.default, here = RuleLookups.here
+        let place = realPath(folder.path), files = FileManager.default, here = RuleLookups.here
         try files.createDirectory(atPath: place + "/real/deep", withIntermediateDirectories: true)
         try files.createSymbolicLink(atPath: place + "/link", withDestinationPath: place + "/real/deep")
         try files.createSymbolicLink(atPath: place + "/nowhere", withDestinationPath: place + "/none")

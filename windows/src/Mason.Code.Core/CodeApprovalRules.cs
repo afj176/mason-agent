@@ -1,40 +1,49 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Mason.Code;
 
 /// <summary>A saved answer to an approval, in one project: this tool, for what <see cref="Subject"/> names.</summary>
-public sealed record CodeApprovalRule(string Tool, string Subject, bool Allow, DateTimeOffset Created)
+public sealed record CodeApprovalRule(string Tool, string Subject, bool Allow, DateTimeOffset Created) : IJsonOnDeserialized
 {
+    // One that doesn't say what it is for can be the one that refuses, so it can't be passed over.
+    void IJsonOnDeserialized.OnDeserialized() { if (string.IsNullOrWhiteSpace(Tool) || Subject == null) throw new JsonException("A rule without its tool or its subject."); }
     public string Label => (Allow ? "Always allow " : "Always deny ") + Tool.Replace('_', ' ') + (Subject.Length == 0 ? " (any" + (Idle ? ", no longer used)" : ")") : " · " + Subject);
     /// <summary>What the rule is for, as the list in the settings shows it.</summary>
-    [System.Text.Json.Serialization.JsonIgnore] public string Covers => Subject.Length == 0 ? Idle ? "Any, no longer used" : "Any" : CodeEditRules.IsEditTool(Tool) ? Subject : "Starts with " + Subject;
+    [JsonIgnore] public string Covers => Subject.Length == 0 ? Idle ? "Any, no longer used" : "Any" : CodeEditRules.IsEditTool(Tool) || Allow && !CodeCommandRules.IsCommandTool(Tool) ? Subject : "Starts with " + Subject;
     /// <summary>A rule for commands or edits that names nothing. It can refuse, but it no longer allows anything.</summary>
-    [System.Text.Json.Serialization.JsonIgnore] public bool Idle => Allow && Subject.Trim().Length == 0 && (CodeCommandRules.IsCommandTool(Tool) || CodeEditRules.IsEditTool(Tool));
+    [JsonIgnore] public bool Idle => Allow && Subject.Trim().Length == 0 && (CodeCommandRules.IsCommandTool(Tool) || CodeEditRules.IsEditTool(Tool));
 }
 
 /// <summary>
 /// Per-project approval rules stored in the Mason profile, outside the project. A rule for commands names the first words
 /// of a command (<see cref="CodeCommandRules"/>), a rule for edits a file or folder (<see cref="CodeEditRules"/>), and the
-/// others the start of their subject, such as the server and tool for MCP. A deny rule always wins over an allow rule.
+/// others their whole subject, such as the server and tool for MCP. A deny rule always wins over an allow rule.
 /// </summary>
 public static class CodeApprovalRules
 {
     const int MaxRules = 200;
+    const string What = "This project's saved rules";
+    /// <summary>The line of a run whose rules can't be read, and what follows from it (docs/design/review-fixes.md §1).</summary>
+    public const string UnreadTool = "saved_rules_not_read", Unheld = "Rules that refuse don't apply until it is put right.";
     static string Key(string workspace) => CodeProtocol.Hash(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)).ToLowerInvariant()));
-    static string Location(string host, string workspace) => Path.Combine(host, "approval-rules", Key(workspace) + ".json");
+    /// <summary>The folder with every project's rules.</summary>
+    public static string Folder(string host) => Path.Combine(host, "approval-rules");
+    static string Location(string host, string workspace) => Path.Combine(Folder(host), Key(workspace) + ".json");
 
-    public static IReadOnlyList<CodeApprovalRule> Load(string host, string workspace)
+    /// <summary>The project's rules. When their file can't be read there are none, so none allows anything, and the problem
+    /// names it.</summary>
+    public static (IReadOnlyList<CodeApprovalRule> Rules, string? Problem) Read(string host, string workspace)
     {
-        var path = Location(host, workspace);
-        if (!File.Exists(path)) return [];
-        try { return Current(JsonSerializer.Deserialize<List<CodeApprovalRule>>(File.ReadAllText(path))); }
-        catch (JsonException) { return []; }
+        try { return (Current(CodeSavedFile.Read<List<CodeApprovalRule>>(Location(host, workspace), What)), null); }
+        catch (IOException unread) { return ([], unread.Message); }
     }
+    public static IReadOnlyList<CodeApprovalRule> Load(string host, string workspace) => Read(host, workspace).Rules;
     /// <summary>Rules for the retired Windows command sandbox (sandbox_write, sandbox_hide, sandbox_env, sandbox_local) are dropped.</summary>
-    static List<CodeApprovalRule> Current(List<CodeApprovalRule>? saved) => (saved ?? []).Where(r => !(r.Tool ?? "").StartsWith("sandbox_", StringComparison.Ordinal)).ToList();
+    static List<CodeApprovalRule> Current(List<CodeApprovalRule>? saved) => (saved ?? []).Where(r => r != null && !r.Tool.StartsWith("sandbox_", StringComparison.Ordinal)).ToList();
     /// <summary>The rules before a change to them: rules that can't be read are not written over.</summary>
-    internal static List<CodeApprovalRule> ToChange(string host, string workspace) => Current(CodeSavedFile.ToChange<List<CodeApprovalRule>>(Location(host, workspace), "This project's saved rules"));
+    internal static List<CodeApprovalRule> ToChange(string host, string workspace) => Current(CodeSavedFile.ToChange<List<CodeApprovalRule>>(Location(host, workspace), What));
 
     public static void Save(string host, string workspace, IEnumerable<CodeApprovalRule> rules)
     {
@@ -62,6 +71,11 @@ public static class CodeApprovalRules
         Save(host, workspace, ToChange(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
     }
 
+    /// <summary>The question as it can be asked now: "Always allow…" isn't offered while the rules can't be read, since it
+    /// could not be saved.</summary>
+    public static CodeApproval Asked(string host, CodeSession session, CodeApproval request) =>
+        request.Offer != null && request.Choices.Count == 0 && Read(host, Home(session)).Problem != null ? request with { Offer = null } : request;
+
     /// <summary>The project whose rules a session follows: a background run works in a copy of the project, and a helper in
     /// its parent's folder.</summary>
     public static string Home(CodeSession session) => CodeStore.Home(session.HelperParent ?? session);
@@ -79,12 +93,19 @@ public static class CodeApprovalRules
 
     sealed class AsWritten : CodeRuleLookups { public override string Real(string path) => path; }
 
-    /// <summary>Everything that is not a command or an edit: the subject starts with the rule's.</summary>
+    /// <summary>Everything that is not a command or an edit, such as a workflow or a server's tool. An allow rule is for
+    /// exactly what it names, or with a / at its end for everything below it. One that refuses also holds for longer names:
+    /// refusing too much is seen, refusing too little is not.</summary>
     static CodeApprovalRule? Named(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject)
     {
-        bool Applies(CodeApprovalRule r) => (CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
-        return rules.FirstOrDefault(r => !r.Allow && Applies(r)) ?? rules.FirstOrDefault(r => r.Allow && Applies(r));
+        var mine = rules.Where(r => CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*").ToArray();
+        return mine.FirstOrDefault(r => !r.Allow && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase))
+            ?? mine.FirstOrDefault(r => r.Allow && (r.Subject.Length == 0 || subject == r.Subject || r.Subject.EndsWith('/') && Below(subject, r.Subject)));
     }
+
+    /// <summary>Whether a name is below another. One that leads out again, like site/../private.html, is not.</summary>
+    static bool Below(string name, string folder) =>
+        name.StartsWith(folder, StringComparison.Ordinal) && !Uri.UnescapeDataString(name[folder.Length..]).Split('/', '\\').Contains("..");
 
     /// <summary>What the rules say about a request, and what "Always allow…" would save for it.</summary>
     public static CodeRuleVerdict Judge(IReadOnlyList<CodeApprovalRule> rules, CodeApproval request, string project)

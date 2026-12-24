@@ -40,14 +40,16 @@ internal sealed partial class Interactive
         finally { Console.CancelKeyPress -= stop; }
     }
 
-    static bool saidLeftOut;
-    /// <summary>What a run left out of a folder that isn't trusted: a line of its own in a terminal; a script reads it once,
-    /// on stderr, apart from the answers.</summary>
-    internal static void SayLeftOut()
+    static readonly HashSet<string> said = [];
+    /// <summary>What a run says about itself, or false for any other activity: what it left out of a folder that isn't trusted,
+    /// or saved rules that can't be read. A line of its own in a terminal; a script reads it once, on stderr, apart from the
+    /// answers.</summary>
+    internal static bool SayAboutRun(CodeActivity activity)
     {
-        if (Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "  ── " + CodeTrust.LeftOut + " ──")); return; }
-        if (saidLeftOut) return;
-        saidLeftOut = true;
-        Console.Error.WriteLine(CodeTrust.LeftOut);
+        if (activity.Tool is not (CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool)) return false;
+        if (Term.Interactive)
+            foreach (var line in CodeVisible.Wrap("── " + activity.Result + " ──", Math.Max(20, Term.Width - 4))) Term.Line(Term.Paint(Term.Dim, "  " + line));
+        else if (said.Add(activity.Result)) Console.Error.WriteLine(activity.Result);
+        return true;
     }
 }

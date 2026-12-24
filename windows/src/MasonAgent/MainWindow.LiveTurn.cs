@@ -77,6 +77,7 @@ public sealed partial class MainWindow
                         CodeLiveKind.Text => TextRow(item.Id),
                         CodeLiveKind.Ready => ToolRow(null),
                         CodeLiveKind.Steer => SteerRow(item.Text),
+                        _ when item.Note => (CodeNote(item.Label, 11), _ => { }),
                         _ => ToolRow(item.Activity)
                     };
                     LiveStats.RowsCreated++;

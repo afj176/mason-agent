@@ -91,12 +91,6 @@ public static class CodeShells
         CodeShellKind.GitBash => CodeRuleShell.Posix, CodeShellKind.PowerShell => CodeRuleShell.PowerShell,
         CodeShellKind.CommandPrompt => CodeRuleShell.CommandPrompt, _ => CodeRuleShell.Unknown
     };
-    /// <summary>How the saved rules read what is typed into a program: null when it is not a shell.</summary>
-    public static CodeRuleShell? Reads(string executable) => Path.GetFileNameWithoutExtension(executable).ToLowerInvariant() switch
-    {
-        "bash" or "sh" or "zsh" or "dash" or "ksh" or "wsl" => CodeRuleShell.Posix, "powershell" or "pwsh" => CodeRuleShell.PowerShell,
-        "cmd" => CodeRuleShell.CommandPrompt, _ => null
-    };
     public static string Describe(CodeSession session) => "Operating system: Windows. Selected shell: " + Name(Effective(session)) +
         (session.Shell == CodeShellKind.Direct ? ". No shell: run_command runs one program with its arguments, without pipes, redirection or chains. Use list_files for inventory." :
         ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session)):session.ShellExecutable) + ". run_command runs each command line in it: use " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+

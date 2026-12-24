@@ -90,7 +90,7 @@ struct ActivityRow: View {
                 }
                 Text(Activity.label(activity.tool)).fontWeight(.medium)
                 Text(activity.subject).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                if activity.state == .denied { Text("declined").foregroundStyle(Brand.caution) }
+                if activity.state == .denied { Text(activity.refusedBy ?? "declined").foregroundStyle(Brand.caution) }
                 if activity.state == .skipped { Text("Skipped · repeated").foregroundStyle(Brand.caution) }
                 if let note = activity.allowedBy, activity.state != .denied { Text(note).foregroundStyle(.secondary) }
             }
@@ -231,11 +231,9 @@ struct ChoiceCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 PoseImage(pose: .awaitingApproval, height: 28)
-                Label(pending.request.title, systemImage: pending.request.tool == "repeat" ? "arrow.triangle.2.circlepath" : "lock.shield").font(.system(size: Size.ui, weight: .semibold))
+                Label(Visible.text(pending.request.title), systemImage: pending.request.tool == "repeat" ? "arrow.triangle.2.circlepath" : "lock.shield").font(.system(size: Size.ui, weight: .semibold))
             }
-            if !pending.request.detail.isEmpty {
-                Text(pending.request.detail).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(8)
-            }
+            if !pending.request.detail.isEmpty { CommandBox(text: pending.request.detail) }
             HStack {
                 ForEach(Array(pending.request.choices.enumerated()), id: \.offset) { index, choice in
                     if index == pending.request.choices.count - 1 {
@@ -256,23 +254,33 @@ struct ChoiceCard: View {
     }
 }
 
-/// A command in a monospace box: it wraps, and past about eight lines it scrolls instead of growing.
-struct CommandBox: View {
+/// Text in the monospace face, where what would hide or turn a part of it shows as a sign (review-fixes.md §22). It is as
+/// tall as it is up to so many lines; a longer one scrolls in that height, in a card as in a row of a list.
+struct ScrolledText: View {
     let text: String
-    /// About eight lines of the monospace text.
-    static let tallest: CGFloat = 8 * 17 + 16
+    var size = Size.ui
+    var lines = 8
 
     var body: some View {
-        let shown = Text(text).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-        ViewThatFits(in: .vertical) {
-            shown
-            ScrollView(.vertical) { shown }.frame(height: CommandBox.tallest)
-        }
-        .frame(maxWidth: .infinity, maxHeight: CommandBox.tallest, alignment: .topLeading)
-        .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 8))
+        // The hidden copy gives the height; what is read lies over it.
+        words.lineLimit(lines).fixedSize(horizontal: false, vertical: true).hidden()
+            .overlay {
+                ScrollView(.vertical) { words.fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+    }
+
+    private var words: some View {
+        Text(Visible.text(text)).font(.system(size: size, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A command in a monospace box: it wraps, and past eight lines it scrolls instead of growing.
+struct CommandBox: View {
+    let text: String
+
+    var body: some View {
+        ScrolledText(text: text).padding(8).background(Brand.bubble, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -280,10 +288,12 @@ struct ApprovalCard: View {
     @EnvironmentObject var model: AppModel
     let pending: PendingApproval
     @State private var showRule = false
-    @State private var prefix = ""
+    @State private var rule = ""
+    /// Why the text beside "Always allow…" can't be a rule.
+    @State private var problem: String?
 
     var body: some View {
-        let tool = pending.request.tool.replacingOccurrences(of: "_", with: " ")
+        let request = pending.request, tool = request.tool.replacingOccurrences(of: "_", with: " ")
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 PoseImage(pose: .awaitingApproval, height: 28)
@@ -291,14 +301,14 @@ struct ApprovalCard: View {
             }
             // The command as the model wrote it, in a box that wraps and scrolls past about eight lines; the shell and
             // the folder on one small line under it (small-model-harness.md §4).
-            CommandBox(text: pending.request.title)
-            if !pending.request.place.isEmpty {
-                Text(pending.request.place).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+            CommandBox(text: request.title)
+            if !request.place.isEmpty {
+                Text(Visible.line(request.place)).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
-            if !pending.request.detail.isEmpty {
+            if !request.detail.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(pending.request.detail.components(separatedBy: "\n").prefix(200).enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(Visible.lines(request.detail, most: 200).enumerated()), id: \.offset) { _, line in
                             Text(line.isEmpty ? " " : line)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(line.hasPrefix("+") ? Brand.success : line.hasPrefix("-") ? Brand.critical : Color.secondary)
@@ -312,13 +322,22 @@ struct ApprovalCard: View {
                 Button("Allow once") { model.answer(pending, allow: true) }.keyboardShortcut(.defaultAction)
                     .buttonStyle(ShellButtonStyle(primary: true, size: 13))
                 // A command ask also offers every command for the rest of this session (board B).
-                if SessionAllow.isCommand(pending.request.tool) {
+                if SessionAllow.isCommand(request.tool) {
                     Button(SessionAllow.button) { model.answer(pending, allow: true, allCommands: true) }
                         .buttonStyle(ShellButtonStyle(size: 13))
                         .help("Runs this command and every later one in this session without asking. Deny rules still refuse.")
                 }
-                Button("Always allow…") { prefix = ApprovalRules.suggestion(tool: pending.request.tool, subject: pending.request.subject); showRule = true }
-                    .buttonStyle(ShellButtonStyle(size: 13))
+                // Only when a rule could answer the next question like this one.
+                if let offer = request.offer {
+                    if request.tool == "network" {
+                        // A host is kept as it is: one list per project, for commands and for the web tools.
+                        Button("Always for this project") { if let wrong = model.alwaysAllow(pending, offer) { model.notice = wrong } }
+                            .buttonStyle(ShellButtonStyle(size: 13))
+                    } else {
+                        Button("Always allow…") { rule = offer; problem = nil; showRule = true }
+                            .buttonStyle(ShellButtonStyle(size: 13))
+                    }
+                }
                 Spacer()
                 Button("Decline", role: .cancel) { model.answer(pending, allow: false) }.keyboardShortcut(.cancelAction)
                     .buttonStyle(ShellButtonStyle(size: 13))
@@ -331,14 +350,30 @@ struct ApprovalCard: View {
         .popover(isPresented: $showRule) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Always allow \(tool)").font(.system(size: Size.ui, weight: .semibold))
-                TextField("Allow when it starts with", text: $prefix).font(.system(size: Size.ui, design: .monospaced)).frame(width: 340)
-                Text("Saved for this project on this Mac. Rules only skip this question; they never widen the sandbox.")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 340, alignment: .leading)
-                Button("Save Rule and Allow") { showRule = false; model.answer(pending, allow: true, alwaysPrefix: prefix) }
-                    .disabled(prefix.trimmingCharacters(in: .whitespaces).isEmpty)
+                VStack(alignment: .leading, spacing: 4) {
+                    let label = request.ruleWords
+                    Text(label).font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField(label, text: $rule, prompt: Text(request.offer ?? ""))
+                        .labelsHidden().autocorrectionDisabled()
+                        .font(.system(size: Size.ui, design: .monospaced))
+                        .onSubmit(save)
+                        .onChange(of: rule) { _, _ in problem = nil }
+                }
+                if let problem {
+                    Text(problem).font(.system(size: 12)).foregroundStyle(Brand.critical).fixedSize(horizontal: false, vertical: true)
+                }
+                Text(request.ruleNote)
+                    .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Save rule and allow", action: save)
             }
+            .frame(width: 340, alignment: .leading)
             .padding(16)
         }
+    }
+
+    func save() {
+        problem = model.alwaysAllow(pending, rule)
+        if problem == nil { showRule = false }
     }
 }
 

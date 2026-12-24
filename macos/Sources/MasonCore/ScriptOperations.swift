@@ -324,8 +324,10 @@ public enum ScriptOperations {
                         event("tool.result", ["tool": activity.tool, "subject": activity.subject, "state": "\(activity.state)", "result": activity.result])
                     }
                     if case .leftOut = change { leftOut = true; warn(Trust.leftOut) }
+                    if case .rulesUnread(let words) = change { warn(words) }
                 })
-                // The run keeps its session in a journal of its own; what the user trusts is in Mason's data folder.
+                // The run keeps its session in a journal of its own; what the user trusts, and the
+                // project's saved rules, are in Mason's data folder.
                 agent.trustHome = home
                 // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
                 agent.unattended = true

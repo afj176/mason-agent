@@ -5,7 +5,8 @@ import Darwin
 import Glibc
 #endif
 
-/// How the words of a command are read. none: one program with its own word list. unknown: never plain.
+/// How the words of a command are read. none: one program with its own word list. unknown: a shell may read it, or
+/// something else, so it is never plain.
 public enum RuleShell: Equatable, Sendable {
     case none, posix, unknown
 
@@ -153,7 +154,14 @@ public enum CommandRules {
 
     /// What the saved rules say about a command, deny first.
     public static func judge(_ rules: [ApprovalRules.Rule], tool: String, command: RuleCommand, lookups: RuleLookups = .here) -> RuleVerdict {
-        Question(command, lookups).answer(rules, Agent.offeredName(tool))
+        // A shell may read it after all, and find more in it than its plain text shows.
+        if command.shell == .unknown {
+            var typed = command
+            typed.shell = .posix
+            let said = Question(typed, lookups).answer(rules, Agent.offeredName(tool))
+            if said.answer == .deny { return said }
+        }
+        return Question(command, lookups).answer(rules, Agent.offeredName(tool))
     }
 
     /// A rule's words: blanks separate them and quotes of either kind hold one together. The same in every shell.
@@ -185,12 +193,6 @@ public enum CommandRules {
         guard let program = words.first, let last = words.last else { return "Type the start of a command, such as git push." }
         if last == "*" || last == "**" { return "A rule covers every command that starts with it. Leave out the *." }
         return program.unicodeScalars.contains { "*?[$%=".unicodeScalars.contains($0) } ? "Start the rule with a program's name, such as git." : nil
-    }
-
-    /// Whether what is typed into a program started with this command is read by a shell.
-    public static func startsShell(_ command: String) -> Bool {
-        let bytes = WordBytes()
-        return words(command).contains { shells.names(bytes.keep($0)) }
     }
 
     // MARK: words

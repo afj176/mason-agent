@@ -43,6 +43,10 @@ public struct ProjectWorkflows {
         let command = ([workflow.executable] + workflow.arguments).map(quoted).joined(separator: " ")
         return workflow.directory == "." ? command : "cd \(quoted(workflow.directory)) && \(command)"
     }
+    /// The same command as the saved rules read it: the shell only hands on the words, each in quotes.
+    static func asked(_ workflow: Workflow, in project: String) -> RuleCommand {
+        .program([workflow.executable] + workflow.arguments, folder: workflow.directory == "." ? project : project + "/" + workflow.directory, project: project)
+    }
 }
 
 /// One skill as the lists show it: where it came from, whether it is switched on, and whether another skill of the
@@ -559,12 +563,13 @@ extension Agent {
             // A capture step's pictures are saved under design/assets/ and its HTML points at them (design-tools.md §9.2).
             if !result.captures.isEmpty {
                 let before = await projectBefore(workspace)
+                let writes = !readOnly && EditRules.judge(savedRules(session).rules, tool: EditRules.tool, project: session.workspace, files: ["design/assets"]).answer != .deny
                 for capture in result.captures {
-                    let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: !readOnly)
+                    let saved = DesignRender.saveCapture(workspace, html: capture.html, pictures: capture.pictures, write: writes)
                     report += "\n" + DesignRender.capturedLine(capture.selector, elements: capture.elements, pictures: saved.saved) + "\n"
                         + (saved.html.count > 16_000 ? String(saved.html.prefix(16_000)) + "\n[… the rest of the HTML was left out]" : saved.html)
                 }
-                if !readOnly { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session) }
+                if writes { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session) }
             }
             if let picture {
                 if let data = try? Data(contentsOf: picture), !data.isEmpty {
@@ -646,6 +651,7 @@ extension Agent {
         case "apply_edits":
             if readOnly { throw MasonError(AccessLevel.planWrite) }
             guard let path = text("path"), let edits = arguments["edits"] as? [[String: Any]], (1...32).contains(edits.count) else { throw MasonError("apply_edits needs a path and 1 to 32 edits.") }
+            if let said = refused(files: [Agent.scopePath(path, workspace: workspace)], session) { return (.denied, said) }
             guard workspace.exists(path) else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
             let before = try workspace.read(path)
             let key = Agent.scopePath(path, workspace: workspace)
@@ -672,7 +678,7 @@ extension Agent {
             }
             if session.permission == .reviewEdits {
                 let rows = EditRows.of(before: before, after: after, most: 60).joined(separator: "\n")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace)), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: "Edit \(path) (\(edits.count) changes)", detail: rows, subject: path, exact: SameQuestion.edit(path, arguments, workspace: workspace), files: [key]), session: &session)) {
                     return (.denied, "The user declined these edits. Do not retry them; ask what they want instead.")
                 }
             }
@@ -684,7 +690,8 @@ extension Agent {
 
         case "start_job", "run_workflow", "run_command", "start_terminal":
             if readOnly { throw MasonError(AccessLevel.planCommand) }
-            let command: String, title: String, subject: String
+            let command: String, title: String, subject: String, asked: RuleCommand
+            let root = workspace.root.path
             var place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: nil)
             let background = call.name == "start_job" || call.name == "start_terminal"
             // run_command's outside_sandbox and reason come together or not at all (StepOut).
@@ -694,6 +701,9 @@ extension Agent {
             if call.name == "run_workflow" {
                 guard let name = text("name"), let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(text("name") ?? "") in mason.workflows.json.") }
                 command = ProjectWorkflows.commandLine(workflow); title = "Run the workflow \(name): \(command)"; subject = "workflow " + name
+                asked = ProjectWorkflows.asked(workflow, in: root)
+                // A rule for it goes by its name; one that refuses its command holds as well.
+                if let said = refused(ApprovalRequest(tool: call.name, title: title, detail: "", subject: subject), session) { return (.denied, said) }
             } else if call.name == "run_command" {
                 guard let program = text("program"), !program.isEmpty, !program.contains("\0") else { throw MasonError("run_command needs a program.") }
                 guard let given = (arguments["arguments"] ?? [String]()) as? [String], given.count <= 64, !given.contains(where: { $0.contains("\0") }) else { throw MasonError("run_command takes up to 64 text arguments.") }
@@ -703,22 +713,26 @@ extension Agent {
                 command = (directory.isEmpty || directory == "." ? "" : "cd -- " + Shell.quote(directory) + " && ") + "exec " + exact
                 // The title is the program and its arguments as the model gave them; no shell runs them.
                 title = exact; subject = exact
+                asked = .program([program] + given, folder: directory == "." || directory.isEmpty ? root : root + "/" + directory, project: root)
                 place = ApprovalRequest.place(shell: ApprovalRequest.noShell, directory: directory)
             } else {
                 guard let given = text("command"), !given.isEmpty else { throw MasonError("\(call.name) needs a command.") }
                 command = given; title = given; subject = given
+                asked = RuleCommand(given, shell: .of(Shell.path), folder: root, project: root)
                 place = (call.name == "start_terminal" ? "Terminal" : "Background job") + " · " + place
             }
             let same = SameQuestion.command(subject, in: call.name == "run_command" ? text("directory") : nil, workspace: workspace)
+            if let said = refused(asked, session) { return (.denied, said) }
+            let named = call.name == "run_workflow" ? nil : asked
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
                 let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place, exact: same), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place, exact: same, command: named), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
                 let detail = "Runs with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
-                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place, exact: same), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: Agent.offeredName(call.name), title: title, detail: detail, subject: subject, place: place, exact: same, command: named), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
@@ -775,7 +789,11 @@ extension Agent {
         case "terminal_input":
             guard let id = text("id") else { throw MasonError("terminal_input needs the terminal's id.") }
             let eof = (arguments["eof"] as? Bool) ?? ((arguments["eof"] as? String) == "true")
-            return (.completed, try jobs.send(id, text: text("text") ?? "", eof: eof))
+            let line = text("text") ?? ""
+            // A typed line is a command like any other. What reads it is not known: the terminal's program may have started
+            // another.
+            if !line.isEmpty, let said = refused(RuleCommand(line, shell: .unknown, folder: workspace.root.path, project: workspace.root.path), session) { return (.denied, said) }
+            return (.completed, try jobs.send(id, text: line, eof: eof))
 
         case "read_documentation":
             return (.completed, Bundles.read(text("query") ?? "", home: home, workspace: workspace))

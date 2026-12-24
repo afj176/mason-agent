@@ -118,8 +118,9 @@ public static class CodeNetworkSettings
         var said = "This session: " + Describe(session.Network);
         if (session.Network != CodeNetworkMode.Off) said += " An answer lasts for that request; Always keeps a host for this project.";
         said += "\nThe computer's setting is " + Name(Computer(root)) + ".";
-        var allowed = AlwaysAllowed(root, session.Workspace);
+        var allowed = AlwaysAllowed(root, CodeApprovalRules.Home(session));
         if (allowed.Count > 0) said += "\nAlways allowed in this project: " + string.Join(", ", allowed);
+        if (CodeApprovalRules.Read(root, CodeApprovalRules.Home(session)).Problem is { } problem) said += "\n" + problem;
         return said;
     }
 
