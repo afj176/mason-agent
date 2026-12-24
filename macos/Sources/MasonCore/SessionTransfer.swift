@@ -103,7 +103,7 @@ public enum SessionTransfer {
         target.title = source.title + " · imported"
         target.messages = source.messages
         target.activities = source.activities
-        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.unread = nil; turn.undone = false; turn.undoNumber = nil; return turn }
+        target.turns = source.turns.map { var turn = $0; turn.changes = []; turn.unread = nil; turn.commitStart = nil; turn.undone = false; turn.undoNumber = nil; return turn }
         target.askOnly = source.askOnly
         target.agent = source.agent
         target.archived = source.archived

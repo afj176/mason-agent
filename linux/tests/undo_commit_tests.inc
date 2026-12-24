@@ -471,10 +471,34 @@ static void test_commit_holds_every_file() {
         });
     });
     if (done.joinable()) done.join();
-    expect(busy.said == "Committed 1 file." && busy.commits() == "The files are ready now | start" && busy.run("git status --porcelain").empty(), "the index follows as soon as it is free: " + busy.said + " · " + busy.run("git status --porcelain"));
+    expect(busy.said == "Committed 1 file." && finished_note(busy.session) == busy.said && busy.commits() == "The files are ready now | start" && busy.run("git status --porcelain").empty(),
+           "the index follows as soon as it is free: " + finished_note(busy.session) + " · " + busy.run("git status --porcelain"));
     start(stale);
     stale.ask(edit, [&] { stale.write(".git/index.lock", ""); });
-    expect(stale.said == "Committed 1 file." && stale.commits() == "The files are ready now | start", "a commit that was made is said to be made: " + stale.said);
+    expect(finished_note(stale.session) == "Committed 1 file. Another Git program was busy, so Git lists them as changed until you run git reset." && stale.commits() == "The files are ready now | start",
+           "a commit that was made is said to be made: " + finished_note(stale.session));
+
+    // The setting for every session holds for a helper's session too. What it did is in the run's one commit.
+    Repository helped;
+    start(helped);
+    helped.session.commit_after_run.reset();
+    keep::Defaults chosen = keep::defaults(helped.box.home);
+    chosen.commit = true;
+    keep::save_defaults(helped.box.home, chosen);
+    helped.ask({call("delegate_task", {{"task", "Change a.txt."}, {"files", {"a.txt"}}}), call("read_file", {{"path", "a.txt"}}), call("edit_file", {{"path", "a.txt"}, {"old_text", "one"}, {"new_text", "ONE"}}), say("Changed."), line("echo made > made.txt")});
+    expect(helped.said == "Committed 2 files." && finished_note(helped.session) == helped.said && helped.commits() == "The files are ready now | start" && held(helped) == "M a.txt\nA made.txt", "a run with a helper is one commit: " + helped.said + " " + helped.commits() + " " + held(helped));
+
+    // The words stay with the session, after the ones about the project's check, which has a place of its own.
+    Session told = session_from_json(json::parse(to_json(stale.session).dump()));
+    expect(finished_note(told) == finished_note(stale.session), "they are saved");
+    told.verification = "Project verification passed";
+    told.detail = told.verification + " Couldn't commit: no \x1b[2Kname";
+    expect(finished_note(told) == "Couldn't commit: no ␛[2Kname", "only what the check doesn't say: " + finished_note(told));
+    told.detail = told.verification;
+    expect(finished_note(told).empty(), "a run without a commit has nothing to add");
+    told.detail = "Stopped. Completed edits are kept.";
+    told.state = "Stopped";
+    expect(finished_note(told).empty(), "nor has one that did not finish");
 }
 
 /// Sessions an earlier version saved, and lists that were cut off.

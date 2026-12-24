@@ -62,7 +62,7 @@ public static class CodeSessionTransfer
         var s = exported.Session;
         target.Title = s.Title + " · imported";
         target.Messages = s.Messages; target.Activities = s.Activities; target.Caught = s.Caught; target.Changes = [];
-        target.Turns = s.Turns.Select(t => { t.SnapshotBefore = t.SnapshotAfter = t.VerifiedSnapshot = null; t.Edits = []; return t; }).ToList();
+        target.Turns = s.Turns.Select(t => { t.SnapshotBefore = t.SnapshotAfter = t.VerifiedSnapshot = null; t.CommitStart = null; t.Edits = []; return t; }).ToList();
         target.Mode = s.Mode; target.Reasoning = s.Reasoning; target.Agent = s.Agent;
         target.Detail = "Imported " + (exported.Sanitized ? "a sanitized" : "a") + " session from " + exported.At.ToLocalTime().ToString("g") + ". File history and undo stay with the original.";
         store.Save(target);

@@ -1145,13 +1145,18 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         if (session.turns.size() > turns_before || (resuming_ && !session.turns.empty())) {
             Turn& ran = session.turns.back();
             ran.finished = now_iso();
-            // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed.
-            if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, rules_home_)) {
+            // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed. What a
+            // helper changed belongs to the run it works for.
+            if (depth_ == 0 && !ran.changes.empty() && session.state == "Completed" && keep::commits(session, rules_home_)) {
                 std::optional<std::set<std::string>> dirty;
                 if (initial) dirty.emplace();
                 if (initial) for (const auto& file : initial->files) dirty->insert(file.path);
                 const std::string message = !commit_allowed_ || is_cancelled(cancel) ? "Automatic commit skipped" : keep::commit(session, store_.home(), ran, dirty).message;
-                if (!message.empty()) emit_({AgentEvent::Kind::Status, message, {}});
+                if (!message.empty()) {
+                    // The activity line goes when the run ends; the session keeps the words (finished_note).
+                    session.detail += (session.detail.empty() ? "" : " ") + message;
+                    emit_({AgentEvent::Kind::Status, message, {}});
+                }
             }
             store_.save(session);
         }

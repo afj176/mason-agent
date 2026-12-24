@@ -384,6 +384,10 @@ Session session_from_json(const json& value);
 /// Adds what a step did to a file to the session's latest request.
 void add_change(Session& session, FileChange change);
 
+/// What a finished request has to say besides its check, on one line: what became of "Also commit after each run", for
+/// one. Empty when there is nothing, and for a request that ended in another way.
+std::string finished_note(const Session& session);
+
 /// What the user changed in a session, to be made in another copy of it (session_changes.hpp).
 using SessionChange = std::vector<std::function<void(Session&)>>;
 

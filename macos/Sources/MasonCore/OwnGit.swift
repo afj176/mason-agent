@@ -235,8 +235,10 @@ struct OwnGit {
         let running = process.processIdentifier
         let stop: @Sendable () -> Void = {
             guard !ended.hasFired else { return }
-            // First asked to end, so that Git takes its lock files with it.
+            // First asked to end, so that Git takes its lock files with it. Nobody would find a hook of the user's any more once
+            // the Git that started it is gone, so it is looked for before that.
             let tree = ProcessTree(root: running)
+            tree.scan()
             kill(running, SIGTERM)
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if !ended.hasFired { tree.killAll(); kill(running, SIGKILL) } }
         }

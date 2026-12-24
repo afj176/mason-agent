@@ -291,45 +291,34 @@ public static class CodeChangeDecisions
     }
 
     /// <summary>"Also commit after each run" (agent-loop.md §10): one local commit on the current branch of the files this run
-    /// changed and the user has not undone, in Mason's versions, so edits the user made meanwhile stay out of it. The commit
-    /// is made with a private index holding HEAD plus those files, and with the user's own Git settings (signing included).
+    /// changed and the user has not undone, in Mason's versions, so edits the user made meanwhile stay out of it. A file that
+    /// held other uncommitted changes before stays out whole (<see cref="CodeCommitStart"/>). <paramref name="held"/> says why this
+    /// run may not be committed, whatever it changed. The commit is made with a private
+    /// index holding HEAD plus those files, and with the user's own Git settings (signing and hooks included).
     /// Returns a plain sentence, or null when there was nothing to commit.</summary>
     public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct, string? settingsRoot = null,
-        IReadOnlyDictionary<string, (string? From, string? To)>? commandFiles = null, IReadOnlySet<string>? commandLast = null)
+        IReadOnlyDictionary<string, (string? From, string? To)>? commandFiles = null, IReadOnlySet<string>? commandLast = null, string? held = null)
     {
         var scope = new CodeWorkspace(session.Workspace);
-        var paths = RunPaths(session, request, settingsRoot == null ? null : commandFiles);
-        var edited = paths.Where(path => commandLast?.Contains(path) != true &&
-            request.Edits.Any(e => e.Path.Equals(path, StringComparison.OrdinalIgnoreCase))).ToArray();
-        // Files the run's commands changed (agent-loop.md §10), in the version the last command left, beyond the files Mason's
-        // own tools edited. A file the user edited meanwhile, outside any command, is not among them.
-        var byCommands = settingsRoot == null || commandFiles == null ? [] : commandFiles
-            .Where(f => paths.Contains(f.Key, StringComparer.OrdinalIgnoreCase) && !edited.Contains(f.Key, StringComparer.OrdinalIgnoreCase))
-            .Select(f => new SnapshotChange(f.Key, f.Value.From, f.Value.To, false)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
-        if (paths.Length == 0) return null;
+        var files = CodeCommitStart.Files(settingsRoot, session, request, commandFiles, commandLast);
+        if (files.Count == 0) return null;
         // The project can be a folder inside the repository. Git runs at the top, where its names for files begin.
-        string top, folder;
-        try
-        {
-            var said = (await CodeOwnGit.Ask(scope.Root, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-cdup", "--show-toplevel"], ct, raw: true)).Split('\n');
-            if (said.Length < 4 || said[0].Trim() != "true") return NoRepository;
-            // A drive letter can stand for a folder inside the repository, and then the way up ends below the top; but a Git from
-            // another toolset names the top in a way Windows doesn't know ("/c/work").
-            (folder, top) = (said[1], Path.TrimEndingDirectorySeparator(Path.IsPathFullyQualified(said[3]) ? Path.GetFullPath(said[3]) : Path.GetFullPath(Path.Combine(scope.Root, said[2]))));
-        }
-        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return NoRepository; }
+        if (await Task.Run(() => CodeOwnGit.Place(scope.Root, ct), ct) is not var (top, folder)) return NoRepository;
         // What the current commit already has needs no other: the model may have committed its work itself, or moved to
         // another commit (docs/design/review-fixes.md §3). Ignored files are not Git's either.
-        var open = await Task.Run(() => CodeSnapshotGit.Dirty(top, folder, ct), ct);
-        edited = edited.Where(open.Contains).ToArray();
-        byCommands.RemoveAll(f => !open.Contains(f.Path));
-        if (edited.Length + byCommands.Count == 0) return null;
+        string? head = null;
+        var open = await Task.Run(() => CodeSnapshotGit.Dirty(top, folder, out head, ct), ct);
+        files.RemoveAll(f => !open.Contains(f.Path));
+        if (files.Count == 0) return null;
+        if (held != null) return held;
+        // What somebody else changed is not the run's to commit.
+        if (request.CommitStart is not { Others: not null } start) return "Not committed: Git couldn't say which files had other changes.";
+        var apart = await Task.Run(() => start.Apart(files.Select(f => f.Path), () => TakenIn(top, folder, start.Head, head, ct)), ct);
+        var named = files.Where(f => apart.Contains(f.Path)).Select(f => f.Path).ToArray();
+        files.RemoveAll(f => apart.Contains(f.Path));
+        if (files.Count == 0) return "Not committed: " + CodeCommitStart.Names(named) + " had other uncommitted changes.";
         if (CodeOwnGit.MidMerge(top)) return "Not committed: a merge or rebase is not finished yet.";
         if (await CodeOwnGit.Busy(top)) return "Not committed: another Git program is working in this repository.";
-        // The run's version of each file: its hash (null: no file), and its content for when the file is another by now.
-        var versions = edited.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase)))
-            .Select(c => (c.Path, Hash: CodeOwnVersions.Left(c), Content: (Func<byte[]>)(() => Written(c))))
-            .Concat(byCommands.Select(f => (f.Path, Hash: f.To, Content: (Func<byte[]>)(() => CodeSnapshots.Content(settingsRoot!, session.Workspace, f.To!))))).ToArray();
         int requestAt = session.Turns.IndexOf(request);
         var answer = session.Turns.Skip(requestAt + 1).LastOrDefault(t => t.Role == "assistant" && t.Text.Trim().Length > 0)?.Text ?? "";
         string[] committed;
@@ -343,7 +332,7 @@ public static class CodeChangeDecisions
             catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { hasHead = false; }
             if (hasHead) await Git(["read-tree", "HEAD"]);
             var gone = new List<string>(); var asIs = new List<(string Name, string? Bit)>(); var other = new List<string>();
-            foreach (var (path, hash, content) in versions)
+            foreach (var (path, hash, content) in files)
             {
                 var names = open[path].ToArray();
                 var file = hash == null ? null : names.LastOrDefault(n => n.InIndex != null) ?? names[^1];
@@ -382,59 +371,52 @@ public static class CodeChangeDecisions
         for (int tries = 0; tries < 3 && behind.Length > 0; tries++)
             try { await CodeOwnGit.Ask(top, ["reset", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, List(committed), seconds: 90); behind = ""; }
             catch (Exception e) when (e is InvalidDataException or IOException) { await CodeOwnGit.Busy(top); }
-        foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null)) change.Decision = Kept;
-        return (committed.Length == 1 ? "Committed 1 file." : $"Committed {committed.Length} files.") + behind;
+        foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null && !apart.Contains(c.Path))) change.Decision = Kept;
+        string without = named.Length == 0 ? "" : " " + CodeCommitStart.Names(named) + (named.Length == 1 ? " stays out: it" : " stay out: they") + " had other uncommitted changes.";
+        return (committed.Length == 1 ? "Committed 1 file." : $"Committed {committed.Length} files.") + without + behind;
+    }
+
+    /// <summary>The project's files in the commits that were added since the run began, on top of the one that was current then.</summary>
+    static IEnumerable<string> TakenIn(string top, string folder, string? began, string? head, CancellationToken ct)
+    {
+        if (head == null || head == began) return [];
+        var programs = CodeOwnGit.Programs(top, ct);
+        if (began != null && CodeOwnGit.Run(top, programs, ["merge-base", "--is-ancestor", began, head], ct: ct).Code != 0) return [];
+        var said = CodeOwnGit.Run(top, programs, began == null ? ["ls-tree", "-r", "-z", "--name-only", head] : ["diff-tree", "-r", "-z", "--name-only", "--no-renames", began, head], ct: ct);
+        return said.Code != 0 ? [] : said.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(name => name.StartsWith(folder, StringComparison.OrdinalIgnoreCase)).Select(name => name[folder.Length..]);
     }
 
     const string NoRepository = "Not committed: this project isn't a Git repository.", Plain = "100644", Runs = "100755";
 
     /// <summary>What Mason last wrote to a file, byte for byte.</summary>
-    static byte[] Written(CodeChange change)
+    internal static byte[] Written(CodeChange change)
     {
         var marked = CodeWorkspace.TextBytes(change.After, bom: true);
         return CodeProtocol.Hash(marked) == change.AfterHash ? marked : CodeWorkspace.TextBytes(change.After, bom: false);
     }
 
-    internal static bool MatchesRun(CodeWorkspace scope, CodeSession session, CodeTurn request,
+    /// <summary>Whether every file the commit would hold is on disk as the run left it. One with somebody else's changes stays out of it.</summary>
+    internal static bool MatchesRun(CodeWorkspace scope, string settingsRoot, CodeSession session, CodeTurn request,
         IReadOnlyDictionary<string, (string? From, string? To)> commands, IReadOnlySet<string> commandLast)
     {
         try
         {
-            foreach (string path in RunPaths(session, request, commands))
+            foreach (var file in CodeCommitStart.Files(settingsRoot, session, request, commands, commandLast).Where(f => request.CommitStart?.Holds(f.Path) != true))
             {
-                string? expected;
-                if (commandLast.Contains(path)) expected = commands[path].To;
-                else
-                {
-                    var edit = session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
-                    if (edit == null) return false;
-                    expected = CodeOwnVersions.Left(edit);
-                }
-                string full = scope.Resolve(path);
-                if (expected == null)
+                string full = scope.Resolve(file.Path);
+                if (file.Hash == null)
                 {
                     if (File.Exists(full) || Directory.Exists(full)) return false;
                     continue;
                 }
                 using var stream = File.OpenRead(full);
-                if (!expected.Equals(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(stream)), StringComparison.Ordinal))
+                if (!file.Hash.Equals(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(stream)), StringComparison.Ordinal))
                     return false;
             }
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
         { return false; }
-    }
-
-    // Review and automatic commit must agree about files written by commands as well as edits.
-    internal static string[] RunPaths(CodeSession session, CodeTurn request,
-        IReadOnlyDictionary<string, (string? From, string? To)>? commands)
-    {
-        var edited = request.Edits.Select(e => e.Path).Where(path =>
-            session.Changes.Any(c => !c.Restored && c.Path.Equals(path, StringComparison.OrdinalIgnoreCase)));
-        var generated = commands?.Where(f => f.Value.From != f.Value.To)
-            .Select(f => f.Key).Order(StringComparer.OrdinalIgnoreCase) ?? Enumerable.Empty<string>();
-        return edited.Union(generated, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     /// <summary>The commit message (agent-loop.md §10), the same on every platform: the first sentence of the run's answer

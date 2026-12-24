@@ -120,7 +120,7 @@ final class RunCommitsTests: XCTestCase {
         await open.run("Change them", [shell("echo more >> a.txt; echo more >> b.txt; git commit -q -m 'by the model' -- a.txt; echo again >> a.txt")])
         XCTAssertEqual(try open.commits(), [ready, "by the model", "start"]); XCTAssertEqual(try inHead(open), ["a.txt"])
         XCTAssertEqual(try open.git("show", "HEAD:a.txt"), "one\nmine\nmore\nagain"); XCTAssertEqual(try open.git("status", "--porcelain"), "MM b.txt")
-        XCTAssertTrue(open.said.contains("Skipped files with pre-existing or unknown Git changes"), "\(open.said)")
+        XCTAssertEqual(open.session.detail, "Committed 1 file. b.txt stays out: it had other uncommitted changes.")
     }
 
     func testWhatElseIsStagedStaysStaged() async throws {

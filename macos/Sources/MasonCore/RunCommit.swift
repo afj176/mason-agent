@@ -1,49 +1,46 @@
 import Foundation
 
 /// "Also commit after each run" (agent-loop.md §10, docs/design/review-fixes.md §3): one commit of the files that a run
-/// changed and that are still as it left them, on top of the commit that is current when the run ends. The model may have
-/// committed some of its work itself, or gone to another branch. The commit is made from a private index that holds the
-/// current commit and those files, so whatever else is staged stays staged and out of it.
+/// changed, as it left them, on top of the commit that is current when the run ends. The model may have committed some of its
+/// work itself, or gone to another branch. A file with other uncommitted changes stays out whole (CommitStart). The commit is
+/// made from a private index that holds the current commit and those files, so whatever else is staged stays staged and out of it.
 struct RunCommit {
-    private let root: URL
-    /// The files that had changes of the user's own when the run began, with Git's two letters for each; nil when Git could not say.
-    private let open: [String: String]?
-    /// The commit that was current then; nil when there was none.
-    private let began: String?
+    let root: URL
+    private let workspace: Workspace
+    private let blobs: BlobStore
 
-    init(_ workspace: Workspace) async {
-        root = workspace.root
-        guard RunCommit.isRepository(root) else { open = [:]; began = nil; return }
-        let git = try? await OwnGit(root), files = try? await git?.open().files
-        open = files.map { Dictionary($0.map { ($0.path, $0.code) }) { first, _ in first } }
-        began = try? await git?.head()
-    }
+    init(_ workspace: Workspace, home: URL) { root = workspace.root; self.workspace = workspace; blobs = BlobStore(home: home) }
 
-    private static func isRepository(_ root: URL) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) }
+    static func isRepository(_ root: URL) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) }
 
-    /// Makes the commit and returns a sentence about it, or nil when nothing is left to commit. `say` hears what stays out.
-    func finish(_ turn: Turn, workspace: Workspace, say: (String) -> Void) async throws -> String? {
-        let kept = Keeping.stillAsRunLeft(turn, workspace: workspace)
-        if !kept.skipped.isEmpty { say("Not committed, changed since the run: " + kept.skipped.joined(separator: ", ")) }
-        guard !kept.paths.isEmpty else { return nil }
-        guard RunCommit.isRepository(root) else { throw MasonError("Not committed: this project is not a Git repository.") }
+    /// Makes the commit of the last request and returns what to say about it, or nil when nothing was left to commit. `held` is
+    /// why this run may not be committed, whatever it changed.
+    func finish(_ session: inout Session, held: String?) async throws -> String? {
+        let at = session.turns.count - 1
+        guard session.turns[at].changes.contains(where: \.isLeft) else { return nil }
+        guard RunCommit.isRepository(root) else { return "Not committed: this project isn't a Git repository." }
         let git = try await OwnGit(root)
+        await look(&session)
         // What the current commit already has needs no other, and an ignored file is not Git's. The names are Git's own.
         let ignoresCase = FileManager.default.fileExists(atPath: root.appendingPathComponent(".GIT").path)
         func known(_ path: String) -> String { ignoresCase ? path.lowercased() : path }
-        let changed = Set(kept.paths.map(known))
-        var paths = try await git.open().files.map(\.path).filter { changed.contains(known($0)) }
-        // The user's own open edits stay out, unless a commit of the run took them in: then they are in it already.
-        if let open {
-            let taken = paths.contains { open[$0] != nil } ? try await committedByTheRun(git) : []
-            let before = paths.count
-            paths.removeAll { path in open[path].map { code in !taken.contains(path) || (code != "??" && !code.contains(" ")) } ?? false }
-            if paths.count < before { say("Skipped files with pre-existing or unknown Git changes") }
-        } else if !paths.isEmpty {
-            say("Skipped files with pre-existing or unknown Git changes"); return nil
+        let turn = session.turns[at], changes = Dictionary(turn.changes.filter(\.isLeft).map { (known($0.path), $0) }) { $1 }
+        let open = try await git.open().files.compactMap { file in changes[known(file.path)].map { (file: file, change: $0) } }
+        guard !open.isEmpty else { return nil }
+        if let held { return held }
+        guard turn.commitStart?.others != nil else { return "Not committed: Git couldn't say which files had other changes." }
+        let others = try await others(session, at, git), changed = Set(Keeping.stillAsRunLeft(turn, workspace: workspace).skipped)
+        var paths: [String] = [], since: [(path: String, change: FileChange)] = [], stay = Set<String>()
+        for (file, change) in open {
+            if others.contains(change.path) { stay.insert(file.path) }
+            else if !changed.contains(change.path) { paths.append(file.path) }
+            // You have saved it since: Mason's version is committed and yours stays open. What you have staged of it would go.
+            else if file.code == "??" || file.code.hasPrefix(" "), change.deleted || (try? change.afterBytes(blobs)) != nil { since.append((file.path, change)) }
+            else { stay.insert(file.path) }
         }
-        guard !paths.isEmpty else { return nil }
-        guard !git.isMidMerge else { throw MasonError("Not committed: a merge or rebase is not finished yet.") }
+        let named = RunCommit.names(stay.sorted())
+        guard !paths.isEmpty || !since.isEmpty else { return "Not committed: \(named) had other uncommitted changes." }
+        guard !git.isMidMerge else { return "Not committed: a merge or rebase is not finished yet." }
 
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("mason-index-" + UUID().uuidString)
         defer { for file in [index.path, index.path + ".lock"] { try? FileManager.default.removeItem(atPath: file) } }
@@ -53,11 +50,33 @@ struct RunCommit {
             try await git.ask(["read-tree", "--reset", "HEAD"], index: index.path)
         }
         try await git.stage(paths, index: index.path, use: .add)
+        try await stage(since, git, index: index.path)
         let staged = try await git.names(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"], index: index.path)
-        guard !staged.isEmpty else { return nil }
+        guard !staged.isEmpty else { return stay.isEmpty ? nil : "Not committed: \(named) had other uncommitted changes." }
         try await git.ask(["commit", "--quiet", "-m", Keeping.commitMessage(answer: turn.answer, request: turn.request, paths: staged)], index: index.path, use: .commit)
-        let said = "Committed \(staged.count) \(staged.count == 1 ? "file" : "files")."
-        return await follow(staged, git) ? said : said + " Another Git program was busy, so Git lists them as changed until you run git reset."
+        var said = "Committed \(staged.count) \(staged.count == 1 ? "file" : "files")."
+        if !(await follow(staged, git)) { said += " Another Git program was busy, so Git lists them as changed until you run git reset." }
+        if !stay.isEmpty { said += " \(named) \(stay.count == 1 ? "stays out: it" : "stay out: they") had other uncommitted changes." }
+        return said
+    }
+
+    /// Puts files into the index as the run left them, although they are something else in the folder by now. Git stores them by
+    /// its own rules for the file, and one that it knows can be run as before.
+    private func stage(_ files: [(path: String, change: FileChange)], _ git: OwnGit, index: String) async throws {
+        let gone = files.filter(\.change.deleted).map(\.path)
+        if !gone.isEmpty { try await git.ask(["rm", "--cached", "--quiet", "--ignore-unmatch"] + OwnGit.fromInput, input: OwnGit.list(gone), index: index, use: .add) }
+        guard gone.count < files.count else { return }
+        let folder = try await git.line(["rev-parse", "--show-prefix"])
+        var entries = ""
+        for (path, change) in files where !change.deleted {
+            guard let content = try change.afterBytes(blobs) else { continue }
+            // "100755", its id and 0, a tab, the name.
+            let kept = try await git.ask(["ls-files", "--stage", "-z", "--", path], index: index).text
+            let id = try await git.ask(["hash-object", "-w", "--stdin", "--path=" + path], input: content, index: index, use: .add).text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canRun = OwnGit.isRegular(root.appendingPathComponent(path)) ? workspace.isExecutable(path) : change.executable == true
+            entries += (kept.hasPrefix("100") ? String(kept.prefix(6)) : canRun ? "100755" : "100644") + " " + id + "\t" + folder + path + "\0"
+        }
+        try await git.ask(["update-index", "-z", "--index-info"], input: Data(entries.utf8), index: index)
     }
 
     /// The user's index follows the new commit for these files only. Another Git program may hold it for a moment; the commit
@@ -78,13 +97,5 @@ struct RunCommit {
         guard let time = (try? files.attributesOfItem(atPath: index.path))?[.modificationDate] as? Date, (try? files.copyItem(at: index, to: copy)) != nil else { return }
         do { try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: time.timeIntervalSince1970.rounded(.down))], ofItemAtPath: copy.path) }
         catch { try? files.removeItem(at: copy) }
-    }
-
-    /// The files in the commits that were added on top of the one the run began with.
-    private func committedByTheRun(_ git: OwnGit) async throws -> Set<String> {
-        guard let head = try await git.head(), head != began else { return [] }
-        guard let began else { return Set(try await git.names(["ls-tree", "-r", "-z", "--name-only", head])) }
-        guard try await git.run(["merge-base", "--is-ancestor", began, head]).code == 0 else { return [] }
-        return Set(try await git.names(["diff-tree", "-r", "-z", "--name-only", "--no-renames", began, head]))
     }
 }

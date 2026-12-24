@@ -38,6 +38,8 @@ public sealed class CodeTurn
     public Guid? SnapshotAfter {get;set;}
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? VerifiedSnapshot { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? CommandPaths { get; set; }
+    /// <summary>What there was to commit when the request began; only with "Also commit after each run".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public CodeCommitStart? CommitStart { get; set; }
     [JsonIgnore] public string CommandSummary => CommandPaths is not { Length: > 0 } paths ? "" :
         "Changed by commands · " + string.Join(", ", paths.Take(5)) + (paths.Length > 5 ? $" and {paths.Length - 5} more" : "");
     public bool Undone {get;set;}
@@ -298,7 +300,11 @@ public sealed class CodeSession : IJsonOnDeserialized
     public CodeRunEnding? Ending { get; set; }
     [JsonIgnore] public string? SaveWarning { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Verification { get; set; }
-    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification }.Where(s => !string.IsNullOrEmpty(s)));
+    [JsonIgnore] public string RunStatus => string.Join(" · ", new[] { SaveWarning, Verification, CommitSaid }.Where(s => !string.IsNullOrEmpty(s)));
+    /// <summary>What became of "Also commit after each run" in the latest request: how many files the commit holds and what stays out, or
+    /// why there is none. Null when there is nothing to say.</summary>
+    [JsonIgnore] public string? CommitSaid => Turns.LastOrDefault(t => t.Role == "user") is not { } request ? null
+        : Activities.Skip(request.FirstActivity).LastOrDefault(a => a.Tool == CodeCommitStart.Tool && a.State is not ("Pending" or "Running"))?.Result;
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
     public List<CodeTurn> Turns { get; set; } = [];
     public List<CodeMessage> Messages { get; set; } = [];

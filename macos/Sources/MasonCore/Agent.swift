@@ -978,7 +978,7 @@ public final class Agent {
         var invalidJSON = false
         var verified = false
         let autoCommit = helperScope == nil && session.commitAfterRun == true && session.background == nil
-        let commit = autoCommit ? await RunCommit(workspace) : nil
+        let commit = autoCommit ? RunCommit(workspace, home: home) : nil, commitStart = await commit?.begin(&session, resuming: resuming)
         var checked: Snapshot.Files?
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
         let comments = resuming ? [] : session.comments ?? []
@@ -1126,6 +1126,7 @@ public final class Agent {
             started.skills = builtin.isEmpty ? nil : builtin
             let design = comments.filter(\.isDesign)
             started.answering = design.isEmpty ? nil : design
+            started.commitStart = commitStart
             session.turns.append(started)
         }
         if leftOut { sayLeftOut(&session) }
@@ -1441,7 +1442,7 @@ public final class Agent {
                     if let checked, !invalidJSON {
                         let final = Snapshot.capture(workspace)
                         if final.complete, gates() == required, Snapshot.changes(from: checked, to: final.entries).isEmpty,
-                           let turn = session.turns.last, Keeping.stillAsRunLeft(turn, workspace: workspace).skipped.isEmpty {
+                           let turn = session.turns.last, Keeping.stillAsRunLeft(turn, workspace: workspace).skipped.allSatisfy({ turn.commitStart?.holds($0) == true }) {
                             verified = true
                             session.verification = "Project verification passed"
                         }
@@ -1558,6 +1559,7 @@ public final class Agent {
                     session.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(result, tool: call.name, window: window), toolCallId: call.id))
                     // A call that was refused, did not parse, needs the user or was declined ends the batch: the calls
                     // after it in the same response are answered as not run (harness-speed.md §2).
+                    if !readOnly { await commit?.look(&session) }
                     let endsBatch = batchStop || state == .denied || pendingAsk != nil
                     if endsBatch {
                         for rest in reply.toolCalls.dropFirst(index + 1) {
@@ -1635,27 +1637,19 @@ public final class Agent {
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
         session.seenFiles = Agent.seenHashes(seen)
-        // Also commit after each run: what this run changed and still has, in the project's Git repository.
-        let wantsCommit = autoCommit
-            && session.turns.count > turnsBefore && session.turns.last?.changes.isEmpty == false
-        let canCommit = session.state == "Completed" && !Task.isCancelled && !invalidJSON
-            && (verified || (session.verification == nil && required?.isEmpty == true && gates() == required))
-        if wantsCommit && !canCommit { emit(.status("Automatic commit skipped")) }
+        // A commit after the run waits for the project's own check, when there is one.
+        let isChecked = verified || (session.verification == nil && required?.isEmpty == true && gates() == required)
         if let status = session.verification {
             session.detail = [session.detail, status].filter { !$0.isEmpty }.joined(separator: " ")
             emit(.status(status))
         }
-        if wantsCommit && canCommit,
-           let turn = session.turns.last, Agent.keptFiles(turn) > 0 {
-            do {
-                if let said = try await commit?.finish(turn, workspace: workspace, say: { emit(.status($0)) }) {
-                    session.detail = session.detail.isEmpty ? said : session.detail + " " + said
-                    emit(.status(said))
-                }
-            } catch {
-                let said = (error as? MasonError)?.description ?? error.localizedDescription
-                session.detail = session.detail.isEmpty ? said : session.detail + " " + said
-            }
+        // The status line goes when the run ends, so the session keeps the words (Session.finishedNote). A request that ended in
+        // another way says why it did.
+        if let commit, session.state == "Completed", session.turns.count > turnsBefore {
+            let held = isChecked && !invalidJSON ? nil : RunCommit.unchecked(invalidJSON: invalidJSON, verification: session.verification)
+            let said = await commit.words(&session, held: held) { withInbox { expired } ? "Couldn't commit: the request reached its time limit." : "Not committed: you stopped the run." }
+            session.detail = [session.detail, said].filter { !$0.isEmpty }.joined(separator: " ")
+            if !said.isEmpty { emit(.status(said)) }
         }
         persist(session)
         // The model's track record learns from every run.

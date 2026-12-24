@@ -17,7 +17,8 @@ internal enum GitUse
     /// <summary>Adding files for a commit the user asked for. The filters run, as with the user's own "git add":
     /// without them a Git LFS file would be committed whole and an encrypted file in plain text.</summary>
     Add,
-    /// <summary>A commit the user asked for. It is signed when they sign their commits, by a program of their own choice.</summary>
+    /// <summary>A commit the user asked for. It is signed when they sign their commits, and the hooks they set up for all their
+    /// repositories run; the programs for both are theirs, never the repository's.</summary>
     Commit,
     /// <summary>A push the user asked for: it may reach the network, and is signed like a commit.</summary>
     Push
@@ -33,8 +34,9 @@ internal enum GitUse
 /// </summary>
 internal static class CodeOwnGit
 {
-    static readonly string[] Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-        "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+    static readonly string[] Always = ["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"],
+        // A commit's hooks inherit what is set here, so theirs is only what concerns the commit.
+        Fixed = ["--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=NUL", "-c", "submodule.recurse=false", .. Always];
     const string Probe = "mason.environment";
 
     /// <summary>The filters and hooks set up in the configuration (the repository's, the user's and the system's, with
@@ -52,28 +54,44 @@ internal static class CodeOwnGit
 
     /// <summary>Runs Git in <paramref name="root"/> with the programs <see cref="Programs"/> named switched off.</summary>
     internal static OwnGitResult Run(string root, string[] programs, IEnumerable<string> args, byte[]? input = null, string? index = null,
-        GitUse use = GitUse.Look, int seconds = 60, long limit = long.MaxValue, CancellationToken ct = default) =>
-        Start(root, programs, use is GitUse.Commit or GitUse.Push ? Signing(root, ct).Concat(args) : args, input, index, use, seconds, limit, ct, null);
-
-    /// <summary>The programs that sign, for a call that may sign. Whether to sign and with which key can be the repository's
-    /// choice, but a program its configuration names does not run: the user's own does, or Git's when they set none.</summary>
-    internal static string[] Signing(string root, CancellationToken ct = default)
+        GitUse use = GitUse.Look, int seconds = 60, long limit = long.MaxValue, CancellationToken ct = default)
     {
-        var said = Start(root, [], ["config", "--show-scope", "--null", "--get-regexp", @"^gpg\.(.+\.)?(program|defaultkeycommand)$"], null, null, GitUse.Look, 30, long.MaxValue, ct, null);
+        if (use is not (GitUse.Commit or GitUse.Push)) return Start(root, programs, args, input, index, use, seconds, limit, ct, null);
+        var own = Own(root, use, ct);
+        // The files of a commit went through their filters when they were added, so the commit itself needs none; but the
+        // user's own hooks may call Git, and then find theirs as always.
+        var off = use == GitUse.Push ? programs : programs.Where(p => p.StartsWith("hook.", StringComparison.Ordinal) ? own.Theirs.Contains(p) : !own.Hooks).ToArray();
+        return Start(root, off, own.Arguments.Concat(args), input, index, use, seconds, limit, ct, null);
+    }
+
+    /// <summary>What a commit or a push takes from the user's own Git settings, whatever the repository's say: the programs that
+    /// sign and, for a commit, the hooks. Whether to sign and with which key can be the repository's choice. Where the user
+    /// set nothing, Git's usual program signs and no hook runs. <c>Theirs</c> names the hooks of the repository's configuration.</summary>
+    internal static (string[] Arguments, HashSet<string> Theirs, bool Hooks) Own(string root, GitUse use, CancellationToken ct = default)
+    {
+        // Asked the way the commit runs, without the hooks folder Mason sets for its other calls: that one would answer here.
+        var said = Start(root, [], ["config", "--show-scope", "--null", "--get-regexp", @"^(core\.hookspath|gpg\.(.+\.)?(program|defaultkeycommand)|hook\..+\.command)$"], null, null, GitUse.Commit, 30, long.MaxValue, ct, null);
         var own = new Dictionary<string, string>(StringComparer.Ordinal); var replaced = new HashSet<string>(StringComparer.Ordinal);
+        var theirs = new HashSet<string>(StringComparer.Ordinal); bool hooks = false; string folder = "NUL";
         // A Git before 2.26 can't say whose settings these are, so its own programs are used.
         if (said.Code is not (0 or 1)) replaced.UnionWith(["gpg.openpgp.program", "gpg.x509.program", "gpg.ssh.program"]);
         var fields = said.Text.Split('\0');
         for (int i = 0; said.Code == 0 && i + 1 < fields.Length; i += 2)
         {
-            var setting = fields[i + 1].Split('\n', 2);
+            var setting = fields[i + 1].Split('\n', 2); var value = setting.ElementAtOrDefault(1) ?? "";
             string key = setting[0] == "gpg.program" ? "gpg.openpgp.program" : setting[0]; // Git's older name for the same setting
-            if (fields[i] is "local" or "worktree") replaced.Add(key); else own[key] = setting.ElementAtOrDefault(1) ?? "";
+            bool repository = fields[i] is "local" or "worktree";
+            // A relative folder leads back into the repository.
+            if (key == "core.hookspath") { if (!repository) folder = Path.IsPathFullyQualified(value) || value.StartsWith('~') || value.StartsWith('/') || value.StartsWith("%(prefix)/", StringComparison.Ordinal) ? value : "NUL"; }
+            else if (key.StartsWith("hook.", StringComparison.Ordinal)) { if (repository) theirs.Add(key[..key.LastIndexOf('.')]); else hooks = true; }
+            else if (repository) replaced.Add(key);
+            else own[key] = value;
         }
-        return replaced.SelectMany(key => new[] { "-c", key + "=" + (own.GetValueOrDefault(key) ?? key switch
+        string[] signing = replaced.SelectMany(key => new[] { "-c", key + "=" + (own.GetValueOrDefault(key) ?? key switch
         {
             "gpg.openpgp.program" => "gpg", "gpg.x509.program" => "gpgsm", "gpg.ssh.program" => "ssh-keygen", _ => ""
         }) }).ToArray();
+        return use == GitUse.Commit ? ([.. signing, "-c", "core.hooksPath=" + folder], theirs, hooks || folder != "NUL") : (signing, theirs, false);
     }
 
     /// <summary>One Git call off the caller's thread: what it printed, or an exception with Git's words when it failed.</summary>
@@ -93,7 +111,7 @@ internal static class CodeOwnGit
         var git = CodePrograms.Find("git.exe", root) ?? throw new FileNotFoundException("Git is not installed, or not on PATH.");
         var settings = new ProcessStartInfo(git) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8 };
-        foreach (var arg in Fixed.Concat(args)) settings.ArgumentList.Add(arg);
+        foreach (var arg in (use == GitUse.Commit ? Always : Fixed).Concat(args)) settings.ArgumentList.Add(arg);
         foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS" }) settings.Environment.Remove(key);
         if (index != null) settings.Environment["GIT_INDEX_FILE"] = index;
         // Settings the user's own environment gives Git this way stay; Mason's come after them, so they win.
@@ -112,7 +130,8 @@ internal static class CodeOwnGit
         {
             // A clone that left objects behind would fetch a missing one, with the ssh and credential programs its configuration names.
             settings.Environment["GIT_NO_LAZY_FETCH"] = "1";
-            settings.Environment["GIT_ALLOW_PROTOCOL"] = "none";
+            // The user's own hooks may well fetch.
+            if (use != GitUse.Commit) settings.Environment["GIT_ALLOW_PROTOCOL"] = "none";
         }
         using var process = Process.Start(settings) ?? throw new IOException("Could not start git.");
         void Kill() { try { process.Kill(true); } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { } }
@@ -339,6 +358,22 @@ internal static class CodeOwnGit
 
     /// <summary>Whether the folder belongs to a Git checkout, as its top or inside it.</summary>
     internal static bool InCheckout(string root) => File.Exists(Path.Combine(Folder(root), "HEAD"));
+
+    /// <summary>Where a folder lies in its repository: the repository's top, where Git's names for files begin, and the folder's path
+    /// from there ("" or "apps/web/"), as Git writes it. Null when it lies in none.</summary>
+    internal static (string Top, string Folder)? Place(string root, CancellationToken ct)
+    {
+        try
+        {
+            var answer = Run(root, Programs(root, ct), ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--show-cdup", "--show-toplevel"], ct: ct);
+            var said = answer.Text.Split('\n');
+            if (answer.Code != 0 || said.Length < 4 || said[0].Trim() != "true") return null;
+            // A drive letter can stand for a folder inside the repository, and then the way up ends below the top; but a Git from
+            // another toolset names the top in a way Windows doesn't know ("/c/work").
+            return (Path.TrimEndingDirectorySeparator(Path.IsPathFullyQualified(said[3]) ? Path.GetFullPath(said[3]) : Path.GetFullPath(Path.Combine(root, said[2]))), said[1]);
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
+    }
 
     /// <summary>Whether a merge, rebase, cherry-pick or revert was begun and not finished: the next commit would conclude it.</summary>
     internal static bool MidMerge(string root) =>

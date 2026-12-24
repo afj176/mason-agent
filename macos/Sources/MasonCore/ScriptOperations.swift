@@ -313,6 +313,7 @@ public enum ScriptOperations {
                     session.permission = level ?? .readOnly
                 } else {
                     session = try store.create(workspace: workspace.root.path, permission: level ?? .readOnly)
+                    ChangesDefaults.load(home: home).apply(to: &session)
                 }
                 session.askOnly = (level ?? .readOnly) == .readOnly
                 if !images.isEmpty { session.pendingImages = images }

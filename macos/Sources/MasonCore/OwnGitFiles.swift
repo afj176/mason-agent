@@ -110,7 +110,7 @@ extension OwnGit {
 
     /// The contents of these objects, each with the path it is for; nil for one that Git does not have or that is larger.
     /// With `asCheckedOut` a text comes with the line endings that Git gives the file in the folder.
-    private func contents(_ asked: [(object: String, path: String)], largest: Int, asCheckedOut: Bool = false) async throws -> [Data?] {
+    func contents(_ asked: [(object: String, path: String)], largest: Int, asCheckedOut: Bool = false) async throws -> [Data?] {
         var found = [Data?](repeating: nil, count: asked.count)
         // One question a line, so a name with a line break in it can't be asked for.
         var wanted = asked.indices.filter { !asked[$0].object.contains("\n") && !asked[$0].path.contains("\n") }

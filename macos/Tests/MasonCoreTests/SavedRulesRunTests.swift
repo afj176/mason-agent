@@ -484,6 +484,20 @@ final class SavedRulesRunTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: area.appendingPathComponent("journal/mcp-started.json").path), "that the server was started is noted in the journal")
     }
 
+    func testAScriptedRunCommitsWhenTheUserChoseIt() async throws {
+        let project = try RunProject()
+        defer { project.remove() }
+        Trust.trust(project.root.path, home: home)
+        for (chosen, commits) in [(false, 1), (true, 2)] {
+            try project.write("notes.txt", "alpha\n")
+            if !chosen { try project.commit("first") }
+            try ChangesDefaults(commit: chosen).save(home: home)
+            let seen = await exec(project.session, "--edits", "Change the notes.", ScriptedModel([edit("notes.txt"), ModelReply(text: "Done.")]))
+            XCTAssertEqual(seen.steps.map { $0["state"] as? String }, ["completed"], "\(seen.steps)")
+            XCTAssertEqual(try project.commits().count, commits)
+        }
+    }
+
     /// And the rules saved for the project.
     func testAScriptedRunFollowsTheRulesOfItsProject() async throws {
         let session = try fresh("scripted", .workspaceEdits)

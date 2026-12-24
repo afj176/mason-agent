@@ -2706,6 +2706,8 @@ void MainWindow::refresh_transcript() {
             thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }, [this] { Glib::signal_idle().connect_once([this] { controller_.send(Agent::kContinue); }); }));
         } else if (!controller_.running && !last_card && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
             thread_tail_.append(*dim_label(session->detail));
+        } else if (const std::string note = finished_note(*session); !controller_.running && !note.empty()) {
+            thread_tail_.append(*dim_label(note));
         }
         // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
         if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) thread_tail_.append(*suggestion_widget(session->suggested_note));

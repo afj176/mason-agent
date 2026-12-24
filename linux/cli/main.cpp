@@ -1311,6 +1311,7 @@ private:
             auto say = [&](const std::string& text) { for (const std::string& line : term::wrap(text, room)) term::line("    " + paint(term::dim, line)); };
             if (code == "model_loop" && session_.repeat_stop) say(session_.repeat_stop->explanation());
             else if (code != "stopped" && code != "done" && code != "question" && !session_.detail.empty()) say(session_.detail);
+            if (const std::string note = finished_note(session_); !note.empty()) say(note);
             if (const std::string hint = ending_hint(code); !hint.empty()) say(hint);
         } else if (!session_.detail.empty()) {
             term::line("  " + paint(term::dim, session_.detail));

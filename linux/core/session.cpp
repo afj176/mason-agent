@@ -3,6 +3,7 @@
 #include "planning.hpp"
 #include "session_changes.hpp"
 #include "session_lock.hpp"
+#include "visible.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -90,6 +91,12 @@ std::string ending_hint(const std::string& code, bool terminal) {
     if (code == "empty_reply") return terminal ? "Type /continue to ask again, or choose another model with /model." : "Continue asks again, or choose another model.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
+}
+
+std::string finished_note(const Session& session) {
+    if (session.state != "Completed" || !session.ending || session.ending->code != "done") return "";
+    const bool check = !session.verification.empty() && starts_with(session.detail, session.verification);
+    return visible::line(trim(check ? session.detail.substr(session.verification.size()) : session.detail));
 }
 
 json message_json(const ChatMessage& message) {

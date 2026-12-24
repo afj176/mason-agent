@@ -208,5 +208,132 @@ static class RunCommitChecks
             await p.Do("Make many", null, Shell("for /L %i in (1,1,150) do @echo number %i> \"made %i.txt\""));
             check(p.Committed?.Result == "Committed 150 files." && Status(p) == "", "many files, with spaces in their names, are one commit: " + p.Committed?.Result);
         });
+
+        await Others(store, root, Case, check);
+    }
+
+    /// <summary>Files with somebody else's uncommitted changes stay out of the commit and are named; what an earlier part of the request, or
+    /// an earlier request of the session, left uncommitted is Mason's.</summary>
+    static async Task Others(CodeStore store, string root, Func<string, Func<Task>, Task> Case, Action<bool, string> check)
+    {
+        Project On(string name)
+        {
+            var p = new Project(store, root, "others-" + name); p.Session.CommitAfterRun = true;
+            foreach (var file in new[] { "a.txt", "b.txt", "c.txt", "d.txt", "e.txt" }) p.Write(file, "start\nend\n");
+            p.Commit("start"); return p;
+        }
+        static Func<CodeAction>[] Change(string path, string old, string text) => [() => See(path), () => Edit(path, old, text)];
+        // A request of these steps, then an answer; one step fewer than it has pauses it.
+        static async Task Ask(Project p, string text, int? limit, params Func<CodeAction>[] steps)
+        {
+            p.Session.ActionLimit = limit; var engine = new CodeEngine(p.Store, new Steps(steps), (_, _) => Task.FromResult(true), () => { });
+            await (text == CodeEngine.ContinueRequest ? engine.Continue(p.Session, default) : engine.Run(p.Session, text, default));
+            p.Session.ActionLimit = null;
+        }
+        static string Said(Project p) => p.Session.CommitSaid ?? "<nothing>";
+
+        await Case("open before the run", async () =>
+        {
+            var p = On("before");
+            p.Write("a.txt", "start\nmine\n"); p.Write("c.txt", "start\nstaged\n"); p.Run("add", "c.txt"); p.Write("new.txt", "start\nmine\n"); p.Write("mine.txt", "mine\n");
+            await p.Do("Do the work", null, See("a.txt"), Edit("a.txt", "start", "by Mason"), See("b.txt"), Edit("b.txt", "start", "by Mason"), Shell("echo by a command>> c.txt"), Make("made.txt", "made\n"));
+            check(Said(p) == "Committed 2 files. a.txt and c.txt stay out: they had other uncommitted changes." && Held(p) == "M b.txt, A made.txt",
+                "files with other changes stay out and are named, the rest is committed: " + Said(p) + " " + Held(p));
+            check(Status(p) == " M a.txt, MM c.txt, ?? mine.txt, ?? new.txt" && p.Run("diff", "--cached", "--name-only") == "c.txt" && p.Read("a.txt") == "by Mason\nmine\n", "and stay as they are, staged or not: " + Status(p));
+            check(p.Session.RunStatus == Said(p) && CodeSteps.For(p.Session, 0, p.Session.Activities.Count)[^1].Label == Said(p), "the thread and the terminal say so after the result: " + p.Session.RunStatus);
+            await p.Do("One of them", null, See("a.txt"), Edit("a.txt", "by Mason", "again by Mason"));
+            check(Said(p) == "Not committed: a.txt had other uncommitted changes." && p.Commits.Split('\n').Length == 2, "a later request keeps it out too: " + Said(p));
+            await p.Do("All of them", null, See("new.txt"), Edit("new.txt", "start", "by Mason"), See("a.txt"), Edit("a.txt", "again", "once more"), See("c.txt"), Edit("c.txt", "start", "by Mason"), See("mine.txt"), Edit("mine.txt", "mine", "ours"));
+            check(Said(p) == "Not committed: a.txt, c.txt and 2 more had other uncommitted changes.", "more than three are counted: " + Said(p));
+            p.Commit("mine");
+            await p.Do("Now it is free", null, See("a.txt"), Edit("a.txt", "once more", "at last"));
+            check(Said(p) == "Committed 1 file." && Held(p) == "M a.txt", "once it is committed it is free again: " + Said(p));
+        });
+
+        await Case("a pause", async () =>
+        {
+            var p = On("pause"); p.Write("d.txt", "start\nmine\n");
+            await Ask(p, "Change them", 4, [.. Change("a.txt", "start", "by Mason"), () => Shell("echo by a command> b.txt"), () => Make("made.txt", "made\n"), () => See("c.txt")]);
+            check(p.Session.State == "Stopped" && p.Session.CommitSaid == null && p.Commits == "start", "a paused request isn't committed: " + p.Session.State + " " + p.Session.CommitSaid);
+            await Ask(p, CodeEngine.ContinueRequest, 4, [.. Change("c.txt", "start", "by Mason"), .. Change("d.txt", "start", "by Mason"), () => See("a.txt")]);
+            check(p.Session.State == "Stopped" && p.Commits == "start", "nor is it at the second pause: " + p.Session.State);
+            await Ask(p, CodeEngine.ContinueRequest, null, Change("a.txt", "by Mason", "again by Mason"));
+            check(Said(p) == "Committed 4 files. d.txt stays out: it had other uncommitted changes." && Held(p) == "M a.txt, M b.txt, M c.txt, A made.txt" && Status(p) == " M d.txt",
+                "when it is done, all of it is committed, from before the pauses too: " + Said(p) + " " + Held(p) + " · " + Status(p));
+            check(p.Session.Turns.All(t => t.CommitStart?.Others is null or { Count: 0 } || t.CommitStart.Others.Keys.SequenceEqual(["d.txt"])), "the session keeps only the names that matter");
+
+            p = On("pause-mine");
+            await Ask(p, "Change them", 4, [.. Change("a.txt", "start", "by Mason"), .. Change("b.txt", "start", "by Mason"), () => See("c.txt")]);
+            p.Write("a.txt", p.Read("a.txt") + "mine\n"); p.Write("c.txt", "start\nmine\n");
+            await Ask(p, CodeEngine.ContinueRequest, null, [.. Change("a.txt", "by Mason", "again by Mason"), .. Change("c.txt", "start", "by Mason")]);
+            check(Said(p) == "Committed 1 file. a.txt and c.txt stay out: they had other uncommitted changes." && Held(p) == "M b.txt", "what you change during a pause is yours: " + Said(p));
+
+            p = On("pause-nothing-more");
+            await Ask(p, "Change it", 2, [.. Change("a.txt", "start", "by Mason"), () => See("b.txt")]);
+            await Ask(p, CodeEngine.ContinueRequest, null);
+            check(Said(p) == "Committed 1 file." && Held(p) == "M a.txt", "a request that had nothing left to change is committed too: " + Said(p));
+        });
+
+        await Case("a new request instead", async () =>
+        {
+            var p = On("again"); p.Write("c.txt", "start\nmine\n");
+            await Ask(p, "Change them", 6, [.. Change("a.txt", "start", "by Mason"), .. Change("b.txt", "start", "by Mason"), .. Change("c.txt", "start", "by Mason"), () => See("d.txt")]);
+            p.Write("b.txt", p.Read("b.txt") + "mine\n");
+            await Ask(p, "Something else", null, [.. Change("a.txt", "by Mason", "again by Mason"), .. Change("b.txt", "by Mason", "again by Mason"), .. Change("c.txt", "by Mason", "again by Mason"), .. Change("d.txt", "start", "by Mason")]);
+            check(Said(p) == "Committed 2 files. b.txt and c.txt stay out: they had other uncommitted changes." && Held(p) == "M a.txt, M d.txt",
+                "what a stopped request left is Mason's, but not what you had changed before it or since: " + Said(p) + " " + Held(p));
+        });
+
+        await Case("the model commits", async () =>
+        {
+            var p = On("taken"); p.Write("a.txt", "start\nmine\n"); p.Write("b.txt", "start\nstaged\n"); p.Run("add", "b.txt"); p.Write("b.txt", "start\nstaged\nmine\n");
+            await p.Do("Commit and go on", null, Git("commit", "-q", "-a", "-m", "by the model"), See("a.txt"), Edit("a.txt", "start", "by Mason"), See("b.txt"), Edit("b.txt", "start", "by Mason"));
+            check(Said(p) == "Committed 1 file. b.txt stays out: it had other uncommitted changes." && Held(p) == "M a.txt", "your change that the model committed is out of the way, unless part of the file may be left: " + Said(p));
+            p = On("not-taken"); p.Write("a.txt", "start\nmine\n");
+            await p.Do("Commit another and go on", null, See("b.txt"), Edit("b.txt", "start", "by Mason"), Git("add", "b.txt"), Git("commit", "-q", "-m", "by the model"), See("a.txt"), Edit("a.txt", "start", "by Mason"));
+            check(Said(p) == "Not committed: a.txt had other uncommitted changes.", "a commit without it changes nothing: " + Said(p));
+        });
+
+        await Case("switched on while it works", async () =>
+        {
+            var p = On("switched"); p.Session.CommitAfterRun = false; p.Write("a.txt", "start\nmine\n");
+            await Ask(p, "Do the work", null, [.. Change("a.txt", "start", "by Mason"), () => { p.Session.CommitAfterRun = true; return See("b.txt"); }, () => Edit("b.txt", "start", "by Mason")]);
+            check(Said(p) == "Committed 1 file. a.txt stays out: it had other uncommitted changes." && Held(p) == "M b.txt", "the switch turned on while the run works: " + Said(p));
+        });
+
+        await Case("a repository the run makes", async () =>
+        {
+            var p = new Project(store, root, "others-init", git: false); p.Session.CommitAfterRun = true; p.Write("mine.txt", "mine\n");
+            await p.Do("Make one", null, Git("init", "-q", "-b", "main"), Git("config", "user.name", "Check"), Git("config", "user.email", "check@localhost"), Git("config", "commit.gpgsign", "false"), Make("a.txt", "new\n"));
+            check(Said(p) == "Committed 1 file." && Held(p) == "A a.txt", "its first commit holds the run's files: " + Said(p));
+        });
+
+        await Case("held back", async () =>
+        {
+            var p = On("held"); string head = p.Head;
+            void Check(string command) => p.Write("mason.workflows.json", JsonSerializer.Serialize(new { version = 1, workflows = new { tests = new { executable = "cmd.exe", arguments = new[] { "/d", "/c", command }, beforeVerify = true } } }));
+            Check("exit 1"); p.Commit("a check"); CodeTrust.Trust(store.SettingsRoot, p.Root); head = p.Head;
+            await Ask(p, "Do the work", null, Change("a.txt", "start", "by Mason"));
+            check(Said(p) == "Not committed: the project's check did not pass." && p.Head == head && p.Session.Verification == "Project verification failed", "a check that fails holds the commit back: " + Said(p) + " · " + p.Session.Verification);
+            Check("echo changed> during.txt"); p.Commit("another"); head = p.Head;
+            await Ask(p, "Do the work", null, Change("b.txt", "start", "by Mason"));
+            check(Said(p) == "Not committed: files changed after the project's check." && p.Head == head, "so does one that changes files: " + Said(p) + " · " + p.Session.Verification);
+            Check("exit 0"); p.Commit("a third"); CodeTrust.Forget(store.SettingsRoot, p.Root); head = p.Head;
+            await Ask(p, "Do the work", null, Change("c.txt", "start", "by Mason"));
+            check(Said(p) == "Not committed: the project's check was not run." && p.Head == head, "and one that wasn't run: " + Said(p) + " · " + p.Session.Verification);
+            var q = On("json");
+            await Ask(q, "Do the work", null, () => Make("broken.json", "{"));
+            check(Said(q) == "Not committed: a JSON file the run changed can't be read." && q.Commits == "start", "and a JSON file it broke: " + Said(q));
+        });
+
+        await Case("Git refuses", async () =>
+        {
+            var p = On("refused"); var hooks = Directory.CreateDirectory(Path.Combine(root, "refusing hooks")).FullName;
+            File.WriteAllText(Path.Combine(hooks, "pre-commit"), "#!/bin/sh\necho 'looking at the files' >&2\necho 'the ticket number is missing' >&2\nexit 1\n");
+            var before = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL"); var own = Path.Combine(root, "own-git-settings"); File.WriteAllText(own, "[core]\n\thooksPath = " + hooks.Replace('\\', '/') + "\n");
+            Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", own);
+            try { await Ask(p, "Do the work", null, Change("a.txt", "start", "by Mason")); } finally { Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", before); }
+            check(Said(p) == "Couldn't commit: the ticket number is missing" && p.Commits == "start" && p.Session.State == "Completed", "when Git or a hook of yours refuses, its last word is the reason: " + Said(p));
+        });
     }
 }

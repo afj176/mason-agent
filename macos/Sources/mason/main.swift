@@ -778,6 +778,8 @@ final class CLI: ModelSelection {
             for line in Term.wrap(text, max(30, Term.width - 6)) { Term.line("    " + Term.paint(Term.dim, line)) }
         }
         switch ending.code {
+        case "done":
+            say(session.finishedNote)
         case "model_loop":
             // The model looped, not Mason: said calmly, never as a failure.
             say(session.repeatStop?.explanation(kept: ending.kept > 0) ?? session.detail)

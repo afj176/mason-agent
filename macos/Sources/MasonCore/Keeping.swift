@@ -474,7 +474,7 @@ public enum Keeping {
             let file = workspace.root.appendingPathComponent(path)
             let data = FileManager.default.contents(atPath: file.path)
             let same: Bool
-            if change.afterMissing == true { same = !FileManager.default.fileExists(atPath: file.path) }
+            if change.afterMissing == true { same = !OwnGit.isFile(file) }
             else if let blob = change.afterBlob { same = data.map { StoredSnapshots.hash($0) == blob } ?? false }
             else { same = data == Data(change.after.utf8) }
             if same { paths.append(path) } else { skipped.append(path) }

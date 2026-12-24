@@ -27,6 +27,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (!CanContinue(session)) throw new InvalidOperationException("There is no paused request to continue.");
         return Run(session, ContinueRequest, cancellation);
     }
+    /// <summary>Whether "Also commit after each run" is for this session's runs. A helper's work is part of the run it works for, and a
+    /// background run's comes to the project when it is applied.</summary>
+    bool Commits(CodeSession session) => session.Mode == "build" && session.HelperParent == null && session.BackgroundTask == null && CodeChangesSettings.CommitOf(session, store.SettingsRoot);
     /// <summary>Whether <see cref="Continue"/> applies: the latest request paused at its step or time limit, or was stopped.</summary>
     public static bool CanContinue(CodeSession session) =>
         session.State is not ("Running" or "Awaiting review") && session.Turns.Any(t => t.Role == "user") &&
@@ -301,6 +304,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if(session.Mode=="build"&&session.Permission >= CodePermission.Auto&&(CodePaths.Contains(session.Workspace,AppContext.BaseDirectory)||CodePaths.Contains(session.Workspace,store.Root)||CodePaths.Contains(session.Workspace,store.SettingsRoot)))
             throw new UnauthorizedAccessException("Auto workspace cannot contain the harness binaries or session store. Select a project outside those protected locations.");
         var scope = new CodeWorkspace(session.Workspace) { Trusted = CodeTrust.Trusted(store.SettingsRoot, session.Workspace) };
+        // review-fixes.md §3: what the commit after the run may hold depends on what the request finds, before any hook of it runs.
+        // A message sent while the last request worked goes on with it, as Continue does.
+        var goesOnWith = input == ContinueRequest && CanContinue(session) || followUp?.Steer == true ? session.Turns.LastOrDefault(t => t.Role == "user") : null;
+        var commitStart = Commits(session) ? await Task.Run(() => CodeCommitStart.Now(store.SettingsRoot, session, scope, goesOnWith, cancellation), cancellation) : null;
         // agent-loop.md §9: what the model read carries across the session's requests; a file changed since is forgotten.
         RestoreSeen(session, scope);
         if (session.HelperParent == null) Answers.Clear();
@@ -332,7 +339,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
         if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
         modelRequest = hookedRequest;
-        var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
+        var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count, CommitStart = commitStart }; session.Turns.Add(user);
+        CodeCommitStart.Trim(session, user);
         OwnVersions(session, scope).Request = user;
         if (hookRun.LeftOut || scope.ImportsLeftOut) LeftOut(session);
         RulesNotRead(session);
@@ -752,7 +760,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     // The worktree the check saw must also match the versions Mason would commit.
                     if (verified && !await Task.Run(() => SameRevision(CommandSnapshot(session, cancellation)) &&
-                        CodeChangeDecisions.MatchesRun(scope, session, user, commandFiles, commandLast), cancellation))
+                        CodeChangeDecisions.MatchesRun(scope, store.SettingsRoot, session, user, commandFiles, commandLast), cancellation))
                     {
                         verified = false;
                         session.Verification = "Project verification stale";
@@ -760,9 +768,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     user.VerifiedSnapshot = verified ? verifiedSnapshot?.Id : null;
                     if (verified && verifiedSnapshot is { } passed)
                         try { CodeSnapshots.Keep(store.SettingsRoot, session.Workspace, passed); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { diagnostic?.Invoke(e); }
-                    if (verificationRequired && !verified && (changedFiles.Count > 0 || commandFiles.Count > 0) &&
-                        CodeChangesSettings.CommitOf(session, store.SettingsRoot))
-                        session.Verification += " · automatic commit skipped";
                     // The answer after the hand-back is accepted as it is.
                     session.State = "Completed";
                     session.Detail = commandSucceeded
@@ -1031,20 +1036,23 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 // "Also commit after each run" (agent-loop.md §10): a finished run's files, its commands' included, become one local commit.
                 // A helper's are part of the run it works for.
-                if (session.State == "Completed" && session.Mode == "build" && session.HelperParent == null && (changedFiles.Count > 0 || commandFiles.Count > 0) && session.BackgroundTask == null &&
-                    !invalidJson && (!verificationRequired || verified) && CodeChangesSettings.CommitOf(session, store.SettingsRoot))
+                if (session.State == "Completed" && Commits(session) && (changedFiles.Count > 0 || commandFiles.Count > 0 || user.CommitStart?.GoesOnWith != null))
                 {
-                    var commit = new CodeActivity { Tool = "commit_run", State = "Running" };
+                    // Switched on while the run worked: the snapshot it began with knows what was there.
+                    user.CommitStart ??= CodeCommitStart.From(requestStart is { } from ? CodeSnapshots.Read(store.SettingsRoot, session.Workspace, from) : null);
+                    var commit = new CodeActivity { Tool = CodeCommitStart.Tool, State = "Running" };
                     session.Activities.Add(commit);
                     try
                     {
-                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles, commandLast);
+                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles, commandLast,
+                            CodeCommitStart.Unchecked(invalidJson, verificationRequired && !verified, session.Verification));
                         // A run that changed nothing, by tool or command, has nothing to say about a commit.
                         if (said == null) session.Activities.Remove(commit);
                         commit.Result = said ?? "Nothing to commit."; commit.State = "Completed";
                     }
                     catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException)
-                    { commit.State = "Failed"; commit.Result = "Not committed: " + e.Message; }
+                    { commit.State = "Failed"; commit.Result = CodeCommitStart.Refused(e.Message); }
+                    CodeCommitStart.Trim(session, null);
                     try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
             }

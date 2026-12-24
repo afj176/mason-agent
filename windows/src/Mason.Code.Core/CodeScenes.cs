@@ -114,7 +114,7 @@ public static partial class CodeScenes
             case CodeSceneKind.Helper:
                 return items.Length == 1 ? "Helper · " + (Argument(items[0], "task") is { } task ? task.ReplaceLineEndings("\n").Split('\n')[0] : "task") : $"{items.Length} helpers";
             default:
-                return items.Length == 1 ? items[0].Tool.Replace('_', ' ') : $"{items.Length} other steps";
+                return items.Length > 1 ? $"{items.Length} other steps" : items[0].Tool == CodeCommitStart.Tool ? CodeActivityText.Command(items[0]) : items[0].Tool.Replace('_', ' ');
         }
     }
 

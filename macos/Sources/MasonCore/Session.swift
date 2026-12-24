@@ -238,6 +238,9 @@ public struct FileChange: Codable, Equatable {
     /// Set when the last step was your own, in the Design tab: what Mason does to the file after it is a change of its own
     /// (§2). True when there was no other step, so that it belongs with a change of yours before it.
     public var yours: Bool? = nil
+    /// True once a commit that was made during the request holds the file: what is uncommitted in it after that is only the
+    /// run's (§3).
+    var committed: Bool? = nil
 }
 
 /// A message sent while a request was running. A steering message interrupts the request and is handled next;
@@ -317,6 +320,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var rulesUnread: String?
     /// Files this request may have changed and Mason could not read after it: Undo leaves them and names them.
     public var unread: [UnreadFile]?
+    /// What was uncommitted when it began; only kept while "Also commit after each run" is on (docs/design/review-fixes.md §3).
+    var commitStart: CommitStart?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

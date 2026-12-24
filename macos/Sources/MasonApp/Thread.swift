@@ -154,6 +154,12 @@ struct ThreadView: View {
                             .font(.system(size: Size.ui))
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Brand.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else if !model.runningHere, !session.finishedNote.isEmpty {
+                        // One that finished says what became of its commit.
+                        Label(session.finishedNote, systemImage: "info.circle")
+                            .font(.system(size: Size.ui))
+                            .foregroundStyle(Brand.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     BottomMarker(pinned: $pinned).id("end")
                 }

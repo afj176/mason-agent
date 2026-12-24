@@ -177,12 +177,12 @@ static class AuditChecks
             return run;
         }
         var malformed = await RunModel(new Model(Tool("create_file", new { path="broken.json", content="{" }), Done(), Done()));
-        check(malformed.Verification == "Invalid JSON after editing: broken.json" &&
-            !malformed.Activities.Any(a => a.Tool == "commit_run"), "Invalid JSON gets a repair opportunity and prevents automatic commits");
+        static bool Committed(CodeSession run) => run.CommitSaid?.StartsWith("Committed", StringComparison.Ordinal) == true;
+        check(malformed.Verification == "Invalid JSON after editing: broken.json" && !Committed(malformed), "Invalid JSON gets a repair opportunity and prevents automatic commits");
         Workflow("exit 1");
         var failedRun = await RunModel(new Model(Tool("create_file", new { path="unverified.txt", content="x" }), Done(), Done()));
         check(failedRun.State == "Completed" && failedRun.Verification?.Contains("failed") == true &&
-            !failedRun.Activities.Any(a => a.Tool == "commit_run") && failedRun.Activities.Count(a => a.Tool == "workflow_before_verify") == 1,
+            !Committed(failedRun) && failedRun.Activities.Count(a => a.Tool == "workflow_before_verify") == 1,
             "A confident answer cannot auto-commit a failed workflow. " + failedRun.Detail + " " + failedRun.Verification);
         Workflow("if not exist fixed.txt exit 1");
         var repaired = await RunModel(new Model(Done(), Tool("create_file", new { path="fixed.txt", content="fixed" }), Done()));
@@ -192,7 +192,7 @@ static class AuditChecks
         check(repaired.Turns.First().VerifiedSnapshot != null, "The verification result names the checked snapshot");
         Workflow("echo changed>during-check.txt");
         var stale = await RunModel(new Model(Tool("create_file", new { path="stale.txt", content="x" }), Done(), Done()));
-        check(stale.Verification?.Contains("stale") == true && stale.Activities.All(a => a.Tool != "commit_run"),
+        check(stale.Verification?.Contains("stale") == true && !Committed(stale),
             "A workflow that changes the checked revision leaves the automatic commit on hold");
         Workflow("exit 0");
         var git = new System.Diagnostics.ProcessStartInfo("git") { WorkingDirectory = workspace, CreateNoWindow = true };

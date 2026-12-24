@@ -167,16 +167,38 @@ static class OwnGitChecks
         Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", settings);
         try
         {
-            check(CodeOwnGit.Signing(p.Root).Where(a => a != "-c").Order(StringComparer.Ordinal).SequenceEqual(["gpg.openpgp.program=gpg", "gpg.ssh.defaultkeycommand=", "gpg.ssh.program=ssh-keygen", "gpg.x509.program=gpgsm"]),
-                "a repository's signing programs give way to Git's own: " + string.Join(" ", CodeOwnGit.Signing(p.Root)));
+            string[] Signing() => CodeOwnGit.Own(p.Root, GitUse.Push).Arguments;
+            check(Signing().Where(a => a != "-c").Order(StringComparer.Ordinal).SequenceEqual(["gpg.openpgp.program=gpg", "gpg.ssh.defaultkeycommand=", "gpg.ssh.program=ssh-keygen", "gpg.x509.program=gpgsm"]),
+                "a repository's signing programs give way to Git's own: " + string.Join(" ", Signing()));
             File.WriteAllText(settings, "[gpg]\n\tprogram = " + Signer("my-gpg") + "\n[gpg \"ssh\"]\n\tprogram = my-ssh-keygen\n");
             await new CodeEngine(store, new Script(Tool("write_file", new { path = "signed.md", content = "signed\n" })), (_, _) => Task.FromResult(true), () => { }).Run(p.Session, "Write a signed file", default);
             var said = ran(); var commit = p.Run("cat-file", "commit", "HEAD");
             check(said == "my-gpg" && commit.Contains("gpgsig ", StringComparison.Ordinal) && commit.Contains(" my-gpg", StringComparison.Ordinal) && p.Run("show", "--no-show-signature", "--name-only", "--format=", "HEAD") == "signed.md",
                 "a commit after a run is signed by the user's own program, not by one the repository names: " + said + " · " + p.Session.Activities.LastOrDefault()?.Result);
-            check(CodeOwnGit.Signing(p.Root).Contains("gpg.ssh.program=my-ssh-keygen"), "for each kind of signature");
+            check(Signing().Contains("gpg.ssh.program=my-ssh-keygen"), "for each kind of signature");
+
+            // Hooks the user set up for all their repositories run with the commit. The repository's own never do, nor does a
+            // folder of hooks that leads back into it.
+            var mine = Directory.CreateDirectory(Path.Combine(root, "my-hooks")).FullName.Replace('\\', '/');
+            string Noting(string name) => "#!/bin/sh\necho my-" + name + " >> '" + Path.Combine(root, "ran.txt").Replace('\\', '/') + "'\n";
+            foreach (var hook in new[] { "pre-commit", "post-commit" }) File.WriteAllText(Path.Combine(mine, hook), Noting(hook));
+            p.Run("config", "--replace-all", "commit.gpgSign", "false"); p.Run("config", "core.hooksPath", ".git/hooks");
+            async Task<string> Commit(string hooks, string file)
+            {
+                File.WriteAllText(settings, hooks);
+                await new CodeEngine(store, new Script(Tool("write_file", new { path = file, content = file + "\n" })), (_, _) => Task.FromResult(true), () => { }).Run(p.Session, "Write " + file, default);
+                // Filters run where files are added for the commit, and hooks that call Git find them as always.
+                return string.Join(", ", ran().Split(", ").Where(name => !name.StartsWith("clean-", StringComparison.Ordinal))) + " · " + p.Session.Activities.LastOrDefault()?.Result + " · " + p.Run("show", "--name-only", "--format=", "HEAD");
+            }
+            said = await Commit("[core]\n\thooksPath = " + mine + "\n", "hooked.md");
+            check(said == "my-pre-commit, my-post-commit · Committed 1 file. · hooked.md", "the commit after a run runs the user's own hooks and none of the repository's: " + said);
+            said = await Commit("[core]\n\thooksPath = .git/hooks\n", "led-back.md");
+            check(said == " · Committed 1 file. · led-back.md", "a folder of hooks that leads into the repository counts for nothing: " + said);
+            File.WriteAllText(Path.Combine(mine, "pre-commit"), "#!/bin/sh\necho 'Run the linter first.' >&2\nexit 1\n");
+            said = await Commit("[core]\n\thooksPath = " + mine + "\n", "refused.md");
+            check(said.Contains("Run the linter first.", StringComparison.Ordinal) && said.EndsWith("led-back.md", StringComparison.Ordinal), "a hook of the user's own that refuses keeps the commit from being made, and its reason is said: " + said);
         }
-        finally { Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", before); p.Run("config", "--replace-all", "commit.gpgSign", "false"); }
+        finally { Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", before); p.Run("config", "--replace-all", "commit.gpgSign", "false"); p.Run("config", "--unset-all", "core.hooksPath"); }
     }
 
     static async Task Lfs(CodeStore store, string root, Action<bool, string> check)

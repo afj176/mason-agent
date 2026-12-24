@@ -147,7 +147,9 @@ try{
     }
     var request = session.Turns.LastOrDefault(t => t.Role == "user");
     Event("run.checks", new { approvalsUnavailable, session.Verification, session.SaveWarning, paths = request?.CommandPaths, snapshot = request?.VerifiedSnapshot, leftOut });
-    Event("run.finished",outputSchema==null?new{session.Id,session.State,session.Detail,answer}:follows?new{session.Id,session.State,session.Detail,answer,output}:(object)new{session.Id,session.State,session.Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
+    // With what became of the commit after the run (review-fixes.md §3).
+    var Detail=session.CommitSaid is {} committed?session.Detail+" · "+committed:session.Detail;
+    Event("run.finished",outputSchema==null?new{session.Id,session.State,Detail,answer}:follows?new{session.Id,session.State,Detail,answer,output}:(object)new{session.Id,session.State,Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
     return session.State=="Completed"&&follows&&(!failOnApproval||approvalsUnavailable==0)?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
 
