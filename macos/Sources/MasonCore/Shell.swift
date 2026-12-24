@@ -339,6 +339,9 @@ public enum Shell {
         let collected = OutputBuffer(limit: outputLimit)
         let finished = AsyncSignal()
         process.terminationHandler = { _ in finished.fire() }
+        // Its questions about sites go with it.
+        let reaching = network?.commandBegan(), gone: @Sendable () -> Void = { if let reaching { network?.commandEnded(reaching) } }
+        defer { gone() }
         do { try process.run() } catch {
             _ = await log?.finish(failed: false)
             throw MasonError("The command could not start: \(error.localizedDescription)")
@@ -361,7 +364,8 @@ public enum Shell {
             }
             if !Task.isCancelled, process.isRunning { collected.markTimedOut(); stop() }
         }
-        await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }
+        await withTaskCancellationHandler { await finished.wait() } onCancel: { stop(); gone() }
+        gone()
         deadline.cancel()
         // Before the rest of the output is read: a leftover process holding the pipe would keep it open.
         tree.killAll()

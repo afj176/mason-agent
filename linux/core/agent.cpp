@@ -167,6 +167,11 @@ Agent::Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, 
     sandbox::use_home(store_.home(), rules_home_);
 }
 
+Agent::~Agent() {
+    // What its commands still ask goes through the rest of this, so the relay ends first.
+    network_.reset();
+}
+
 const std::vector<ToolSpec>& Agent::tools() {
     static const std::vector<ToolSpec> specs = [] {
         auto schema = [](json properties, std::vector<std::string> required) {
@@ -927,7 +932,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         const size_t heard = through ? through->receipts().size() : 0;
         try {
             result = shell::run(command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
-            result.output += network_note(heard);
+            if (through) result.output += network_note(heard);
         } catch (const Error& refused) {
             record_command_changes(before, workspace, session);
             // A program the sandbox refuses tells the model the way out.
@@ -1096,10 +1101,11 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         {
             std::lock_guard<std::mutex> guard(inbox_lock_);
             turn_cancel_ = turn;
+            caller_cancel_ = cancel;
         }
         std::atomic<bool> finished{false};
         timed_out_ = false;
-        waited_ms_ = 0;
+        waits_.start_over();
         forget_answers();
         // The caller's stop ends the request; so does its time limit, when one is set, which stops it the same way but
         // says why. Time spent waiting for the user moves the deadline (docs/design/agent-loop.md §8).
@@ -1108,17 +1114,11 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         std::thread relay([&] {
             while (!finished.load()) {
                 if (is_cancelled(cancel)) { turn->store(true); break; }
-                if (time_limit.count() > 0) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const long long since = waiting_since_ms_.load();
-                    const long long waiting = since > 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() - since : 0;
-                    if (now >= began + time_limit + std::chrono::milliseconds(waited_ms_.load() + waiting)) { timed_out_ = true; turn->store(true); break; }
-                }
+                if (time_limit.count() > 0 && std::chrono::steady_clock::now() >= began + time_limit + waits_.waited()) { timed_out_ = true; turn->store(true); break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         });
         const size_t turns_before = session.turns.size();
-        caller_cancel_ = cancel;
         {
             // Other apps come back, the Esc watch and the strip end, when the request ends (computer-use.md §11.5).
             struct EndComputer {
@@ -1261,7 +1261,7 @@ std::string Agent::depends_on_failed(const json& arguments, const std::set<std::
 
 std::chrono::milliseconds Agent::used_ms() const {
     const auto worked = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - run_began_);
-    return std::max(std::chrono::milliseconds(0), worked - std::chrono::milliseconds(waited_ms_.load()));
+    return std::max(std::chrono::milliseconds(0), worked - waits_.waited());
 }
 
 std::string Agent::limits_line(int step, int steps, std::chrono::milliseconds used, std::chrono::milliseconds limit) {
@@ -2444,15 +2444,14 @@ NetworkRelay* Agent::relay(const Session& session) {
     if (session.permission != Permission::Auto || session.ask_only || !network_settings::asks(session, rules_home_)) return nullptr;
     if (!network_) {
         try {
-            // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
             const std::string project = session.listed_under();
-            const std::set<std::string> always = network_settings::always_allowed(rules_home_, project);
-            network_ = std::make_unique<NetworkRelay>([this, project, always](const std::string& host) {
-                if (always.count(host)) return true;
+            network_ = std::make_unique<NetworkRelay>([this, project](const std::string& host, const CancelToken& over) {
                 const bool plain_port = host.find(':') != std::string::npos;
-                return ask_about_host(ApprovalRequest{"network", "Let this request's commands reach " + host,
-                                                      "A sandboxed command is trying to connect to " + host + (plain_port ? "" : " on port 443 (HTTPS)") + ". Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer and your local network.",
-                                                      host}, project);
+                ApprovalRequest request{"network", "Let this request's commands reach " + host,
+                                        "A sandboxed command is trying to connect to " + host + (plain_port ? "" : " on port 443 (HTTPS)") + ". Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer and your local network.",
+                                        host};
+                request.over = [over] { return is_cancelled(over); };
+                return ask_about_host(request, project);
             });
         } catch (const std::exception&) {
         }
@@ -2481,9 +2480,9 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
             if (ApprovalRules(rules_home_, session.listed_under()).problem().empty()) request.detail += " Always Allow keeps " + host + " for this project.";
             session.state = "Awaiting review";
             store_.save(session);
-            const bool answer = ask_about_host(request, session.listed_under());
+            const std::optional<bool> answer = ask_about_host(request, session.listed_under());
             session.state = "Running";
-            return answer;
+            return answer.value_or(false);
         }, web_resolve_, web_fetch_, rules_home_);
     }
     const auto text = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
@@ -2606,39 +2605,78 @@ std::optional<bool> Agent::answered_unasked(const ApprovalRequest& request, cons
 }
 
 bool Agent::allowed(const ApprovalRequest& given, Session& session) {
+    const Settled settled = [&](ApprovalRequest& request) -> std::optional<bool> {
+        if (const std::optional<bool> answered = answered_unasked(given, session, &request.offer)) return answered;
+        if (hook_allows_ && request.choices.empty()) return true;
+        // Within one run the answer to exactly this question is remembered (agent-loop.md §12): a refusal always, an approval
+        // when nobody is watching, so a retry is not asked about again.
+        return run_answers_.given(request);
+    };
     ApprovalRequest request = given;
-    if (const std::optional<bool> answered = answered_unasked(given, session, &request.offer)) return *answered;
-    if (hook_allows_ && request.choices.empty()) return true;
-    // Within one run the answer to exactly this question is remembered (agent-loop.md §12): a refusal always, an approval
-    // when nobody is watching, so a retry is not asked about again.
-    if (const std::optional<bool> known = run_answers_.given(request)) return *known;
-    if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id, stop_token());
-    session.state = "Awaiting review";
-    store_.save(session);
-    const bool answer = ask(request);
-    session.state = "Running";
-    if (!answer || unattended) run_answers_.keep(request, answer);
+    {
+        const std::lock_guard<std::mutex> hold(helpers_lock_);
+        if (const std::optional<bool> known = settled(request)) return *known;
+    }
+    struct Review {
+        Agent& agent;
+        Session& session;
+        bool open = false;
+        ~Review() {
+            if (!open) return;
+            const std::lock_guard<std::mutex> hold(agent.helpers_lock_);
+            if (--agent.reviewing_ == 0) session.state = "Running";
+        }
+    } review{*this, session};
+    const std::optional<bool> answer = ask(request, [&](ApprovalRequest& now) -> std::optional<bool> {
+        const std::lock_guard<std::mutex> hold(helpers_lock_);
+        if (const std::optional<bool> known = settled(now)) return known;
+        if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + now.title}}, session.workspace, session.id, stop_token());
+        review.open = true;
+        reviewing_++;
+        session.state = "Awaiting review";
+        store_.save(session);
+        return std::nullopt;
+    });
+    if (review.open && answer && (!*answer || unattended)) run_answers_.keep(request, *answer);
+    return answer.value_or(false);
+}
+
+bool Agent::allowed_for_helper(const ApprovalRequest& request, Session& session) {
+    // A helper's command asks about a site from a thread of its own, while this request goes on with the session.
+    if (request.tool == saved_rules::kHosts) return ask_about_host(request, session.listed_under()).value_or(false);
+    return allowed(request, session);
+}
+
+std::optional<bool> Agent::ask(ApprovalRequest request, const Settled& settled) {
+    CancelToken turn, caller;
+    {
+        const std::lock_guard<std::mutex> guard(inbox_lock_);
+        turn = turn_cancel_;
+        caller = caller_cancel_;
+    }
+    request.over = [asked = request.over, turn, caller] { return is_cancelled(turn) || is_cancelled(caller) || (asked && asked()); };
+    const WaitClock::Wait waiting(waits_);
+    const QuestionLine::Place place(questions_, request.over);
+    if (request.over()) return std::nullopt;
+    if (const std::optional<bool> known = settled ? settled(request) : std::nullopt) return known;
+    const bool answer = approve_ && approve_(request);
+    if (!answer && request.over()) return std::nullopt;
     return answer;
 }
 
-bool Agent::ask(const ApprovalRequest& request) {
-    struct Waiting {
-        Agent& agent;
-        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-        ~Waiting() {
-            agent.waited_ms_ += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count();
-            agent.waiting_since_ms_ = 0;
-        }
-    } waiting{*this};
-    waiting_since_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(waiting.since.time_since_epoch()).count();
-    return approve_ && approve_(request);
-}
-
-bool Agent::ask_about_host(ApprovalRequest request, const std::string& project) {
-    if (run_answers_.declined(request)) return false;
-    request.offer = ApprovalRules(rules_home_, project).judge(request).offer;
-    const bool answer = ask(request);
-    if (!answer) run_answers_.keep(request, false);
+std::optional<bool> Agent::ask_about_host(const ApprovalRequest& request, const std::string& project) {
+    const Settled settled = [&](ApprovalRequest& asked) -> std::optional<bool> {
+        if (run_answers_.declined(asked)) return false;
+        // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
+        const saved_rules::Verdict said = ApprovalRules(rules_home_, project).judge(asked);
+        asked.offer = said.offer;
+        if (said.answer == saved_rules::Answer::Ask) return std::nullopt;
+        return said.answer == saved_rules::Answer::Allow;
+    };
+    ApprovalRequest now = request;
+    if (const std::optional<bool> known = settled(now)) return known;
+    const std::optional<bool> answer = ask(request, settled);
+    if (answer && !*answer) run_answers_.keep(request, false);
     return answer;
 }
 
@@ -2714,6 +2752,11 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
     if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Drawing variants") + access_tools::kNeedsChanges);
     count = std::clamp(count, 2, 4);
     const std::vector<std::string> files = design::next_variants(workspace, original, count);
+    {
+        // Stop answers every waiting question with no.
+        std::lock_guard<std::mutex> guard(inbox_lock_);
+        turn_cancel_ = caller_cancel_ = cancel;
+    }
     // One request in the session, with one helper step per variant, as delegate_task's are (§4.5).
     const std::string request = design::variants_request(original, count, direction);
     Turn turn;
@@ -2743,7 +2786,7 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
 
     // The helpers run side by side: each has a model client of its own on the same model and server, a host agent and
     // a copy of the session of its own, and writes only its own variant file. What they share with this run (its
-    // events, its approvals and its session) goes through helpers_lock_, one at a time.
+    // events and its session) goes through helpers_lock_, one at a time; their questions wait in its line.
     struct Outcome {
         Session copy;
         Activity activity;
@@ -2761,12 +2804,7 @@ void Agent::run_variants(Session& session, const std::string& frame, int count, 
                 const std::lock_guard<std::mutex> hold(helpers_lock_);
                 if (emit_) emit_(event);
             }, rules_home_);
-            host.helper_approve_ = [this, &session, &cancel](const ApprovalRequest& asked) {
-                const QuestionLine::Place turn(questions_);
-                const std::lock_guard<std::mutex> hold(helpers_lock_);
-                // Stop answers every waiting question with no.
-                return !(cancel && cancel->load()) && allowed(asked, session);
-            };
+            host.helper_approve_ = [this, &session](const ApprovalRequest& asked) { return allowed_for_helper(asked, session); };
             host.action_limit = action_limit;
             host.unattended = unattended;
             host.time_limit = time_limit;
@@ -2896,7 +2934,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     child.title = helpers::title(card);
     std::map<std::string, size_t> rows;
     Agent helper(
-        *private_store, model_, [this, &session](const ApprovalRequest& request) { return helper_approve_ ? helper_approve_(request) : allowed(request, session); },
+        *private_store, model_, [this, &session](const ApprovalRequest& request) { return helper_approve_ ? helper_approve_(request) : allowed_for_helper(request, session); },
         [&](const AgentEvent& event) {
             if (event.kind == AgentEvent::Kind::ActivityStarted) {
                 card.step++;
@@ -3024,7 +3062,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     request.chosen = std::make_shared<int>(-1);
     session.state = "Awaiting review";
     store_.save(session);
-    const bool answer = ask(request);
+    const bool answer = ask(request).value_or(false);
     session.state = "Running";
     // Only a chosen answer acts. An approver that knows nothing of choices (a bare yes or no) keeps it blocked: a yes
     // never stands for running it outside the sandbox.
@@ -3073,7 +3111,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     CommandResult result;
     try {
         result = shell::run(command, workspace, !outside, seconds, cancel, nullptr, -1, through);
-        result.output += network_note(heard);
+        if (through) result.output += network_note(heard);
     } catch (...) {
         record_command_changes(before, workspace, session);
         throw;
@@ -3678,7 +3716,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const size_t heard = through ? through->receipts().size() : 0;
             try {
                 result = shell::run(in_place, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
-                result.output += network_note(heard);
+                if (through) result.output += network_note(heard);
             } catch (const Error& refused) {
                 record_command_changes(before, workspace, session);
                 // A program the sandbox refuses tells the model the way out.

@@ -18,6 +18,7 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "agent.hpp"
+#include "open_question.hpp"
 #include "edits.hpp"
 #include "changes_card.hpp"
 #include "keep.hpp"
@@ -495,12 +496,11 @@ void theme_command(const std::string& asked) {
 /// What the engine reports while a request runs, handed from its thread to the terminal loop.
 struct RunFeed {
     std::mutex lock;
-    std::condition_variable answered;
     /// The engine's events in the order they happened, for the terminal loop to print.
     std::vector<AgentEvent> events;
     RunProgress progress;
-    const ApprovalRequest* asking = nullptr;
-    std::optional<bool> answer;
+    /// What the engine asks the user now.
+    OpenQuestion<bool> question;
     bool done = false;
     /// A helper's live line while it works, and the lines to print for what it finished.
     std::string helper_live;
@@ -539,15 +539,6 @@ struct RunFeed {
         if (event.kind == AgentEvent::Kind::Progress) { progress = event.progress; return; }
         if (event.kind == AgentEvent::Kind::Helper) helper(event.activity);
         events.push_back(event);
-    }
-    /// Called on the engine thread; blocks until the terminal loop has asked the user.
-    bool ask(const ApprovalRequest& request) {
-        std::unique_lock<std::mutex> guard(lock);
-        asking = &request;
-        answer.reset();
-        answered.wait(guard, [&] { return answer.has_value(); });
-        asking = nullptr;
-        return *answer;
     }
     /// The live strip: "Mason caught 2 · 1 of 3 checks pass · 41.2 tok/s · 8.1K / 32K".
     std::string strip() {
@@ -1061,7 +1052,7 @@ private:
         const CancelToken cancel = make_cancel();
         const size_t first_activity = session_.activities.size(), turns_before = session_.turns.size();
         const auto started = std::chrono::steady_clock::now();
-        Agent agent(store_, model, [&](const ApprovalRequest& request) { return feed.ask(request); }, [&](const AgentEvent& event) { feed.push(event); });
+        Agent agent(store_, model, [&](const ApprovalRequest& request) { return feed.question.ask(request).value_or(false); }, [&](const AgentEvent& event) { feed.push(event); });
         agent.offers_model_switch = term::interactive;
         const Preferences chosen = Preferences::load();
         agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
@@ -1094,13 +1085,13 @@ private:
         while (true) {
             std::vector<AgentEvent> events;
             std::vector<std::string> helper_now;
-            const ApprovalRequest* asking = nullptr;
             bool done;
+            // Read first, so that what happened before the question is printed above it.
+            const std::shared_ptr<const ApprovalRequest> asking = feed.question.now();
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
                 helper_now.swap(feed.helper_lines);
                 events.swap(feed.events);
-                if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
             }
             for (const std::string& line : helper_now) {
@@ -1124,9 +1115,7 @@ private:
             if (asking) {
                 term::set_rows({});
                 term::set_status("");
-                const bool allow = approve(*asking, cancel);
-                { std::lock_guard<std::mutex> guard(feed.lock); feed.answer = allow; }
-                feed.answered.notify_all();
+                feed.question.answer(asking->number, approve(*asking, cancel));
                 continue;
             }
             const typing::Press pressed = typing::press(40);
@@ -1387,6 +1376,9 @@ private:
 
     // ---- approvals ---------------------------------------------------------------------------------------------
 
+    /// Whether the question on the screen has gone: the request was stopped, or nobody needs the answer any more.
+    static bool taken_back(const ApprovalRequest& request, const CancelToken& cancel) { return cancel->load() || (request.over && request.over()); }
+
     /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines.
     bool approve(const ApprovalRequest& request, const CancelToken& cancel) {
         if (!request.choices.empty()) return choose(request, cancel);
@@ -1409,7 +1401,7 @@ private:
                 term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + (rule ? paint(term::accent, "a") + " always for this project…   " : "") +
                             paint(term::accent, "n") + " decline  › ");
             }
-            char choice = typing::answer(std::string(commands ? "124ysn" : "yn") + (!rule ? "" : commands ? "3a" : "a"), [&] { return cancel->load(); });
+            char choice = typing::answer(std::string(commands ? "124ysn" : "yn") + (!rule ? "" : commands ? "3a" : "a"), [&] { return taken_back(request, cancel); });
             if (choice == 0) { term::line("cancelled"); return false; }
             if (choice == 27) choice = 'n';
             if (choice >= '1' && choice <= '4') choice = "ysan"[choice - '1'];
@@ -1501,7 +1493,7 @@ private:
         term::write("  " + offered + "› ");
         std::string numbers;
         for (size_t i = 0; i < request.choices.size() && i < 9; i++) numbers += static_cast<char>('1' + i);
-        const char answer = typing::answer(numbers, [&] { return cancel->load(); });
+        const char answer = typing::answer(numbers, [&] { return taken_back(request, cancel); });
         if (answer == 0) { term::line("cancelled"); return pick(last) && false; }
         return pick(answer == 27 ? last : static_cast<size_t>(answer - '1'));
     }
@@ -1518,7 +1510,7 @@ private:
         term::line(bar + model_card::image_ask(request.detail, found));
         const std::string keep = request.choices.front(), change = request.choices.back();
         term::write("  " + paint(term::accent, "1") + " " + keep + (found ? "   " + paint(term::accent, "2") + " " + change : paint(term::dim, "   ·  /models search finds one that can")) + "  › ");
-        const char answer = typing::answer(found ? "12" : "1", [&] { return cancel->load(); });
+        const char answer = typing::answer(found ? "12" : "1", [&] { return taken_back(request, cancel); });
         if (answer == 0) { term::line("cancelled"); return false; }
         const bool switching = answer == '2';
         term::line(paint(switching ? term::green : term::yellow, switching ? change : keep));

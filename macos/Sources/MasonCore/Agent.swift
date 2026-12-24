@@ -578,35 +578,29 @@ public final class Agent {
         if network == nil {
             let ask = approve, remembered = runAnswers, remembersAllowed = unattended
             let home = settingsHome, project = session.listedProject
-            network = try? NetworkRelay(approve: { [weak self] host in
-                let rules = ApprovalRules(home: home, workspace: project)
-                // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
-                if let said = rules.site(host) { return said }
-                // A host refused earlier in this run is not asked about again (agent-loop.md §12).
+            network = try? NetworkRelay(ask: { [weak self] host in
                 let key = "network\n" + host
-                if let known = remembered[key] { return known }
-                // The relay's thread waits here while the user is asked on the agent's side.
-                let answered = DispatchSemaphore(value: 0)
-                let answer = Answer()
-                Task {
-                    // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
-                    let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
-                    let name = host.split(separator: ":").first.map(String.init) ?? host
-                    var request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
-                                                  detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
-                                                  subject: host, offer: rules.offer(host))
-                    request.settled = { ApprovalRules(home: home, workspace: project).site(host) }
-                    answer.allowed = await self?.waitingForUser { [request] in await ask(request) } ?? false
-                    answered.signal()
-                }
-                answered.wait()
-                if !answer.allowed || remembersAllowed { remembered[key] = answer.allowed }
-                return answer.allowed
+                // A host the user chose to always allow for this project is not asked about again (the rule names it exactly),
+                // nor is one refused earlier in this run (agent-loop.md §12).
+                let settled = { () -> Bool? in ApprovalRules(home: home, workspace: project).site(host) ?? remembered[key] }
+                if let known = settled() { return known }
+                // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
+                let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
+                let name = host.split(separator: ":").first.map(String.init) ?? host
+                var request = ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
+                                              detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
+                                              subject: host, offer: ApprovalRules(home: home, workspace: project).offer(host))
+                // While it waits in line, the card before it can answer it.
+                request.settled = settled
+                let allowed = await self?.waitingForUser { [request] in await ask(request) } ?? false
+                // The command has ended first. That is no "no" of the user's, so the next command asks again.
+                if !allowed, Task.isCancelled { return nil }
+                if !allowed || remembersAllowed { remembered[key] = allowed }
+                return allowed
             })
         }
         return network
     }
-    final class Answer: @unchecked Sendable { var allowed = false }
 
     /// Answers given during one run for a tool and its subject (a command, a host), safe to read from the relay's thread.
     final class RunAnswers: @unchecked Sendable {

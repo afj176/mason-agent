@@ -1829,7 +1829,7 @@ static void test_extra_tools() {
         const browser::PageServer site(workspace);
         std::vector<std::string> asked;
         std::mutex lock;
-        NetworkRelay relay([&](const std::string& host) { std::lock_guard<std::mutex> guard(lock); asked.push_back(host); return host != "denied.example.com"; },
+        NetworkRelay relay([&](const std::string& host, const CancelToken&) { std::lock_guard<std::mutex> guard(lock); asked.push_back(host); return host != "denied.example.com"; },
                            [&](const std::string&) { return std::vector<RelayAddress>{{{127, 0, 0, 1}, site.port()}}; }, false);
         // A command outside any sandbox speaks to the relay's socket the way the forwarder does.
         auto exchange = [&](NetworkRelay& through, const std::string& request) {
@@ -1855,7 +1855,7 @@ static void test_extra_tools() {
             CHECK(std::any_of(receipts.begin(), receipts.end(), [](const std::string& line) { return line.rfind("allowed: files.example.com", 0) == 0; }) &&
                   std::find(receipts.begin(), receipts.end(), "denied by you: denied.example.com") != receipts.end());
             // The same relay with its real rule refuses a name that resolves to this computer.
-            NetworkRelay strict([](const std::string&) { return true; }, [&](const std::string&) { return std::vector<RelayAddress>{{{127, 0, 0, 1}, site.port()}}; });
+            NetworkRelay strict([](const std::string&, const CancelToken&) { return true; }, [&](const std::string&) { return std::vector<RelayAddress>{{{127, 0, 0, 1}, site.port()}}; });
             CHECK(exchange(strict, "CONNECT rebind.example.com:443 HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 502", 0) == 0);
 
             // From inside the sandbox, the relay is the one thing a command can reach.
@@ -10542,6 +10542,7 @@ static void test_small_model_harness() {
 #include "command_folder_tests.inc"
 #include "exec_settings_tests.inc"
 #include "copy_choices_tests.inc"
+#include "host_question_tests.inc"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
@@ -10612,6 +10613,8 @@ int main(int argc, char** argv) {
         {"empty replies", test_empty_replies}, {"the server's own words", test_server_words}, {"empty summaries", test_empty_summaries},
         {"tool failures", test_tool_failures}, {"tool failures: a question that waits", test_waiting_for_you},
         {"after a no", test_after_no}, {"after a no: hosts", test_after_no_hosts},
+        {"questions in line", test_question_line}, {"questions in line: what the relay asks", test_relay_questions}, {"questions in line: a site a command wants", test_host_questions_in_a_run},
+        {"questions in line: answered by the one before", test_questions_answered_by_the_one_before},
         {"web page text", test_web_page_text},
         {"how large a prompt is", test_prompt_size},
         {"small context: a long chat", test_long_chat}, {"small context: a long run", test_long_run_in_small_context},

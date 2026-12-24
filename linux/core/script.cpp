@@ -67,7 +67,10 @@ const char* const kUsage =
     "  Ask before changes and waits for task-allow before each edit and command; task-show prints the approval it is waiting on.\n";
 
 int run(const std::vector<std::string>& arguments, const std::function<void(const std::string&)>& write, ChatModel* model, const CancelToken& cancel) {
+    // A question about a site comes from another thread than the rest, and each event is a line of its own.
+    std::mutex writing;
     auto event = [&](const std::string& type, const json& data) {
+        const std::lock_guard<std::mutex> hold(writing);
         write(json{{"type", type}, {"data", data}}.dump(-1, ' ', false, json::error_handler_t::replace));
     };
     try {

@@ -2730,7 +2730,7 @@ void MainWindow::refresh_transcript() {
     // What the running request asks shows in its own session only (docs/design/review-fixes.md §5).
     std::string asking;
     const ApprovalRequest* request = controller_.approval_here();
-    if (request) asking = controller_.image_ask() ? image_card_print(controller_) : request->title + controller_.running_session;
+    if (request) asking = std::to_string(request->number) + (controller_.image_ask() ? image_card_print(controller_) : "");
     for (const auto& item : controller_.background_waiting) asking += "|bg:" + item.second.approval->id;
     if (asking != approval_shown_) {
         approval_shown_ = asking;

@@ -14,6 +14,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -23,29 +24,39 @@ namespace mason {
 
 namespace {
 
-bool send_all(int descriptor, const char* data, size_t size) {
+/// Waits until a socket can be read, or written. False when that takes too long, or once `stop` can be read: the relay ends.
+bool ready(int descriptor, short events, int stop, int milliseconds) {
+    pollfd waiting[2] = {{descriptor, events, 0}, {stop, POLLIN, 0}};
+    int found = 0;
+    while ((found = poll(waiting, 2, milliseconds)) < 0 && errno == EINTR) {}
+    return found > 0 && waiting[1].revents == 0;
+}
+
+bool send_all(int descriptor, int stop, const char* data, size_t size) {
     size_t sent = 0;
     while (sent < size) {
-        const ssize_t count = ::send(descriptor, data + sent, size - sent, MSG_NOSIGNAL);
-        if (count <= 0) return false;
-        sent += static_cast<size_t>(count);
+        const ssize_t count = ::send(descriptor, data + sent, size - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (count > 0) sent += static_cast<size_t>(count);
+        else if (count == 0 || (errno != EAGAIN && errno != EINTR) || !ready(descriptor, POLLOUT, stop, 120000)) return false;
     }
     return true;
 }
 
-bool send_all(int descriptor, const std::string& text) { return send_all(descriptor, text.data(), text.size()); }
+bool send_all(int descriptor, int stop, const std::string& text) { return send_all(descriptor, stop, text.data(), text.size()); }
 
-/// Carries bytes both ways until one side closes, two minutes pass in silence, or the limit is reached.
-long long pump(int a, int b, long long moved, long long limit) {
-    pollfd waiting[2] = {{a, POLLIN, 0}, {b, POLLIN, 0}};
+/// Carries bytes both ways until one side closes, two minutes pass in silence, the limit is reached or the relay ends.
+long long pump(int a, int b, long long moved, long long limit, int stop = -1) {
+    pollfd waiting[3] = {{a, POLLIN, 0}, {b, POLLIN, 0}, {stop, POLLIN, 0}};
     char chunk[32 * 1024];
     while (moved < limit) {
-        if (poll(waiting, 2, 120000) <= 0) break;
+        const int found = poll(waiting, 3, 120000);
+        if (found < 0 && errno == EINTR) continue;
+        if (found <= 0 || waiting[2].revents != 0) break;
         bool ended = false;
         for (int side = 0; side < 2 && !ended; side++) {
             if (waiting[side].revents == 0) continue;
             const ssize_t count = recv(waiting[side].fd, chunk, sizeof chunk, 0);
-            if (count <= 0 || !send_all(side == 0 ? b : a, chunk, static_cast<size_t>(count))) ended = true;
+            if (count <= 0 || !send_all(side == 0 ? b : a, stop, chunk, static_cast<size_t>(count))) ended = true;
             else moved += count;
         }
         if (ended) break;
@@ -74,12 +85,34 @@ std::vector<RelayAddress> lookup(const std::string& host) {
     return found;
 }
 
-int connected(const RelayAddress& target) {
+/// Looks a name up while the relay lives. The system's lookup can't be stopped and may take half a minute, so it has a
+/// thread of its own, which knows nothing of the relay and is left behind when the relay ends first.
+std::vector<RelayAddress> looked_up(const std::string& host, int stop) {
+    struct Found {
+        std::mutex lock;
+        std::condition_variable there;
+        std::optional<std::vector<RelayAddress>> addresses;
+    };
+    const auto found = std::make_shared<Found>();
+    std::thread([found, host] {
+        std::vector<RelayAddress> addresses = lookup(host);
+        const std::lock_guard<std::mutex> hold(found->lock);
+        found->addresses = std::move(addresses);
+        found->there.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> hold(found->lock);
+    while (!found->there.wait_for(hold, std::chrono::milliseconds(50), [&] { return found->addresses.has_value(); })) {
+        pollfd ending{stop, POLLIN, 0};
+        if (poll(&ending, 1, 0) > 0) return {};
+    }
+    return *found->addresses;
+}
+
+/// Connects within 15 seconds, unless the relay ends before that.
+int connected(const RelayAddress& target, int stop) {
     const bool six = target.bytes.size() == 16;
-    const int descriptor = socket(six ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int descriptor = socket(six ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (descriptor < 0) return -1;
-    timeval timeout{15, 0};
-    setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     int result = -1;
     if (six) {
         sockaddr_in6 address{};
@@ -94,7 +127,13 @@ int connected(const RelayAddress& target) {
         std::memcpy(&address.sin_addr, target.bytes.data(), 4);
         result = connect(descriptor, reinterpret_cast<sockaddr*>(&address), sizeof address);
     }
+    if (result != 0 && errno == EINPROGRESS && ready(descriptor, POLLOUT, stop, 15000)) {
+        int problem = 0;
+        socklen_t size = sizeof problem;
+        if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &problem, &size) == 0 && problem == 0) result = 0;
+    }
     if (result != 0) { close(descriptor); return -1; }
+    fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) & ~O_NONBLOCK);
     return descriptor;
 }
 
@@ -333,13 +372,15 @@ std::string command(const std::string& rest, const fs::path& home) {
 
 }  // namespace network_settings
 
-NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only)
-    : approve_(std::move(approve)), resolve_(resolve ? resolve : Resolve(lookup)), custom_resolve_(static_cast<bool>(resolve)), public_only_(public_only) {
+NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only) : approve_(std::move(approve)), resolve_(std::move(resolve)), public_only_(public_only) {
     folder_ = fs::temp_directory_path() / ("mason-relay-" + new_id().substr(0, 12));
     fs::create_directories(folder_);
     ::chmod(folder_.c_str(), 0700);
     listener_ = unix_socket(socket_path().string(), true);
-    if (listener_ < 0) {
+    stop_ = eventfd(0, EFD_CLOEXEC);
+    if (listener_ < 0 || stop_ < 0) {
+        if (listener_ >= 0) close(listener_);
+        if (stop_ >= 0) close(stop_);
         std::error_code ignored;
         fs::remove_all(folder_, ignored);
         throw Error("The network relay could not start.");
@@ -349,12 +390,16 @@ NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only)
 
 NetworkRelay::~NetworkRelay() {
     {
-        std::lock_guard<std::mutex> guard(lock_);
-        stopped_ = true;
+        const std::lock_guard<std::mutex> guard(lock_);
+        over_->store(true);
     }
-    shutdown(listener_, SHUT_RDWR);
-    close(listener_);
+    changed_.notify_all();
+    const uint64_t one = 1;
+    if (write(stop_, &one, sizeof one) < 0) {}
     if (thread_.joinable()) thread_.join();
+    for (Connection& connection : connections_) connection.thread.join();
+    close(listener_);
+    close(stop_);
     std::error_code ignored;
     fs::remove_all(folder_, ignored);
 }
@@ -379,60 +424,87 @@ void NetworkRelay::forget_declined() {
     std::erase_if(decided_, [](const auto& item) { return !item.second; });
 }
 
-namespace {
-long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-}  // namespace
+void NetworkRelay::command_began() {
+    const std::lock_guard<std::mutex> guard(lock_);
+    if (commands_++ == 0 && over_->load()) over_ = make_cancel();
+}
 
-std::chrono::milliseconds NetworkRelay::waited() const {
-    // In this order: a wait that ends in between is counted twice for a moment, never left out.
-    const long long since = asking_since_ms_.load();
-    return std::chrono::milliseconds(waited_ms_.load() + (since > 0 ? now_ms() - since : 0));
+void NetworkRelay::command_ended() {
+    std::set<std::string> unanswered;
+    {
+        const std::lock_guard<std::mutex> guard(lock_);
+        if (--commands_ > 0) return;
+        over_->store(true);
+        unanswered = asking_;
+    }
+    changed_.notify_all();
+    // The command's result says why it did not get there.
+    for (const std::string& host : unanswered) record("not answered in time: " + host);
 }
 
 void NetworkRelay::serve() {
-    while (true) {
+    while (ready(listener_, POLLIN, stop_, -1)) {
         const int client = accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
         if (client < 0) {
-            std::lock_guard<std::mutex> guard(lock_);
-            if (stopped_) return;
+            // Too many files are open, say. It is tried again in a moment.
+            ready(-1, 0, stop_, 100);
             continue;
         }
-        // Each tunnel has its own thread; it ends with its connection, and holds nothing of the relay's once that is gone.
-        std::thread([this, client] { handle(client); }).detach();
+        CancelToken over;
+        {
+            const std::lock_guard<std::mutex> guard(lock_);
+            over = over_;
+        }
+        connections_.remove_if([](Connection& earlier) {
+            if (!earlier.ended) return false;
+            earlier.thread.join();
+            return true;
+        });
+        Connection& made = connections_.emplace_back();
+        try {
+            // Each connection has its own thread, which ends with it.
+            made.thread = std::thread([this, client, over, &made] {
+                try { handle(client, over); } catch (const std::exception&) {}
+                close(client);
+                made.ended = true;
+            });
+        } catch (const std::system_error&) {
+            connections_.pop_back();
+            close(client);
+        }
     }
 }
 
-bool NetworkRelay::allowed(const std::string& host) {
-    // One question at a time, and one answer for each host while this relay lives.
-    std::lock_guard<std::mutex> one(asking_);
-    {
-        std::lock_guard<std::mutex> guard(lock_);
-        const auto earlier = decided_.find(host);
-        if (earlier != decided_.end()) return earlier->second;
-    }
-    asking_since_ms_ = now_ms();
-    const bool answer = approve_ && approve_(host);
-    waited_ms_ += now_ms() - asking_since_ms_;
-    asking_since_ms_ = 0;
-    std::lock_guard<std::mutex> guard(lock_);
-    decided_[host] = answer;
+std::optional<bool> NetworkRelay::allowed(const std::string& host, const CancelToken& over) {
+    const WaitClock::Wait waiting(waits_);
+    std::unique_lock<std::mutex> guard(lock_);
+    // One question for each host, however many connections want it, and one answer while this relay lives.
+    changed_.wait(guard, [&] { return over->load() || !asking_.count(host); });
+    if (const auto earlier = decided_.find(host); earlier != decided_.end()) return earlier->second;
+    if (over->load()) return std::nullopt;
+    asking_.insert(host);
+    guard.unlock();
+    std::optional<bool> answer;
+    try { answer = approve_ ? approve_(host, over) : false; } catch (const std::exception&) {}
+    guard.lock();
+    asking_.erase(host);
+    if (answer) decided_[host] = *answer;
+    guard.unlock();
+    changed_.notify_all();
     return answer;
 }
 
-void NetworkRelay::handle(int client) {
-    timeval timeout{15, 0};
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+void NetworkRelay::handle(int client, const CancelToken& over) {
     std::string head;
     char buffer[2048];
     size_t end = std::string::npos;
     while (head.size() < 8192 && (end = head.find("\r\n\r\n")) == std::string::npos) {
-        const ssize_t count = recv(client, buffer, sizeof buffer, 0);
-        if (count <= 0) { close(client); return; }
+        const ssize_t count = ready(client, POLLIN, stop_, 15000) ? recv(client, buffer, sizeof buffer, 0) : -1;
+        if (count <= 0) return;
         head.append(buffer, static_cast<size_t>(count));
     }
     auto refuse = [&](const std::string& status, const std::string& reason) {
-        send_all(client, "HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + std::to_string(reason.size() + 1) + "\r\n\r\n" + reason + "\n");
-        close(client);
+        send_all(client, stop_, "HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " + std::to_string(reason.size() + 1) + "\r\n\r\n" + reason + "\n");
     };
     const std::vector<std::string> words = split(head.substr(0, head.find("\r\n")), ' ', false);
     if (end == std::string::npos || words.size() != 3 || !starts_with(words[2], "HTTP/")) {
@@ -468,16 +540,18 @@ void NetworkRelay::handle(int client) {
         record("refused: " + utf8_prefix(authority, 80));
         return refuse("403 Forbidden", error.what());
     }
-    if (!allowed(key)) {
+    const std::optional<bool> answer = allowed(key, over);
+    if (!answer) return;  // nobody waits for it any more
+    if (!*answer) {
         record("denied by you: " + key);
         return refuse("403 Forbidden", "The user did not allow " + key + ".");
     }
     // The name is looked up here, outside the sandbox, and only a public address is connected to.
     int upstream = -1;
-    for (RelayAddress target : resolve_(name)) {
-        if (!custom_resolve_) target.port = port;
+    for (RelayAddress target : resolve_ ? resolve_(name) : looked_up(name, stop_)) {
+        if (!resolve_) target.port = port;
         if (public_only_ && !network_policy::is_public(target.bytes)) continue;
-        upstream = connected(target);
+        upstream = connected(target, stop_);
         break;
     }
     if (upstream < 0) {
@@ -486,7 +560,7 @@ void NetworkRelay::handle(int client) {
     }
     std::string early = head.substr(end + 4);
     if (tunnel) {
-        send_all(client, "HTTP/1.1 200 Connection established\r\n\r\n");
+        send_all(client, stop_, "HTTP/1.1 200 Connection established\r\n\r\n");
     } else {
         // The request goes on in origin form, one request per connection, without anything meant for the proxy.
         std::string forwarded = words[0] + " " + path + " " + words[2] + "\r\n";
@@ -500,9 +574,8 @@ void NetworkRelay::handle(int client) {
     }
     // Anything the client sent after the request's head already belongs to the exchange.
     long long moved = static_cast<long long>(early.size());
-    if (early.empty() || send_all(upstream, early)) moved = pump(client, upstream, moved, 4LL * 1024 * 1024 * 1024);
+    if (early.empty() || send_all(upstream, stop_, early)) moved = pump(client, upstream, moved, 4LL * 1024 * 1024 * 1024, stop_);
     close(upstream);
-    close(client);
     record("allowed: " + key + ", " + std::to_string(moved) + " bytes");
 }
 

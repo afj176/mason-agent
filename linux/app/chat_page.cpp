@@ -653,7 +653,7 @@ void ChatPage::refresh() {
     // Why there is no answer is known for the chat answered last.
     const std::string problem = chat && chat->id == controller_.running_chat ? controller_.chat_problem : "";
     std::string live_print;
-    if (answering) live_print = "run|" + controller_.chat_sending + "|" + (controller_.chat_approval ? controller_.chat_approval->title : "");
+    if (answering) live_print = "run|" + controller_.chat_sending + "|" + (controller_.chat_approval ? std::to_string(controller_.chat_approval->number) : "");
     else if (failed) live_print = "failed|" + problem;
     if (count > shown_messages_ || live_print != live_shown_) {
         // The live part goes before the saved messages that now hold it are added; an approval changes only its card.

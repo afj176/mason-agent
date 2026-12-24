@@ -310,16 +310,18 @@ extension Agent {
         // Full access opens any site without asking (board A).
         let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { [weak self] host in
-            let rules = ApprovalRules(home: settingsHome, workspace: workspace)
-            if let said = rules.site(host) { return said }
-            if full { return true }
-            // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
             let key = "network\n" + host
-            if remembered[key] == false { return false }
+            let settled = { () -> Bool? in
+                if let said = ApprovalRules(home: settingsHome, workspace: workspace).site(host) { return said }
+                // A host refused in this run, to a page or to a command, is not asked about again (docs/design/review-fixes.md §8).
+                return full ? true : remembered[key] == false ? false : nil
+            }
+            if let known = settled() { return known }
             var request = ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                           detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
-                                          subject: host, offer: rules.offer(host))
-            request.settled = { ApprovalRules(home: settingsHome, workspace: workspace).site(host) }
+                                          subject: host, offer: ApprovalRules(home: settingsHome, workspace: workspace).offer(host))
+            // While it waits in line, the card before it can answer it.
+            request.settled = settled
             let answer = await self?.waitingForUser { [request] in await ask(request) } ?? false
             if !answer { remembered[key] = false }
             return answer

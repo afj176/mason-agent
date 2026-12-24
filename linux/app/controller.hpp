@@ -4,7 +4,6 @@
 #include "chat.hpp"
 #include "schedules.hpp"
 #include <chrono>
-#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -16,6 +15,7 @@
 
 #include "review.hpp"
 #include "agent.hpp"
+#include "open_question.hpp"
 #include "transfer.hpp"
 #include "planning.hpp"
 #include "models.hpp"
@@ -152,6 +152,7 @@ public:
     /// Where the running request stands, for the strip beside the context counter, and what Mason caught so far.
     RunProgress live_progress;
     std::vector<Caught> live_caught;
+    /// What the running request asks now, while it still needs the answer.
     std::optional<ApprovalRequest> approval;
     /// The session that waits for an answer from the user, or empty.
     std::string asking_session() const { return approval ? running_session : ""; }
@@ -810,10 +811,12 @@ private:
     /// model folders are scanned beside it (docs/design/harness-speed.md §9).
     void start_remembered();
     CancelToken run_cancel_;
-    std::mutex approval_lock_;
-    std::condition_variable approval_answered_;
-    std::optional<bool> approval_answer_;
-    std::optional<ChatAnswer> chat_answer_;
+    /// The questions of the run and of the chat, between the threads that ask them and the cards (`approval`, `chat_approval`).
+    OpenQuestion<bool> question_;
+    OpenQuestion<ChatAnswer> chat_question_;
+    /// Shows on `card` what is asked now: another question, or none once it is answered or nobody needs the answer.
+    template <typename Answer>
+    void show_question(const OpenQuestion<Answer>& question, std::optional<ApprovalRequest>& card);
     /// False once the controller is going away; read from worker threads, so atomic.
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     background::Watcher background_watcher_;

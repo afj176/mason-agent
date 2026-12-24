@@ -116,13 +116,6 @@ Controller::~Controller() {
     if (chat_cancel_) chat_cancel_->store(true);
     if (schedule_cancel_) schedule_cancel_->store(true);
     schedule_timer_.disconnect();
-    {
-        // A request waiting for an approval must not wait forever.
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_ = false;
-        chat_answer_ = ChatAnswer::No;
-    }
-    approval_answered_.notify_all();
     if (plan_cancel_) plan_cancel_->store(true);
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
@@ -1326,10 +1319,6 @@ bool Controller::begin(const message_box::Outgoing& message) {
         replace(shown);
     }
     run_cancel_ = make_cancel();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_.reset();
-    }
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const auto alive = alive_;
@@ -1341,17 +1330,7 @@ bool Controller::begin(const message_box::Outgoing& message) {
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
-                    post([this, request, cancel] {
-                        approval = request;
-                        // Stop came before the question could be shown: the answer is no.
-                        if (cancel->load()) answer(false);
-                        else notification.emit("Mason needs your approval", visible::line(request.title));
-                    });
-                    std::unique_lock<std::mutex> guard(approval_lock_);
-                    approval_answered_.wait(guard, [&] { return approval_answer_.has_value(); });
-                    const bool allow = *approval_answer_;
-                    approval_answer_.reset();
-                    return allow;
+                    return question_.ask(request, [this] { post([this] { show_question(question_, approval); }); }).value_or(false);
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
             agent.offers_model_switch = true;
@@ -1491,13 +1470,19 @@ void Controller::allow_always(const std::string& typed) {
 
 void Controller::answer(bool allow) {
     if (!approval) return;
+    question_.answer(approval->number, allow);
     approval.reset();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        approval_answer_ = allow;
-    }
-    approval_answered_.notify_all();
     changed.emit();
+}
+
+template <typename Answer>
+void Controller::show_question(const OpenQuestion<Answer>& question, std::optional<ApprovalRequest>& card) {
+    const std::shared_ptr<const ApprovalRequest> asked = question.now();
+    if (asked && card && card->number == asked->number) return;
+    card.reset();
+    if (!asked) return;
+    card = *asked;
+    notification.emit("Mason needs your approval", visible::line(asked->title));
 }
 
 // ---- chat ------------------------------------------------------------------------------------------------------
@@ -1659,10 +1644,6 @@ bool Controller::begin_chat(const message_box::Outgoing& message) {
     chat_sending = trim(message.message.text);
     for (const ChatAttachment& file : message.message.files) chat_sending += (chat_sending.empty() ? "" : "\n") + std::string("📎 ") + file.name;
     chat_cancel_ = make_cancel();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        chat_answer_.reset();
-    }
     const ModelEndpoint target = *endpoint;
     chat_endpoint_ = target;
     const CancelToken cancel = chat_cancel_;
@@ -1676,13 +1657,9 @@ bool Controller::begin_chat(const message_box::Outgoing& message) {
             tools.home = home;
             tools.calls_tools = chat::calls_tools(model);
             // A question waits for the user's answer on the card in the conversation; stopping the chat answers no.
-            tools.approve = [this, cancel](const ApprovalRequest& request) {
-                post([this, request] { chat_approval = request; changed.emit(); notification.emit("Mason needs your approval", visible::line(request.title)); });
-                std::unique_lock<std::mutex> guard(approval_lock_);
-                approval_answered_.wait(guard, [&] { return chat_answer_.has_value() || is_cancelled(cancel); });
-                const ChatAnswer answer = chat_answer_.value_or(ChatAnswer::No);
-                chat_answer_.reset();
-                return answer;
+            tools.approve = [this, cancel](ApprovalRequest request) {
+                request.over = [cancel] { return is_cancelled(cancel); };
+                return chat_question_.ask(std::move(request), [this] { post([this] { show_question(chat_question_, chat_approval); }); }).value_or(ChatAnswer::No);
             };
             tools.step = [this](const Activity& step) {
                 AgentEvent event{step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step};
@@ -1738,12 +1715,8 @@ void Controller::stop_chat() {
 
 void Controller::answer_chat(ChatAnswer answer) {
     if (!chat_approval) return;
+    chat_question_.answer(chat_approval->number, answer);
     chat_approval.reset();
-    {
-        std::lock_guard<std::mutex> guard(approval_lock_);
-        chat_answer_ = answer;
-    }
-    approval_answered_.notify_all();
     changed.emit();
 }
 

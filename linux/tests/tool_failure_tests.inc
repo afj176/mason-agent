@@ -121,7 +121,7 @@ void test_waiting_for_you() {
         return;
     }
     waits.box.write("ask.py", "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(30)\ns.connect(sys.argv[1])\ns.sendall(('CONNECT '+sys.argv[2]+':443 HTTP/1.1\\r\\n\\r\\n').encode())\nprint(s.recv(64).decode('latin-1'))\n");
-    NetworkRelay relay([](const std::string&) { usleep(4000 * 1000); return false; });
+    NetworkRelay relay([](const std::string&, const CancelToken&) { usleep(4000 * 1000); return false; });
     const std::string ask = "python3 ask.py " + shell::quote(relay.socket_path().string());
     const CommandResult answered = shell::run(ask + " slow.example.com; echo after", workspace, false, 3, nullptr, nullptr, -1, &relay);
     CHECK(!answered.timed_out && answered.exit_code == 0 && contains_text(answered.output, "403") && contains_text(answered.output, "after") && relay.waited() >= std::chrono::milliseconds(3900));

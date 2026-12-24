@@ -54,10 +54,11 @@ std::vector<std::string> sandbox_arguments(const std::string& workspace, const s
 /// Runs one shell command in the project folder and returns its combined output. The command gets no terminal input.
 /// It runs in its own session, so a deadline or a stop ends it together with every program it started.
 /// `on_output` receives the command's output as it arrives, for a caller that wants to show it before the command ends.
-/// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
+/// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network. What
+/// the relay still asks the user about when the command has ended is taken back.
 /// `input_fd`, when given, becomes the command's standard input and is closed here in every case; without it the command reads nothing.
 CommandResult run(const std::string& command, const Workspace& workspace, bool sandboxed, double timeout_seconds = 120, const CancelToken& cancel = nullptr,
-                  const std::function<void(const char*, size_t)>& on_output = nullptr, int input_fd = -1, const NetworkRelay* network = nullptr);
+                  const std::function<void(const char*, size_t)>& on_output = nullptr, int input_fd = -1, NetworkRelay* network = nullptr);
 
 /// One argument as the shell reads it literally: nothing inside is expanded or interpreted.
 std::string quote(const std::string& argument);

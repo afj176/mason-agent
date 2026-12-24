@@ -201,12 +201,17 @@ public final class NetworkRelay: @unchecked Sendable {
     /// The relay listens on 127.0.0.1 at this port.
     public let port: Int
     private let listener: Int32
-    private let approve: (String) -> Bool
+    private let ask: (String) async -> Bool?
     private let resolve: (String) -> [Address]
     private let publicOnly: Bool
     private let lock = NSLock()
     private let asking = NSLock()
     private var decided: [String: Bool] = [:]
+    /// The open question, and the hosts that connections wait for an answer about.
+    private var question: Task<Void, Never>?
+    private var wanted: [String: Int] = [:]
+    /// The commands that have used this relay so far, and the last of them that has ended.
+    private var begun = 0, ended = 0
     private var log: [String] = []
     /// Seconds its earlier questions waited for an answer, and when the open one was asked.
     private var waitedBefore: TimeInterval = 0
@@ -215,8 +220,14 @@ public final class NetworkRelay: @unchecked Sendable {
 
     /// `approve` is asked once for each host. `resolve` and `publicOnly` exist for tests; a real relay looks names up
     /// with the system and connects only to public addresses.
-    public init(approve: @escaping (String) -> Bool, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
-        self.approve = approve
+    public convenience init(approve: @escaping (String) -> Bool, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
+        try self.init(ask: { approve($0) }, resolve: resolve, publicOnly: publicOnly)
+    }
+
+    /// `ask` asks the user about a host. It is cancelled once the command that wants the host has ended, and gives nil when
+    /// that came before the answer: a question nobody answered is asked again.
+    init(ask: @escaping (String) async -> Bool?, resolve: ((String) -> [Address])? = nil, publicOnly: Bool = true) throws {
+        self.ask = ask
         self.resolve = resolve ?? NetworkRelay.lookup
         self.publicOnly = publicOnly
         let descriptor = NetworkRelay.stream(AF_INET)
@@ -246,8 +257,24 @@ public final class NetworkRelay: @unchecked Sendable {
         return all
     }
 
+    /// A command that may use the relay is about to start. Give the number to `commandEnded` when it has ended.
+    func commandBegan() -> Int { lock.lock(); defer { lock.unlock() }; begun += 1; return begun }
+
+    /// The command has ended, or the user stopped it. Nobody waits any more for a site it wanted, so a question about one
+    /// goes away, and the command's result says why it did not get there (docs/design/review-fixes.md §16).
+    func commandEnded(_ command: Int) {
+        lock.lock()
+        guard command > ended else { lock.unlock(); return }
+        ended = command
+        let open = question, unanswered = wanted.keys.sorted()
+        lock.unlock()
+        for host in unanswered { record("not answered in time: \(host)") }
+        open?.cancel()
+    }
+
     public func stop() {
-        lock.lock(); let already = stopped; stopped = true; lock.unlock()
+        lock.lock(); let already = stopped, open = question; stopped = true; lock.unlock()
+        open?.cancel()
         if already { return }
         shutdown(listener, Int32(SHUT_RDWR))
         close(listener)
@@ -265,20 +292,36 @@ public final class NetworkRelay: @unchecked Sendable {
                 if done { return }
                 continue
             }
-            let thread = Thread { [self] in handle(client) }
+            // It belongs to the command that runs now, or to the last one, which left it behind.
+            lock.lock(); let command = begun; lock.unlock()
+            let thread = Thread { [self] in handle(client, of: command) }
             thread.start()
         }
     }
 
-    /// One question at a time, and one answer for each host and port while this relay lives.
-    private func allowed(_ host: String) -> Bool {
+    private final class Answer: @unchecked Sendable { var allowed: Bool? }
+
+    /// One question at a time, and one answer for each host and port while this relay lives. nil when the command that
+    /// wants the host has ended before the user answered.
+    private func allowed(_ host: String, for command: Int) -> Bool? {
+        lock.lock(); wanted[host, default: 0] += 1; lock.unlock()
+        defer { lock.lock(); wanted[host] = wanted[host].flatMap { $0 > 1 ? $0 - 1 : nil }; lock.unlock() }
         asking.lock(); defer { asking.unlock() }
-        lock.lock(); let earlier = decided[host]; lock.unlock()
-        if let earlier { return earlier }
-        lock.lock(); askedAt = Date(); lock.unlock()
-        let answer = approve(host)
-        lock.lock(); decided[host] = answer; waitedBefore += askedAt.map { Date().timeIntervalSince($0) } ?? 0; askedAt = nil; lock.unlock()
-        return answer
+        lock.lock()
+        if let earlier = decided[host] { lock.unlock(); return earlier }
+        // A relay that serves no command, but Mason's own reading of pages, has none that could have ended.
+        if stopped || (command > 0 && command <= ended) { lock.unlock(); return nil }
+        // This thread waits here while the user is asked on the agent's side.
+        let answer = Answer(), answered = DispatchSemaphore(value: 0)
+        question = Task { [ask] in answer.allowed = await ask(host); answered.signal() }
+        askedAt = Date()
+        lock.unlock()
+        answered.wait()
+        lock.lock(); defer { lock.unlock() }
+        question = nil
+        if let said = answer.allowed { decided[host] = said }
+        waitedBefore += askedAt.map { Date().timeIntervalSince($0) } ?? 0; askedAt = nil
+        return answer.allowed
     }
 
     /// The hosts the user said no to are asked about again (docs/design/review-fixes.md §8).
@@ -288,7 +331,7 @@ public final class NetworkRelay: @unchecked Sendable {
     /// out (docs/design/review-fixes.md §7).
     var waited: TimeInterval { lock.lock(); defer { lock.unlock() }; return waitedBefore + (askedAt.map { Date().timeIntervalSince($0) } ?? 0) }
 
-    private func handle(_ client: Int32) {
+    private func handle(_ client: Int32, of command: Int) {
         defer { close(client) }
         NetworkRelay.quiet(client)
         var timeout = timeval(tv_sec: 15, tv_usec: 0)
@@ -318,7 +361,8 @@ public final class NetworkRelay: @unchecked Sendable {
             return refuse("403 Forbidden", (error as? MasonError)?.description ?? "Refused.")
         }
         let subject = NetworkPolicy.subject(name, port: wanted.port)
-        guard allowed(subject) else {
+        guard let answer = allowed(subject, for: command) else { return } // nobody waits for it any more
+        guard answer else {
             record("denied by you: \(subject)")
             return refuse("403 Forbidden", "The user did not allow \(subject).")
         }

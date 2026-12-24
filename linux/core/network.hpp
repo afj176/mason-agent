@@ -3,12 +3,15 @@
 // (CONNECT) and carries plain HTTP requests to a public, named host and port, only after the user has allowed that
 // host and port ("host" for 443, "host:port" otherwise). A command cannot use it to reach this computer or the local network.
 #pragma once
+#include "question_line.hpp"
 #include "session.hpp"
 #include "workspace.hpp"
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <list>
 #include <set>
 
 #include <cstdint>
@@ -84,14 +87,30 @@ struct RelayAddress {
 
 class NetworkRelay {
 public:
-    using Approve = std::function<bool(const std::string& host)>;
+    /// The user's answer about a host, or nothing when the question was taken back: `over` is set once nobody needs it any
+    /// more, because the command that wants to reach the host has ended or the relay ends. That is no "no" of the user's.
+    using Approve = std::function<std::optional<bool>(const std::string& host, const CancelToken& over)>;
     using Resolve = std::function<std::vector<RelayAddress>(const std::string& host)>;
     /// The port commands inside the sandbox use; a forwarder there carries it to the relay's socket.
     static constexpr int kInsidePort = 3128;
 
-    /// `approve` is asked once for each host. `resolve` and `public_only` exist for tests; a real relay looks names up
-    /// with the system and connects only to public addresses.
+    /// A command that may use the relay, while it runs. What it wanted to reach is asked about no longer than that
+    /// (docs/design/review-fixes.md §16).
+    class Command {
+    public:
+        explicit Command(NetworkRelay& relay) : relay_(relay) { relay_.command_began(); }
+        ~Command() { relay_.command_ended(); }
+        Command(const Command&) = delete;
+        Command& operator=(const Command&) = delete;
+
+    private:
+        NetworkRelay& relay_;
+    };
+
+    /// `approve` is asked once for each host, on a thread of the relay's. `resolve` and `public_only` exist for tests; a real
+    /// relay looks names up with the system and connects only to public addresses.
     explicit NetworkRelay(Approve approve, Resolve resolve = nullptr, bool public_only = true);
+    /// Takes back what it still asks, and waits for its connections.
     ~NetworkRelay();
     NetworkRelay(const NetworkRelay&) = delete;
     NetworkRelay& operator=(const NetworkRelay&) = delete;
@@ -106,26 +125,37 @@ public:
     /// Asks again about the hosts the user said no to.
     void forget_declined();
     /// How long questions about hosts have waited for the user so far, one that is open now included.
-    std::chrono::milliseconds waited() const;
+    std::chrono::milliseconds waited() const { return waits_.waited(); }
 
 private:
+    struct Connection {
+        std::thread thread;
+        std::atomic<bool> ended{false};
+    };
     void serve();
-    void handle(int client);
-    bool allowed(const std::string& host);
+    void handle(int client, const CancelToken& over);
+    std::optional<bool> allowed(const std::string& host, const CancelToken& over);
     void record(const std::string& line);
+    void command_began();
+    void command_ended();
 
     Approve approve_;
     Resolve resolve_;
-    bool custom_resolve_ = false;
     bool public_only_;
     fs::path folder_;
     int listener_ = -1;
+    /// Can be read once the relay ends, so that nothing waits on after that.
+    int stop_ = -1;
     std::thread thread_;
-    std::mutex lock_, asking_;
+    std::list<Connection> connections_;  ///< only for `serve`, and for the destructor after it
+    std::mutex lock_;
+    std::condition_variable changed_;    ///< a question about a host has ended
     std::map<std::string, bool> decided_;
-    std::atomic<long long> waited_ms_{0}, asking_since_ms_{0};
+    std::set<std::string> asking_;
+    CancelToken over_ = make_cancel();   ///< for the command that runs now
+    int commands_ = 0;
+    WaitClock waits_;
     std::vector<std::string> log_;
-    bool stopped_ = false;
 };
 
 namespace network {

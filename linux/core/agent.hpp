@@ -53,6 +53,11 @@ struct ApprovalRequest {
     std::vector<std::string> files = {};
     /// What "Always allow…" would save. Nothing when no rule could answer for this request; then it is not offered.
     std::optional<std::string> offer = std::nullopt;
+    /// Whether nobody needs the answer any more: the request was stopped, or the command that wanted to reach a site has
+    /// ended. Whoever shows the question takes it away then (docs/design/review-fixes.md §16).
+    std::function<bool()> over = nullptr;
+    /// Which of the questions a program shows this is, so that an answer reaches the one it was given to (OpenQuestion).
+    size_t number = 0;
 };
 
 /// The ask's words for a command (small-model-harness.md §4), the same as Windows.
@@ -235,10 +240,12 @@ public:
     /// What a run says when the project's saved rules can't be read; empty when they can.
     static std::string rules_unread(const Session& session, const fs::path& rules_home);
 
-    /// `approve` and `emit` are called on the thread that calls `run`. `rules_home` is the data folder with what the user
-    /// set up (policy, saved rules, trust, tools, servers, skills, notes and everything else in Settings), when the session
-    /// is kept in another one.
+    /// `emit` is called on the thread that calls `run`. `approve` is asked one question at a time, and comes from another
+    /// thread when a command that runs wants to reach a site. `rules_home` is the data folder with what the user set up
+    /// (policy, saved rules, trust, tools, servers, skills, notes and everything else in Settings), when the session is kept
+    /// in another one.
     Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit, const fs::path& rules_home = {});
+    ~Agent();
 
     static const std::vector<ToolSpec>& tools();
     /// About how many tokens a new code session's instructions and tool definitions take: the system prompt and the
@@ -322,6 +329,8 @@ private:
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
     bool allowed(const ApprovalRequest& given, Session& session);
+    /// The same for a question of a helper's, which waits in this request's line.
+    bool allowed_for_helper(const ApprovalRequest& request, Session& session);
     /// What answers an ask without the user (docs/design/access.md): a saved rule (a deny rule first), then Full access
     /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked; then
     /// `offer` is what "Always allow…" would save.
@@ -413,9 +422,13 @@ private:
     std::function<void(const std::string&, const std::string&, int)> present_;
     /// For a variant helper run_variants started on a thread: its approvals go to the parent, in the parent's line.
     std::function<bool(const ApprovalRequest&)> helper_approve_;
+    /// Everything this request asks the user, its helpers' questions and its commands' included.
     QuestionLine questions_;
-    /// What variant helpers share with the parent while they run side by side: its events, approvals and session.
+    /// What variant helpers share with the parent while they run side by side: its events and session. Never held while the
+    /// user decides, so that the others go on.
     std::mutex helpers_lock_;
+    /// How many questions the session awaits review for.
+    int reviewing_ = 0;
     struct Search {
         std::string query, path = ".", glob;
         bool regex = false, case_sensitive = false;
@@ -451,7 +464,7 @@ private:
     /// This request's use of the computer, made at its first computer call and finished when the request ends.
     std::unique_ptr<computer::Run> computer_run_;
     Session* computer_session_ = nullptr;
-    /// The caller's stop for the request in progress: Esc stops the run as the Stop button does.
+    /// The caller's stop for the request in progress: Esc stops the run as the Stop button does. Set under `inbox_lock_`.
     CancelToken caller_cancel_;
     std::string perform_computer(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     /// Follow-ups that arrive while a request runs. Everything here is read and changed under the lock.
@@ -463,19 +476,21 @@ private:
     CancelToken stop_token();
     /// Set when the request in progress was stopped because it reached the time limit, not by the user.
     std::atomic<bool> timed_out_{false};
-    /// Milliseconds this request spent waiting for the user (approvals), which the time limit does not count.
-    std::atomic<long long> waited_ms_{0};
+    /// The time this request waited for the user (approvals), which the time limit does not count.
+    WaitClock waits_;
     /// Answers to approvals this run (agent-loop.md §12).
     RunAnswers run_answers_;
     /// A message from the user makes every question a new one.
     void forget_answers();
-    /// Asks the user. The wait never counts toward the time limit.
-    bool ask(const ApprovalRequest& request);
+    /// What has answered a question by the time its turn comes, such as a rule saved on the card before it. It may change
+    /// what the card offers.
+    using Settled = std::function<std::optional<bool>(ApprovalRequest& request)>;
+    /// Asks the user once the questions before this one are answered (docs/design/review-fixes.md §16). Nothing when the
+    /// answer isn't needed any more, which is no "no" of the user's. The wait never counts toward the time limit.
+    std::optional<bool> ask(ApprovalRequest request, const Settled& settled = nullptr);
     /// Asks about a host; "Always allow…" keeps it with the project's rules. A "no" holds for the web tools, for commands and
-    /// for helpers alike.
-    bool ask_about_host(ApprovalRequest request, const std::string& project);
-    /// When the wait for the user in progress began (steady clock, milliseconds), or 0 when nobody is being waited for.
-    std::atomic<long long> waiting_since_ms_{0};
+    /// for helpers alike. Any thread may ask: this touches nothing of the session.
+    std::optional<bool> ask_about_host(const ApprovalRequest& request, const std::string& project);
     /// Adds the steering messages that arrived since the last model call to the conversation.
     void take_steering(Session& session);
     /// Set by perform when the latest tool call failed on a path the project does not allow.

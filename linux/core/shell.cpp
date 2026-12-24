@@ -99,7 +99,7 @@ std::string quote(const std::string& argument) {
 }
 
 CommandResult run(const std::string& command, const Workspace& workspace, bool sandboxed, double timeout_seconds, const CancelToken& cancel,
-                  const std::function<void(const char*, size_t)>& on_output, int input_fd, const NetworkRelay* network) {
+                  const std::function<void(const char*, size_t)>& on_output, int input_fd, NetworkRelay* network) {
     struct Closer {
         int fd;
         ~Closer() { if (fd >= 0) ::close(fd); }
@@ -168,6 +168,8 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     int pipe_ends[2];
     if (pipe2(pipe_ends, O_CLOEXEC) != 0) throw Error("The command could not start: no pipe.");
     std::vector<char*> argv = to_argv(arguments);
+    std::optional<NetworkRelay::Command> reaching;
+    if (network) reaching.emplace(*network);
     const pid_t child = fork();
     if (child < 0) {
         close(pipe_ends[0]); close(pipe_ends[1]);
@@ -238,6 +240,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
             break;
         }
     }
+    reaching.reset();
     close(pipe_ends[0]);
     if (stopped_by_user) throw Cancelled();
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
