@@ -1257,11 +1257,8 @@ void SettingsPage::refresh() {
         AdwActionRow* line = row(task_group, task.title(), detail);
         const std::string pill_text = status.state == background::kRunning ? std::string(background::kRunning) : status.state;
         adw_action_row_add_prefix(line, state_pill(pill_text));
-        if (status.approval) {
-            button(line, "Allow", [this, id] { controller_.background_answer(id, true); });
-            button(line, "Deny", [this, id] { controller_.background_answer(id, false); });
-        }
-        if (!status.session.empty()) button(line, "Open the run", [this, id] { controller_.open_background(id); });
+        // Its question is answered in the run, where all of it stands with every answer (docs/design/review-fixes.md §22).
+        if (!status.session.empty()) button(line, status.approval ? "Answer" : "Open the run", [this, id] { controller_.open_background(id); });
         if (status.active()) button(line, "Stop", [this, id] { controller_.background_stop(id); });
         else if (!gone) button(line, "Discard", [this, id, title = task.title(), branch = task.branch, place = task.run_in] { confirm_discard(id, title, branch, place); });
     }

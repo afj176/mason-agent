@@ -238,7 +238,8 @@ public:
     bool run_in_background(const std::string& text, const std::string& git = "");
     /// The project has no Git repository and the user has not chosen yet: the window asks, then runs it again with the answer.
     sigc::signal<void(const std::string& text)> git_question;
-    void background_answer(const std::string& id, bool allow, int choice = -1);
+    /// `request` is the question the user saw: the answer never goes to one that came after it.
+    void background_answer(const std::string& id, const std::string& request, bool allow, int choice = -1);
     void background_apply(const std::string& id, const std::vector<std::string>& paths);
     void background_discard(const std::string& id);
     void background_stop(const std::string& id);

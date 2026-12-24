@@ -2519,7 +2519,7 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
     }
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     const auto counts = answers_count(*card);
-    const std::string id = task.id;
+    const std::string id = task.id, request = asked.id;
     if (!asked.choices.empty()) {
         // The sandbox question: one button per answer, as in the foreground; the last is the no.
         for (size_t i = 0; i < asked.choices.size(); i++) {
@@ -2527,17 +2527,17 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
             if (i == 0) choice->add_css_class("suggested-action");
             const bool yes = i + 1 < asked.choices.size();
             const int picked = static_cast<int>(i);
-            choice->signal_clicked().connect([this, id, yes, picked, counts] {
-                if (counts()) Glib::signal_idle().connect_once([this, id, yes, picked] { controller_.background_answer(id, yes, picked); });
+            choice->signal_clicked().connect([this, id, request, yes, picked, counts] {
+                if (counts()) Glib::signal_idle().connect_once([this, id, request, yes, picked] { controller_.background_answer(id, request, yes, picked); });
             });
             buttons->append(*choice);
         }
     } else {
         auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
         allow->add_css_class("suggested-action");
-        allow->signal_clicked().connect([this, id, counts] { if (counts()) Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
+        allow->signal_clicked().connect([this, id, request, counts] { if (counts()) Glib::signal_idle().connect_once([this, id, request] { controller_.background_answer(id, request, true); }); });
         auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
-        deny->signal_clicked().connect([this, id, counts] { if (counts()) Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
+        deny->signal_clicked().connect([this, id, request, counts] { if (counts()) Glib::signal_idle().connect_once([this, id, request] { controller_.background_answer(id, request, false); }); });
         buttons->append(*allow);
         buttons->append(*deny);
     }

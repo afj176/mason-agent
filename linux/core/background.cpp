@@ -574,22 +574,21 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                         change([&](TaskStatus& status) { status.state = kNeedsOk; status.approval = approval; });
                         log("approval.required", {{"id", approval.id}, {"tool", approval.tool}, {"title", approval.title}, {"subject", approval.subject}});
                         bool allowed = false;
-                        while (!cancelling->load()) {
-                            if (const auto answer = read_json(decision_file); answer && answer->is_object()) {
+                        while (!cancelling->load() && !(request.over && request.over())) {
+                            // Only the question an answer was given to takes it (docs/design/review-fixes.md §16).
+                            if (const auto answer = read_json(decision_file); answer && answer->is_object() && answer->value("request", "") == approval.id) {
                                 std::error_code ignored;
                                 fs::remove(decision_file, ignored);
-                                if (answer->value("request", "") == approval.id) {
-                                    allowed = answer->value("decision", "") == "allow";
-                                    // A question with choices takes the chosen one; anything else is its last (no).
-                                    if (!request.choices.empty() && request.chosen) {
-                                        const int last = static_cast<int>(request.choices.size()) - 1;
-                                        int picked = answer->value("choice", -1);
-                                        if (picked < 0 || picked > last || !allowed) picked = last;
-                                        *request.chosen = picked;
-                                        allowed = picked != last;
-                                    }
-                                    break;
+                                allowed = answer->value("decision", "") == "allow";
+                                // A question with choices takes the chosen one; anything else is its last (no).
+                                if (!request.choices.empty() && request.chosen) {
+                                    const int last = static_cast<int>(request.choices.size()) - 1;
+                                    int picked = answer->value("choice", -1);
+                                    if (picked < 0 || picked > last || !allowed) picked = last;
+                                    *request.chosen = picked;
+                                    allowed = picked != last;
                                 }
+                                break;
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(200));
                         }

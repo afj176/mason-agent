@@ -1992,12 +1992,13 @@ bool Controller::run_in_background(const std::string& text, const std::string& g
     return true;
 }
 
-void Controller::background_answer(const std::string& id, bool allow, int choice) {
+void Controller::background_answer(const std::string& id, const std::string& request, bool allow, int choice) {
     if (!store_) return;
     try {
         const TaskStatus state = background::status(id, store_->home());
         if (!state.approval) throw Error("This run is not waiting for your OK.");
-        background::decide(id, state.approval->id, allow, store_->home(), choice);
+        if (state.approval->id != request) throw Error("This run asks something else now. Look at it again.");
+        background::decide(id, request, allow, store_->home(), choice);
         const bool chosen = choice >= 0 && static_cast<size_t>(choice) < state.approval->choices.size();
         notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + visible::line(state.approval->title));
     } catch (const std::exception& error) {

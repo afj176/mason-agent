@@ -58,6 +58,8 @@ struct BackgroundRow: View {
     let task: MasonCore.BackgroundTask
     let status: TaskStatus
     let review: () -> Void
+    /// When its question came into view. An answer counts from a moment later, as on every card.
+    @State private var since = Date()
 
     var body: some View {
         let pill = BackgroundTasks.pill(status)
@@ -81,9 +83,12 @@ struct BackgroundRow: View {
             // It is answered here, so all of the question stands here (docs/design/review-fixes.md §22).
             if let approval = status.approval { BackgroundQuestion(asked: approval) }
         }
+        .onAppear { since = Date() }
+        .onChange(of: status.approval?.id) { since = Date() }
     }
 
     func answer(_ approval: TaskApproval, allow: Bool) {
+        guard Date().timeIntervalSince(since) >= QuestionLine.glance, !model.keyHeldDown else { return }
         do { try BackgroundTasks.decide(task.id, request: approval.id, allow: allow, home: model.dataHome) } catch { model.notice = model.describe(error) }
         model.refreshBackground()
     }

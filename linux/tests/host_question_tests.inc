@@ -283,3 +283,53 @@ void test_questions_answered_by_the_one_before() {
         CHECK(asked.size() == 2 && made == 1 && !held_up);
     }
 }
+
+void test_background_answers() {
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    const auto record = [&](const std::string& id, bool automatic) {
+        fs::create_directories(box.home / "background-tasks" / id);
+        write_file_atomic(box.home / "background-tasks" / id / "request.json", json{{"id", id}, {"workspace", workspace.root()}, {"prompt", "Do it."}, {"endpoint", {{"url", "http://127.0.0.1:1"}, {"model", "scripted"}}}, {"auto", automatic}}.dump());
+    };
+    const auto needs_ok = [&](const std::string& id, const std::string& before) {
+        std::optional<TaskApproval> asked;
+        soon([&] {
+            try { asked = background::status(id, box.home).approval; } catch (const Error&) {}
+            return asked && asked->id != before;
+        });
+        return asked.value_or(TaskApproval{});
+    };
+    // An answer is taken by the question it was given to; another one leaves it where it is.
+    {
+        const std::string id = "bbbbbbbb0001";
+        record(id, false);
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "one.txt"}, {"content", "one\n"}}), call("write_file", {{"path", "two.txt"}, {"content", "two\n"}}), say("Done.")};
+        int code = -1;
+        std::thread worker([&] { code = background::work(id, box.home, &model); });
+        const TaskApproval first = needs_ok(id, "");
+        const fs::path decision = box.home / "background-tasks" / id / "decision.json";
+        write_file_atomic(decision, json{{"request", "of-another"}, {"decision", "allow"}}.dump());
+        pause(600);
+        CHECK(fs::exists(decision) && background::status(id, box.home).state == background::kNeedsOk && !fs::exists(box.project / "one.txt"));
+        background::decide(id, first.id, true, box.home);
+        const TaskApproval second = needs_ok(id, first.id);
+        CHECK(second.id != first.id && second.subject == "two.txt" && fs::exists(box.project / "one.txt"));
+        background::decide(id, second.id, false, box.home);
+        worker.join();
+        CHECK(code == 0 && !fs::exists(box.project / "two.txt"));
+    }
+    // A site nobody answers about doesn't hold up the run once the command has ended.
+    if (!can_reach(workspace)) return;
+    const std::string id = "bbbbbbbb0002";
+    record(id, true);
+    box.write("reach.py", kReach);
+    ScriptedModel model;
+    model.replies = {call("run_command", {{"command", "python3 reach.py slow.example.com 2"}}), say("Done.")};
+    int code = -1;
+    std::thread worker([&] { code = background::work(id, box.home, &model); });
+    CHECK(needs_ok(id, "").subject == "slow.example.com");
+    worker.join();
+    const TaskStatus done = background::status(id, box.home);
+    CHECK(code == 0 && done.state == background::kDone && !done.approval && contains_text(model.seen.back().back().content, "not answered in time: slow.example.com"));
+}
