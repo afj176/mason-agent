@@ -127,6 +127,30 @@ final class QuestionLineTests: XCTestCase {
         XCTAssertTrue(answers.0); XCTAssertFalse(answers.1); XCTAssertTrue(answers.2)
     }
 
+    func testANoAnswersTheSameQuestionBehindIt() async throws {
+        let line = QuestionLine(session: session)
+        let stopped = Task { await line.approve(request("docs.example.org", tool: "network")) }
+        try await waits(line, 1)
+        async let first = line.approve(request("docs.example.org", tool: "network"))
+        try await waits(line, 2)
+        async let other = line.approve(request("example.org", tool: "network"))
+        try await waits(line, 3)
+        async let second = line.approve(request("docs.example.org", tool: "network"))
+        try await waits(line, 4)
+        stopped.cancel()
+        _ = await stopped.value
+        XCTAssertEqual(line.waiting.map { title($0) }, ["docs.example.org", "example.org", "docs.example.org"], "a helper that was stopped said nothing about the site")
+        line.resolve(try XCTUnwrap(line.current).id, .no)
+        XCTAssertEqual(line.waiting.map { title($0) }, ["example.org"])
+        async let third = line.approve(request("example.org", tool: "network"))
+        try await waits(line, 2)
+        line.resolve(try XCTUnwrap(line.current).id, .yes)
+        XCTAssertEqual(line.waiting.map { title($0) }, ["example.org"], "a yes is for one question")
+        line.close()
+        let answers = await (first, second, other, third)
+        XCTAssertFalse(answers.0); XCTAssertFalse(answers.1); XCTAssertTrue(answers.2); XCTAssertFalse(answers.3)
+    }
+
     func testAnAnswerCountsOnlyForACardThatWasSeen() async throws {
         let line = QuestionLine(session: session)
         async let first = line.approve(request("one"))

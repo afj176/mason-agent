@@ -450,7 +450,12 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
         step.state = "failed";
         return "Unknown tool " + call.name + ". Use one of: " + (names.empty() ? std::string("none") : join(names, ", "));
     }
-    const auto ask = [&tools](const ApprovalRequest& request) { return tools.approve ? tools.approve(request) : ChatAnswer::No; };
+    const auto ask = [&tools, cancel](const ApprovalRequest& request) {
+        const ChatAnswer answer = tools.approve ? tools.approve(request) : ChatAnswer::No;
+        // Stop takes back the question that is open. Nobody said no, so the next message doesn't go on from one.
+        if (answer == ChatAnswer::No) check_cancel(cancel);
+        return answer;
+    };
     struct Unsaved {
         Activity& step;
         std::string& why;
@@ -716,8 +721,14 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         }
         conversation.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
         store.save(conversation);
+        // Every call keeps an answer, also when Stop comes first: a server turns down a conversation with an open one.
+        bool stopped = false;
         for (const ToolCall& call : reply.tool_calls) {
-            check_cancel(cancel);
+            stopped = stopped || is_cancelled(cancel);
+            if (stopped) {
+                conversation.messages.push_back({"tool", "Not run: the request was stopped first.", {}, call.id});
+                continue;
+            }
             Activity step;
             step.id = call.id.empty() ? new_id() : call.id;
             step.tool = call.name;
@@ -729,7 +740,14 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
                 step.subject = address ? to_lower(address->host) : !field("query").empty() ? field("query") : !field("name").empty() ? field("name") : field("server");
             }
             if (tools->step) tools->step(step);
-            const std::string result = perform(call, conversation, *tools, answers, step, cancel);
+            std::string result;
+            try {
+                result = perform(call, conversation, *tools, answers, step, cancel);
+            } catch (const Cancelled&) {
+                step.state = "failed";
+                result = "Error: Stopped by the user.";
+                stopped = true;
+            }
             if (step.state == "running") step.state = "completed";
             step.result = utf8_prefix(result, 2000);
             conversation.steps.push_back(step);
@@ -738,6 +756,10 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             conversation.messages.push_back({"tool", context.result(call.name, result), {}, call.id});
             store.save(conversation);
             if (tools->step) tools->step(step);
+        }
+        if (stopped) {
+            store.save(conversation);
+            throw Cancelled();
         }
     }
 }

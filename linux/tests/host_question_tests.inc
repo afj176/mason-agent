@@ -269,6 +269,16 @@ void test_questions_that_wait() {
                                                    });
         CHECK(asked.size() == 1 && made == 3 && state == "Completed");
     }
+    // A no answers the same question of the others, and no other question.
+    {
+        const auto [asked, made, state] = variants(Permission::WorkspaceEdits, [](const std::string& file) {
+            return call("run_command", {{"command", file == "design/home.v4.html" ? "touch other.txt" : "touch same.txt"}});
+        }, [](const ApprovalRequest& request, Session&, const fs::path&) {
+            pause(300);
+            return request.subject == "touch other.txt";
+        });
+        CHECK(asked.size() == 2 && std::count(asked.begin(), asked.end(), "touch same.txt") == 1);
+    }
     // Who has nothing to ask goes on while another one's question is open.
     {
         std::atomic<bool> open{false}, held_up{false};

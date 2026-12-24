@@ -65,7 +65,7 @@ public final class QuestionLine: @unchecked Sendable {
                 lock.unlock()
                 if let known { continuation.resume(returning: known) } else { changed() }
             }
-        } onCancel: { resolve(question.id, .no) }
+        } onCancel: { settle(question.id, .no, byUser: false) }
     }
 
     /// Whether the user's answer to a question counts: it is the one being asked, and it has been on screen for a moment.
@@ -79,15 +79,24 @@ public final class QuestionLine: @unchecked Sendable {
 
     /// Gives a question its answer and brings up the next. False when it had one already.
     @discardableResult
-    public func resolve(_ id: UUID, _ answer: Answer) -> Bool {
+    public func resolve(_ id: UUID, _ answer: Answer) -> Bool { settle(id, answer, byUser: true) }
+
+    @discardableResult
+    private func settle(_ id: UUID, _ answer: Answer, byUser: Bool) -> Bool {
         lock.lock()
         guard let index = line.firstIndex(where: { $0.question.id == id }) else { lock.unlock(); return false }
-        let before = line.first?.question.id
-        var answered: [(waiting: CheckedContinuation<Answer, Never>, answer: Answer)] = [(line.remove(at: index).answer, answer)]
+        let before = line.first?.question.id, taken = line.remove(at: index)
+        var answered: [(waiting: CheckedContinuation<Answer, Never>, answer: Answer)] = [(taken.answer, answer)]
+        // A no holds for exactly what was asked (§8), so whoever waits with the same question has its answer too. One that
+        // leaves because its helper was stopped says nothing about it.
+        var refused: String?
+        if byUser, case .no = answer { refused = QuestionLine.sameAgain(taken.question.kind) }
         // "Allow all commands this session" answers the commands behind it too, and a rule saved with it what it names.
         line = line.filter { entry in
-            guard let known = covered(entry.question.kind) else { return true }
-            answered.append((entry.answer, known))
+            var known = covered(entry.question.kind)
+            if known == nil, let refused, QuestionLine.sameAgain(entry.question.kind) == refused { known = .no }
+            guard let answer = known else { return true }
+            answered.append((entry.answer, answer))
             return false
         }
         if line.first?.question.id != before { since = Date() }
@@ -114,6 +123,12 @@ public final class QuestionLine: @unchecked Sendable {
         guard case .approval(let request) = kind else { return nil }
         if let said = request.settled?() { return said ? .yes : .no }
         return SessionAllow.isCommand(request.tool) && SessionAllow.commands(session) ? .yes : nil
+    }
+
+    /// What makes a question the same one again; nil for one with named answers, which is asked every time.
+    private static func sameAgain(_ kind: Kind) -> String? {
+        guard case .approval(let request) = kind else { return nil }
+        return Agent.RunAnswers.key(request)
     }
 
     // MARK: as the engine asks

@@ -42,6 +42,8 @@ extension Agent {
                     // Each helper has a host agent of its own, so their reads and writes are not mixed.
                     let host = Agent(store: parent.store, model: parent.model, approve: parent.approve, emit: parent.emit)
                     host.choose = parent.choose
+                    // They are made for one request: what the user declined for one variant is declined for the others.
+                    host.runAnswers = parent.runAnswers
                     host.stepLimit = parent.stepLimit; host.timeLimit = parent.timeLimit
                     host.computer = parent.computer
                     host.webTransport = parent.webTransport; host.webResolve = parent.webResolve

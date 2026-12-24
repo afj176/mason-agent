@@ -541,6 +541,8 @@ public enum Chat {
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
                     if let why = call.notRun { outcome = (.failed, why) }
                     else if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader, always: always) }
+                    // Stop takes back the question that is open. Nobody said no, so the next message doesn't go on from one.
+                    if outcome.0 == .denied, Task.isCancelled { outcome = (.failed, "Stopped by the user.") }
                     let (state, result) = outcome
                     var made = step(call, arguments: arguments, state: state, result: result)
                     if call.notRun == WrittenJSON.cutWords { made.outcome = "not run · the reply was cut off" }

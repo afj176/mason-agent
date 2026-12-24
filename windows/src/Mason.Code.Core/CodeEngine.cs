@@ -56,12 +56,18 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>The engine this one is a helper of: their questions wait in its line, and a wait counts for both.</summary>
     CodeEngine? HelperOf { get; init; }
     /// <summary>Asks the user, in line. The wait does not count toward the time limit. <paramref name="settled"/> is looked at
-    /// when it is this question's turn: the answer to an earlier one can have settled it (a saved rule, all commands).</summary>
-    async Task<bool> AskUser(CodeApproval request, CancellationToken token, Func<bool?>? settled = null)
+    /// when it is this question's turn: the answer to an earlier one can have settled it (a saved rule, all commands).
+    /// <paramref name="answered"/> hears the user's answer before the next question gets its turn: that one may ask the same.</summary>
+    async Task<bool> AskUser(CodeApproval request, CancellationToken token, Func<bool?>? settled = null, Action<bool>? answered = null)
     {
         waits.Start(); HelperOf?.waits.Start();
-        CodeApproval Now() => activeSession is { } session ? CodeApprovalRules.Asked(store.SettingsRoot, session, request) : request;
-        try { return await Paused(() => (HelperOf ?? this).questions.Ask(() => settled?.Invoke() is { } known ? Task.FromResult(known) : approve(Now(), token), token)); }
+        async Task<bool> Answer()
+        {
+            if (settled?.Invoke() is { } known) return known;
+            bool answer = await approve(activeSession is { } session ? CodeApprovalRules.Asked(store.SettingsRoot, session, request) : request, token);
+            answered?.Invoke(answer); return answer;
+        }
+        try { return await Paused(() => (HelperOf ?? this).questions.Ask(Answer, token)); }
         finally { waits.Stop(); HelperOf?.waits.Stop(); }
     }
     /// <summary>Offers to switch to a model that reads images (models-page.md, "When the model can't read images"): the host
@@ -94,9 +100,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     async Task<bool> AskOncePerRun(CodeApproval request, CancellationToken token, Func<bool?>? settled = null)
     {
         if (Answers.Given(request) is { } known) return known;
-        bool answer = await AskUser(request, token, () => Answers.Given(request) ?? settled?.Invoke());
-        if (!answer || Unattended) Answers.Keep(request, answer);
-        return answer;
+        return await AskUser(request, token, () => Answers.Given(request) ?? settled?.Invoke(), answer => { if (!answer || Unattended) Answers.Keep(request, answer); });
     }
     /// <summary>The session the user sees and answers for: a helper's questions are its parent's.</summary>
     internal static Guid Asking(CodeSession session) => (session.HelperParent ?? session).Id;

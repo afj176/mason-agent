@@ -380,8 +380,9 @@ std::string Agent::perform_computer(const ToolCall& call, const json& arguments,
                     request.choices = choices;
                     request.chosen = std::make_shared<int>(-1);
                     request.heading = title;
-                    if (computer_run_) request.icon = computer_run_->asking_icon;
+                    if (computer_run_) request.icon = std::exchange(computer_run_->asking_icon, {});
                     const bool answered = allowed(request, *computer_session_);
+                    if (!answered && stopping()) throw Cancelled();
                     // Esc, Stop or a bare no from an approver that knows nothing of choices is the last choice. A bare
                     // yes is the first, but never stops another session: only that answer itself does.
                     if (*request.chosen < 0) return answered && title != computer::kBusy ? 0 : static_cast<int>(choices.size()) - 1;
@@ -1019,6 +1020,12 @@ void Agent::take_steering(Session& session) {
 CancelToken Agent::stop_token() {
     std::lock_guard<std::mutex> guard(inbox_lock_);
     return turn_cancel_;
+}
+
+bool Agent::stopping() {
+    std::lock_guard<std::mutex> guard(inbox_lock_);
+    if (is_cancelled(caller_cancel_) && turn_cancel_) turn_cancel_->store(true);
+    return is_cancelled(turn_cancel_);
 }
 
 void Agent::forget_answers() {
@@ -2131,7 +2138,14 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 const auto started = std::chrono::steady_clock::now();
                 // small-model-harness.md §2: the model's copy is sized to its window; the activity keeps what it kept.
-                std::string result = result_budget::fit(call.name, perform(call, *workspace, session, cancel), window_);
+                std::string result;
+                try {
+                    result = result_budget::fit(call.name, perform(call, *workspace, session, cancel), window_);
+                } catch (const Cancelled&) {
+                    // It was at work, or its question was open. Only the calls after it were not run at all.
+                    session.messages.push_back({"tool", std::string("Error: ") + stopped_words(), {}, call.id});
+                    throw;
+                }
                 if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
                 if (!hooks_.empty() && !hook_denied_) try {
                     const json given = json::parse(call.arguments, nullptr, false);
@@ -2419,6 +2433,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
             continue;
         }
         if (!may_start(name, workflow, session)) {
+            if (stopping()) throw Cancelled();
             skipped = true;
             continue;
         }
@@ -2539,6 +2554,7 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
         state = "completed";
         return found.text;
     } catch (const WebDenied& denied) {
+        if (stopping()) throw Cancelled();
         activity.subject = subject + " · denied";
         state = "denied";
         return denied.what();
@@ -2669,7 +2685,6 @@ bool Agent::allowed(const ApprovalRequest& given, Session& session) {
         store_.save(session);
         return std::nullopt;
     });
-    if (review.open && answer && (!*answer || unattended)) run_answers_.keep(request, *answer);
     return answer.value_or(false);
 }
 
@@ -2693,6 +2708,8 @@ std::optional<bool> Agent::ask(ApprovalRequest request, const Settled& settled) 
     if (const std::optional<bool> known = settled ? settled(request) : std::nullopt) return known;
     const bool answer = approve_ && approve_(request);
     if (!answer && request.over()) return std::nullopt;
+    // Kept before its place is free: the next one in line may ask the same.
+    if (!answer || unattended) run_answers_.keep(request, answer);
     return answer;
 }
 
@@ -2707,9 +2724,7 @@ std::optional<bool> Agent::ask_about_host(const ApprovalRequest& request, const 
     };
     ApprovalRequest now = request;
     if (const std::optional<bool> known = settled(now)) return known;
-    const std::optional<bool> answer = ask(request, settled);
-    if (answer && !*answer) run_answers_.keep(request, false);
-    return answer;
+    return ask(request, settled);
 }
 
 std::string Agent::ask_readonly(const json& arguments, const Workspace& workspace, const CancelToken& cancel) {
@@ -3096,6 +3111,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     store_.save(session);
     const bool answer = ask(request).value_or(false);
     session.state = "Running";
+    if (!answer && stopping()) throw Cancelled();
     // Only a chosen answer acts. An approver that knows nothing of choices (a bare yes or no) keeps it blocked: a yes
     // never stands for running it outside the sandbox.
     int index = *request.chosen;
@@ -3213,6 +3229,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     };
     const auto written = [](const json& given) { return given.dump(-1, ' ', false, json::error_handler_t::replace); };
     auto finish = [&](const std::string& state, const std::string& message) {
+        // Stop takes back the question that is open. Nobody said no, so the model doesn't read one when it goes on.
+        if (state == "denied" && activity.rule.empty() && stopping()) throw Cancelled();
         static const std::string unavailable = "Approval unavailable in this unattended run. Do not retry.";
         const auto& result = unattended && state == "denied" && starts_with(message, "The user ") ? unavailable : message;
         // A step nobody was asked about says why: "Allowed by Full access" or "Allowed for this session".
@@ -3854,7 +3872,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
         throw Error("Unknown tool " + call.name + ". Use one of: " + join(offered_names_, ", "));
     } catch (const Cancelled&) {
-        finish("failed", timed_out_ ? "Stopped at the request's time limit." : "Stopped by the user.");
+        finish("failed", stopped_words());
         throw;
     } catch (const saved_rules::Refused& refused) {
         activity.rule = refused.shown;

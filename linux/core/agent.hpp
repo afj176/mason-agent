@@ -481,6 +481,10 @@ private:
     CancelToken turn_cancel_;
     /// The stop of the request in progress.
     CancelToken stop_token();
+    /// Whether the request is being stopped. Its own signal follows the caller's a moment later; whoever asks needs it now.
+    bool stopping();
+    /// What the step that was at work then says.
+    const char* stopped_words() const { return timed_out_ ? "Stopped at the request's time limit." : "Stopped by the user."; }
     /// Set when the request in progress was stopped because it reached the time limit, not by the user.
     std::atomic<bool> timed_out_{false};
     /// The time this request waited for the user (approvals), which the time limit does not count.

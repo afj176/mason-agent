@@ -554,7 +554,11 @@ public final class Agent {
             ran = true
             // At Full access commands run outside the sandbox, the project's workflows too.
             let sandboxed = hooksNeedSandbox && session.permission == .auto
-            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, home: settingsHome, journal: home) else { failures.append("The hook \(name) could not run."); continue }
+            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, home: settingsHome, journal: home) else {
+                // One that Stop ended says nothing about the project.
+                if Task.isCancelled { return (nil, false) }
+                failures.append("The hook \(name) could not run."); continue
+            }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
         return (failures.isEmpty ? nil : failures.joined(separator: "\n"), ran && !skipped)
@@ -1404,6 +1408,7 @@ public final class Agent {
                         } else if required?.isEmpty == false {
                             let before = Snapshot.capture(workspace)
                             let result = await runHooks("beforeVerify", in: workspace, session: &session)
+                            try Task.checkCancellation()
                             if let failure = result.failure {
                                 session.verification = "Project verification failed"
                                 caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
@@ -1820,8 +1825,11 @@ public final class Agent {
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
         allowedNote = nil; refusal = nil
         func finish(_ state: Activity.State, _ message: String) -> String {
+            // Stop takes back the question that is open. Nobody said no, so the model doesn't read one when it goes on.
+            let stopped = state == .denied && refusal == nil && Task.isCancelled
+            let state = stopped ? .failed : state
             // Refused by a saved rule: the model hears which one, and the step names it.
-            let ruled = state == .denied ? refusal : nil, message = ruled?.said ?? message
+            let ruled = state == .denied ? refusal : nil, message = ruled?.said ?? (stopped ? stoppedWords : message)
             let result = unattended && state == .denied && message.hasPrefix("The user ")
                 ? "Approval unavailable in this unattended run. Do not retry." : message
             activity.state = state; activity.result = String(result.prefix(8000))

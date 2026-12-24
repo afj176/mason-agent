@@ -889,6 +889,8 @@ Outcome Run::computer(const json& arguments, bool plan, bool images, const Cance
             if (!where.empty()) out.app = where;
             // Give the app a moment to draw what the action did before the next action or picture.
             if (!kLooking.count(name) && name != "wait") std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        } catch (const Cancelled&) {
+            throw;
         } catch (const std::exception& error) {
             lines.push_back(head + (where.empty() ? "" : " in " + where) + ": failed — " + error.what());
             out.steps.push_back(std::string("✕ ") + error.what());

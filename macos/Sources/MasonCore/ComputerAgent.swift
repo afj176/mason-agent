@@ -108,6 +108,7 @@ extension Agent {
         if let warning = ComputerTiers.warning(app) { lines.append(warning) }
         let request = ApprovalRequest(tool: "request_app_access", title: ComputerWords.askTitle(app.name), detail: lines.joined(separator: "\n"), subject: app.id, choices: ComputerWords.askChoices)
         let picked = await askChoice(request, session: &session)
+        try Task.checkCancellation()
         var always = false
         switch picked {
         case 0: ComputerAllow.allow(app.ref, session: session.id)
@@ -444,7 +445,9 @@ extension Agent {
             if !ComputerAllow.clipboardAllowed(session.id) {
                 guard !unattended else { throw ComputerRefusal("Nobody is watching this run to allow reading the clipboard.") }
                 let request = ApprovalRequest(tool: "read_clipboard", title: ComputerWords.clipboardTitle, detail: "Mason reads the text on the clipboard once now and, for the rest of this session, whenever it asks to.", subject: "clipboard")
-                guard await waitingForUser({ await approve(request) }) else { throw ComputerRefusal("The user said no to reading the clipboard.") }
+                let said = await waitingForUser { await approve(request) }
+                try Task.checkCancellation()
+                guard said else { throw ComputerRefusal("The user said no to reading the clipboard.") }
                 ComputerAllow.allowClipboard(session.id)
             }
             let text = desktop.readClipboard() ?? ""
