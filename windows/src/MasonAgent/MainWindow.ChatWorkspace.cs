@@ -245,7 +245,8 @@ public sealed partial class MainWindow
             finally { loading = was; }
             bool supported = ChatTools.Supported(serverInfo);
             webTools.IsEnabled = skillTools.IsEnabled = mcpTools.IsEnabled = supported && !busy;
-            toolsNote.Text = !supported ? ChatTools.Unsupported : ChatTools.InternetOn(Store.Root) ? "Saved with this conversation." : "Saved with this conversation. The internet is off on this computer, so Web stays off.";
+            toolsNote.Text = !supported ? ChatTools.Unsupported : ChatTools.InternetOn(Store.Root) ? "Saved with this conversation."
+                : "Saved with this conversation. " + (CodeNetworkSettings.ComputerProblem(Store.Root) is { } unread ? unread + " It counts as off, so Web stays off." : "The internet is off on this computer, so Web stays off.");
             var on = new[] { conversation.Tools.Web ? "Web search and pages" : null, conversation.Tools.Skills ? "Skills" : null, conversation.Tools.Mcp ? "Connectors · MCP" : null }.OfType<string>().ToArray();
             toolsLabel.Text = "Tools " + on.Length;
             toolsSubtitle.Text = "This chat · " + on.Length + " on";

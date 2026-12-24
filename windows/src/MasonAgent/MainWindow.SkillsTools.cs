@@ -125,7 +125,8 @@ public sealed partial class MainWindow
                 try { CodeNetworkSettings.SetComputer(Store.Root, mode); say(CodeNetworkSettings.Describe(mode)); }
                 catch (Exception e) { fail(e); Render(); }
             };
-            host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
+            if (CodeNetworkSettings.ComputerProblem(Store.Root) is { } damaged) host.Children.Add(SettingsCard("\uE774", damaged + " It counts as off.", Store.Root));
+            else host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
             if (CodeApprovalRules.Read(Store.Root, project).Problem is { } unreadable) host.Children.Add(SettingsCard("\uE7BA", unreadable, CodeApprovalRules.Folder(Store.Root)));
             foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, project))
                 host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(project),
@@ -148,7 +149,7 @@ public sealed partial class MainWindow
         var row = Row(mark, label); row.Spacing = 6;
         AutomationProperties.SetName(row, (step.Failed ? "Step failed: " : "Step: ") + step.Label);
         // search-providers.md §4: a failed search says why and links to where it is changed.
-        if (searchSettings != null && step.Tool == "web_search" && step.Failed && step.Outcome.Contains(CodeWebSearchSettings.Place, StringComparison.Ordinal))
+        if (searchSettings != null && step.Tool == "web_search" && step.Failed && CodeWebSearchSettings.FixedInSettings(step.Outcome))
         {
             var link = new HyperlinkButton { Content = "Search settings", FontSize = 12, Padding = new Thickness(0), MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
             link.Click += (_, _) => searchSettings();

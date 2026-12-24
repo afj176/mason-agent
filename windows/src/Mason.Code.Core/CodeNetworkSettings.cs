@@ -15,25 +15,28 @@ public static class CodeNetworkSettings
     public const string Notice = "Web pages are read over HTTPS from public hosts only. Every new host asks first.";
 
     static string File_(string root) => Path.Combine(root, "network.json");
+    const string ComputerWhat = "The internet setting of this computer";
+    sealed record Saved(string? Mode);
+    static readonly JsonSerializerOptions AsSaved = new(JsonSerializerDefaults.Web);
     static string ChatFile(string root) => Path.Combine(root, "chat-hosts.json");
     const string ChatWhat = "The sites always allowed in Chat";
 
+    /// <summary>The computer's setting. While its file can't be read it counts as off, because "off" may be what it says
+    /// (docs/design/review-fixes.md §26).</summary>
     public static CodeNetworkMode Computer(string root)
     {
-        try
-        {
-            var path = File_(root);
-            if (!File.Exists(path) || new FileInfo(path).Length > 4096) return CodeNetworkMode.Default;
-            using var json = JsonDocument.Parse(File.ReadAllText(path));
-            return (json.RootElement.TryGetProperty("mode", out var mode) ? mode.GetString() : null) == "offline" ? CodeNetworkMode.Off : CodeNetworkMode.Default;
-        }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { return CodeNetworkMode.Default; }
+        try { return CodeSavedFile.Read<Saved>(File_(root), ComputerWhat, AsSaved)?.Mode is "offline" or "off" ? CodeNetworkMode.Off : CodeNetworkMode.Default; }
+        catch (IOException) { return CodeNetworkMode.Off; }
     }
+
+    /// <summary>Why the internet counts as off although nobody may have chosen that, or null.</summary>
+    public static string? ComputerProblem(string root) => CodeSavedFile.Problem<Saved>(File_(root), ComputerWhat, AsSaved);
 
     /// <summary>Saves the computer's setting; Default removes it, so the computer is back to the default.</summary>
     public static void SetComputer(string root, CodeNetworkMode mode)
     {
         var path = File_(root);
+        CodeSavedFile.ToChange<Saved>(path, ComputerWhat, AsSaved);
         if (mode != CodeNetworkMode.Off) { if (File.Exists(path)) File.Delete(path); return; }
         Directory.CreateDirectory(root);
         var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
@@ -117,7 +120,7 @@ public static class CodeNetworkSettings
         }
         var said = "This session: " + Describe(session.Network);
         if (session.Network != CodeNetworkMode.Off) said += " An answer lasts for that request; Always keeps a host for this project.";
-        said += "\nThe computer's setting is " + Name(Computer(root)) + ".";
+        said += "\n" + (ComputerProblem(root) is { } unread ? unread + " It counts as off." : "The computer's setting is " + Name(Computer(root)) + ".");
         var allowed = AlwaysAllowed(root, CodeApprovalRules.Home(session));
         if (allowed.Count > 0) said += "\nAlways allowed in this project: " + string.Join(", ", allowed);
         if (CodeApprovalRules.Read(root, CodeApprovalRules.Home(session)).Problem is { } problem) said += "\n" + problem;
@@ -130,7 +133,8 @@ public static class CodeNetworkSettings
         var word = rest.Trim().ToLowerInvariant();
         if (word is "ask" or "web" or "off" or "default") SetComputer(root, word == "off" ? CodeNetworkMode.Off : CodeNetworkMode.Default);
         else if (word.Length > 0) return "/network computer ask       New sessions and Chat: web tools ask (the default)\n/network computer off       New sessions and Chat have no web tools\n/network computer default   Back to ask";
-        return "On this computer, new sessions start with: " + Describe(Computer(root)) + (Computer(root) == CodeNetworkMode.Off ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+        return (ComputerProblem(root) is { } unread ? unread + " It counts as off, so new sessions and Chat have no web tools."
+            : "On this computer, new sessions start with: " + Describe(Computer(root)) + (Computer(root) == CodeNetworkMode.Off ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.")) +
             "\nThe web tools reach only HTTPS on public hosts: not this computer, not your local network, not plain HTTP.";
     }
 }

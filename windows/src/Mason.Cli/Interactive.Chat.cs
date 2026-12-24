@@ -193,7 +193,7 @@ internal sealed partial class Interactive
         string State(bool on) => on ? Term.Paint(Term.Green, "on ") : Term.Paint(Term.Yellow, "off");
         bool internet = ChatTools.InternetOn(host);
         int skills = CodeSkills.Computer(host).Count, servers = CodeMcpRegistry.Active(host).Count(s => s.Tools.Length > 0);
-        Term.Line("  " + "web".PadRight(8) + State(chat.Tools.Web) + Term.Paint(Term.Dim, "  web_fetch and web_search; every new host asks" + (internet ? "" : " · the computer's internet setting is off (/network computer ask in mason)")));
+        Term.Line("  " + "web".PadRight(8) + State(chat.Tools.Web) + Term.Paint(Term.Dim, "  web_fetch and web_search; every new host asks" + (internet ? "" : CodeNetworkSettings.ComputerProblem(host) is { } unread ? " · " + unread + " It counts as off." : " · the computer's internet setting is off (/network computer ask in mason)")));
         Term.Line("  " + "skills".PadRight(8) + State(chat.Tools.Skills) + Term.Paint(Term.Dim, "  read_skill · " + skills + " skill" + (skills == 1 ? "" : "s") + " from bundles and " + Path.Combine(host, "skills")));
         Term.Line("  " + "mcp".PadRight(8) + State(chat.Tools.Mcp) + Term.Paint(Term.Dim, "  " + servers + " MCP server" + (servers == 1 ? "" : "s") + " with allowed tools; every call asks"));
         Term.Line(Term.Paint(Term.Dim, "  Tools are offered only to a llama.cpp connection; otherwise: " + ChatTools.Unsupported));

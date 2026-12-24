@@ -15,9 +15,10 @@ public sealed record CodeWebSearchChoice(CodeWebSearchProvider Provider, string 
 }
 
 /// <summary>
-/// The choice is web-search.json in Mason's data folder, {"provider":"brave","searxng":"http://localhost:8888"}; missing,
-/// unreadable or unknown means DuckDuckGo. Keys are never in it: each is web-search-&lt;provider&gt;.key, protected with
-/// Windows data protection (CurrentUser) like MCP sign-ins. Every search reads both afresh (§6).
+/// The choice is web-search.json in Mason's data folder, {"provider":"brave","searxng":"http://localhost:8888"}; missing or
+/// unknown means DuckDuckGo. When it can't be read, no provider is asked. Keys are never in it: each is
+/// web-search-&lt;provider&gt;.key, protected with Windows data protection (CurrentUser) like MCP sign-ins. Every search
+/// reads both afresh (§6).
 /// </summary>
 public static class CodeWebSearchSettings
 {
@@ -58,35 +59,51 @@ public static class CodeWebSearchSettings
     static string ChoiceFile(string root) => Path.Combine(root, FileName);
     static string KeyFile(string root, CodeWebSearchProvider provider) => Path.Combine(root, "web-search-" + Id(provider) + ".key");
 
-    /// <summary>The saved provider and SearXNG address; DuckDuckGo when nothing usable is saved.</summary>
+    const string What = "The web search settings";
+    static (CodeWebSearchProvider Provider, string SearXNG) Read(string root) => From(CodeSavedFile.Read<Dictionary<string, JsonElement>>(ChoiceFile(root), What));
+    static (CodeWebSearchProvider Provider, string SearXNG) From(Dictionary<string, JsonElement>? saved)
+    {
+        string? Field(string name) => saved != null && saved.TryGetValue(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        return (FromId(Field("provider")) ?? CodeWebSearchProvider.DuckDuckGo, Field("searxng")?.Trim() ?? "");
+    }
+
+    /// <summary>The saved provider and SearXNG address, to show them; DuckDuckGo when nothing is saved, or when
+    /// <see cref="Problem"/> says that it can't be read.</summary>
     public static (CodeWebSearchProvider Provider, string SearXNG) Saved(string root)
+    {
+        try { return Read(root); }
+        catch (IOException) { return (CodeWebSearchProvider.DuckDuckGo, ""); }
+    }
+
+    /// <summary>Why the choice can't be read, so that nothing is searched for, or null.</summary>
+    public static string? Problem(string root) => CodeSavedFile.Problem<Dictionary<string, JsonElement>>(ChoiceFile(root), What);
+
+    /// <summary>The choice for one search, with the chosen provider's key read back. Mason never switches to another
+    /// provider on its own, so when it can't read which one was chosen it asks none: a <see cref="CodeSearchException"/>
+    /// says why.</summary>
+    public static CodeWebSearchChoice Load(string root)
     {
         try
         {
-            var path = ChoiceFile(root);
-            if (!File.Exists(path) || new FileInfo(path).Length > 16384) return (CodeWebSearchProvider.DuckDuckGo, "");
-            using var json = JsonDocument.Parse(File.ReadAllText(path));
-            if (json.RootElement.ValueKind != JsonValueKind.Object) return (CodeWebSearchProvider.DuckDuckGo, "");
-            string? Field(string name) => json.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            return (FromId(Field("provider")) ?? CodeWebSearchProvider.DuckDuckGo, Field("searxng")?.Trim() ?? "");
+            var (provider, address) = Read(root);
+            return new(provider, address, NeedsKey(provider) ? Key(root, provider) : "");
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException) { return (CodeWebSearchProvider.DuckDuckGo, ""); }
+        catch (IOException e) { throw new CodeSearchException(e.Message); }
     }
 
-    const string What = "The web search settings";
-    /// <summary>Why DuckDuckGo is used although something else may be saved, or null.</summary>
-    public static string? Problem(string root) => CodeSavedFile.Problem<JsonObject>(ChoiceFile(root), What);
+    /// <summary>Whether these are the words of a search that failed (§4), which is put right in Settings › Web search. A
+    /// refusal or a wrong call is not.</summary>
+    public static bool FixedInSettings(string words) => words.Contains(Place, StringComparison.Ordinal) || words.Contains(FileName, StringComparison.Ordinal) || words.Contains("SearXNG server", StringComparison.Ordinal);
 
-    /// <summary>The choice for one search, with the chosen provider's key read back.</summary>
-    public static CodeWebSearchChoice Load(string root)
-    {
-        var (provider, address) = Saved(root);
-        return new(provider, address, NeedsKey(provider) ? Key(root, provider) : "");
-    }
+    /// <summary>What is saved, before a change to it. Throws, and says which file it is, when it can't be read: nothing is
+    /// saved over it.</summary>
+    public static (CodeWebSearchProvider Provider, string SearXNG) ToChange(string root) => From(CodeSavedFile.ToChange<Dictionary<string, JsonElement>>(ChoiceFile(root), What));
 
-    static void WriteChoice(string root, CodeWebSearchProvider provider, string address)
+    /// <param name="address">Null keeps the saved one.</param>
+    static void WriteChoice(string root, CodeWebSearchProvider provider, string? address = null)
     {
-        CodeSavedFile.ToChange<JsonObject>(ChoiceFile(root), What);
+        var saved = ToChange(root);
+        address ??= saved.SearXNG;
         Directory.CreateDirectory(root);
         var json = new JsonObject { ["provider"] = Id(provider) };
         if (address.Length > 0) json["searxng"] = address;
@@ -101,7 +118,7 @@ public static class CodeWebSearchSettings
     }
 
     /// <summary>Chooses a provider; the SearXNG address is kept.</summary>
-    public static void SetProvider(string root, CodeWebSearchProvider provider) => WriteChoice(root, provider, Saved(root).SearXNG);
+    public static void SetProvider(string root, CodeWebSearchProvider provider) => WriteChoice(root, provider);
 
     /// <summary>Saves the SearXNG address (normalized) and chooses SearXNG. Throws ArgumentException with plain words.</summary>
     public static string SetSearXNG(string root, string address)

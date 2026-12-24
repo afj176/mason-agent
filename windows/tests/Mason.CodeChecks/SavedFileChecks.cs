@@ -44,6 +44,9 @@ static class SavedFileChecks
             ("chat-hosts.json", () => CodeNetworkSettings.SetChatHost(home, "docs.example.org", true),
                 [() => CodeNetworkSettings.SetChatHost(home, "start.example.com", true), () => CodeNetworkSettings.SetChatHost(home, "docs.example.org", false)],
                 () => CodeNetworkSettings.ChatHosts(home).SequenceEqual(["docs.example.org", "start.example.com"])),
+            ("network.json", () => CodeNetworkSettings.SetComputer(home, CodeNetworkMode.Off),
+                [() => CodeNetworkSettings.SetComputer(home, CodeNetworkMode.Off), () => CodeNetworkSettings.SetComputer(home, CodeNetworkMode.Default)],
+                () => CodeNetworkSettings.Computer(home) == CodeNetworkMode.Off),
             ("chat-mcp-rules.json", () => ChatTools.SetMcpRule(home, "docs/search", true),
                 [() => ChatTools.SetMcpRule(home, "notes/read", true), () => ChatTools.SetMcpRule(home, "docs/search", false)],
                 () => ChatTools.McpRules(home).SequenceEqual(["docs/search", "notes/read"])),
@@ -121,6 +124,7 @@ static class SavedFileChecks
             ("computer-use.json", "{\"enabled\":true,\"denied\":[{\"id\":\"c:\\\\apps\\\\word.exe\",\"name\":\"Word\"}]}", () => CodeComputerSettings.Status(home), "Denied: Word", "The settings for computer use"),
             ("web-search.json", "{\"provider\":\"searxng\",\"searxng\":\"http://localhost:8888\"}", () => CodeWebSearchSettings.Status(home), "SearXNG · http://localhost:8888", "The web search settings"),
             ("changes.json", "{\"mode\":\"keep\",\"commit\":true}", () => CodeChangesSettings.Command("", session, home), "Keep automatically", "The settings for reviewing changes"),
+            ("network.json", "{\"mode\":\"offline\"}", () => CodeNetworkSettings.Command("", home), "new sessions start with: Off", "The internet setting of this computer"),
             ("chat-hosts.json", "[\"docs.example.org\"]", () => CodeNetworkSettings.ChatHostsProblem(home) ?? string.Join(", ", CodeNetworkSettings.ChatHosts(home)), "docs.example.org", "The sites always allowed in Chat"),
         ];
         foreach (var list in lists)
@@ -140,6 +144,12 @@ static class SavedFileChecks
             Try("right again", good, said => said.Contains(list.Seen) && !said.Contains("could not be read"));
             check(wrong.Count == 0, "where it is shown: " + line + (wrong.Count == 0 ? "" : " " + string.Join(" | ", wrong)));
         }
+
+        // The file may say "off", so it counts as off until it can be read again.
+        var internet = Path.Combine(home, "network.json"); File.WriteAllText(internet, "{\"mode\":\"offli");
+        using (var store = new CodeStore(Path.Combine(area, "shown-sessions"), home))
+            check(CodeNetworkSettings.Computer(home) == CodeNetworkMode.Off && store.New(project).Network == CodeNetworkMode.Off && !ChatTools.InternetOn(home) && ChatTools.Offered(home, new ChatToolSwitches()).All(t => !t.StartsWith("web_")), "while the internet setting can't be read, a new session and Chat have no web tools");
+        File.Delete(internet); check(CodeNetworkSettings.Computer(home) == CodeNetworkMode.Default && ChatTools.InternetOn(home), "without the file, web tools ask as before");
 
         // What is switched off for a project: neither group with its switches says that everything is as it should be.
         CodeProjectPolicy.Edit(home, project, p => p with { DisabledTools = ["web_search"] });

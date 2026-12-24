@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     {
         Navigate("Settings");
         refreshComputerSection?.Invoke();
-        DispatcherQueue.TryEnqueue(() => computerSection?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion }));
+        ScrollSettingsTo(computerSection);
     }
 
     // ── The app's own icon ───────────────────────────────────────────────────────────────────────────────────

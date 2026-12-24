@@ -22,8 +22,15 @@ public sealed partial class MainWindow
     {
         Navigate("Settings");
         refreshWebSearch?.Invoke();
-        DispatcherQueue.TryEnqueue(() => webSearchSection?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion }));
+        ScrollSettingsTo(webSearchSection);
     }
+
+    /// <summary>The first time Settings is shown it has no layout yet, and nowhere to scroll to.</summary>
+    void ScrollSettingsTo(FrameworkElement? section) => DispatcherQueue.TryEnqueue(() =>
+    {
+        section?.UpdateLayout();
+        section?.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = !preferences.ReducedMotion });
+    });
 
     FrameworkElement WebSearchSettings()
     {
@@ -53,10 +60,10 @@ public sealed partial class MainWindow
             var mine = test = new CancellationTokenSource();
             var provider = chosen;
             testing = true; words = null; Render();
-            var choice = CodeWebSearchSettings.Load(data);
             (bool Ok, string Words) outcome;
-            try { outcome = await Task.Run(() => CodeWebSearchSettings.Test(choice, mine.Token)); }
+            try { outcome = await Task.Run(() => CodeWebSearchSettings.Test(CodeWebSearchSettings.Load(data), mine.Token)); }
             catch (OperationCanceledException) { return; }
+            catch (CodeSearchException e) { outcome = (false, e.Message); }
             if (!ReferenceEquals(mine, test) || provider != chosen) return;
             testing = false; ok = outcome.Ok;
             words = outcome.Ok ? outcome.Words + (CodeWebSearchSettings.NeedsKey(provider) ? " Key saved on this computer only." : "") : outcome.Words;
