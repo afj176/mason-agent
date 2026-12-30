@@ -299,6 +299,7 @@ internal sealed partial class Interactive
             var feedback = ChatCompletionFeedback.From(result, prepared.Plan); answer.BudgetSummary = prepared.Plan.Summary;
             answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.PerformanceSummary;
         }
+        catch (CodeReplyRepeatsException loop) { loop.Trim(text, reasoning); answer.State = CodeReplyRepeatsException.State; answer.StatusDetail = loop.Message; }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             answer.State = error is OperationCanceledException ? "Cancelled" : error is ChatNoFinalAnswerException ? "No final answer" : "Failed";

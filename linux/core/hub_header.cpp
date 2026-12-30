@@ -50,7 +50,10 @@ MemoryProfile scaled(MemoryProfile other, double from, const HubBuild& build, co
     if (from > 0) {
         other.weight_bytes = static_cast<double>(build.bytes);
         other.file_type = -1;
+        const double before = other.tensors ? other.tensors->squeezed_bytes : 0;
         if (other.tensors) other.tensors = other.tensors->resized(from, other.weight_bytes);
+        // Another build has the same numbers in fewer or more bits.
+        other.layer_bits *= before > 0 ? other.tensors->squeezed_bytes / before : other.weight_bytes / from;
     }
     if (companion) {
         other.projector_bytes = static_cast<double>(companion->bytes);

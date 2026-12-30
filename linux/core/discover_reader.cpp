@@ -83,10 +83,11 @@ std::string shape_of(const Model& model) {
 json profile_json(const MemoryProfile& profile) {
     json saved = {{"weightBytes", profile.weight_bytes}, {"kvBytesPerToken", profile.kv_bytes_per_token}, {"workspaceBytes", profile.workspace_bytes}, {"workspacePerToken", profile.workspace_per_token},
                   {"maxContext", profile.max_context}, {"contextDeclared", profile.context_declared}, {"architecture", profile.architecture}, {"parameters", profile.parameters}, {"basis", profile.basis},
-                  {"unknown", profile.unknown}, {"blocks", profile.blocks}, {"experts", profile.experts}, {"windowBytes", profile.window_bytes}, {"splits", profile.splits}};
+                  {"unknown", profile.unknown}, {"blocks", profile.blocks}, {"experts", profile.experts}, {"windowBytes", profile.window_bytes}, {"splits", profile.splits},
+                  {"numbers", profile.numbers}, {"layerBits", profile.layer_bits}};
     if (profile.tensors) {
         const gguf::Tensors& own = *profile.tensors;
-        saved["tensors"] = {{"host", own.host}, {"embedding", own.embedding}, {"rest", own.rest}, {"hasOutput", own.has_output}, {"even", own.even}, {"layers", own.layers}};
+        saved["tensors"] = {{"host", own.host}, {"embedding", own.embedding}, {"rest", own.rest}, {"hasOutput", own.has_output}, {"even", own.even}, {"layers", own.layers}, {"squeezedBytes", own.squeezed_bytes}};
     }
     return saved;
 }
@@ -106,6 +107,8 @@ MemoryProfile profile_from(const json& saved) {
     profile.experts = saved.value("experts", false);
     profile.window_bytes = saved.value("windowBytes", 0.0);
     profile.splits = saved.value("splits", true);
+    profile.numbers = saved.value("numbers", 0.0);
+    profile.layer_bits = saved.value("layerBits", 0.0);
     if (saved.contains("tensors")) {
         const json& own = saved["tensors"];
         gguf::Tensors tensors;
@@ -115,6 +118,7 @@ MemoryProfile profile_from(const json& saved) {
         tensors.has_output = own.value("hasOutput", false);
         tensors.even = own.value("even", false);
         tensors.layers = own.value("layers", std::vector<double>{});
+        tensors.squeezed_bytes = own.value("squeezedBytes", 0.0);
         profile.tensors = std::move(tensors);
     }
     return profile;
@@ -661,6 +665,8 @@ void Reader::read_shapes() {
     try {
         for (const json& saved : json::parse(read_file(home_ / kShapesFile))) {
             Shape shape{saved.value("bytes", 0.0), profile_from(saved.at("profile"))};
+            // One kept before its numbers were counted is read again.
+            if (shape.profile.tensors && shape.profile.numbers <= 0) continue;
             if (shape.bytes > 0) shapes_.push_back({saved.value("shape", ""), std::move(shape)});
         }
     } catch (const std::exception&) {

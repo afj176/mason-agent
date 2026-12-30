@@ -240,7 +240,7 @@ public sealed partial class MainWindow
         var headline = Txt(tooBig ? headlineText : ModelLadder.Label(setup.Context) + " context", 36, strong: true); headline.FontFamily = DisplayFont; headline.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         AutomationProperties.SetHeadingLevel(headline, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
         var lines = tooBig ? Down(6, SizeLine((freeLine, SizeTone.Warn)), SizeLine((riskLine, SizeTone.Warn)))
-            : Down(6, SizeLine(ModelsCard.CodingLine(setup.Context, record)), SizeLine(ModelsCard.PlacementLine(setup, chipName, system, profile?.Blocks ?? 0, view.Known, false, shared, placed?.PackOnly == true, ModelsCard.NoGraphics(room))),
+            : Down(6, SizeLine(ModelsCard.CodingLine(setup.Context, record, profile)), SizeLine(ModelsCard.PlacementLine(setup, chipName, system, profile?.Blocks ?? 0, view.Known, false, shared, placed?.PackOnly == true, ModelsCard.NoGraphics(room))),
                 SizeLine(ModelsCard.MemoryLine(setup, need, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view))));
         lines.Margin = new Thickness(0, 4, 0, 0);
         var buttons = Down(8); buttons.Width = 200; buttons.VerticalAlignment = VerticalAlignment.Bottom;

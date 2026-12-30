@@ -54,7 +54,7 @@ static class OddReplyChecks
         await Same(Calls(Call("0", "a", "read_file", "{\"path\":")) + Calls(Call("0", null, "read_file", "\"a.txt\"}")) + end, "a:read_file" + Read + "||tool_calls", "nor does its name said again");
         await Same(Calls(Call("3", "a", "read_file", Read) + "," + Call("null", "b", "list_files", "{}")) + end, "a:read_file" + Read + " b:list_files{}||tool_calls", "numbers with gaps are read");
         await Same(Calls("{\"index\":0,\"id\":\"a\",\"type\":\"\",\"function\":{\"name\":\"read_file\",\"arguments\":" + Read + "}}") + end, "a:read_file" + Read + "||tool_calls", "arguments sent as an object are read");
-        var many = await Of(Calls(string.Join(",", Enumerable.Range(0, 40).Select(i => Call(i.ToString(), "c" + i, "read_file", Read)))) + end);
+        var many = await Of(Calls(string.Join(",", Enumerable.Range(0, 40).Select(i => Call(i.ToString(), "c" + i, "read_file", $"{{\"path\":\"{i}.txt\"}}")))) + end);
         check(many.Result.ToolCalls.Count == 32 && many.Result.ToolCalls[^1].Id == "c31", "of forty calls the first 32 run");
         var named = await Of(Calls(Call("0", "a", new string('n', 300), "{}")) + end);
         check(named.Result.ToolCalls.Single().Name.Length == 64, "a name longer than any tool's is cut, so the conversation can still be sent");
@@ -93,14 +93,15 @@ static class OddReplyChecks
         foreach (var line in new[] { Reason, "data: " + Reason, "error: {\"message\":\"CUDA out of memory\"}" }) await Same(Event(new { content = "Hel" }) + line, Shown, "the server's reason counts when the connection breaks after it (" + line[..6] + "…)", breaks: true);
         await Same(Event(new { content = "Hel" }) + Event(new { content = "lo." }, "stop").TrimEnd(), "|Hello.|stop", "so does the end of its reply", breaks: true);
 
+        static string Musing(int length) => string.Concat(Enumerable.Range(100_000, length / 7).Select(i => i + " "));
         // The shape of the pieces.
         await Same(Wire("{\"delta\":null}") + Wire("null") + "data: ping\n\n" + "data: \"\"\n\n" + Wire("{\"delta\":{\"content\":\"Hello.\",\"tool_calls\":{}},\"finish_reason\":\"stop\"}") + Done, "|Hello.|stop", "empty pieces and signs of life are passed over");
         await Same(Event(new { content = "Hel" }) + Event(new { content = "lo." }, "stop", "scripted-7b-q4") + Done, "|Hello.|stop", "a model that is named in two ways is one model");
         await Same(Event(new { content = "Hel" }) + "data: {\"model\":\"scripted\",\"choices\":[{\"index\":0,\"del\n\n" + Event(new { content = "lo." }, "stop") + Done, "CodeModelStreamCutException: A part of the model server's reply could not be read.", "a piece that can't be read is never skipped: the reply is asked for again");
 
-        // Long replies: a long thought, and a call whose arguments come in one piece.
-        string page = string.Concat(Enumerable.Repeat("<p>\"a line\"</p>\n", 20_000)); var written = JsonSerializer.Serialize(new { path = "page.html", content = page });
-        var large = await Seen(Event(new { reasoning_content = new string('m', 300_000) }) + Calls(Call("0", "a", "write_file", written)) + end);
+        // Long replies: a long thought (one that repeats itself would be stopped), and a call whose arguments come in one piece.
+        string page = string.Concat(Enumerable.Range(1, 20_000).Select(i => $"<p>\"line {i}\"</p>\n")); var written = JsonSerializer.Serialize(new { path = "page.html", content = page });
+        var large = await Seen(Event(new { reasoning_content = Musing(300_000) }) + Calls(Call("0", "a", "write_file", written)) + end);
         check(large == "a:write_file" + written + "||tool_calls", "a reply is read whatever its length: " + (large.Length > 200 ? large.Length + " characters" : large));
 
         // The format for models without tools: a call without a name is no call.
@@ -127,7 +128,7 @@ static class OddReplyChecks
         await new CodeEngine(store, new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(server)), (_, _) => Task.FromResult(true), () => { }).Run(session, "Write b.txt.", default);
         check(session.State == "Completed" && session.Turns.Last().Text == "Written." && string.Join(",", session.Activities.Select(a => a.Tool + ":" + a.State)) == "read_file:Completed,list_files:Completed,write_file:Completed" && File.ReadAllText(Path.Combine(root, "work", "b.txt")) == "x � y\n",
             "a run goes on through all of it: " + session.State + " · " + session.Detail + " · " + string.Join(",", session.Activities.Select(a => a.Tool + ":" + a.State)));
-        var thinker = new Server(Event(new { reasoning_content = new string('m', 150_000) }) + Calls(Call("0", "a", "write_file", "{\"path\":\"c.txt\",\"content\":\"thought\\n\"}")) + end, Event(new { content = "Done." }, "stop") + Done);
+        var thinker = new Server(Event(new { reasoning_content = Musing(150_000) }) + Calls(Call("0", "a", "write_file", "{\"path\":\"c.txt\",\"content\":\"thought\\n\"}")) + end, Event(new { content = "Done." }, "stop") + Done);
         await new CodeEngine(store, new CodeLocalModel(Profile, "", "default", _ => { }, () => new LocalAiClient(thinker)), (_, _) => Task.FromResult(true), () => { }).Run(session, "Think about c.txt.", default);
         check(File.Exists(Path.Combine(root, "work", "c.txt")) && thinker.Asked("/v1/chat/completions") == 2, "a call after a long thought runs, and the reply isn't asked for again: " + thinker.Asked("/v1/chat/completions"));
         // A question beside the run, such as /review changes, to a server that leaves the shape of the answer to the model.

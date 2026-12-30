@@ -84,6 +84,9 @@ struct Line {
     Tone tone = Tone::Good;
 };
 
+/// What a context is good for with this model, the first line of the card.
+Line coding_line(int tokens, const ModelRecord* record, const MemoryProfile& profile);
+
 /// A size and its one line: a chip under "Other sizes", and a row of "All N sizes" (where `need` is shown too).
 struct Chip {
     int tokens = 0;

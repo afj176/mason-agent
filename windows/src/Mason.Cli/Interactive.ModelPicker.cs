@@ -173,7 +173,7 @@ internal sealed partial class Interactive
             {
                 "", "  " + Term.Paint(Term.Bold, model.Name), Term.Paint(Term.Dim, "  " + string.Join(" · ", facts))
             };
-            if (ModelLadder.PrecisionWarning(model) is { } lowPrecision) lines.Add("  " + Term.Paint(Term.Yellow, lowPrecision));
+            if (profile?.SqueezedTooFar == true) lines.Add("  " + Term.Paint(Term.Yellow, ModelsCard.SqueezedTooFar));
             lines.AddRange(abilities);
             lines.AddRange(new[]
             {

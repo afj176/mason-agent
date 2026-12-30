@@ -181,7 +181,7 @@ public sealed partial class MainWindow
         var body = Down(14); body.Width = 460; var about = Described(m); var record = RecordOf(m);
         body.Children.Add(Txt((ModelLadder.QuantLabel(m) ?? m.Format) + " · " + ModelsPage.Size(m.Bytes), 12, Ink.Muted, mono: true));
         if (CantRun(m) is { } reason) body.Children.Add(Wrapped(reason, 13, Ink.Warn));
-        if (ModelLadder.PrecisionWarning(m) is { } low) body.Children.Add(Wrapped(low, 12, Ink.Warn));
+        if (ProfileOf(m)?.SqueezedTooFar == true) body.Children.Add(Wrapped(ModelsCard.SqueezedTooFar, 13, Ink.Warn));
         if (m.Launchable)
         {
             var fits = Down(0, Txt("Context that fits", 13, strong: true));

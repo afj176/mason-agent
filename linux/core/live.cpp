@@ -126,6 +126,14 @@ void Turn::model_call() {
     end_preparing();
     close_open();
     step_++;
+    reply_from_ = items.size();
+}
+
+void Turn::discard() {
+    items.erase(std::remove_if(items.begin() + static_cast<std::ptrdiff_t>(std::min(reply_from_, items.size())), items.end(),
+                               [](const Item& item) { return !item.activity && (item.kind == ItemKind::Text || item.kind == ItemKind::Thinking || item.kind == ItemKind::Tool); }),
+                items.end());
+    version++;
 }
 
 bool Turn::step(const Activity& activity) {
@@ -169,6 +177,7 @@ bool Turn::apply(const AgentEvent& event) {
         case AgentEvent::Kind::Text: return text(event.text);
         case AgentEvent::Kind::Reasoning: return reasoning(event.text);
         case AgentEvent::Kind::ModelCallStarted: model_call(); return false;
+        case AgentEvent::Kind::Discarded: discard(); return false;
         case AgentEvent::Kind::ToolCallStarted: return tool_call(event.index, event.text);
         case AgentEvent::Kind::ToolArgs: tool_args(event.index, event.bytes, event.lines, event.text); return false;
         case AgentEvent::Kind::ActivityStarted:

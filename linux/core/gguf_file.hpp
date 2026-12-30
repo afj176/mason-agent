@@ -40,6 +40,11 @@ struct Tensors {
     bool even = false;
     std::vector<double> layers;
     int64_t needed_bytes = 0;  ///< where the last tensor of this one file ends: a shorter file was cut off
+    double numbers = 0;        ///< how many numbers all tensors hold together
+    /// The numbers in the layers that were squeezed after training, and the bytes they take.
+    double squeezed_numbers = 0, squeezed_bytes = 0;
+    /// The bits for each number in the layers; 0 when nothing tells (docs/design/repeating-replies.md §2).
+    double layer_bits() const { return squeezed_numbers > 0 ? squeezed_bytes * 8 / squeezed_numbers : 0; }
     /// The bytes on the graphics chip. `-ngl N` puts the output and the last N-1 of the model's `blocks` layers there;
     /// -1 is all of them. A file with no output table of its own has a copy of token_embd there.
     double chip(int gpu_layers = -1, int blocks = 0) const;
@@ -49,6 +54,17 @@ struct Tensors {
     /// difference is in everything else.
     Tensors resized(double from, double to) const;
 };
+
+/// One tensor of a file's list: how many numbers it holds, ggml's number for their type, and where its data begins.
+struct Listed {
+    std::string name;
+    double elements = 1;
+    uint32_t type = 0;
+    uint64_t offset = 0;
+};
+/// A list of tensors whose data begins at `data` in a file of `length` bytes. Nothing when the offsets don't follow each
+/// other, which llama.cpp refuses too.
+std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int64_t length);
 
 /// The settings the author recommends (general.sampling.*).
 struct Sampling {

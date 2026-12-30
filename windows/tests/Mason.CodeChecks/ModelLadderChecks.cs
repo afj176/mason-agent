@@ -116,14 +116,14 @@ internal static class ModelLadderChecks
         var low = Gguf(lowPath);
         check(GgufHeader.TryRead(lowPath) is { FileType: "IQ1_S" } header && header.Parameters == (long)Math.Round(lowBytes * 8 / 1.6),
             "the header gives general.file_type in llama.cpp's words (24 → IQ1_S) and general.parameter_count");
-        check(ModelLadder.QuantLabel(low) == "IQ1_S · 1.6 bits/weight" && ModelLadder.PrecisionWarning(low) == "Very low precision: coding tool calls are often unreliable.",
-            "below 3 bits per weight the label reads \"IQ1_S · 1.6 bits/weight\" with the low precision line: " + ModelLadder.QuantLabel(low));
+        check(ModelLadder.QuantLabel(low) == "IQ1_S · 1.6 bits/weight",
+            "the label reads \"IQ1_S · 1.6 bits/weight\": " + ModelLadder.QuantLabel(low));
         var fourPath = WriteFull(Path.Combine(folder, "ladder-Q4_K_M.gguf"), "qwen2", 15u, (ulong)Math.Round(lowBytes * 8 / 4.8), null, ("block_count", 28u));
         var four = Gguf(fourPath) with { FileType = "Q4_K_M", Parameters = (long)Math.Round(new FileInfo(fourPath).Length * 8 / 4.8) };
-        check(ModelLadder.QuantLabel(four) == "Q4_K_M · 4.8 bits/weight" && ModelLadder.PrecisionWarning(four) == null && GgufHeader.FileTypeName(15) == "Q4_K_M" && GgufHeader.FileTypeName(99) == null,
-            "a 4.8 bits/weight file has no warning; the file name's quant label comes first");
+        check(ModelLadder.QuantLabel(four) == "Q4_K_M · 4.8 bits/weight" && GgufHeader.FileTypeName(15) == "Q4_K_M" && GgufHeader.FileTypeName(99) == null,
+            "the file name's quant label comes first");
         var bare = Gguf(WriteFull(Path.Combine(folder, "ladder-bare.gguf"), "qwen2", null, null, null, ("block_count", 28u)));
-        check(ModelLadder.QuantLabel(bare) == null && ModelLadder.PrecisionWarning(bare) == null && GgufHeader.BitsPerWeight(100, null) == null,
+        check(ModelLadder.QuantLabel(bare) == null && GgufHeader.BitsPerWeight(100, null) == null,
             "without a file type or parameter count nothing is claimed");
     }
 

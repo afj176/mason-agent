@@ -272,8 +272,8 @@ std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const F
         parts.push_back({segment.share, segment.kind == Kind::Model ? term::accent : segment.kind == Kind::Context ? term::cyan : term::dim});
     }
     if (!parts.empty()) lines.push_back(bar(std::min(40, width), parts));
-    // The coding line is left out: the context says as much.
-    for (size_t i = card->lines.size() > 2 ? 1 : 0; i < card->lines.size(); i++) say(card->lines[i].text, card->lines[i].tone);
+    // The coding line is left out: the context says as much. That the model was squeezed too far stays.
+    for (size_t i = card->lines.size() > 2 && card->lines.front().text != kSqueezedTooFar ? 1 : 0; i < card->lines.size(); i++) say(card->lines[i].text, card->lines[i].tone);
     return lines;
 }
 

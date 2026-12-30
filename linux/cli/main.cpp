@@ -181,6 +181,12 @@ public:
             return;
         }
         if (event.kind == AgentEvent::Kind::Caught || event.kind == AgentEvent::Kind::Progress) return;
+        if (event.kind == AgentEvent::Kind::Discarded) {
+            // What was printed stays in the scrollback. Its last line ends there, and what was held back is not printed.
+            if (line_open_) term::raw_text("\n");
+            line_open_ = false;
+            stream_ = live::LineStream();
+        }
         // A helper's card is printed by the caller; here it only claims its row.
         turn_.apply(event);
         settle();
@@ -3299,12 +3305,12 @@ private:
                precision_column(model);
     }
 
-    /// "  IQ1_S · 1.6 bits/weight", in yellow below 3.0 bits per weight (the very-low-precision line is in /models info).
+    /// "  IQ1_S · 1.6 bits/weight", in yellow for a model that was squeezed too far (/models info says so in words).
     std::string precision_column(const LocalModel& model) {
         const MemoryProfile& profile = profile_of(model);
         const std::string precision = precision_label(profile, fs::path(model.path).filename().string());
         if (precision.empty()) return "";
-        return "  " + paint(precision_warning(profile).empty() ? term::dim : term::yellow, precision);
+        return "  " + paint(profile.squeezed_too_far() ? term::yellow : term::dim, precision);
     }
 
     /// What one model declares, its record here, and what each context size did.
@@ -3323,7 +3329,7 @@ private:
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
         term::line();
         term::line("  " + paint(term::bold, model.name) + precision_column(model));
-        if (const std::string warning = precision_warning(profile_of(model)); !warning.empty()) term::line("  " + paint(term::yellow, warning));
+        if (profile_of(model).squeezed_too_far()) term::line("  " + paint(term::yellow, kSqueezedTooFar));
         for (const AbilityGroup& group : abilities::chips(declared)) {
             term::line("  " + paint(term::dim, group.source == "Not declared" ? "Abilities" : group.source) + "  " + join(group.chips, " \u00b7 "));
         }
@@ -3463,7 +3469,7 @@ private:
         facts.push_back("max " + context_label(profile.context_cap()));
         facts.push_back(gib(static_cast<double>(model.bytes)) + " on disk");
         lines.push_back("  " + paint(term::dim, join(facts, " · ")));
-        if (const std::string warning = precision_warning(profile); !warning.empty()) lines.push_back("  " + paint(term::yellow, warning));
+        if (profile.squeezed_too_far()) lines.push_back("  " + paint(term::yellow, kSqueezedTooFar));
         lines.push_back("");
         std::string labels = "  " + paint(term::dim, term::pad("Context", 9)), memory = "  " + paint(term::dim, term::pad("GiB", 9)), fits = "  " + paint(term::dim, term::pad("Fit", 9));
         // A model can have many sizes: the columns on show are the ones around the chosen one.

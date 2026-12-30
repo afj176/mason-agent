@@ -7,10 +7,6 @@ public struct ModelPrecision: Equatable, Codable {
     public var type: String
     public var bitsPerWeight: Double?
 
-    /// Below this many bits a weight, coding tool calls are often unreliable.
-    public static let lowBits = 3.0
-    public static let lowWarning = "Very low precision: coding tool calls are often unreliable."
-
     /// llama.cpp's file types (enum llama_ftype), by the number general.file_type stores.
     public static let typeNames: [Int: String] = [
         0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M",
@@ -22,11 +18,6 @@ public struct ModelPrecision: Equatable, Codable {
     /// "IQ1_S · 1.6 bits/weight", or whichever half is known.
     public var label: String {
         [type, bitsPerWeight.map { String(format: "%.1f bits/weight", $0) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-    /// The warning line under the label, when the weights are stored below 3 bits.
-    public var warning: String? {
-        guard let bits = bitsPerWeight, bits < Self.lowBits else { return nil }
-        return Self.lowWarning
     }
 
     /// The precision from a file's metadata: `fileType` and `parameters` from the header, `bytes` over all parts.

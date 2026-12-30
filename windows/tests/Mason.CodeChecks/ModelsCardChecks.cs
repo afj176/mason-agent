@@ -196,7 +196,7 @@ internal static class ModelsCardChecks
             && ModelsCard.PlacementLine(new LaunchPreset(32768, false) { ByHand = true }, "", 0, 48).Text == "Placed by hand: runs on the processor" && ModelsCard.Valid(new LaunchPreset(32768, true, new CachePlan("q8_0")) { ByHand = true }, memory).ByHand,
             "a model placed by hand in the terminal says what was chosen");
         check(ModelsCard.MemoryLine(setup, 23.8, 23.9, 23.9) == ("23.8 of 23.9 GB graphics memory", SizeTone.Good) && ModelsCard.MemoryLine(setup, 25.2, 23.9, 23.9).Tone == SizeTone.Warn && ModelsCard.MemoryLine(setup with { Gpu = false }, 25.2, 23.9, 0) == ("25.2 of 23.9 GB system memory", SizeTone.Warn)
-            && ModelsCard.MemoryLine(setup, null, 23.9, 23.9).Text == "Memory is checked when it loads" && ModelsCard.CodingLine(floor, null) == ("Enough for coding sessions", SizeTone.Good) && ModelsCard.CodingLine(floor / 2, null).Text == "Small for coding. Short chats only."
+            && ModelsCard.MemoryLine(setup, null, 23.9, 23.9).Text == "Memory is checked when it loads" && ModelsCard.CodingLine(floor, null, null) == ("Enough for coding sessions", SizeTone.Good) && ModelsCard.CodingLine(floor / 2, null, null).Text == "Small for coding. Short chats only."
             && ModelsCard.Remembers("Qwen4-35B-A3B") == "Mason places the model for you and remembers your choice for Qwen4-35B-A3B.", "the coding and memory lines, and the line over the buttons");
         var view = ModelsCard.View(memory, Card(20), tooBig.Setup);
         check(view.Known && view.NeedGiB <= 20 && Math.Abs(view.SystemGiB - 1.25) < .001 && ModelsCard.View(memory, Card(22.9), fitsWhole.Setup) is { SystemGiB: 0, Known: true }, "the size in view is measured as it is placed");

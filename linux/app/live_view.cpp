@@ -546,6 +546,14 @@ bool LiveView::update(live::Turn& turn) {
             refresh(found->second, item);
         }
     }
+    // The rows of a reply that was thrown away go.
+    if (rows_.size() > turn.items.size()) {
+        std::erase_if(rows_, [&](const auto& row) {
+            const bool gone = std::none_of(turn.items.begin(), turn.items.end(), [&](const live::Item& item) { return item.id == row.first; });
+            if (gone) items_->remove(*row.second.root);
+            return gone;
+        });
+    }
     if (line_) {
         line_phrase_->set_text(turn.phrase());
         line_time_->set_text("\u00b7 " + live::elapsed(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(live::Clock::now() - turn.started).count())));

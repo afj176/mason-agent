@@ -288,7 +288,8 @@ public sealed class DiscoverReader(HubClient hub, string dataRoot)
             Dictionary<string, Shape>? kept = null;
             try { var path = Path.Combine(dataRoot, ShapesFile); if (File.Exists(path)) kept = JsonSerializer.Deserialize<Dictionary<string, Shape>>(File.ReadAllText(path)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { }
-            return shapes = new((kept ?? []).Where(s => s.Value is { Bytes: > 0, Profile: not null }), StringComparer.Ordinal);
+            // One kept before its numbers were counted is read again.
+            return shapes = new((kept ?? []).Where(s => s.Value is { Bytes: > 0, Profile: { } p } && (p.Numbers > 0 || p.LayerBytes is not { Length: > 0 })), StringComparer.Ordinal);
         }
     }
     /// <summary>What a build needs, when a header of its shape was read; null leaves the estimate from its size.</summary>

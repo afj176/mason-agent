@@ -38,8 +38,12 @@ public sealed partial class MainWindow
             var head = Down(whole ? 4 : 2, Txt(label, 13, tooBig ? Ink.Bad : Ink.Accent, strong: true), Section(tooBig ? needs : ContextSizes.Label(tokens) + " context", whole ? 38 : 28));
             var placement = ModelsCard.PlacementLine(setup, chip, view.SystemGiB, profile.Blocks, view.Known, false, shared, placed.PackOnly, ModelsCard.NoGraphics(room)); var memory = ModelsCard.MemoryLine(setup, view.NeedGiB, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view));
             if (tooBig) head.Children.Add(Down(6, SizeLine((free, SizeTone.Warn)), SizeLine((risk, SizeTone.Warn))));
-            else if (whole) { var lines = Down(6, SizeLine(ModelsCard.CodingLine(tokens, null)), SizeLine(placement), SizeLine(memory)); lines.Margin = new Thickness(0, 6, 0, 0); head.Children.Add(lines); }
-            else head.Children.Add(Prose(placement.Text + ". " + memory.Text, 13));
+            else if (whole) { var lines = Down(6, SizeLine(ModelsCard.CodingLine(tokens, null, profile)), SizeLine(placement), SizeLine(memory)); lines.Margin = new Thickness(0, 6, 0, 0); head.Children.Add(lines); }
+            else
+            {
+                if (profile.SqueezedTooFar) head.Children.Add(SizeLine((ModelsCard.SqueezedTooFar, SizeTone.Warn)));
+                head.Children.Add(Prose(placement.Text + ". " + memory.Text, 13));
+            }
             block.Children.Add(head);
             if (view.NeedGiB is { } need && total > 0)
             {

@@ -143,8 +143,8 @@ sessions and internal host actions, but offers only these to the model.
 - Read `general.file_type` from the GGUF header (all three platforms) and compute bits per weight as
   file bytes × 8 / `general.parameter_count` (all shards).
 - Show it beside the quant label in the Library, picker, in-use row and CLI `/models`: "IQ1_S · 1.6 bits/weight".
-- Below 3.0 bits per weight, add one line: "Very low precision: coding tool calls are often unreliable." This is a
-  property of the file, not of the model family.
+- A small model with too few bits gets one line, "Squeezed too far to follow instructions. Try a 4-bit size."
+  ([repeating-replies.md](repeating-replies.md) §2). It took the place of a line that went by the bits alone.
 
 ## 8. Step limit and continue
 

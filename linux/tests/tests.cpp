@@ -8447,13 +8447,12 @@ static void test_harness_speed() {
         const MemoryProfile low = read_gguf_profile(folder / "tiny-IQ1_S.gguf");
         CHECK(low.file_type == 24 && file_type_name(24) == "IQ1_S" && file_type_name(15) == "Q4_K_M");
         CHECK(precision_label(low, "tiny-IQ1_S.gguf") == "IQ1_S · 1.6 bits/weight");
-        CHECK(precision_warning(low) == "Very low precision: coding tool calls are often unreliable.");
         MemoryProfile fine = low;
         fine.file_type = 15;
         fine.weight_bytes = 600000000;
-        CHECK(precision_label(fine, "x.gguf") == "Q4_K_M · 4.8 bits/weight" && precision_warning(fine).empty());
+        CHECK(precision_label(fine, "x.gguf") == "Q4_K_M · 4.8 bits/weight");
         MemoryProfile unknown;
-        CHECK(precision_label(unknown, "coder-Q5_K_M.gguf") == "Q5_K_M" && precision_warning(unknown).empty());
+        CHECK(precision_label(unknown, "coder-Q5_K_M.gguf") == "Q5_K_M");
     }
 
     // §5 compaction keeps "[read <path>, N lines]" for file bodies, not the bodies themselves.
@@ -10593,6 +10592,7 @@ static void test_small_model_harness() {
 #include "stream_end_tests.inc"
 #include "written_value_tests.inc"
 #include "parameter_end_tests.inc"
+#include "repeating_reply_tests.inc"
 #include "deep_json_tests.inc"
 #include "hook_limit_tests.inc"
 #include "silent_server_tests.inc"
@@ -10724,6 +10724,8 @@ int main(int argc, char** argv) {
         {"odd replies: how a stream ends", test_stream_ends},
         {"calls as text: values that are text", test_written_values},
         {"calls as text: where a value ends", test_parameter_ends},
+        {"repeating replies: the shared cases", test_repeating_texts}, {"repeating replies: in runs and Chat", test_repeating_replies},
+        {"models squeezed too far", test_squeezed_models},
         {"JSON that nests too deep", test_deep_json},
         {"hooks: their limit and Stop", test_hooks_end_in_time},
         {"MCP servers: silent ones", test_silent_servers},

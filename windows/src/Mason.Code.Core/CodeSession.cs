@@ -130,14 +130,16 @@ public sealed class CodeActivity
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public int? ExitCode { get; set; }
 }
-/// <summary>The model kept asking for the identical tool call with the same result; Mason skipped the last one and ended the request.</summary>
+/// <summary>The model kept asking for the identical tool call with the same result; Mason skipped the last one and ended the request.
+/// Without a tool its replies were the same text over and over (docs/design/repeating-replies.md §1).</summary>
 public sealed record CodeRepeatStop(string Tool, string Subject, int Times, string Model)
 {
     public string Call => (Tool.Replace('_', ' ') + " " + Subject).Trim();
     public string Who => Model.Length > 0 ? Model : "The model";
-    public string Detail(bool kept) => $"{Who} kept repeating {Call} with the same result, so Mason stopped it. " + (kept ? "Your work so far is kept." : "Nothing was changed.");
+    public string Detail(bool kept) => (Tool.Length == 0 ? $"{Who} kept repeating itself, so Mason stopped it. " : $"{Who} kept repeating {Call} with the same result, so Mason stopped it. ") + (kept ? "Your work so far is kept." : "Nothing was changed.");
     /// <summary>The explanation shown under the outcome, in the CLI and the app.</summary>
-    public string Explanation(bool kept) => $"{Who} asked for {Call} {Times} times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. " + (kept ? "Your work so far is kept." : "Nothing was changed.");
+    public string Explanation(bool kept) => (Tool.Length == 0 ? $"{Who} wrote the same text over and over" + (Times > 1 ? $", {Times} replies in a row" : "") + ". Mason stopped here instead of looping. " :
+        $"{Who} asked for {Call} {Times} times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. ") + (kept ? "Your work so far is kept." : "Nothing was changed.");
     public const string Origin = "This came from the model, not Mason.";
 }
 public enum CodeEndingTone { Success, Warning, Accent, Neutral, Danger }

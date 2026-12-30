@@ -178,13 +178,6 @@ bool kept_key(const std::string& key) {
            key == "clip.has_vision_encoder" || key == "clip.has_audio_encoder";
 }
 
-struct Listed {
-    std::string name;
-    double elements = 1;
-    uint32_t type = 0;
-    uint64_t offset = 0;
-};
-
 /// ggml's types: how many values are in a block, and its bytes. Only the last tensor of a file needs them.
 std::optional<std::pair<double, double>> block_of(uint32_t type) {
     static const std::map<uint32_t, std::pair<double, double>> blocks = {
@@ -197,6 +190,10 @@ std::optional<std::pair<double, double>> block_of(uint32_t type) {
     return found == blocks.end() ? std::nullopt : std::optional(found->second);
 }
 
+/// A type weights are squeezed to. In a ternary or one-bit type a model is stored the way it was trained, and a type that
+/// isn't known says nothing.
+bool squeezes(uint32_t type) { return type != 34 && type != 35 && type != 41 && type != 42 && block_of(type); }
+
 /// The layer a tensor belongs to ("blk.12.ffn_up.weight" is layer 12), or -1.
 int layer_of(const std::string& name) {
     if (!starts_with(name, "blk.")) return -1;
@@ -207,7 +204,8 @@ int layer_of(const std::string& name) {
     return layer < 1000 ? layer : -1;
 }
 
-/// Nothing when the offsets don't follow each other, which llama.cpp refuses too.
+}  // namespace
+
 std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int64_t length) {
     Tensors out;
     for (size_t i = 0; i < list.size(); i++) {
@@ -225,12 +223,17 @@ std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int
             if (!(bytes <= kLargest)) return std::nullopt;
             out.needed_bytes = data + static_cast<int64_t>(tensor.offset) + (block ? static_cast<int64_t>(bytes) : 1);
         }
+        out.numbers += tensor.elements;
         if (tensor.name == "token_embd.weight" || tensor.name == "per_layer_token_embd.weight" || tensor.name == "position_embd.weight" || tensor.name == "token_types.weight") {
             out.host += bytes;
             if (tensor.name == "token_embd.weight") out.embedding = bytes;
         } else if (const int layer = layer_of(tensor.name); layer >= 0) {
             if (out.layers.size() <= static_cast<size_t>(layer)) out.layers.resize(static_cast<size_t>(layer) + 1);
             out.layers[static_cast<size_t>(layer)] += bytes;
+            if (squeezes(tensor.type)) {
+                out.squeezed_numbers += tensor.elements;
+                out.squeezed_bytes += bytes;
+            }
         } else {
             out.has_output = out.has_output || tensor.name == "output.weight";
             out.rest += bytes;
@@ -239,6 +242,7 @@ std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int
     return out;
 }
 
+namespace {
 /// "12.3 of 17.6 GB is here."
 std::string size_text(double bytes) { return gib_text(bytes / kGiB); }
 
@@ -263,6 +267,7 @@ Tensors Tensors::resized(double from, double to) const {
     out.embedding *= by;
     out.rest *= by;
     for (double& layer : out.layers) layer *= by;
+    out.squeezed_bytes *= by;
     return out;
 }
 
@@ -352,7 +357,8 @@ json remembered(const std::set<std::string>& files) {
             one["values"] = std::move(values);
             one["cutOff"] = header->cut_off;
             if (const auto& own = header->tensors) {
-                one["tensors"] = {{"host", own->host}, {"embedding", own->embedding}, {"rest", own->rest}, {"hasOutput", own->has_output}, {"even", own->even}, {"layers", own->layers}, {"needed", own->needed_bytes}};
+                one["tensors"] = {{"host", own->host}, {"embedding", own->embedding}, {"rest", own->rest}, {"hasOutput", own->has_output}, {"even", own->even}, {"layers", own->layers}, {"needed", own->needed_bytes},
+                                  {"count", own->numbers}, {"squeezed", own->squeezed_numbers}, {"squeezedBytes", own->squeezed_bytes}};
             }
         }
         saved[path] = std::move(one);
@@ -363,6 +369,8 @@ json remembered(const std::set<std::string>& files) {
 void recall(const json& kept) {
     std::map<std::string, std::pair<std::string, std::shared_ptr<const Header>>> read;
     for (const auto& [path, one] : kept.items()) {
+        // One kept before its numbers were counted is read again.
+        if (one.contains("tensors") && !one["tensors"].contains("count")) continue;
         std::shared_ptr<Header> header;
         if (one.contains("values")) {
             header = std::make_shared<Header>();
@@ -376,7 +384,8 @@ void recall(const json& kept) {
             if (one.contains("tensors")) {
                 const json& own = one["tensors"];
                 header->tensors = Tensors{own.at("host").get<double>(), own.at("embedding").get<double>(), own.at("rest").get<double>(), own.at("hasOutput").get<bool>(), own.at("even").get<bool>(),
-                                          own.at("layers").get<std::vector<double>>(), own.at("needed").get<int64_t>()};
+                                          own.at("layers").get<std::vector<double>>(), own.at("needed").get<int64_t>(),
+                                          own.at("count").get<double>(), own.at("squeezed").get<double>(), own.at("squeezedBytes").get<double>()};
             }
         }
         read[path] = {one.at("version").get<std::string>(), std::move(header)};
@@ -419,6 +428,9 @@ std::optional<Tensors> sum(const std::vector<std::optional<Tensors>>& parts) {
         all.embedding += part->embedding;
         all.rest += part->rest;
         all.has_output = all.has_output || part->has_output;
+        all.numbers += part->numbers;
+        all.squeezed_numbers += part->squeezed_numbers;
+        all.squeezed_bytes += part->squeezed_bytes;
         if (all.layers.size() < part->layers.size()) all.layers.resize(part->layers.size());
         for (size_t i = 0; i < part->layers.size(); i++) all.layers[i] += part->layers[i];
     }

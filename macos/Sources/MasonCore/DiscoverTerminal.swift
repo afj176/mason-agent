@@ -253,8 +253,8 @@ public final class DiscoverLines {
         let total = Double(max(1, card.barTotal)), parts = card.bar
         lines.append(bar(min(40, width), (parts.filter { $0.kind == .others || $0.kind == .loaded } + parts.filter { $0.kind == .model || $0.kind == .context })
             .map { (Double($0.bytes) / total, $0.kind == .model ? ink.accent : $0.kind == .context ? ink.cyan : ink.dim) }))
-        // Placement and memory; the coding line is for the model that is loaded.
-        return lines + block.lines.suffix(2).flatMap { say($0.text, $0.tone) }
+        // Placement and memory; the coding line is for the model that is loaded, unless the model was squeezed too far.
+        return lines + block.lines.suffix(block.squeezed ? 3 : 2).flatMap { say($0.text, $0.tone) }
     }
     func abilities(_ m: DiscoverModel) -> [String] { Discover.canDo(m).map { ink.paint(ink.green, "✓") + " " + DiscoverText.lowerFirst($0) } }
     func buildLine(_ m: DiscoverModel, _ build: HubBuild, _ label: String, chosen: Bool, names: Bool) -> String {

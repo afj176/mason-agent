@@ -55,8 +55,9 @@ void test_odd_replies() {
     // The first 32 of many, and no more are shown while they arrive.
     for (const int sent : {20, 40}) {
         std::vector<std::string> pieces, expected;
-        for (int i = 0; i < sent; i++) pieces.push_back(piece(std::to_string(i), "c" + std::to_string(i), "read_file", kRead));
-        for (int i = 0; i < std::min(sent, 32); i++) expected.push_back("c" + std::to_string(i) + ":read_file" + kRead);
+        const auto file = [](int number) { return "{\"path\":\"" + std::to_string(number) + ".txt\"}"; };
+        for (int i = 0; i < sent; i++) pieces.push_back(piece(std::to_string(i), "c" + std::to_string(i), "read_file", file(i)));
+        for (int i = 0; i < std::min(sent, 32); i++) expected.push_back("c" + std::to_string(i) + ":read_file" + file(i));
         size_t started = 0, last = 0;
         StreamSink sink;
         sink.tool_call_started = [&](size_t index, const std::string&) { started++; last = index; };

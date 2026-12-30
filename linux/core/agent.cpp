@@ -1727,7 +1727,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         struct Failure { std::string tool; json arguments; std::string result; };
         std::vector<Failure> failures;
         int path_errors = 0;
-        int empty_replies = 0, unreadable_calls = 0;
+        int empty_replies = 0, unreadable_calls = 0, repeated_replies = 0;
         stop_blocks_ = 0;
         look_rule_.reset();
         compared_ = false;
@@ -1854,8 +1854,23 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             try {
                 reply = ask_model(session, sent, cancel);
                 too_long = nullptr;
+                repeated_replies = 0;
             } catch (const Cancelled&) {
                 throw;
+            } catch (const ReplyRepeated&) {
+                // docs/design/repeating-replies.md §1: the reply is thrown away, so the model never reads its own loop. The
+                // server took the prompt.
+                too_long = nullptr;
+                emit_({AgentEvent::Kind::Discarded, "", {}});
+                if (++repeated_replies > ReplyRepeats::kRetries) {
+                    session.repeat_stop = RepeatStop{"", "", repeated_replies, model_display_name(model_.name())};
+                    break;
+                }
+                note(session, "loop", "The model's reply repeated itself; Mason stopped it and asked again.");
+                emit_({AgentEvent::Kind::Status, "The model repeated itself · asking again · " + std::to_string(repeated_replies) + "/" + std::to_string(ReplyRepeats::kRetries), {}});
+                session.messages.push_back({"user", ReplyRepeats::kAskAgain, {}, ""});
+                store_.save(session);
+                continue;
             } catch (const std::exception& error) {
                 // Mason cannot count every prompt before it is sent. One the server turns down as longer than its context is
                 // shortened and asked once more (docs/design/review-fixes.md §9).
@@ -4074,6 +4089,7 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
         if (thinking_from && !thinking_to) thinking_to = Clock::now();
     };
     StreamSink sink;
+    sink.only_words = true;
     sink.text = [&](const std::string& text) {
         stop_thinking();
         emit_({AgentEvent::Kind::Text, text, {}});

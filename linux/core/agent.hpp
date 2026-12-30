@@ -85,10 +85,11 @@ struct AgentEvent {
     /// "planning", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
     /// `text`, their first bytes). Check: a step Mason takes itself, such as compacting (`id`, `text` its label, `state` running/completed/failed).
+    /// Discarded: the reply streaming now was thrown away, so what it showed goes too.
     /// Steered: a steering message joined the running request (`text`), before its next model call.
     /// Computer: Mason is using an app (`text`, its name) or has stopped using the computer (`text` empty), for the strip
     /// "Mason is using Paint · Esc to stop" and the CLI's status line (docs/design/computer-use.md §4.5).
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered, Computer } kind;
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered, Computer, Discarded } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.

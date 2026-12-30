@@ -189,7 +189,7 @@ static class ModelAbilityChecks
         check(BestOf(seven, sample).Tokens == 16384 && BestOf(seven, sample, worked).Tokens == 32768,
             "the record beats the estimate: 32K is the best fit after it worked here, though the estimate calls it tight");
         var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 2048, "test");
-        check(BestOf(tiny, sample) == (2048, floor > 2048 ? BestFitKind.Fits : BestFitKind.Coding) && (floor <= 2048 || ModelsCard.CodingLine(2048, null).Text == "Small for coding. Short chats only."), "a model that holds less than the coding floor says it is small for coding: " + BestOf(tiny, sample));
+        check(BestOf(tiny, sample) == (2048, floor > 2048 ? BestFitKind.Fits : BestFitKind.Coding) && (floor <= 2048 || ModelsCard.CodingLine(2048, null, null).Text == "Small for coding. Short chats only."), "a model that holds less than the coding floor says it is small for coding: " + BestOf(tiny, sample));
 
         // ---- live-test fixes: checks wording, names, cache cards ------------------------------------------
         check(ModelNames.FromFile("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf") == "gemma-4-26B-A4B-it · UD-Q4_K_M" && ModelNames.FromFile("Qwen2.5-Coder-7B-Instruct-Q4_K_M-00001-of-00002.gguf") == "Qwen2.5-Coder-7B-Instruct · Q4_K_M"

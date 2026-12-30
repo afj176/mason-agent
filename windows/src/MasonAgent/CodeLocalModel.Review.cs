@@ -30,11 +30,17 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, ICodeVisualJudge
         var messages = new[] { new AiMessage("system", CodeVisualCheck.System), new AiMessage("user", CodeVisualCheck.Prompt(request)) { Jpeg = frame.Image } };
         var options = new ChatGenerationOptions { Temperature = 0, Reasoning = server.Reasoning ? "off" : "default", JsonOutput = true, ResponseSchema = JsonSerializer.SerializeToElement(schema), TimeoutMinutes = 3 };
         var text = new StringBuilder();
-        var result = await client.StreamChat(profile, key, messages, 600, s => { text.Append(s); if (text.Length > 8000) throw new InvalidDataException("The visual check reply is too large."); }, ct, options: options, server: server);
+        var result = await Whole(() => client.StreamChat(profile, key, messages, 600, s => { text.Append(s); if (text.Length > 8000) throw new InvalidDataException("The visual check reply is too large."); }, ct, options: options, server: server), "The visual check reply was incomplete.");
         InferenceCompleted?.Invoke(result);
         if (result.FinishReason != "stop") throw new InvalidDataException("The visual check reply was incomplete.");
         var reply = JsonSerializer.Deserialize<JudgeReply>(text.ToString(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? throw new InvalidDataException("The visual check returned nothing.");
         return CodeVisualCheck.Normalize(new(reply.Verdict, reply.Reason, reply.Missing));
+    }
+    /// <summary>A reply that repeats itself never becomes whole, like one that was cut off (docs/design/repeating-replies.md §1).</summary>
+    static async Task<AiChatResult> Whole(Func<Task<AiChatResult>> ask,string incomplete)
+    {
+        try{return await ask();}
+        catch(CodeReplyRepeatsException e){throw new InvalidDataException(incomplete,e);}
     }
     sealed record WorkerReport(WorkerFinding[] Findings);
     public async Task<WorkerFinding[]> Investigate(string question,CodeFile[] files,CancellationToken ct)
@@ -61,7 +67,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, ICodeVisualJudge
         if(output<160)throw new InvalidDataException("Insufficient context for independent decision.");
         var plan=await client.PlanChat(profile,key,messages,output,options,server,ct);
         var buf=new StringBuilder();
-        var result=await client.StreamChat(profile,key,messages,output,s=>{buf.Append(s);if(buf.Length>24000)throw new InvalidDataException("Decision too large.");},ct,options:options,server:server);
+        var result=await Whole(()=>client.StreamChat(profile,key,messages,output,s=>{buf.Append(s);if(buf.Length>24000)throw new InvalidDataException("Decision too large.");},ct,options:options,server:server),"Independent decision was incomplete.");
         InferenceCompleted?.Invoke(result);
         if(ChatCompletionFeedback.From(result,plan).State!="Complete")throw new InvalidDataException("Independent decision was incomplete.");
         // Where the server doesn't hold the model to the wanted shape, it may answer in another one.

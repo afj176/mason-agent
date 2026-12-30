@@ -74,7 +74,8 @@ void DiscoverPage::fill_fit(Gtk::Box& block, const discover::Model& model, const
             }
             head->append(*lines);
         } else {
-            // The coding line is left out: the headline and the build tiles say as much.
+            // The coding line is left out: the headline and the build tiles say as much. That the model was squeezed too far stays.
+            if (card->lines.front().text == kSqueezedTooFar) head->append(*prose(kSqueezedTooFar, 0, {"dp-13", tone_class(Tone::Tight)}));
             std::string said;
             for (size_t i = card->lines.size() > 2 ? 1 : 0; i < card->lines.size(); i++) said += (said.empty() ? "" : ". ") + card->lines[i].text;
             head->append(*prose(said, 0, {"dp-13"}));

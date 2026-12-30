@@ -251,7 +251,7 @@ extension ModelLibrary {
     /// Mason starts, while the folders are checked again.
     static let listFile = "model-list.json"
     /// Raise it when Mason reads something else from a file, so every file is read again.
-    private static let listFormat = 1
+    private static let listFormat = 2
     private struct Kept: Codable {
         var format: Int, at: Date
         /// By the name, size and time of a model's files, as `scanned`.

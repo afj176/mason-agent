@@ -56,14 +56,16 @@ final class OddReplyTests: XCTestCase {
 
     func testTheFirst32CallsOfAReplyRun() throws {
         for (sent, run) in [(20, 20), (40, 32)] {
-            let pieces = (0..<sent).map { Self.piece("\($0)", "c\($0)", "read_file", Self.read) }
+            // Different files: the same call many times is a loop.
+            let files = (0..<sent).map { "{\"path\":\"\($0).txt\"}" }
+            let pieces = files.enumerated().map { Self.piece("\($0)", "c\($0)", "read_file", $1) }
             var assembler = StreamAssembler(), shown: [Int] = []
             for delta in try assembler.deltas(line: Self.wire("{\"delta\":{\"tool_calls\":[" + pieces.joined(separator: ",") + "]}}")) {
                 if case .toolCallStarted(let index, _) = delta { shown.append(index) }
             }
             XCTAssertEqual(assembler.finish().toolCalls.map(\.id), (0..<run).map { "c\($0)" })
             XCTAssertEqual(shown, Array(0..<run), "no more are shown while they arrive")
-            let written = String(repeating: "<tool_call>{\"name\":\"read_file\",\"arguments\":" + Self.read + "}</tool_call>\n", count: sent)
+            let written = files.map { "<tool_call>{\"name\":\"read_file\",\"arguments\":" + $0 + "}</tool_call>\n" }.joined()
             XCTAssertEqual(ToolCallRecovery.recoverAll(from: written, tools: Agent.tools).calls.count, run, "written as text")
         }
     }

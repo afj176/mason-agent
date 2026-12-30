@@ -1041,9 +1041,18 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
     if (!thought.empty()) {
         reply_.reasoning += thought;
         if (sink && sink->reasoning) sink->reasoning(thought);
+        if (thought_repeats_.add(thought)) throw ReplyRepeated();
     }
     reply_.text += text;
+    if (answer_repeats_.add(text)) throw ReplyRepeated();
     return text;
+}
+
+void StreamAssembler::call_finished() const {
+    if (calls_.empty() || calls_.back().call.name.empty()) return;
+    const ToolCall& last = calls_.back().call;
+    const auto same = std::count_if(calls_.begin(), calls_.end(), [&](const Streamed& known) { return known.call.name == last.name && known.call.arguments == last.arguments; });
+    if (same >= ReplyRepeats::kSameCalls) throw ReplyRepeated();
 }
 
 void StreamAssembler::add_call(const json& piece, const StreamSink* sink) {
@@ -1069,7 +1078,14 @@ void StreamAssembler::add_call(const json& piece, const StreamSink* sink) {
     };
     size_t place = calls_.size();
     if (last != calls_.rend() && continues(*last)) place = static_cast<size_t>(calls_.rend() - last) - 1;
-    else calls_.push_back({number, {}, 0});
+    else {
+        call_finished();
+        calls_.push_back({number, {}, 0});
+    }
+    if (place != watched_) {
+        watched_ = place;
+        call_repeats_ = ReplyRepeats(true);
+    }
     Streamed& current = calls_[place];
     // What no longer runs is not shown either.
     const StreamSink* shown = place < ModelReply::kMostCalls ? sink : nullptr;
@@ -1086,9 +1102,11 @@ void StreamAssembler::add_call(const json& piece, const StreamSink* sink) {
     for (size_t at = current.call.arguments.find("\\n", from); at != std::string::npos; at = current.call.arguments.find("\\n", at + 2)) current.lines++;
     if (shown && shown->tool_args) shown->tool_args(place, current.call.arguments.size(), current.lines, current.call.arguments.substr(0, 400));
     if (shown && shown->tool_partial) shown->tool_partial(place, current.call.name, current.call.arguments);
+    if (call_repeats_.add(arguments)) throw ReplyRepeated();
 }
 
 ModelReply StreamAssembler::finish() {
+    call_finished();
     // A cut tag that never completed was text after all.
     if (!held_.empty()) {
         (in_think_ ? reply_.reasoning : reply_.text) += held_;
@@ -1168,6 +1186,10 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     // What a caller asked for beyond the usual: an output limit, a reasoning level.
     for (auto field = extra_body_.begin(); field != extra_body_.end(); ++field) body[field.key()] = field.value();
     for (auto field = thinking_.begin(); field != thinking_.end(); ++field) body[field.key()] = field.value();
+    // Asked again after a reply that repeated itself: the server holds the model back from saying the same again.
+    for (auto message = messages.rbegin(); message != messages.rend() && message->role == "user"; ++message) {
+        if (starts_with(message->content, ReplyRepeats::kAskAgain)) body["repeat_penalty"] = ReplyRepeats::kPenalty;
+    }
     // Auto: this request alone says whether the model thinks. llama.cpp hands chat_template_kwargs to
     // the chat template for this request (enable_thinking), so the server is never restarted for it.
     // A planning call is Mason's own planning (PlanningCall) and every request that does not answer a tool result (the
@@ -1189,7 +1211,8 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     }
     std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: " + request_purpose()};
     for (const std::string& header : key_headers(base_, endpoint_.key)) headers.push_back(header);
-    StreamAssembler assembler;
+    // Without tools[] the calls are written in the text, and what they write may hold copies on purpose.
+    StreamAssembler assembler(sink.only_words && native);
     std::string error_body;
     const std::string payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
     // A server still loading its model answers 503 ("Loading model"): asked again for up to two minutes instead of failing.

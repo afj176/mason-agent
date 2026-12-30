@@ -114,6 +114,13 @@ struct GgufTensors: Equatable {
     var expected: Int64 = 0
     /// The size of the file.
     var length: Int64 = 0
+    /// How many numbers all tensors hold together.
+    var numbers = 0.0
+    /// The numbers in the layers that were squeezed after training, and the bytes they take.
+    var squeezedNumbers = 0.0, squeezedBytes = 0.0
+
+    /// The bits for each number in the layers; 0 when nothing tells (docs/design/repeating-replies.md §2).
+    var layerBits: Double { squeezedNumbers > 0 ? squeezedBytes * 8 / squeezedNumbers : 0 }
 
     /// A file without an output table uses `token_embd` for it, and llama.cpp puts a copy of that on the graphics.
     var tied: Double { hasOutput ? 0 : embedding }
@@ -131,6 +138,9 @@ struct GgufTensors: Equatable {
         26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 39: (32, 17),
         40: (64, 36), 41: (128, 18), 42: (64, 18), 43: (1, 1),
     ]
+
+    /// The types a ternary or one-bit model is stored in the way it was trained. That is not squeezing.
+    static let trained: Set<UInt32> = [34, 35, 41, 42]
 
     struct Entry { var name: String; var elements: Double; var type: UInt32; var offset: UInt64 }
 
@@ -157,12 +167,14 @@ struct GgufTensors: Equatable {
                 found.expected = data + Int64(last.offset) + 1
                 bytes = Double(max(0, length - data - Int64(last.offset)))
             }
-            found.add(tensor.name, bytes)
+            found.add(tensor, bytes)
         }
         return found
     }
 
-    private mutating func add(_ name: String, _ bytes: Double) {
+    private mutating func add(_ tensor: Entry, _ bytes: Double) {
+        let name = tensor.name
+        numbers += tensor.elements
         if GgufTensors.hostTables.contains(name) {
             host += bytes
             if name == "token_embd.weight" { embedding += bytes }
@@ -173,6 +185,8 @@ struct GgufTensors: Equatable {
         if words.count == 3, words[0] == "blk", let layer = Int(words[1]), layer >= 0, layer < 1000 {
             while layers.count <= layer { layers.append(0) }
             layers[layer] += bytes
+            // A type that isn't known says nothing.
+            if GgufTensors.blocks[tensor.type] != nil, !GgufTensors.trained.contains(tensor.type) { squeezedNumbers += tensor.elements; squeezedBytes += bytes }
             return
         }
         if name == "output.weight" { hasOutput = true }
@@ -189,6 +203,7 @@ struct GgufTensors: Equatable {
             while all.layers.count < part.layers.count { all.layers.append(0) }
             for (index, bytes) in part.layers.enumerated() { all.layers[index] += bytes }
             all.expected += part.expected; all.length += part.length
+            all.numbers += part.numbers; all.squeezedNumbers += part.squeezedNumbers; all.squeezedBytes += part.squeezedBytes
         }
         return all
     }

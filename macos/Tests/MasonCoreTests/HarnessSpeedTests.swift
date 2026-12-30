@@ -251,10 +251,8 @@ final class HarnessSpeedTests: XCTestCase {
     func testBitsPerWeightComeFromTheFileTypeSizeAndParameters() {
         let tiny = ModelPrecision.from(fileType: 24, parameters: 1_000_000_000, bytes: 200_000_000)
         XCTAssertEqual(tiny?.label, "IQ1_S · 1.6 bits/weight")
-        XCTAssertEqual(tiny?.warning, "Very low precision: coding tool calls are often unreliable.")
         let usual = ModelPrecision.from(fileType: 15, parameters: 7_000_000_000, bytes: 4_200_000_000)
         XCTAssertEqual(usual?.label, "Q4_K_M · 4.8 bits/weight")
-        XCTAssertNil(usual?.warning)
         XCTAssertEqual(ModelPrecision.from(fileType: nil, parameters: nil, bytes: 1, fallbackType: "Q8_0")?.label, "Q8_0")
         XCTAssertNil(ModelPrecision.from(fileType: nil, parameters: nil, bytes: 1))
     }

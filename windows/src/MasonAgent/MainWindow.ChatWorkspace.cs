@@ -822,6 +822,7 @@ public sealed partial class MainWindow
                 // The figures sit under the reply only; the composer line speaks up only when something needs attention.
                 state.Text = feedback.Detail.Length > 0 ? answer.State + " · See the message for details and recovery." : "";
             }
+            catch (CodeReplyRepeatsException loop) { loop.Trim(text, reasoning); answer.State = CodeReplyRepeatsException.State; answer.StatusDetail = loop.Message; state.Text = answer.State + " · " + answer.StatusDetail; }
             catch (Exception error) { answer.State = error is OperationCanceledException ? "Cancelled" : error is ChatNoFinalAnswerException ? "No final answer" : "Failed"; answer.StatusDetail = error is OperationCanceledException && cancellation.IsCancellationRequested ? "Stopped before the answer finished." : error.Message; state.Text = answer.State + " · " + answer.StatusDetail; }
             finally
             {

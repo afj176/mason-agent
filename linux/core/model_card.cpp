@@ -306,7 +306,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         card.lines.push_back({"This computer has " + gb(room_here / kGiB) + " free for a model", Tone::Tight});
         card.lines.push_back({"It is likely to fail or stop responding if you load it", Tone::Tight});
     } else {
-        card.lines.push_back(sizes::enough_for_coding(chosen.context, record) ? Line{"Enough for coding sessions", Tone::Good} : Line{"Small for coding. Short chats only.", Tone::Tight});
+        card.lines.push_back(coding_line(chosen.context, record, profile));
         const std::string hand = ", placed by hand in the terminal";
         if (!readable) card.lines.push_back({"Checked when it loads", Tone::Muted});
         else if (!has_gpu) card.lines.push_back(chip_here ? Line{"Runs on the processor, slowest", Tone::Tight} : Line{"Runs on the processor", Tone::Good});
@@ -451,6 +451,11 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
             break;
     }
     return card;
+}
+
+Line coding_line(int tokens, const ModelRecord* record, const MemoryProfile& profile) {
+    if (profile.squeezed_too_far()) return {kSqueezedTooFar, Tone::Tight};
+    return sizes::enough_for_coding(tokens, record) ? Line{"Enough for coding sessions", Tone::Good} : Line{"Small for coding. Short chats only.", Tone::Tight};
 }
 
 Fits fits(const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {

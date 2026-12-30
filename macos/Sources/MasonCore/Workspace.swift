@@ -34,6 +34,8 @@ public struct MasonError: Error, CustomStringConvertible, LocalizedError {
     public var retryAfter: TimeInterval?
     /// The step was retried and the server still dropped it: the run pauses with Continue instead of failing.
     public var dropped = false
+    /// The model's reply repeated itself and was stopped (docs/design/repeating-replies.md §1).
+    public var repeated = false
     static func rejected(_ description: String) -> MasonError { var error = MasonError(description); error.invalidPath = true; return error }
     public var errorDescription: String? { description }
 }

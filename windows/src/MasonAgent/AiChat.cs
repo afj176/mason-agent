@@ -77,6 +77,10 @@ public sealed class ChatGenerationOptions
     /// <summary>Lets the model return several tool calls in one response (the coding agent runs them in order).</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool ParallelToolCalls { get; set; }
+    /// <summary>The answer's text is the words between tool calls, not something written for the user that may hold the same
+    /// line many times on purpose (docs/design/repeating-replies.md §1).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool OnlyWords { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public JsonElement? ResponseSchema { get; set; }
     public bool ParseReasoning { get; set; } = true;
@@ -481,7 +485,7 @@ public sealed partial class LocalAiClient
             var result = await ReadChatStream(stream, part=>{
                 if(answer!=null && answer.Length<200_000)answer.Append(part);
                 onText(part);
-            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta,()=>timeout.CancelAfter(silence)).ConfigureAwait(false);
+            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta,()=>timeout.CancelAfter(silence),options.OnlyWords).ConfigureAwait(false);
             // A model that wrote its call as text (wrong tags, a fenced block) still gets its action executed.
             if(answer!=null && result.ToolCalls.Count==0)
             {
@@ -493,7 +497,7 @@ public sealed partial class LocalAiClient
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         { throw new TimeoutException($"The model server sent nothing for {options.TimeoutMinutes} {(options.TimeoutMinutes == 1 ? "minute" : "minutes")}, so Mason stopped waiting. Partial output is incomplete."); }
-        catch (IOException e) when (e is not ChatNoFinalAnswerException and not ChatEmptyReplyException and not Mason.Code.CodeModelStreamCutException && !cancellation.IsCancellationRequested)
+        catch (IOException e) when (e is not ChatNoFinalAnswerException and not ChatEmptyReplyException and not Mason.Code.CodeModelStreamCutException and not Mason.Code.CodeReplyRepeatsException && !cancellation.IsCancellationRequested)
         { throw new Mason.Code.CodeModelStreamCutException("The model server's reply stopped before it ended: " + e.Message, e); }
     }
 
@@ -517,7 +521,9 @@ public sealed partial class LocalAiClient
 
     // Incremental UTF-8 and SSE parsing. No ReadLineAsync allocation on an unbounded peer line.
     /// <param name="received">Told about everything the server sends, so the caller can count its silence.</param>
-    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null,Action? received=null)
+    /// <param name="onlyWords"><see cref="ChatGenerationOptions.OnlyWords"/></param>
+    /// <exception cref="Mason.Code.CodeReplyRepeatsException">The reply goes round in circles. Closing the stream ends it.</exception>
+    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null,Action? received=null,bool onlyWords=false)
     {
         // docs/design/review-fixes.md §7: what can be read is read. Bytes that are no text arrive as �.
         var decoder = new UTF8Encoding(false).GetDecoder();
@@ -527,6 +533,9 @@ public sealed partial class LocalAiClient
         bool ended = false;
         // Several calls in one response run in order (harness-speed §2).
         var streamed = new Mason.Code.CodeStreamedCalls(); IReadOnlyList<(string Id, string Name, string Arguments, bool Last)> calls = [];
+        // docs/design/repeating-replies.md §1: a reply that repeats itself would go on until the context is full.
+        var answerRepeats = new Mason.Code.CodeReplyRepeats(written: !onlyWords); var thoughtRepeats = new Mason.Code.CodeReplyRepeats(written: false);
+        void Repeats() => throw new Mason.Code.CodeReplyRepeatsException(answerRepeats.Excess, thoughtRepeats.Excess);
         var streamClock = System.Diagnostics.Stopwatch.StartNew(); double? firstSeconds = null, generationRate = null;
         void Event()
         {
@@ -552,7 +561,7 @@ public sealed partial class LocalAiClient
             {
                 if (delta.TryGetProperty("reasoning_content", out var reasoning) || delta.TryGetProperty("reasoning", out reasoning))
                 {
-                    if (reasoning.ValueKind == JsonValueKind.String) { var text = reasoning.GetString() ?? ""; if (text.Length > 0) firstSeconds ??= streamClock.Elapsed.TotalSeconds; thinking += text.Length; retained += text.Length; if (retained > ChatTextLimit) throw new InvalidDataException("Reasoning and answer exceeded the 4 Mi-character resource bound."); onReasoning?.Invoke(text); }
+                    if (reasoning.ValueKind == JsonValueKind.String) { var text = reasoning.GetString() ?? ""; if (text.Length > 0) firstSeconds ??= streamClock.Elapsed.TotalSeconds; thinking += text.Length; retained += text.Length; if (retained > ChatTextLimit) throw new InvalidDataException("Reasoning and answer exceeded the 4 Mi-character resource bound."); onReasoning?.Invoke(text); if (thoughtRepeats.Add(text)) Repeats(); }
                 }
                 if (delta.TryGetProperty("tool_calls", out var tools) && tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() > 0)
                 {
@@ -566,6 +575,7 @@ public sealed partial class LocalAiClient
                     }
                     if(retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
                     onToolArguments?.Invoke(streamed.Arguments);
+                    if(streamed.Repeats)Repeats();
                 }
                 if (delta.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
                 {
@@ -573,7 +583,7 @@ public sealed partial class LocalAiClient
                     output += text.Length;
                     retained += text.Length;
                     if (retained > ChatTextLimit) throw new InvalidDataException("Reasoning and answer exceeded the 4 Mi-character resource bound.");
-                    if (text.Length > 0) { firstSeconds ??= streamClock.Elapsed.TotalSeconds; onText(text); }
+                    if (text.Length > 0) { firstSeconds ??= streamClock.Elapsed.TotalSeconds; onText(text); if (answerRepeats.Add(text)) Repeats(); }
                 }
             }
             if (choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: > 0 } why) finish = why;
@@ -608,6 +618,7 @@ public sealed partial class LocalAiClient
         }
         void End()
         {
+            streamed.Finished(); if (streamed.Repeats) Repeats();
             calls = streamed.Read(); ended = true;
             // Some servers end a reply without saying why, or in words of their own: the reply is complete. Only the length limit cuts it.
             if (finish != "length") finish = calls.Count > 0 ? "tool_calls" : "stop";
