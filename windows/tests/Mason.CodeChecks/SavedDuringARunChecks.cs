@@ -14,6 +14,9 @@ static class SavedDuringARunChecks
     static bool Same(byte[]? one, byte[]? other) => one == null || other == null ? one == other : one.AsSpan().SequenceEqual(other);
     static string Files(Project p) => string.Join(", ", p.Files().Where(f => !f.Key.StartsWith(".mason/")).Select(f => f.Key + " " + Line(f.Value)));
     static string UndoAll(Project p) => CodeChangeDecisions.UndoAll(p.Store, p.Session, CodeChangeDecisions.Listed(p.Session).Where(c => !c.Restored && c.Decision == null).ToArray());
+    /// <summary>Waits until the clock of the files has moved on. A version with as many bytes as Mason's differs from it only in time, and
+    /// nobody saves in the same millisecond as Mason.</summary>
+    static void Later(string path) { while (DateTime.UtcNow <= File.GetLastWriteTimeUtc(path).AddMilliseconds(20)) Thread.Sleep(1); }
     static SnapshotRestore Undo(Project p) => CodeRewind.Undo(p.Store, p.Session, p.Request.Id);
 
     public static async Task Run(string root, Action<bool, string> check)
@@ -106,7 +109,7 @@ static class SavedDuringARunChecks
                 ("a file that is no text", "a.bin", [0xff, 3], p => [Shell("copy /y one.bin a.bin"), () => File.WriteAllBytes(p.At("a.bin"), [0xff, 3]), Shell("copy /y two.bin a.bin")]),
                 ("a file the run made", "new.txt", mine, p => [Make("new.txt", "new\n"), () => File.WriteAllBytes(p.At("new.txt"), mine), Shell("echo more>> new.txt")]),
                 ("a new file of the user's", "yours.txt", mine, p => [See("a.txt"), () => File.WriteAllBytes(p.At("yours.txt"), mine), Shell("echo more>> yours.txt")]),
-                ("put back by hand to the version before the run", "a.txt", Raw("one\ntwo\n"), p => [See("a.txt"), Edit("a.txt", "one", "ONE"), () => p.Write("a.txt", "one\ntwo\n"), See("a.txt"), Edit("a.txt", "two", "TWO")]),
+                ("put back by hand to the version before the run", "a.txt", Raw("one\ntwo\n"), p => [See("a.txt"), Edit("a.txt", "one", "ONE"), () => { Later(p.At("a.txt")); p.Write("a.txt", "one\ntwo\n"); }, See("a.txt"), Edit("a.txt", "two", "TWO")]),
                 ("saved before a helper's first step", "a.txt", mine, p => [See("a.txt"), Edit("a.txt", "one", "ONE"), () => File.WriteAllBytes(p.At("a.txt"), mine), helper, See("a.txt"), Edit("a.txt", "two", "TWO"), Finish]),
                 ("saved between two steps of a helper", "a.txt", mine, p => [helper, See("a.txt"), Edit("a.txt", "one", "ONE"), () => File.WriteAllBytes(p.At("a.txt"), mine), See("a.txt"), Edit("a.txt", "two", "TWO"), Finish]),
                 ("saved before a helper's command", "a.txt", mine, p => [helper, See("a.txt"), Edit("a.txt", "one", "ONE"), () => File.WriteAllBytes(p.At("a.txt"), mine), Shell("echo more>> a.txt"), Finish, See("a.txt"), Edit("a.txt", "two", "TWO")])
