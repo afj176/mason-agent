@@ -15,6 +15,9 @@ public sealed record LlamaRuntimeCheck(DateTimeOffset? Checked = null, int? Buil
     /// <summary>The models <see cref="LacksIn"/> (a build, as LlamaRuntime.Stamp names it) turned out too old for, wholly or for their images.</summary>
     public string[] Lacks { get; init; } = [];
     public string? LacksIn { get; init; }
+    /// <summary>The models whose own prediction layers <see cref="UnpredictedIn"/> could not use.</summary>
+    public string[] Unpredicted { get; init; } = [];
+    public string? UnpredictedIn { get; init; }
 }
 /// <summary>"llama.cpp b&lt;New&gt; is out · You have b&lt;Old&gt; · &lt;Label&gt;", for a build Mason manages.</summary>
 public sealed record LlamaNotice(int New, int Old, string Label, string Tag, Uri Page, string Backend);
@@ -328,6 +331,15 @@ public static partial class LlamaRuntime
         try { SaveCheck(root, LoadCheck(root) with { Lacks = [.. have, model], LacksIn = Stamp(server), Checked = null }); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
+    /// <summary>Whether this build could not use a model's prediction layers, so a start doesn't try them again
+    /// (docs/design/faster-replies.md §4).</summary>
+    public static bool Unpredicted(string root, string server, string model) => LoadCheck(root) is { Unpredicted.Length: > 0 } check && check.UnpredictedIn == Stamp(server) && check.Unpredicted.Contains(model, StringComparer.OrdinalIgnoreCase);
+    public static void SaveUnpredicted(string root, string server, string model)
+    {
+        if (Unpredicted(root, server, model)) return;
+        try { var check = LoadCheck(root); SaveCheck(root, check with { Unpredicted = [.. check.UnpredictedIn == Stamp(server) ? check.Unpredicted : [], model], UnpredictedIn = Stamp(server) }); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
     /// <summary>The number of this build when it is too old for a model here, else 0: what Latest has to go beyond.</summary>
     public static async Task<int> Beyond(string root, string? server, CancellationToken ct) =>
         Lacks(root, server).Count > 0 ? (await Inspect(server!, ct).ConfigureAwait(false))?.Build ?? 0 : 0;
@@ -350,7 +362,7 @@ public static partial class LlamaRuntime
             http.Timeout = TimeSpan.FromSeconds(20);
             var release = await Latest(http, backend, ct, await Beyond(root, server, ct).ConfigureAwait(false)).ConfigureAwait(false);
             var have = await Inspect(server!, ct).ConfigureAwait(false);
-            saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend) { Lacks = saved.Lacks, LacksIn = saved.LacksIn };
+            saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend) { Lacks = saved.Lacks, LacksIn = saved.LacksIn, Unpredicted = saved.Unpredicted, UnpredictedIn = saved.UnpredictedIn };
         }
         catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
@@ -359,6 +371,7 @@ public static partial class LlamaRuntime
         }
         // A model found too new while GitHub was asked is not forgotten.
         if (LoadCheck(root) is { LacksIn: not null } meanwhile) saved = saved with { Lacks = meanwhile.Lacks, LacksIn = meanwhile.LacksIn };
+        if (LoadCheck(root) is { UnpredictedIn: not null } since) saved = saved with { Unpredicted = since.Unpredicted, UnpredictedIn = since.UnpredictedIn };
         try { SaveCheck(root, saved); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return saved;
     }

@@ -90,7 +90,8 @@ public sealed record HubHeader(GgufHeader File, GgufTensors? Tensors, double Byt
         {
             // The tables in system memory may be the same in every build, so they never grow with it: the rest counts on the chip.
             double host = profile.HostWeightBytes * Math.Min(1, scale), card = Bytes > profile.HostWeightBytes ? (size - host) / (Bytes - profile.HostWeightBytes) : scale;
-            profile = profile with { WeightBytes = profile.WeightBytes * card, HostWeightBytes = host, TiedBytes = profile.TiedBytes * card, LayerBytes = [.. profile.LayerBytes.Select(b => b * card)], LayerBits = profile.LayerBits * card };
+            profile = profile with { WeightBytes = profile.WeightBytes * card, HostWeightBytes = host, TiedBytes = profile.TiedBytes * card, LayerBytes = [.. profile.LayerBytes.Select(b => b * card)], ExpertBytes = [.. profile.ExpertBytes.Select(b => b * card)],
+                Prediction = profile.Prediction is { } ahead ? ahead with { WeightBytes = ahead.WeightBytes * card } : null, LayerBits = profile.LayerBits * card };
         }
         double reader = variant.Files.Except(variant.Weights).Where(f => f.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)).Sum(f => (double)f.Size);
         return reader > 0 ? profile with { ProjectorBytes = reader, ReaderSees = true, WorkspaceBytes = profile.WorkspaceBytes + reader } : profile;

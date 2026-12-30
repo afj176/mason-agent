@@ -309,7 +309,7 @@ public sealed class ModelList
 {
     public const string FileName = "model-list.json";
     /// <summary>Raise it when Mason reads something else from a file, so every file is read again.</summary>
-    const int Format = 1;
+    const int Format = 2;
     sealed record Entry(LocalModel Model, string Stamp, ModelMemoryProfile? Memory);
     sealed record Kept(int Format, int Reader, DateTimeOffset At, Entry[] Models);
 

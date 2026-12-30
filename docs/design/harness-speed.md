@@ -93,6 +93,7 @@ sessions and internal host actions, but offers only these to the model.
   - Measured on the audit machine, 16K prompt: 1,585 tok/s → 2,463 tok/s.
   - The memory estimate accounts for the larger compute buffer. Fit text that quotes 256/128 is updated.
 - Add `--cache-reuse 256` on all three, so a prompt that differs only in a moved chunk reuses it.
+- Guessing ahead (`--spec-type`) and experts in system memory (`--n-cpu-moe`): [faster-replies.md](faster-replies.md).
 - Default context is the largest ladder step that fits, up to the model's declared maximum, capped at **131,072**
   (today 32,768 on all three). The user's explicit choice always wins. The Library, picker and CLI show the same
   suggestion.

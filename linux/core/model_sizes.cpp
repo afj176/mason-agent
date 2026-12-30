@@ -136,7 +136,7 @@ BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const 
     const auto on_chip = [&](int size) {
         return place(size, Answer::SystemMemory, [&](const CachePlan& plan) {
             MemoryProfile part = configured(profile, plan);
-            if (plan.layers >= 0 || plan.kv != "f16") part.observations.clear();
+            if (plan != CachePlan{}) part.observations.clear();
             return part;
         }, memory, record, profile.blocks > 0);
     };
@@ -275,6 +275,50 @@ CustomSize custom_size(const std::string& text, const MemoryProfile& profile, co
 
 // ---- placement --------------------------------------------------------------------------------------------------
 
+namespace {
+/// The least that does, of something that does better the more there is of it; one more than `most` when nothing does.
+int least(int most, const std::function<bool(int)>& does) {
+    int low = 1, high = most + 1;
+    while (low < high) {
+        const int middle = low + (high - low) / 2;
+        if (does(middle)) high = middle;
+        else low = middle + 1;
+    }
+    return low;
+}
+
+/// The part of a model that stays on the card when it doesn't fit whole. The prediction layers make up for the little more
+/// that goes to make room for them.
+std::optional<CachePlan> part_of(const MemoryProfile& full, const MemoryReading& memory, const std::function<bool(const CachePlan&)>& fits) {
+    if (!full.splits) return std::nullopt;
+    const std::vector<bool> ways = full.prediction && memory.options.predicts ? std::vector<bool>{true, false} : std::vector<bool>{false};
+    // Several cards share the layers by themselves, and a chip in the computer's own memory gains no room by this.
+    if (memory.options.experts_out && !memory.shared && memory.devices.find(',') == std::string::npos && full.tensors && !full.tensors->experts.empty()) {
+        for (const bool ahead : ways) {
+            const int most = full.blocks - (!ahead && full.prediction ? full.prediction->layers : 0);
+            const int out = least(most, [&](int n) { return fits({"f16", -1, n, ahead}); });
+            if (out <= most) return CachePlan{"f16", -1, out, ahead};
+        }
+    }
+    for (const bool ahead : ways) {
+        const int gone = least(full.blocks - 1, [&](int n) { return fits({"f16", full.blocks - n, 0, ahead}); });
+        if (gone < full.blocks) return CachePlan{"f16", full.blocks - gone, 0, ahead};
+    }
+    return std::nullopt;
+}
+}  // namespace
+
+CachePlan predicting(CachePlan plan, bool cpu, int context, const Under& under, const MemoryReading& memory) {
+    plan.predicts = false;
+    if (!memory.options.predicts || !memory.usable() || !under({}).prediction) return plan;
+    cpu = cpu || !memory.gpu;
+    CachePlan with = cpu ? CachePlan{} : plan;
+    with.predicts = true;
+    const FitAssessment fit = assess(cpu ? on_processor(under(with)) : under(with), cpu ? memory.processor() : memory, context);
+    plan.predicts = fit.estimated && (!cpu && plan.partly() ? fit.low_gib <= fit.free_gib : fit.fit == Fit::Likely);
+    return plan;
+}
+
 Placement place(int context, Answer answer, const Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf) {
     Placement placed;
     placed.context = context;
@@ -287,6 +331,7 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
     }
     if (!memory.gpu) {
         placed.cpu = placed.processor = true;
+        placed.cache = predicting({}, true, context, under, memory);
         placed.just = verdict == Verdict::JustFits;
         if (verdict == Verdict::TooBig) {
             placed.whole = false;
@@ -297,6 +342,7 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
     }
     // A size that just fits loads wholly on the card with no question; a failed start steps down.
     if (verdict != Verdict::TooBig) {
+        placed.cache = predicting({}, false, context, under, memory);
         placed.just = verdict == Verdict::JustFits;
         return placed;
     }
@@ -311,39 +357,36 @@ Placement place(int context, Answer answer, const Under& under, const MemoryRead
                 break;
             }
         }
-        // The most layers that fit on the card: fewer layers always take less, so the search halves.
-        int fits = 0, low = 1, high = full.splits ? full.blocks - 1 : 0;
-        while (low <= high) {
-            const int middle = low + (high - low) / 2;
-            if (sits_wholly(under({"f16", middle}), memory, context, nullptr)) {
-                fits = middle;
-                low = middle + 1;
-            } else {
-                high = middle - 1;
-            }
-        }
-        placed.split_layers = fits;
+        placed.part = part_of(full, memory, [&](const CachePlan& plan) { return sits_wholly(under(plan), memory, context, nullptr); });
     }
     // One number: what really leaves the graphics chip, for the question, its answer, the line and the sentence.
-    placed.split_gib = placed.split_layers > 0 ? std::max(0.1, all - need_gib(under({"f16", placed.split_layers}), memory, context)) : elsewhere;
+    // The prediction layers are no part of what the size needs, on either side.
+    if (placed.part) {
+        CachePlan bare = *placed.part;
+        bare.predicts = false;
+        placed.split_gib = std::max(0.1, all - need_gib(under(bare), memory, context));
+    } else {
+        placed.split_gib = elsewhere;
+    }
     placed.over_gib = placed.split_gib;
     // System memory is checked too, once. With a card's own memory, the part that leaves the card has to fit in what is
     // free there, beside the tables that are always there. With shared memory the whole model does, beside what is set aside for the chip.
-    const bool splits = placed.split_layers > 0;
+    const bool splits = placed.part.has_value();
     const double tables = memory.shared || !full.tensors ? 0 : full.tensors->host / kGiB;
     const double needed = !splits ? elsewhere : memory.shared ? all : placed.split_gib + tables;
     const double room = memory.system_free_bytes + (memory.shared && splits ? memory.aside_free_bytes : 0);
     placed.no_room = memory.system_free_bytes > 0 && needed * kGiB > room;
     if ((answer == Answer::Pack || placed.no_room) && !placed.pack_kv.empty()) {
-        placed.cache.kv = placed.pack_kv;
+        placed.cache = predicting({placed.pack_kv}, false, context, under, memory);
         placed.packed = true;
     } else if (splits) {
-        placed.cache.layers = placed.split_layers;
+        placed.cache = *placed.part;
         placed.moved_gib = placed.split_gib;
         placed.needs_gib = all + tables;
         placed.too_big = placed.no_room;
     } else {
         placed.cpu = placed.processor = true;
+        placed.cache = predicting({}, true, context, under, memory);
         placed.moved_gib = placed.needs_gib = elsewhere;
         placed.too_big = placed.no_room;
     }

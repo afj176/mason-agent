@@ -118,6 +118,8 @@ struct GgufTensors: Equatable {
     var numbers = 0.0
     /// The numbers in the layers that were squeezed after training, and the bytes they take.
     var squeezedNumbers = 0.0, squeezedBytes = 0.0
+    /// It holds layers that guess the next tokens.
+    var predicts = false
 
     /// The bits for each number in the layers; 0 when nothing tells (docs/design/repeating-replies.md §2).
     var layerBits: Double { squeezedNumbers > 0 ? squeezedBytes * 8 / squeezedNumbers : 0 }
@@ -185,6 +187,7 @@ struct GgufTensors: Equatable {
         if words.count == 3, words[0] == "blk", let layer = Int(words[1]), layer >= 0, layer < 1000 {
             while layers.count <= layer { layers.append(0) }
             layers[layer] += bytes
+            if name.contains(".nextn.") { predicts = true }
             // A type that isn't known says nothing.
             if GgufTensors.blocks[tensor.type] != nil, !GgufTensors.trained.contains(tensor.type) { squeezedNumbers += tensor.elements; squeezedBytes += bytes }
             return
@@ -199,7 +202,7 @@ struct GgufTensors: Equatable {
         for part in parts {
             guard let part else { return nil }
             all.host += part.host; all.embedding += part.embedding; all.rest += part.rest
-            all.hasOutput = all.hasOutput || part.hasOutput
+            all.hasOutput = all.hasOutput || part.hasOutput; all.predicts = all.predicts || part.predicts
             while all.layers.count < part.layers.count { all.layers.append(0) }
             for (index, bytes) in part.layers.enumerated() { all.layers[index] += bytes }
             all.expected += part.expected; all.length += part.length

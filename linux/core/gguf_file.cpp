@@ -204,6 +204,18 @@ int layer_of(const std::string& name) {
     return layer < 1000 ? layer : -1;
 }
 
+/// The tensors --n-cpu-moe leaves out: "blk.12.ffn_up_exps.weight", but not the experts all tokens share ("_shexp") nor
+/// what chooses between them ("ffn_gate_inp").
+bool is_expert(const std::string& name) {
+    const std::string own = name.substr(name.find('.', 4) + 1);
+    for (const char* part : {"ffn_up", "ffn_down", "ffn_gate", "ffn_gate_up"}) {
+        for (const char* kind : {"_exps", "_chexps"}) {
+            if (starts_with(own, std::string(part) + kind)) return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int64_t length) {
@@ -230,6 +242,9 @@ std::optional<Tensors> add_up(const std::vector<Listed>& list, int64_t data, int
         } else if (const int layer = layer_of(tensor.name); layer >= 0) {
             if (out.layers.size() <= static_cast<size_t>(layer)) out.layers.resize(static_cast<size_t>(layer) + 1);
             out.layers[static_cast<size_t>(layer)] += bytes;
+            out.experts.resize(out.layers.size());
+            if (is_expert(tensor.name)) out.experts[static_cast<size_t>(layer)] += bytes;
+            out.predicts = out.predicts || tensor.name.find(".nextn.") != std::string::npos;
             if (squeezes(tensor.type)) {
                 out.squeezed_numbers += tensor.elements;
                 out.squeezed_bytes += bytes;
@@ -248,8 +263,10 @@ std::string size_text(double bytes) { return gib_text(bytes / kGiB); }
 
 }  // namespace
 
-double Tensors::chip(int gpu_layers, int blocks) const {
-    const double output = rest + (has_output ? 0 : embedding);
+double Tensors::chip(int gpu_layers, int blocks, int experts_out) const {
+    double output = rest + (has_output ? 0 : embedding);
+    // The layers that only predict are no part of `layers`, so neither are their experts.
+    for (size_t i = 0; i < std::min(experts.size(), layers.size()) && static_cast<int>(i) < experts_out; i++) output -= std::min(experts[i], layers[i]);
     if (gpu_layers == 0) return 0;
     const int count = blocks > 0 ? blocks : static_cast<int>(layers.size());
     if (even) return std::accumulate(layers.begin(), layers.end(), output) * (gpu_layers < 0 || count <= 0 ? 1 : std::min(1.0, static_cast<double>(gpu_layers) / count));
@@ -267,6 +284,7 @@ Tensors Tensors::resized(double from, double to) const {
     out.embedding *= by;
     out.rest *= by;
     for (double& layer : out.layers) layer *= by;
+    for (double& layer : out.experts) layer *= by;
     out.squeezed_bytes *= by;
     return out;
 }
@@ -358,7 +376,7 @@ json remembered(const std::set<std::string>& files) {
             one["cutOff"] = header->cut_off;
             if (const auto& own = header->tensors) {
                 one["tensors"] = {{"host", own->host}, {"embedding", own->embedding}, {"rest", own->rest}, {"hasOutput", own->has_output}, {"even", own->even}, {"layers", own->layers}, {"needed", own->needed_bytes},
-                                  {"count", own->numbers}, {"squeezed", own->squeezed_numbers}, {"squeezedBytes", own->squeezed_bytes}};
+                                  {"count", own->numbers}, {"squeezed", own->squeezed_numbers}, {"squeezedBytes", own->squeezed_bytes}, {"experts", own->experts}, {"predicts", own->predicts}};
             }
         }
         saved[path] = std::move(one);
@@ -369,8 +387,8 @@ json remembered(const std::set<std::string>& files) {
 void recall(const json& kept) {
     std::map<std::string, std::pair<std::string, std::shared_ptr<const Header>>> read;
     for (const auto& [path, one] : kept.items()) {
-        // One kept before its numbers were counted is read again.
-        if (one.contains("tensors") && !one["tensors"].contains("count")) continue;
+        // One kept before its experts were counted is read again.
+        if (one.contains("tensors") && !one["tensors"].contains("experts")) continue;
         std::shared_ptr<Header> header;
         if (one.contains("values")) {
             header = std::make_shared<Header>();
@@ -385,7 +403,8 @@ void recall(const json& kept) {
                 const json& own = one["tensors"];
                 header->tensors = Tensors{own.at("host").get<double>(), own.at("embedding").get<double>(), own.at("rest").get<double>(), own.at("hasOutput").get<bool>(), own.at("even").get<bool>(),
                                           own.at("layers").get<std::vector<double>>(), own.at("needed").get<int64_t>(),
-                                          own.at("count").get<double>(), own.at("squeezed").get<double>(), own.at("squeezedBytes").get<double>()};
+                                          own.at("count").get<double>(), own.at("squeezed").get<double>(), own.at("squeezedBytes").get<double>(),
+                                          own.at("experts").get<std::vector<double>>(), own.at("predicts").get<bool>()};
             }
         }
         read[path] = {one.at("version").get<std::string>(), std::move(header)};
@@ -433,6 +452,9 @@ std::optional<Tensors> sum(const std::vector<std::optional<Tensors>>& parts) {
         all.squeezed_bytes += part->squeezed_bytes;
         if (all.layers.size() < part->layers.size()) all.layers.resize(part->layers.size());
         for (size_t i = 0; i < part->layers.size(); i++) all.layers[i] += part->layers[i];
+        if (all.experts.size() < part->experts.size()) all.experts.resize(part->experts.size());
+        for (size_t i = 0; i < part->experts.size(); i++) all.experts[i] += part->experts[i];
+        all.predicts = all.predicts || part->predicts;
     }
     return all.layers.empty() ? std::nullopt : std::optional(all);
 }

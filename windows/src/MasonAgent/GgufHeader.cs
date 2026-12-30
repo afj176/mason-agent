@@ -205,8 +205,17 @@ public sealed record GgufTensors(double Host, double Embedding, bool HasOutput, 
     /// <summary>The numbers in the layers that were squeezed after training, and the bytes they take.</summary>
     public double SqueezedNumbers { get; init; }
     public double SqueezedBytes { get; init; }
+    /// <summary>The bytes of the experts in each block, the part of a layer that may stay in system memory by itself
+    /// (docs/design/faster-replies.md §3); shorter than <see cref="Layers"/> when the last ones have none.</summary>
+    public double[] Experts { get; init; } = [];
+    /// <summary>The file holds prediction layers (".nextn." tensors), not only their number in the header.</summary>
+    public bool Predicts { get; init; }
     /// <summary>The bits for each number in the layers; 0 when nothing tells (docs/design/repeating-replies.md §2).</summary>
     public double LayerBits => SqueezedNumbers > 0 ? SqueezedBytes * 8 / SqueezedNumbers : 0;
+
+    /// <summary>The experts as the engine's own --n-cpu-moe picks them.</summary>
+    static bool Expert(string name, int dot) => name.AsSpan(dot + 1) is var part && part.StartsWith("ffn_") && ExpertName.IsMatch(part);
+    static readonly System.Text.RegularExpressions.Regex ExpertName = new("^ffn_(up|down|gate|gate_up)_(ch|)exps", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     /// <summary>ggml's types: values in a block and bytes for it. Only the last tensor of a file needs them.</summary>
     static (int Values, int Bytes)? Size(uint type) => type switch
@@ -224,7 +233,7 @@ public sealed record GgufTensors(double Host, double Embedding, bool HasOutput, 
     {
         // The first part of a split model may hold only the metadata.
         if (tensors.Length == 0) return new(0, 0, false, 0, [], 0, file);
-        double host = 0, embedding = 0, rest = 0, numbers = 0, squeezed = 0, squeezedBytes = 0; bool output = false; var layers = new List<double>(); long expected = 0;
+        double host = 0, embedding = 0, rest = 0, numbers = 0, squeezed = 0, squeezedBytes = 0; bool output = false, predicts = false; var layers = new List<double>(); var experts = new List<double>(); long expected = 0;
         for (int i = 0; i < tensors.Length; i++)
         {
             var (name, elements, type, offset) = tensors[i]; double bytes;
@@ -240,25 +249,26 @@ public sealed record GgufTensors(double Host, double Embedding, bool HasOutput, 
             if (name.StartsWith("blk.", StringComparison.Ordinal) && name.IndexOf('.', 4) is > 4 and var dot && int.TryParse(name.AsSpan(4, dot - 4), out int layer) && layer is >= 0 and < 1000)
             {
                 while (layers.Count <= layer) layers.Add(0);
-                layers[layer] += bytes; if (Squeezes(type)) { squeezed += elements; squeezedBytes += bytes; }
+                layers[layer] += bytes; predicts |= name.Contains(".nextn.", StringComparison.Ordinal);
+                if (Expert(name, dot)) { while (experts.Count <= layer) experts.Add(0); experts[layer] += bytes; }
+                if (Squeezes(type)) { squeezed += elements; squeezedBytes += bytes; }
                 continue;
             }
             output |= name == "output.weight"; rest += bytes;
         }
-        return new(host, embedding, output, rest, [.. layers], expected, file) { Numbers = numbers, SqueezedNumbers = squeezed, SqueezedBytes = squeezedBytes };
+        return new(host, embedding, output, rest, [.. layers], expected, file) { Numbers = numbers, SqueezedNumbers = squeezed, SqueezedBytes = squeezedBytes, Experts = [.. experts], Predicts = predicts };
     }
     /// <summary>The parts of a split model together; null when one of them is not known.</summary>
     public static GgufTensors? Sum(IEnumerable<GgufTensors?> parts)
     {
-        GgufTensors? all = null;
+        GgufTensors? all = null; double[] Together(double[] a, double[] b) => [.. Enumerable.Range(0, Math.Max(a.Length, b.Length)).Select(i => a.ElementAtOrDefault(i) + b.ElementAtOrDefault(i))];
         foreach (var part in parts)
         {
             if (part == null) return null;
             if (all == null) { all = part; continue; }
-            var layers = new double[Math.Max(all.Layers.Length, part.Layers.Length)];
-            for (int i = 0; i < layers.Length; i++) layers[i] = all.Layers.ElementAtOrDefault(i) + part.Layers.ElementAtOrDefault(i);
-            all = new(all.Host + part.Host, all.Embedding + part.Embedding, all.HasOutput || part.HasOutput, all.Rest + part.Rest, layers, all.ExpectedBytes + part.ExpectedBytes, all.FileBytes + part.FileBytes)
-                { Numbers = all.Numbers + part.Numbers, SqueezedNumbers = all.SqueezedNumbers + part.SqueezedNumbers, SqueezedBytes = all.SqueezedBytes + part.SqueezedBytes };
+            all = new(all.Host + part.Host, all.Embedding + part.Embedding, all.HasOutput || part.HasOutput, all.Rest + part.Rest, Together(all.Layers, part.Layers), all.ExpectedBytes + part.ExpectedBytes, all.FileBytes + part.FileBytes)
+                { Numbers = all.Numbers + part.Numbers, SqueezedNumbers = all.SqueezedNumbers + part.SqueezedNumbers, SqueezedBytes = all.SqueezedBytes + part.SqueezedBytes,
+                    Experts = Together(all.Experts, part.Experts), Predicts = all.Predicts || part.Predicts };
         }
         return all is { Layers.Length: > 0 } ? all : null;
     }

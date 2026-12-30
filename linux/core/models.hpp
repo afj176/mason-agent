@@ -159,12 +159,18 @@ struct CheckState {
     /// The models a build (`lacks_in`, its path and time) turned out too old for, wholly or for their images.
     std::vector<std::string> lacks;
     std::string lacks_in;
+    /// The models whose own prediction layers a build (`unpredicted_in`) couldn't use.
+    std::vector<std::string> unpredicted;
+    std::string unpredicted_in;
 };
 CheckState load_check(const fs::path& home);
 /// The models this build turned out too old for. One replaced in place is another build.
 std::vector<std::string> lacks(const fs::path& home, const std::string& runtime);
 /// Remembers that this build is too old for a model, so the next check looks past the stable release.
 void save_lack(const fs::path& home, const std::string& runtime, const std::string& model);
+/// Whether this build turned out not to be able to use the model's own prediction layers (docs/design/faster-replies.md §4).
+bool unpredicted(const fs::path& home, const std::string& runtime, const std::string& model);
+void save_unpredicted(const fs::path& home, const std::string& runtime, const std::string& model);
 /// This build's number when it is too old for a model here, else 0: what `latest` has to go beyond.
 int beyond(const fs::path& home, const std::string& runtime);
 /// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws. Once `cancel` is set
@@ -189,6 +195,10 @@ std::string load_failure(const std::string& log_tail, std::string* architecture 
 struct ReaderFailed : Error {
     explicit ReaderFailed(bool too_new);
     bool too_new;
+};
+/// The server started and didn't get as far as answering, for a reason of its own.
+struct LoadFailed : Error {
+    using Error::Error;
 };
 /// llama.cpp doesn't know the kind of reader. It says so at once, then reads all the weights before it stops.
 bool unknown_reader(const std::string& log_tail);
@@ -245,6 +255,13 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 struct CachePlan {
     std::string kv = "f16";
     int layers = -1;
+    /// The first layers whose experts stay in system memory, with every layer on the card (docs/design/faster-replies.md §3).
+    int experts_out = 0;
+    /// The model's own prediction layers are loaded and guess ahead (docs/design/faster-replies.md §2).
+    bool predicts = false;
+    /// A part of the model stays off the card.
+    bool partly() const { return layers > 0 || experts_out > 0; }
+    bool operator==(const CachePlan&) const = default;
     void validate(int blocks) const;
     /// What a packed conversation takes of a full one.
     double scale() const { return kv == "q8_0" ? 34. / 64 : kv == "q4_0" ? 18. / 64 : 1; }
@@ -284,7 +301,7 @@ private:
     ModelServer() = default;
     static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                       const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache, const std::string& devices, bool with_reader,
-                                                      const std::vector<std::string>& prompts);
+                                                      const std::vector<std::string>& more);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;

@@ -87,8 +87,9 @@ json profile_json(const MemoryProfile& profile) {
                   {"numbers", profile.numbers}, {"layerBits", profile.layer_bits}};
     if (profile.tensors) {
         const gguf::Tensors& own = *profile.tensors;
-        saved["tensors"] = {{"host", own.host}, {"embedding", own.embedding}, {"rest", own.rest}, {"hasOutput", own.has_output}, {"even", own.even}, {"layers", own.layers}, {"squeezedBytes", own.squeezed_bytes}};
+        saved["tensors"] = {{"host", own.host}, {"embedding", own.embedding}, {"rest", own.rest}, {"hasOutput", own.has_output}, {"even", own.even}, {"layers", own.layers}, {"squeezedBytes", own.squeezed_bytes}, {"experts", own.experts}};
     }
+    if (const auto& ahead = profile.prediction) saved["prediction"] = {{"layers", ahead->layers}, {"weightBytes", ahead->weight_bytes}, {"kvBytesPerToken", ahead->kv_bytes_per_token}, {"hidden", ahead->hidden}};
     return saved;
 }
 MemoryProfile profile_from(const json& saved) {
@@ -119,7 +120,12 @@ MemoryProfile profile_from(const json& saved) {
         tensors.even = own.value("even", false);
         tensors.layers = own.value("layers", std::vector<double>{});
         tensors.squeezed_bytes = own.value("squeezedBytes", 0.0);
+        tensors.experts = own.value("experts", std::vector<double>{});
         profile.tensors = std::move(tensors);
+    }
+    if (saved.contains("prediction")) {
+        const json& ahead = saved["prediction"];
+        profile.prediction = Prediction{ahead.value("layers", 0), ahead.value("weightBytes", 0.0), ahead.value("kvBytesPerToken", 0.0), ahead.value("hidden", 0.0)};
     }
     return profile;
 }
@@ -664,9 +670,10 @@ void Reader::read_shapes() {
     if (!fs::exists(home_ / kShapesFile, problem)) return;
     try {
         for (const json& saved : json::parse(read_file(home_ / kShapesFile))) {
-            Shape shape{saved.value("bytes", 0.0), profile_from(saved.at("profile"))};
-            // One kept before its numbers were counted is read again.
-            if (shape.profile.tensors && shape.profile.numbers <= 0) continue;
+            const json& profile = saved.at("profile");
+            // One kept before its experts were counted is read again.
+            if (profile.contains("tensors") && !profile["tensors"].contains("experts")) continue;
+            Shape shape{saved.value("bytes", 0.0), profile_from(profile)};
             if (shape.bytes > 0) shapes_.push_back({saved.value("shape", ""), std::move(shape)});
         }
     } catch (const std::exception&) {

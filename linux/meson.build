@@ -50,7 +50,7 @@ core_sources = files(
   'core/other_changes.cpp',
   'core/message_box.cpp',
   'core/background_command.cpp',
-  'core/saved_prompts.cpp',
+  'core/saved_prompts.cpp', 'core/engine_options.cpp',
   'core/trust.cpp', 'core/imports.cpp', 'core/project_command.cpp', 'core/sandbox_git.cpp', 'core/stand_ins.cpp',
   'core/chat_context.cpp',
   'core/saved_file.cpp',

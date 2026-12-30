@@ -13,7 +13,11 @@ struct Settings {
     int context = 0;
     bool cpu = false;
     CachePlan cache{};
-    bool operator==(const Settings& other) const { return context == other.context && cpu == other.cpu && cache.kv == other.cache.kv && cache.layers == other.cache.layers; }
+    /// Whether both load the same server. Mason settles by itself, at every start, whether there is room for guessing ahead:
+    /// that isn't another setup.
+    bool operator==(const Settings& other) const {
+        return context == other.context && cpu == other.cpu && cache.kv == other.cache.kv && cache.layers == other.cache.layers && cache.experts_out == other.cache.experts_out;
+    }
 };
 
 /// What a placement loads the model with.

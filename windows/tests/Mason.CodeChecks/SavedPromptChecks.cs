@@ -18,11 +18,15 @@ internal static class SavedPromptChecks
     /// <summary>As much of llama.cpp's server as a start asks for. It ends when Mason stops it.</summary>
     public static void Engine(string[] args)
     {
-        if (args.Contains("--help")) { Console.WriteLine("-cram, --cache-ram N   set the maximum cache size in MiB"); return; }
+        if (args.Contains("--help")) { Console.WriteLine("-cram, --cache-ram N   set the maximum cache size in MiB\n-ncmoe, --n-cpu-moe N   keep experts\n--spec-type none,draft-mtp,ngram-mod   kinds"); return; }
         if (args.Contains("--version")) { Console.WriteLine("version: 1.0.0 (build 9999, commit abc)"); return; }
         if (args.Contains("--list-devices")) { Console.WriteLine("ggml_vulkan: 0 = Test Chip (test) | uma: 1 | fp16: 1\nAvailable devices:\n  Vulkan0: Test Chip (test) (48000 MiB, 47000 MiB free)"); return; }
         string Value(string name) => args[Array.IndexOf(args, name) + 1];
-        File.WriteAllLines(Value("-m") + ".args", args);
+        File.WriteAllLines(Value("-m") + ".args", args); File.AppendAllText(Value("-m") + ".tries", string.Join(' ', args) + "\n");
+        // Builds that can't do what they are asked (FasterReplyChecks), by the model's name.
+        string model = Path.GetFileName(Value("-m")), kinds = args.Contains("--spec-type") ? Value("--spec-type") : "";
+        if (model.Contains("refuses-start") || model.Contains("refuses-guess") && kinds.Length > 0 || model.Contains("-layers") && kinds.Contains("draft-mtp"))
+        { Console.Error.WriteLine(model.Contains("memory") ? "ggml: failed to allocate buffer, out of memory" : "E srv load_model: failed to create MTP context"); Environment.Exit(1); }
         var listener = new TcpListener(IPAddress.Loopback, int.Parse(Value("--port"))); listener.Start();
         while (true)
         {
@@ -62,11 +66,12 @@ internal static class SavedPromptChecks
         }
         int Times(string engine) => File.Exists(Path.Combine(Path.GetDirectoryName(engine)!, "asked.txt")) ? File.ReadAllLines(Path.Combine(Path.GetDirectoryName(engine)!, "asked.txt")).Length : 0;
         string current = Engine("current", "-cram, --cache-ram N   set the maximum cache size in MiB"), old = Engine("old", "-c, --ctx-size N   size of the prompt context");
-        check(await SavedPrompts.Limited(current, default) && await SavedPrompts.Limited(current, default) && Times(current) == 1, "a build that has the option is told how much; its help is read once: " + Times(current));
+        async Task<bool> Limited(string engine) => SavedPrompts.Limited(await EngineOptions.Ask(engine, default));
+        check(await Limited(current) && await Limited(current) && Times(current) == 1, "a build that has the option is told how much; its help is read once: " + Times(current));
         check(SavedPrompts.RoomGiB(old, 64) == 8, "a build that wasn't asked yet counts as one that has it");
-        check(!await SavedPrompts.Limited(old, default) && SavedPrompts.RoomGiB(old, 64) == 0 && SavedPrompts.RoomGiB(current, 64) == 8, "a build without the option isn't, keeps no prompts and needs no room for them");
+        check(!await Limited(old) && SavedPrompts.RoomGiB(old, 64) == 0 && SavedPrompts.RoomGiB(current, 64) == 8, "a build without the option isn't, keeps no prompts and needs no room for them");
         Environment.SetEnvironmentVariable(Variable, "512");
-        check(!await SavedPrompts.Limited(current, default) && SavedPrompts.RoomGiB(current, 64) == .5, "an amount the user set is left alone, and is the room they get");
+        check(!await Limited(current) && SavedPrompts.RoomGiB(current, 64) == .5, "an amount the user set is left alone, and is the room they get");
         Environment.SetEnvironmentVariable(Variable, "-1"); check(SavedPrompts.RoomGiB(current, 64) == 8, "no limit at all still means Mason's amount of room");
         Environment.SetEnvironmentVariable(Variable, null);
     }

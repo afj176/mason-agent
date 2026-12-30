@@ -18,7 +18,9 @@ extension ModelServer: OwnedServer {
     /// The memory it takes: measured when it loaded, else estimated from its file.
     public var use: LoadedUse {
         func estimated() -> Int64 {
-            let fit = ModelMemory.assess(cache.configured(ModelMemory.read(model)), memory: nil, context: context)
+            var profile = cache.configured(ModelMemory.read(model))
+            if predicts { profile = profile.predicting(processor: cpuOnly || MacMemory.read().processor) }
+            let fit = ModelMemory.assess(profile, memory: nil, context: context)
             return Int64(bounded: (fit.lowGiB ?? fit.weightsGiB) * ModelMemory.gib)
         }
         return LoadedUse(path: model.path, name: model.displayName, bytes: measuredBytes ?? estimated())

@@ -59,27 +59,27 @@ final class SavedPromptTests: XCTestCase {
     func testABuildIsAskedOnceWhetherItHasTheOption() async throws {
         let current = try engine("current", "-cram, --cache-ram N   set the maximum cache size in MiB"), old = try engine("old", "-c, --ctx-size N   size of the prompt context")
         XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: old), 8 * gb, "one that wasn't asked yet counts as having it")
-        var said = await SavedPrompts.limited(current)
+        var said = await SavedPrompts.limited(EngineOptions.ask(current))
         XCTAssertTrue(said)
-        said = await SavedPrompts.limited(current)
+        said = await SavedPrompts.limited(EngineOptions.ask(current))
         XCTAssertTrue(said); XCTAssertEqual(times(current), 1)
-        said = await SavedPrompts.limited(old)
+        said = await SavedPrompts.limited(EngineOptions.ask(old))
         XCTAssertFalse(said)
         XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: old), 0, "it keeps no prompts")
         XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: current), 8 * gb)
-        said = await SavedPrompts.limited(folder.appendingPathComponent("none/llama-server").path)
+        said = await SavedPrompts.limited(EngineOptions.ask(folder.appendingPathComponent("none/llama-server").path))
         XCTAssertFalse(said)
     }
 
     func testAnAmountOfTheUsersOwnIsLeftAlone() async throws {
         let current = try engine("current", "--cache-ram N")
         setenv(SavedPrompts.variable, "512", 1)
-        var said = await SavedPrompts.limited(current)
+        var said = await SavedPrompts.limited(EngineOptions.ask(current))
         XCTAssertFalse(said); XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: current), gb / 2)
         setenv(SavedPrompts.variable, "0", 1)
         XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: current), 0)
         setenv(SavedPrompts.variable, "-1", 1)
-        said = await SavedPrompts.limited(current)
+        said = await SavedPrompts.limited(EngineOptions.ask(current))
         XCTAssertFalse(said); XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: current), 8 * gb, "no limit at all: Mason's amount is the room")
         setenv(SavedPrompts.variable, String(Int64.max), 1)
         XCTAssertEqual(SavedPrompts.room(64 * gb, runtime: current), 64 * gb, "more than there is")
@@ -230,7 +230,7 @@ final class SavedPromptTests: XCTestCase {
     func testWhatAModelTakesOfTheMemory() throws {
         let silent = LocalModel(name: "Nova", path: folder.appendingPathComponent("none.gguf").path, bytes: 9, source: "Test")
         func needed(_ model: LocalModel, _ tokens: Int, cpu: Bool = false, _ kv: String = "f16") -> Int64? {
-            ModelServer.needed(model, runtime: "", tokens: tokens, processor: cpu, cache: CachePlan(kv: kv), reader: false)
+            ModelServer.needed(ModelServer.planned(model, runtime: "", tokens: tokens, processor: cpu, cache: CachePlan(kv: kv), reader: false), tokens: tokens)
         }
         XCTAssertNil(needed(silent, 4096), "a share that Mason can't work out isn't guessed")
         // A header that says nothing about the conversation: the rough estimate from the size.

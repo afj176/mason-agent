@@ -882,6 +882,7 @@ void write_check(const fs::path& home, const CheckState& state) {
             value["latest"] = {{"tag", state.latest->tag}, {"asset", state.latest->asset}, {"url", state.latest->url}, {"sha256", state.latest->sha256}, {"size", state.latest->size}, {"page", state.latest->page}};
         }
         if (!state.lacks.empty()) value["lacks"] = state.lacks, value["lacksIn"] = state.lacks_in;
+        if (!state.unpredicted.empty()) value["unpredicted"] = state.unpredicted, value["unpredictedIn"] = state.unpredicted_in;
         fs::create_directories(home);
         write_file_atomic(check_path(home), value.dump(2));
     } catch (const std::exception&) {
@@ -896,6 +897,7 @@ CheckState load_check(const fs::path& home) {
         if (!value.is_object()) return state;
         state.checked_at = value.value("checkedAt", std::time_t{0});
         if (value.contains("lacks")) state.lacks = value["lacks"].get<std::vector<std::string>>(), state.lacks_in = value.value("lacksIn", "");
+        if (value.contains("unpredicted")) state.unpredicted = value["unpredicted"].get<std::vector<std::string>>(), state.unpredicted_in = value.value("unpredictedIn", "");
         if (value.contains("latest") && value["latest"].is_object()) {
             const json& r = value["latest"];
             Release release{r.value("tag", ""), r.value("asset", ""), r.value("url", ""), r.value("sha256", ""), r.value("size", int64_t{0}), r.value("page", "")};
@@ -925,6 +927,20 @@ void save_lack(const fs::path& home, const std::string& runtime, const std::stri
     write_check(home, state);
 }
 
+bool unpredicted(const fs::path& home, const std::string& runtime, const std::string& model) {
+    const CheckState state = load_check(home);
+    return !runtime.empty() && state.unpredicted_in == stamp(runtime) && std::find(state.unpredicted.begin(), state.unpredicted.end(), model) != state.unpredicted.end();
+}
+
+void save_unpredicted(const fs::path& home, const std::string& runtime, const std::string& model) {
+    if (runtime.empty() || unpredicted(home, runtime, model)) return;
+    CheckState state = load_check(home);
+    if (state.unpredicted_in != stamp(runtime)) state.unpredicted.clear();
+    state.unpredicted.push_back(model);
+    state.unpredicted_in = stamp(runtime);
+    write_check(home, state);
+}
+
 int beyond(const fs::path& home, const std::string& runtime) { return lacks(home, runtime).empty() ? 0 : build_of(runtime); }
 
 CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get, const CancelToken& cancel) {
@@ -944,6 +960,8 @@ CheckState check(const fs::path& home, bool force, std::time_t now, const std::f
     const CheckState meanwhile = load_check(home);
     state.lacks = meanwhile.lacks;
     state.lacks_in = meanwhile.lacks_in;
+    state.unpredicted = meanwhile.unpredicted;
+    state.unpredicted_in = meanwhile.unpredicted_in;
     write_check(home, state);
     return state;
 }
@@ -1117,8 +1135,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         const std::string architecture = header.architecture;
         if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
     }
-    // The engine is asked about it beside the other questions, so it takes no time of its own.
-    auto limited = std::async(std::launch::async, [runtime, python = model.transformers] { return !python && saved_prompts::limited(runtime); });
+    // The engine is asked what it knows beside the other questions, so it takes no time of its own.
+    auto asking = std::async(std::launch::async, [runtime, python = model.transformers] { return python ? engine_options::kNone : engine_options::ask(runtime); });
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
     // when the GPU can be read before and after.
     const std::string key = abilities::key_of_file(model.path);
@@ -1151,6 +1169,16 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     if (!model.transformers && !before.gpu && before.engine != MemoryReading::Engine::Unasked) cpu_only = true;
     const std::string devices = cpu_only || model.transformers ? "" : before.devices;
     if (cpu_only || model.transformers) cache = {};
+    const EngineOptions engine = asking.get();
+    before.options = engine;
+    const sizes::Under under = [&](const CachePlan& plan) { return model_card::under(model, profile, {0, false, plan}, runtime, before); };
+    if (cache.experts_out > 0 && !engine.experts_out) {
+        // It was placed before this build was asked, and it can't leave only experts out: whole layers then.
+        const sizes::Placement again = sizes::place(context, sizes::Answer::SystemMemory, under, before, nullptr, true);
+        cache = again.cpu ? CachePlan{"f16", 1} : again.cache;
+    }
+    // Guessing ahead only makes replies sooner, so a start that fails goes again without it before anything else changes.
+    bool conversation = engine.guess_ahead, unusable = false, ahead = !model.transformers && !llama::unpredicted(data_home(), runtime, model.path);
     std::unique_ptr<ModelServer> server;
     int failed_at = 0;
     // A model whose reader this llama.cpp can't use still runs, without images. One found out before isn't tried again.
@@ -1162,8 +1190,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         if (std::find(known.begin(), known.end(), model.path) != known.end()) reader_note = off(true);
     }
     // What the prompts it keeps may take is worked out for every try: the size can be smaller by then.
-    const auto prompts = [&, says = limited.get()](bool reader) {
-        if (!says) return std::vector<std::string>{};
+    const auto prompts = [&](bool reader) {
+        if (!saved_prompts::limited(engine)) return std::vector<std::string>{};
         wait_for_stopped(cancel);
         return saved_prompts::arguments(model_card::system_share([&](const model_card::Settings& settings) {
             MemoryProfile seen = model_card::under(model, profile, settings, runtime, before);
@@ -1173,7 +1201,12 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     };
     while (!server) try {
         const bool reader = has_reader && reader_note.empty();
-        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, reader, prompts(reader));
+        // The room there is now says whether the model's own prediction layers are used, whoever placed the model.
+        cache = sizes::predicting(cache, cpu_only, context, under, before);
+        cache.predicts = cache.predicts && ahead;
+        std::vector<std::string> more = engine_options::guessing(conversation, cache.predicts);
+        for (std::string& word : prompts(reader)) more.push_back(std::move(word));
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage, cache, devices, reader, more);
     } catch (const Cancelled&) {
         throw;
     } catch (const ReaderFailed& error) {
@@ -1181,13 +1214,20 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         reader_note = off(error.too_new);
         if (progress) progress(reader_note);
     } catch (const std::exception& error) {
+        // Nothing is known to be wrong but the guessing: that goes first, and the try is not held against the model.
+        const bool memory = records::memory_failure(error.what());
+        if (dynamic_cast<const LoadFailed*>(&error) && (cache.predicts || (conversation && !memory))) {
+            if (cache.predicts) ahead = false, unusable = !memory;
+            else conversation = unusable = false;
+            continue;
+        }
         try {
             records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
         } catch (const std::exception&) {
         }
         // Out of memory at a large context: the failure is recorded, and it starts again at half the size, down to the
         // coding floor.
-        if (records::memory_failure(error.what()) && !cpu_only && context > sizes::coding_floor()) {
+        if (memory && !cpu_only && context > sizes::coding_floor()) {
             failed_at = context;
             context = std::max(sizes::coding_floor(), context / 2);
             if (progress) progress(context_label(failed_at) + " did not fit; trying " + context_label(context));
@@ -1207,6 +1247,8 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     }
     if (failed_at > 0) server->note = records::stepped_down(server->context, failed_at);
     server->reader_note = reader_note;
+    // Only now is it known that the prediction layers were the reason.
+    if (unusable) llama::save_unpredicted(data_home(), runtime, model.path);
     // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
     if (!model.transformers) llama::prune_older(runtime);
     forget_memory_reading();
@@ -1218,7 +1260,11 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     // The memory it took is measured after the model is ready, off the start path: the record is written when
     // nvidia-smi answers, and the model is in use meanwhile.
     const auto history = fit_file(model, runtime, before, cache, server->cpu_only);
-    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !before.shared && !server->cpu_only, whole = reader_note.empty(), before, history] {
+    // It fits without its prediction layers too, which is what a size is judged by.
+    CachePlan bare = cache;
+    bare.predicts = false;
+    const auto plain = cache.predicts && !server->cpu_only ? fit_file(model, runtime, before, bare, false) : fs::path();
+    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !before.shared && !server->cpu_only, whole = reader_note.empty(), before, history, plain] {
         std::optional<double> used;
         if (measure) {
             // On a chip that shares the computer's memory, what every other app does would be counted too.
@@ -1227,6 +1273,7 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         }
         try {
             learn_fit(history, context, used.value_or(0));
+            learn_fit(plain, context, 0);
             records::record_start(home, key, name, context, true, "", whole ? used : std::nullopt);  // what it took without its reader isn't what it takes
         } catch (const std::exception&) {
         }
@@ -1252,7 +1299,7 @@ std::vector<std::string> launch_arguments(const std::string& runtime, const std:
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                         const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage, CachePlan cache,
-                                                        const std::string& devices, bool with_reader, const std::vector<std::string>& prompts) {
+                                                        const std::string& devices, bool with_reader, const std::vector<std::string>& more) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     // A port is free only when nothing listens on it at all, whatever that program speaks.
@@ -1279,7 +1326,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->devices = devices;
     cache.apply(arguments);
     if (with_reader) arguments.insert(arguments.end(), {"--mmproj", model.projector()});
-    arguments.insert(arguments.end(), prompts.begin(), prompts.end());
+    arguments.insert(arguments.end(), more.begin(), more.end());
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
 
@@ -1293,7 +1340,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
         if (with_reader && reader_failed(tail)) throw ReaderFailed(unknown_reader(tail));
         const std::string why = load_failure(tail, &architecture);
         if (!architecture.empty()) throw RuntimeTooOld(architecture, runtime);
-        throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
+        throw LoadFailed(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
     };
     // It would read all the weights before it stopped.
     auto check_reader = [&] { if (with_reader && unknown_reader(log_tail(raw->log))) throw ReaderFailed(true); };
@@ -1326,7 +1373,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
         if (!raw->running()) stopped();
         // The alias it answers to means nothing to a person.
         if (std::chrono::steady_clock::now() >= deadline) throw Error(late + " Log: " + raw->log.string());
-        throw;
+        throw LoadFailed(error.what());
     }
     if (stage) stage(3);
     return server;

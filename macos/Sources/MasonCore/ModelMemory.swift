@@ -61,6 +61,11 @@ public struct ModelMemoryProfile: Equatable, Codable {
     public var needs: [String: [Int: Double]] = [:]
     /// Which of `needs` counts for the settings this profile stands for (CachePlan.configured).
     public var needName = "f16"
+    /// The file's own prediction layers, which `layerBytes` and the weights leave out; nil when it has none.
+    public var prediction: Prediction? = nil
+    /// The micro-batch they work with; 0 while they aren't used. (Not optional, so profiles kept before there was one are
+    /// read again.)
+    var predictionBatch = 0
     /// A Transformers folder, whose server keeps no prompts; nil for a model llama.cpp runs.
     public var transformers: Bool? = nil
 
@@ -117,9 +122,11 @@ public struct MemoryReading: Equatable {
     public var processor: Bool
     /// How much of it would go to the prompts llama-server keeps (SavedPrompts), when they get all they may take.
     public var promptBytes: Double
-    public init(freeBytes: Double, totalBytes: Double, label: String, ceilingBytes: Double? = nil, processor: Bool = false, promptBytes: Double = 0) {
+    /// The engine can use a model's own prediction layers.
+    public var predicts: Bool
+    public init(freeBytes: Double, totalBytes: Double, label: String, ceilingBytes: Double? = nil, processor: Bool = false, promptBytes: Double = 0, predicts: Bool = true) {
         self.freeBytes = freeBytes; self.totalBytes = totalBytes; self.label = label
-        self.ceilingBytes = ceilingBytes ?? totalBytes; self.processor = processor; self.promptBytes = promptBytes
+        self.ceilingBytes = ceilingBytes ?? totalBytes; self.processor = processor; self.promptBytes = promptBytes; self.predicts = predicts
     }
 
     /// The same memory with that room left; nil when they need none of it. The server of a Transformers folder keeps none.
@@ -246,13 +253,15 @@ public enum ModelMemory {
         if !profile.isUnknown {
             let cache = profile.kvBytesPerToken * Double(tokens)
             let work = profile.workspaceBytes + profile.workspacePerToken * Double(tokens)
-            low = (profile.weightBytes + cache + work) / gib
+            let guessing = profile.predictionBytes(tokens, context: false)
+            low = (profile.weightBytes + cache + work + guessing) / gib
             // Weights added up from the file's list are known; its size alone is a guess at them.
             let weightsHigh = profile.weightBytes * (profile.weightsKnown ? 1.02 : 1.12)
-            high = (weightsHigh + cache * 1.15 + work * 1.5) / gib
+            high = (weightsHigh + cache * 1.15 + work * 1.5 + guessing) / gib
         }
-        // The engine's own figure takes the place of the header's estimate and its allowances.
-        if let exact = profile.exactBytes(tokens) { low = exact / gib; high = low }
+        // The engine's own figure takes the place of the header's estimate and its allowances. It can't be asked about the
+        // prediction layers.
+        if let exact = profile.exactBytes(tokens) { low = (exact + profile.predictionBytes(tokens, context: true)) / gib; high = low }
         if let lower = low, let upper = high, let range = FitObservation.range(profile.observations, tokens, lower, upper) {
             low = range.0
             high = range.1
@@ -457,13 +466,16 @@ public enum ModelMemory {
         }
         var profile = estimate(header.values, architecture: architecture, weights: bytes, capacity: capacity, declared: declared, sizeLabel: header.text("general.size_label"))
         if var tensors, !tensors.layers.isEmpty {
-            // The last layers can be for speculative decoding, which Mason doesn't use. llama.cpp leaves their weights out
-            // and still counts them in -ngl.
+            // The last layers can be for guessing ahead. llama.cpp loads those only when it is told to use them, so they are
+            // counted apart, and -ngl counts them either way.
             // They are the last ones the header counts: a file may have been saved without them.
             if let count = header.number(architecture + ".block_count"), count >= 1, count <= 1000 {
                 while tensors.layers.count < Int(count) { tensors.layers.append(0) }
                 if let unused = header.number(architecture + ".nextn_predict_layers"), unused >= 1, unused < count {
-                    for layer in (Int(count) - Int(unused))..<Int(count) { tensors.layers[layer] = 0 }
+                    let own = (Int(count) - Int(unused))..<Int(count), weight = tensors.layers[own].reduce(0, +)
+                    for layer in own { tensors.layers[layer] = 0 }
+                    // A file may leave them out altogether, whatever its header says.
+                    if tensors.predicts, weight > 0, !profile.isUnknown { profile.prediction = prediction(header, own, weight) }
                 }
             }
             profile.weightsKnown = true
@@ -483,6 +495,16 @@ public enum ModelMemory {
         let bare = !declared && header.templates.isEmpty && header.values[architecture + ".block_count"] == nil
         profile.notChat = profile.isUnknown && !profile.requiresTargetModel && !header.stopped && !architecture.isEmpty && bare
         return profile
+    }
+
+    /// The prediction layers `own`, which weigh `weight`, as the header describes them.
+    private static func prediction(_ header: GgufFile, _ own: Range<Int>, _ weight: Double) -> Prediction {
+        func number(_ key: String) -> Double? { header.number(header.architecture + "." + key).flatMap { $0 > 0 ? $0 : nil } }
+        let heads = number("attention.head_count") ?? 0, hidden = number("embedding_length") ?? 0
+        let key = number("attention.key_length") ?? (heads > 0 ? hidden / heads : 0), value = number("attention.value_length") ?? key
+        var each = (number("attention.head_count_kv") ?? heads) * Double(own.count)
+        if case .numbers(let all)? = header.values[header.architecture + ".attention.head_count_kv"] { each = own.reduce(0) { $0 + ($1 < all.count ? all[$1] : 0) } }
+        return Prediction(layers: own.count, weightBytes: weight, kvBytesPerToken: each * (key + value) * 2, hidden: hidden)
     }
 
     /// The estimate from what a GGUF header declares, by the architecture's own formula or the general one.
@@ -577,7 +599,7 @@ public enum ModelMemory {
             return unavailable("GGUF attention metadata is insufficient for a fit estimate.")
         }
         if architecture == "qwen35" {
-            // One request, no speculative decoder. Two FP32 copies of the recurrent state are allowed for.
+            // One request. Two FP32 copies of the recurrent state are allowed for.
             if values["qwen35.attention.recurrent_layers"] != nil { return unavailable("Custom recurrent-layer maps need a dedicated estimate.") }
             let mtp = number("nextn_predict_layers"), trunk = layers - mtp, interval = number("full_attention_interval")
             let state = number("ssm.state_size"), inner = number("ssm.inner_size"), groups = number("ssm.group_count"), kernel = number("ssm.conv_kernel"), rank = number("ssm.time_step_rank")

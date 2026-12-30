@@ -6,10 +6,16 @@ namespace Mason;
 /// GGUF single-slot settings. Layers = -1 requests the runtime's full offload.
 public sealed record CachePlan(string Kv = "f16", int Layers = -1)
 {
+    /// <summary>The first layers whose experts stay in system memory, with every layer on the card (docs/design/faster-replies.md §3).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] public int ExpertsOut { get; init; }
+    /// <summary>The model's own prediction layers are loaded and guess ahead (docs/design/faster-replies.md §2).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] public bool Predicts { get; init; }
+    /// <summary>A part of the model stays off the card.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool Split => Layers > 0 || ExpertsOut > 0;
     public static readonly string[] Formats = ["f16", "q8_0", "q4_0"];
     public void Validate(int blocks)
     {
-        if (!Formats.Contains(Kv) || Layers != -1 && (Layers < 1 || Layers > blocks))
+        if (!Formats.Contains(Kv) || Layers != -1 && (Layers < 1 || Layers > blocks) || ExpertsOut < 0 || ExpertsOut > 0 && (Layers != -1 || ExpertsOut > blocks))
             throw new ArgumentException("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.");
     }
     public static CachePlan Parse(string? kv, string? layers, CachePlan? saved, int blocks)
@@ -27,13 +33,14 @@ public sealed record CachePlan(string Kv = "f16", int Layers = -1)
         Validate(p.Blocks);
         // 32 values plus one FP16 scale per quantization block. Keep the compute and projector allocations intact.
         double scale = ContextScale;
-        double share = Layers < 0 ? 1 : (double)Layers / p.Blocks, weights = p.ShareOf(Layers);
+        double share = Layers < 0 ? 1 : (double)Layers / p.Blocks, weights = p.ShareOf(this);
         return p with { Plan = this, WeightShare = weights, WeightBytes = p.WeightBytes * weights, KvBytesPerToken = p.KvBytesPerToken * scale * share,
             WorkspaceBytes = p.WorkspaceBytes + p.WindowBytes * (share * scale - 1) };
     }
     public string Explain(ModelMemoryProfile p)
     {
-        var layers = Layers < 0 ? "all layers" : $"{Layers}/{p.Blocks} layers, about {p.WeightBytes*(1d-p.ShareOf(Layers))/(1L<<30):0.0} GiB weights in RAM";
+        string away = $"about {p.WeightBytes*(1d-p.ShareOf(this))/(1L<<30):0.0} GiB weights in RAM";
+        var layers = ExpertsOut > 0 ? $"all layers, the experts of {ExpertsOut} in RAM, {away}" : Layers < 0 ? "all layers" : $"{Layers}/{p.Blocks} layers, {away}";
         return $"KV {Kv} / {layers}" + (p.ProjectorBytes > 0 ? $" / projector {p.ProjectorBytes/(1L<<30):0.00} GiB" : "")
             + (p.Experts ? " / all expert weights counted" : "");
     }
@@ -104,9 +111,12 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
     public bool ByHand { get; init; }
     /// <summary>The engine's name for the device or devices the model goes on ("Vulkan0", "CUDA0,CUDA1").</summary>
     public string Device { get; init; } = "";
+    /// <summary>Guesses what comes next from the conversation (docs/design/faster-replies.md §1).</summary>
+    public bool GuessAhead { get; init; }
     /// <summary>Where llama-server puts the model. Several cards share the layers the engine's own way; one card takes them all.</summary>
     public string[] Placed(bool gpu) => !gpu ? ["--device", "none", "--split-mode", "none", "-ngl", "0"]
-        : ["--device", Device.Length > 0 ? Device : "CUDA0", .. Device.Contains(',') ? [] : new[] { "--split-mode", "none" }, "-ngl", Cache.Layers > 0 ? Cache.Layers.ToString() : "999"];
+        : ["--device", Device.Length > 0 ? Device : "CUDA0", .. Device.Contains(',') ? [] : new[] { "--split-mode", "none" }, "-ngl", Cache.Layers > 0 ? Cache.Layers.ToString() : "999",
+            .. Cache.ExpertsOut > 0 ? new[] { EngineOptions.Experts, Cache.ExpertsOut.ToString() } : []];
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");
@@ -128,6 +138,9 @@ public sealed record LaunchPreset(int Context, bool Gpu, CachePlan? Cache = null
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Debug.WriteLine(e); }
     }
 }
+/// <summary>The layers a model has to guess its own next tokens: how many, and what they weigh, what they add to each token of
+/// context, and the model's embedding length, which their working memory follows.</summary>
+public sealed record ModelPrediction(int Layers, double WeightBytes, double KvBytesPerToken, double Hidden);
 public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToken,double WorkspaceBytes,int MaxContext,string Basis,string? Unknown=null,double WorkspacePerToken=0,bool ContextDeclared=true)
 {
     public int Blocks { get; init; }
@@ -149,6 +162,25 @@ public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToke
     public const double SmallNumbers = 10e9, FewBits = 3;
     [System.Text.Json.Serialization.JsonIgnore]
     public bool SqueezedTooFar => Numbers is > 0 and < SmallNumbers && LayerBits is > 0 and < FewBits;
+    /// <summary>What the experts of each layer weigh, the prediction layers' too; empty when there are none or the list of
+    /// tensors doesn't say.</summary>
+    public double[] ExpertBytes { get; init; } = [];
+    /// <summary>The file's own prediction layers, which <see cref="WeightBytes"/> leaves out; null when it has none.</summary>
+    public ModelPrediction? Prediction { get; init; }
+    /// <summary>Which facts this was read with: one kept by an earlier version is read again.</summary>
+    public int Facts { get; init; }
+    public const int CurrentFacts = 1;
+    /// <summary>The part of the weights on the chip with a plan: without the experts of the first layers, or <see cref="ShareOf(int)"/>.</summary>
+    public double ShareOf(CachePlan plan) => plan.ExpertsOut == 0 ? ShareOf(plan.Layers)
+        : WeightBytes > 0 ? 1 - Math.Min(WeightBytes, ExpertBytes.Take(Math.Min(plan.ExpertsOut, Blocks - (Prediction?.Layers ?? 0))).Sum()) / WeightBytes : 1;
+    /// <summary>What the prediction layers add where the model runs, when the plan uses them: their weights, working memory and,
+    /// beside a figure of the engine's, their context, which the estimate from the header already counts.</summary>
+    public double PredictionBytes(int tokens, bool context)
+    {
+        if (!Plan.Predicts || Prediction is not { } ahead) return 0;
+        double away = OnProcessor ? 0 : ExpertBytes.Take(Plan.ExpertsOut).Skip(Blocks - ahead.Layers).Sum();
+        return ahead.WeightBytes - away + ModelMemory.MicroBatchTokens(!OnProcessor) * ahead.Hidden * 128 + (context ? ahead.KvBytesPerToken * Plan.ContextScale * tokens : 0);
+    }
     /// <summary>The part of the weights on the chip with the plan applied.</summary>
     public double WeightShare { get; init; } = 1;
     /// <summary>The part of the weights that goes on the chip with -ngl N: the output and the last N-1 layers.</summary>
@@ -266,7 +298,7 @@ public static class ModelMemory
     }
     /// <summary>The estimate for a GGUF from its header, its tensors and its size, whether it is on this PC or not.</summary>
     public static ModelMemoryProfile FromHeader(GgufHeader header,GgufTensors? tensors,double bytes)=>
-        Needs(header,tensors,bytes) with { Numbers=tensors?.Numbers??0, LayerBits=tensors?.LayerBits??0 };
+        Needs(header,tensors,bytes) with { Facts=ModelMemoryProfile.CurrentFacts, Numbers=tensors?.Numbers??0, LayerBits=tensors?.LayerBits??0 };
     static ModelMemoryProfile Needs(GgufHeader header,GgufTensors? tensors,double bytes)
     {
         var values=header.Values;
@@ -286,28 +318,35 @@ public static class ModelMemory
         bool exact=architecture is "qwen35" or "llama" or "qwen2" or "qwen3" or "gemma" or "gemma2" or "gemma3" or "phi2" or "phi3" or "mistral" or "gptneox" or "gpt2" or "qwen2moe" or "qwen3moe";
         var blocks = layers is >0 and <=1000 ? (int)layers : 0;
         bool experts = N("expert_count") > 1;
-        // The prediction layers are for speculative decoding: llama.cpp doesn't load them.
-        if (tensors != null && N("nextn_predict_layers") is > 0 and var unused && unused < blocks)
-            // A file may leave them out altogether: the list is as long as block_count either way.
-            tensors = tensors with { Layers = [.. Enumerable.Range(0, Math.Max(blocks, tensors.Layers.Length)).Select(i => i >= blocks - (int)unused || i >= tensors.Layers.Length ? 0 : tensors.Layers[i])] };
+        // llama.cpp loads the prediction layers only when it is told to guess with them, so they are counted apart.
+        ModelPrediction? prediction = null; double[] expertBytes = experts && tensors?.Experts.Sum() > 0 ? [.. Enumerable.Range(0, blocks).Select(tensors.Experts.ElementAtOrDefault)] : [];
+        if (tensors != null && N("nextn_predict_layers") is > 0 and var ahead && ahead < blocks && ahead == Math.Floor(ahead))
+        {
+            int trunk = blocks - (int)ahead;
+            // A file may leave them out altogether, whatever its header says: the list is as long as block_count either way.
+            if (tensors.Predicts && tensors.Layers.Skip(trunk).Sum() is > 0 and var weight)
+                prediction = new((int)ahead, weight, Enumerable.Range(trunk, (int)ahead).Sum(i => (values.GetValueOrDefault(architecture+".attention.head_count_kv") is double[] each ? each.ElementAtOrDefault(i) : kvHeads) * (keyLength + valueLength) * 2), hidden);
+            else expertBytes = [.. expertBytes.Select((b, i) => i < trunk ? b : 0)];
+            tensors = tensors with { Layers = [.. Enumerable.Range(0, Math.Max(blocks, tensors.Layers.Length)).Select(i => i >= trunk ? 0 : tensors.Layers.ElementAtOrDefault(i))] };
+        }
         bool splits = N("loop.count") <= 1;
         // With the list of tensors the weights are known: the tables that stay in system memory apart, and each layer's own.
         ModelMemoryProfile Layout(ModelMemoryProfile p) => p.Unknown != null || tensors is not { Card: > 0 } ? p with { Blocks = blocks, Experts = experts, Splits = splits }
-            : p with { Blocks = blocks, Experts = experts, Splits = splits, WeightBytes = tensors.Card, HostWeightBytes = tensors.Host, TiedBytes = tensors.Tied, LayerBytes = tensors.Layers.Length == blocks ? tensors.Layers : [] };
+            : p with { Blocks = blocks, Experts = experts, Splits = splits, WeightBytes = tensors.Card, HostWeightBytes = tensors.Host, TiedBytes = tensors.Tied, LayerBytes = tensors.Layers.Length == blocks ? tensors.Layers : [], ExpertBytes = expertBytes, Prediction = prediction };
         if(!exact || values.ContainsKey(architecture+".attention.sliding_window_pattern") || values.ContainsKey(architecture+".attention.shared_kv_layers") ||
            values.GetValueOrDefault(architecture+".attention.head_count_kv") is double[] || values.ContainsKey(architecture+".attention.recurrent_layers"))
             return Layout(General(values,architecture,capacity,contextDeclared,bytes,working) ?? Unavailable("The GGUF header does not give the attention sizes, so context memory is measured when it starts."));
         if(layers<=0 || layers>1000 || kvHeads<=0 || kvHeads>1024 || keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192)return Unavailable("GGUF attention metadata is insufficient for a fit estimate.");
         if(architecture=="qwen35")
         {
-            // One request/slot, no speculative decoder. Include a second FP32 state allowance.
+            // One request/slot. Include a second FP32 state allowance.
             var mtp=N("nextn_predict_layers");var trunk=layers-mtp;var interval=N("full_attention_interval");
             var state=N("ssm.state_size");var inner=N("ssm.inner_size");var groups=N("ssm.group_count");var kernel=N("ssm.conv_kernel");var rank=N("ssm.time_step_rank");
             var geometry=new[]{layers,mtp,trunk,interval,state,inner,groups,kernel,rank};
             if(geometry.Any(x=>x!=Math.Floor(x)) || mtp>8 || trunk<=0 || interval<1 || interval>trunk || state<=0 || state>4096 || inner<=0 || inner>1_000_000 || groups<=0 || groups>1024 || kernel<1 || kernel>64 || rank<=0 || rank>1024 || inner!=state*rank)return Unavailable("Qwen hybrid metadata is missing or outside the supported estimate.");
             var attention=Math.Floor(trunk/interval);var recurrent=trunk-attention;
             var stateBytes=recurrent*(state*inner+(kernel-1)*(inner+2*groups*state))*4*2;
-            return Layout(new(bytes,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared));
+            return Layout(new(bytes,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} prediction blocks' context counted. FP16 KV + two FP32 recurrent-state allowances; one slot",ContextDeclared:contextDeclared));
         }
         return Layout(new(bytes,layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared));
     }
@@ -424,8 +463,9 @@ public static class ModelMemory
         double low=estimated?(weights+cache+workspace)/GiB:weights/GiB;
         // Weights added up from the file's list are known; a size taken for all of them is a guess.
         double high=estimated?(weights*(profile.LayerBytes.Length>0?1.02:1.12)+cache*1.15+workspace*1.5)/GiB:low;
-        // llama.cpp's own figure replaces the estimate; the image reader is loaded beside it.
-        if (profile.Exact?.Bytes(profile.Plan,profile.OnProcessor,tokens,profile.Blocks,profile.WeightShare) is { } exact) { estimated=true; low=high=(exact+profile.ProjectorBytes+(shared?profile.Exact.HostBytes(profile.Plan,profile.OnProcessor,tokens):0))/GiB; }
+        if (estimated && profile.PredictionBytes(tokens,false)/GiB is > 0 and var guessing) { low+=guessing; high+=guessing; }
+        // llama.cpp's own figure replaces the estimate; the image reader is loaded beside it, and the prediction layers, which it can't be asked about.
+        if (profile.Exact?.Bytes(profile.Plan,profile.OnProcessor,tokens,profile.Blocks,profile.WeightShare) is { } exact) { estimated=true; low=high=(exact+profile.PredictionBytes(tokens,true)+profile.ProjectorBytes+(shared?profile.Exact.HostBytes(profile.Plan,profile.OnProcessor,tokens):0))/GiB; }
         if (estimated && profile.History?.Range(tokens,low,high) is { } learned)
             (low,high) = learned;
         var range=estimated?$"Estimated {low:0.0}–{high:0.0} GiB at {tokens:N0} context tokens.":$"The weights alone are {low:0.0} GiB.";
