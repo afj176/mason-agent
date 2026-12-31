@@ -496,7 +496,12 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
     readonly Dictionary<string, int> versions = [];
     readonly Dictionary<string, string> texts = [];
     readonly CancellationTokenSource stop = new();
-    Process? child; Task? reading; int nextId = 1, refreshes; bool ended, pulls, checkedOnce;
+    // Sign-ups to be asked for a file's diagnostics that came after the start, and the work the server says it is doing now.
+    readonly HashSet<string> pullSignUps = [], working = [];
+    // `changes` goes up each time what the server said before may be out of date.
+    Process? child; Task? reading; int nextId = 1, refreshes, changes; bool ended, offersPull, checkedOnce;
+    // A server that neither offered to be asked at the start nor signed up for it later only publishes.
+    bool Pulls => offersPull || pullSignUps.Count > 0;
 
     public bool Ended { get { lock (gate) return ended; } }
 
@@ -512,8 +517,9 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         var root = CodeLanguageServers.Uri(scope.Root);
         var capabilities = new JsonObject
         {
-            ["textDocument"] = new JsonObject { ["publishDiagnostics"] = new JsonObject(), ["diagnostic"] = new JsonObject(), ["synchronization"] = new JsonObject { ["didSave"] = true } },
-            ["workspace"] = new JsonObject { ["workspaceFolders"] = true, ["diagnostics"] = new JsonObject { ["refreshSupport"] = true } }
+            ["textDocument"] = new JsonObject { ["publishDiagnostics"] = new JsonObject(), ["diagnostic"] = new JsonObject { ["dynamicRegistration"] = true }, ["synchronization"] = new JsonObject { ["didSave"] = true } },
+            ["workspace"] = new JsonObject { ["workspaceFolders"] = true, ["diagnostics"] = new JsonObject { ["refreshSupport"] = true } },
+            ["window"] = new JsonObject { ["workDoneProgress"] = true }
         };
         var parameters = new JsonObject
         {
@@ -527,7 +533,7 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
             throw new InvalidOperationException(Server.Name + " did not start: it gave no answer to the first message.");
         }
         var offered = greeting["result"]?["capabilities"]?["diagnosticProvider"];
-        lock (gate) pulls = offered != null && !(offered is JsonValue value && value.TryGetValue<bool>(out var on) && !on);
+        lock (gate) offersPull = offered != null && !(offered is JsonValue value && value.TryGetValue<bool>(out var on) && !on);
         await Send(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "initialized", ["params"] = new JsonObject() });
     }
 
@@ -560,11 +566,17 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
             // The server asks something of its own. It gets an empty answer, so it does not wait for one.
             JsonNode? result = null;
             // The server has finished reading the project, so what it said before may be out of date.
-            if (method == "workspace/diagnostic/refresh") lock (gate) refreshes++;
+            if (method == "workspace/diagnostic/refresh") lock (gate) { refreshes++; changes++; }
+            if (method is "client/registerCapability" or "client/unregisterCapability") SignUp(message["params"] as JsonObject);
             if (method == "workspace/configuration") result = new JsonArray((message["params"]?["items"] as JsonArray ?? []).Select(_ => (JsonNode?)null).ToArray());
             await Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result });
         }
         else if (message["id"] is JsonValue number && number.TryGetValue<int>(out var reply)) { lock (gate) replies[reply] = message; }
+        else if (method == "$/progress" && message["params"] is JsonObject work && work["token"]?.ToJsonString() is { } token)
+        {
+            string kind = Text((work["value"] as JsonObject)?["kind"]);
+            lock (gate) { if (kind == "begin") working.Add(token); else if (kind == "end" && working.Remove(token)) changes++; }
+        }
         else if (method == "textDocument/publishDiagnostics" && message["params"] is JsonObject parameters && CodeLanguageServers.PathOf(parameters["uri"] is JsonValue uri && uri.TryGetValue<string>(out var given) ? given : "") is { } path)
         {
             lock (gate)
@@ -572,6 +584,20 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
                 int count = published.TryGetValue(path, out var earlier) ? earlier.Count : 0;
                 published[path] = (count + 1, Environment.TickCount64, (parameters["diagnostics"] as JsonArray ?? []).ToList());
             }
+        }
+    }
+
+    static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
+
+    /// <summary>The server signs up to be asked for diagnostics, or takes that back.</summary>
+    void SignUp(JsonObject? parameters)
+    {
+        lock (gate)
+        {
+            foreach (var entry in (parameters?["registrations"] as JsonArray ?? []).OfType<JsonObject>())
+                if (Text(entry["method"]) == "textDocument/diagnostic") { pullSignUps.Add(Text(entry["id"])); changes++; }
+            // The protocol spells it this way.
+            foreach (var entry in (parameters?["unregisterations"] as JsonArray ?? []).OfType<JsonObject>()) pullSignUps.Remove(Text(entry["id"]));
         }
     }
 
@@ -622,7 +648,8 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         return before;
     }
 
-    /// <summary>The file's diagnostics once the server has read it again, or null when it says nothing in time.</summary>
+    /// <summary>The file's diagnostics once the server has read it again, or null when it says nothing in time or is still reading
+    /// the project by then.</summary>
     public async Task<List<JsonNode?>?> Diagnostics(string file, int before, double seconds, CancellationToken ct)
     {
         string key = CodeLanguageServers.Key(file), uri = CodeLanguageServers.Uri(file);
@@ -630,7 +657,7 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         // A request for the file's symbols is answered once the server has read the file, which is when it publishes.
         await Request("textDocument/documentSymbol", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri } }, seconds, ct);
         List<JsonNode?>? pulled = null; bool asks, first; int seen;
-        lock (gate) { asks = pulls; first = !checkedOnce; checkedOnce = true; seen = refreshes; }
+        lock (gate) { asks = Pulls; first = !checkedOnce; checkedOnce = true; seen = changes; }
         async Task<List<JsonNode?>?> Pull()
         {
             var answer = await Request("textDocument/diagnostic", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri } }, Math.Max(1, (deadline - Environment.TickCount64) / 1000.0), ct);
@@ -639,23 +666,29 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         if (asks) pulled = await Pull();
         // What it publishes may come in more than one part; it is taken once it has been quiet for a moment.
         // A server that answered the request may publish nothing at all, so it is not waited on for long.
-        // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp
-        // does), and asks to be asked again once it has. So on its first answer, an empty one waits for that.
-        long grace = Environment.TickCount64 + 1500;
+        // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp does
+        // while a package loads), and asks to be asked again once it has. So its first empty answer waits for that, as long
+        // as the server says it is working. One that says nothing of the kind is asked once more after a moment, and believed.
+        long grace = Environment.TickCount64 + 1500, moment = Environment.TickCount64 + 3000; bool askedOnceMore = false;
         while (true)
         {
-            List<JsonNode?>? fresh = null; bool quiet = false, gone; int now;
+            List<JsonNode?>? fresh = null; bool quiet = false, gone, refreshed, busy; int now;
             lock (gate)
             {
                 if (published.TryGetValue(key, out var state) && state.Count > before) { fresh = [.. state.Items]; quiet = Environment.TickCount64 - state.At >= 400; }
-                gone = ended; now = refreshes;
+                gone = ended; now = changes; asks = Pulls; refreshed = refreshes > 0; busy = working.Count > 0;
             }
             if (asks && now > seen) { seen = now; pulled = await Pull() ?? pulled; grace = Environment.TickCount64 + 1500; continue; }
             bool late = Environment.TickCount64 >= deadline;
+            if (asks && !refreshed && pulled is { Count: 0 } && fresh is null or { Count: 0 } && !gone && !ct.IsCancellationRequested)
+            {
+                if (late) return busy ? null : pulled;
+                if (busy || first && Environment.TickCount64 < moment) { await Task.Delay(30, CancellationToken.None); continue; }
+                if (first && !askedOnceMore) { askedOnceMore = true; pulled = await Pull() ?? pulled; continue; }
+            }
             if (fresh != null && (quiet || late)) { if (pulled != null) fresh.AddRange(pulled); return fresh; }
             if (gone || late || ct.IsCancellationRequested) return pulled;
-            bool unread = first && now == 0 && pulled is { Count: 0 };
-            if (fresh == null && pulled != null && !unread && Environment.TickCount64 >= grace) return pulled;
+            if (fresh == null && pulled != null && Environment.TickCount64 >= grace) return pulled;
             await Task.Delay(30, CancellationToken.None);
         }
     }

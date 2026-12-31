@@ -65,7 +65,8 @@ public:
     std::optional<json> request(const std::string& method, const json& params, double wait_seconds, const CancelToken& cancel = nullptr);
     /// Hands the server a file's text as it is now, and returns how many times it had published for the file before.
     int sync(const std::string& file, const std::string& text, const std::string& language_id);
-    /// The file's diagnostics once the server has read it again; nothing when it says nothing in time.
+    /// The file's diagnostics once the server has read it again; nothing when it says nothing in time or is still
+    /// reading the project by then.
     std::optional<std::vector<json>> diagnostics(const std::string& file, int before, double wait_seconds, const CancelToken& cancel = nullptr);
     void stop();
 
@@ -79,6 +80,9 @@ private:
     };
     void receive(const char* data, size_t size);
     void send(const json& message);
+    /// The server signs up to be asked for diagnostics, or takes that back. Called with the lock held.
+    void sign_up(const json& params);
+    bool pulls() const { return offers_pull_ || !pull_sign_ups_.empty(); }
 
     std::mutex lock_, writing_;
     std::string buffer_;
@@ -91,11 +95,17 @@ private:
     std::thread thread_;
     CancelToken stop_ = make_cancel();
     bool ended_ = false;
-    /// True when the server answers a request for a file's diagnostics rather than only publishing them.
-    bool pulls_ = false;
+    /// True when the server offered at the start to answer a request for a file's diagnostics, and the sign-ups for it
+    /// that came later. A server with neither only publishes them.
+    bool offers_pull_ = false;
+    std::set<std::string> pull_sign_ups_;
     // How often the server asked to be asked again for diagnostics, and whether any were asked for yet.
     int refreshes_ = 0;
     bool checked_once_ = false;
+    /// The work the server says it is doing now, such as reading the project.
+    std::set<std::string> working_;
+    /// Goes up each time what the server said before may be out of date.
+    int changes_ = 0;
 };
 
 /// The language servers one request has started.

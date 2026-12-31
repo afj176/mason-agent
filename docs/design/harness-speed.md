@@ -163,6 +163,12 @@ model; macOS and Linux are from reading the code.
 - **Language checks after edits:** each write starts a cold checker process. On Windows this costs 0.4–1.3 s per
   write. Keep one checker per workspace across requests and send it only the changed file. Run it while the next model
   call starts, and attach its findings to the next tool result.
+- **When "no errors" is believed:** a server that has just started can say "no errors" before it has read the project
+  (sourcekit-lsp does, while a package takes more than about a second to load). Mason lets a server sign up later to be
+  asked (`dynamicRegistration`), which sourcekit-lsp and Pyright need before they ask to be asked again, and it follows
+  the work a server announces. The first empty answer waits for that request while the server says it is working, within
+  the check's time limit. If it announces nothing within 3 seconds, it is asked once more and believed. A server that
+  only publishes, such as clangd, is taken at its word.
 - **Repository map and project snapshot:** these are rebuilt per write or per request (0.5–0.7 s per refresh on a
   250-file project, 1–6 s at request start). Build them once per request, and keep the index per workspace across
   runs, keyed by modification time and size.

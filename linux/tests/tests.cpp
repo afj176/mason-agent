@@ -4086,6 +4086,26 @@ static void test_language_servers() {
             Agent(store, twice, [&](const ApprovalRequest&) { questions++; return false; }, [](const AgentEvent&) {}).run(declined, "Break it.");
             CHECK(questions == 1 && declined.activities.size() == 2 && starts_with(declined.activities[0].result, "Edited sum.c (+1 −1).\n") && declined.activities[0].result.find("reports") == std::string::npos);
 
+            // "No errors" from a server that is still reading the project is not believed: it is asked again once it is done.
+            setenv("MASON_LANGUAGE_SERVERS", json{{"c", {python, fake.string(), "--early"}}}.dump().c_str(), 1);
+            if (const std::optional<LanguageServer> early = language_servers::server_for("c")) {
+                LanguageSessions sessions;
+                CHECK(language_servers::errors(workspace, *early, "sum.c", "int total() {\n\n    return count;\n}\n", false, sessions).find("sum.c:3:12  error  use of undeclared identifier 'count'") != std::string::npos);
+                CHECK(language_servers::errors(workspace, *early, "sum.c", "int total() { return 1; }\n", false, sessions).empty());
+            } else CHECK(false);
+            // A clean file's first check ends well before the time is up: what a server publishes is taken while it reads
+            // the rest of the project, and one that is asked and says nothing of reading is believed soon.
+            for (const char* mode : {"--busy", "--pull"}) {
+                setenv("MASON_LANGUAGE_SERVERS", json{{"c", {python, fake.string(), mode}}}.dump().c_str(), 1);
+                const std::optional<LanguageServer> busy = language_servers::server_for("c");
+                CHECK(busy.has_value());
+                if (!busy) continue;
+                LanguageSessions sessions;
+                const auto began = std::chrono::steady_clock::now();
+                CHECK(language_servers::errors(workspace, *busy, "sum.c", "int total() { return 1; }\n", false, sessions).empty());
+                CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(8));
+            }
+
             // A server that only answers when asked is asked for the file's diagnostics.
             setenv("MASON_LANGUAGE_SERVERS", json{{"c", {python, fake.string(), "--pull"}}}.dump().c_str(), 1);
             const std::optional<LanguageServer> pulling = language_servers::server_for("c");
