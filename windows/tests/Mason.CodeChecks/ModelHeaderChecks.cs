@@ -66,6 +66,14 @@ static class ModelHeaderChecks
             File.SetLastWriteTimeUtc(nova, time.AddMinutes(1)); check(kept.Same(nova) == null && ModelDiscovery.Scan(places, default, last: kept).Models.Single(m => m.Path == nova).Task == "Inventory only", "a changed file is");
             File.WriteAllBytes(Path.Combine(folder, "mmproj-F16.gguf"), Gguf([("general.architecture", "clip"), ("clip.has_vision_encoder", true)], [], Size));
             check(kept.Same(other) == null && ModelDiscovery.Scan(places, default, last: kept).Models.Single(m => m.Path == other).Role == AgentRole.Vision, "an image reader beside a model is a change");
+            // What it takes on the disk: the file and the reader, which two builds share.
+            string reader = Path.Combine(folder, "mmproj-F16.gguf"), twin = Path.Combine(folder, "Tiny-1B-Q4_K_M.gguf"); File.Copy(other, twin); long weights = new FileInfo(other).Length, extra = new FileInfo(reader).Length;
+            LocalModel[] Now(ModelList? last = null) => ModelDiscovery.Scan(places, default, last: last).Models; var sharing = Now().Where(m => m.Path == other || m.Path == twin).ToArray();
+            check(sharing.Length == 2 && sharing.All(m => m.Bytes == weights && m.ImageReader == reader && m.OnDisk == weights + extra) && LocalModel.Together(sharing) == 2 * weights + extra, "a model's size on the disk has its image reader, counted once for two builds");
+            check(Now().Single(m => m.Path == reader) is { ImageReaderBytes: 0 } itself && itself.OnDisk == extra, "the reader itself is only its own size");
+            new ModelList().Save(home, Now(), found.At, needs); check(ModelList.Read(home).Models.Single(m => m.Path == other).OnDisk == weights + extra, "the kept list has the size on the disk");
+            var held = ModelList.Read(home); File.Delete(reader); File.Delete(twin); check(Now(held).Single(m => m.Path == other) is { ImageReader: "" } onlyFile && onlyFile.OnDisk == weights, "without the reader it is the file alone");
+            File.WriteAllBytes(reader, Gguf([("general.architecture", "clip"), ("clip.has_vision_encoder", true)], [], Size));
             kept.Save(home, kept.Models.Where(m => m.Path == other), found.At); check(ModelList.Read(home).Models.Single().Path == other && ModelList.Read(home).Memory.Count == 0, "what is gone leaves the list, and numbers of a file that changed aren't kept");
             File.WriteAllText(Path.Combine(home, ModelList.FileName), "{ broken"); check(ModelList.Read(home).Models.Length == 0, "a list that can't be read is no list");
             Directory.Delete(folder, true);

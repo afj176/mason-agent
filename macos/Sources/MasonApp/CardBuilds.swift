@@ -30,7 +30,7 @@ extension AppModel {
         let m = Discover.withFiles(family ?? DiscoverModel(item.displayName), files), all = Discover.runnable(m.build)
         let chosen = all.first { localFile(for: $0)?.path == item.path }
         return CardBuilds(family: family, model: m, name: item.displayName, repository: item.repository, chosen: chosen, build: Discover.buildName(item),
-                          size: ModelsWords.gb(item.bytes), here: buildsHere(all, whole: family != nil))
+                          size: ModelsWords.gb(item.onDisk), here: buildsHere(all, whole: family != nil))
     }
     func cardBuilds(_ pick: HubPick) -> CardBuilds {
         let family = hubFamily(pick), m = Discover.withFiles(family, localModels.filter { Discover.isFile(family, $0) }), all = Discover.runnable(m.build)

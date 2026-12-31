@@ -234,6 +234,7 @@ discover::Fit DiscoverState::fit(const discover::Model& model, const HubBuild* b
         fit = discover::placed(*own, fit.bytes, controller_.profile_under(*file, {}, room.memory), room.free_for(file->path), record ? &*record : nullptr);
         fit.here = here;
     }
+    if (file) fit.bytes = static_cast<double>(file->on_disk());
     if (used) fit.room = live->context;
     // Until it is worked out nothing is said; what was only estimated could be another answer.
     using discover::Place;

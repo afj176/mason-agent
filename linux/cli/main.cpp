@@ -3072,7 +3072,7 @@ private:
             const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, now.memory); }, settings, false, now,
                                                            record ? &*record : nullptr, !model.transformers);
             term::line("  " + paint(term::green, "● " + card.state_line));
-            term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.bytes))}, " · ")));
+            term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.on_disk()))}, " · ")));
             std::vector<std::string> can;
             for (const model_card::Can& item : model_card::can_do(declared_of(model))) can.push_back((item.yes ? paint(term::green, "✓ ") : paint(term::yellow, "✕ ")) + item.text);
             term::line("  " + join(can, "   "));
@@ -3206,7 +3206,7 @@ private:
             const std::string speed = runs || measured ? records::speed_cell(record == all.end() ? nullptr : &record->second) : "–";
             const model_card::Loaded* loaded = now.find(model.path);
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 27)) +
-                       paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.bytes)), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
+                       paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.on_disk())), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
             if (!runs) term::line("      " + paint(term::yellow, term::clip(model.verdict() + ".", std::max(30, term::width() - 8))));
         }
         if (rows.empty()) term::line(paint(term::dim, images ? "  No model on this computer says it reads images. /models search finds one." : "  No models on this computer yet. /models picks suggests one, /models folders add PATH looks in a folder."));
@@ -3318,7 +3318,7 @@ private:
         const ModelServer* loaded = loaded_.find(model.path);
         const std::string name = term::pad(term::clip(model.name, static_cast<int>(name_width)), name_width);
         const std::string shown_name = highlighted && term::styled ? paint(term::inverse, name) : model.startable() ? paint(term::bold, name) : name;
-        return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.bytes)), 9) + "  " +
+        return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.on_disk())), 9) + "  " +
                term::pad(model.startable() ? model_card::reads_images(declared_of(model)) : "–", 14) + marks + std::string(mark_room, ' ') + paint(term::dim, model.startable() ? fit.note : model.verdict()) + (loaded ? paint(term::green, loaded == loaded_.in_use() ? "  ● in use" : "  ● loaded") : "") +
                precision_column(model);
     }
@@ -3485,7 +3485,7 @@ private:
         facts.push_back(model.transformers ? "Transformers" : "GGUF");
         if (!profile.architecture.empty()) facts.push_back(profile.architecture);
         facts.push_back("max " + context_label(profile.context_cap()));
-        facts.push_back(gib(static_cast<double>(model.bytes)) + " on disk");
+        facts.push_back(gib(static_cast<double>(model.on_disk())) + " on disk");
         lines.push_back("  " + paint(term::dim, join(facts, " · ")));
         if (profile.squeezed_too_far()) lines.push_back("  " + paint(term::yellow, kSqueezedTooFar));
         lines.push_back("");
@@ -4255,7 +4255,7 @@ private:
             }
             term::line("  Nothing is answering yet. Models on this computer:");
             for (size_t i = 0; i < choices.size(); i++) {
-                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].bytes)));
+                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].on_disk())));
             }
             term::write("  Start which? Type a number, or press Enter to skip: ");
             const int number = std::atoi(answer_line().c_str());

@@ -185,6 +185,7 @@ discover::Fit DiscoverTerminal::fit_here(const Model& model, const HubBuild* bui
             fit.here = here;
         }
     }
+    if (file) fit.bytes = static_cast<double>(file->on_disk());
     if (here == "In use") fit.room = host_.loaded(file->path).value_or(fit.room);
     // Until it is worked out nothing is said; what was only estimated could be another answer.
     using discover::Place;

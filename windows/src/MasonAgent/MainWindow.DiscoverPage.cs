@@ -278,7 +278,7 @@ public sealed partial class MainWindow
         foreach (var h in hits)
         {
             string can = Discover.Sentence(Discover.CanDo(h.Model)); var words = Down(1, Txt(name(h), 13, strong: true), Txt(can.Length > 0 ? can : AboutLine(h.Model), 12, Ink.Muted));
-            list.Children.Add(Row(Columns("auto * auto", 12, Logo(h.Model.Maker, 36), words, Txt(ModelsPage.Size(h.Fit.Variant!.Bytes), 13, Ink.Muted)), $"{name(h)}. {ModelsPage.Size(h.Fit.Variant.Bytes)}. {can}", () => OpenModelOf(h.Model), 54));
+            list.Children.Add(Row(Columns("auto * auto", 12, Logo(h.Model.Maker, 36), words, Txt(ModelsPage.Size(h.Fit.Bytes), 13, Ink.Muted)), $"{name(h)}. {ModelsPage.Size(h.Fit.Bytes)}. {can}", () => OpenModelOf(h.Model), 54));
         }
         return Panel(Down(12, Section("Small and quick"), list), new Thickness(22, 19, 22, 16));
     }
@@ -352,7 +352,7 @@ public sealed partial class MainWindow
         var about = Down(2, Columns("auto *", 9, Txt(name, 14, strong: true), Txt(MakerName(m.Maker), 12, Ink.Muted)), line, Txt(Made(m, true), 12, Ink.Muted));
         ((FrameworkElement)((Grid)about.Children[0]).Children[0]).MaxWidth = Math.Max(120, (preview ? DiscoverWidth - 522 : DiscoverWidth) - 300);
         var fit = h.Miss.Length > 0 ? Across(8, Spot(Ink.Warn, 7), Txt(h.Miss, 12, Ink.Warn, strong: true)) : FitLine(h); fit.HorizontalAlignment = HorizontalAlignment.Right; if (h.Miss.Length > 0) { ((FrameworkElement)fit.Children[1]).MaxWidth = 200; ToolTipService.SetToolTip(fit, h.Miss); }
-        var right = Down(3, Right(Txt(h.Fit.Variant is { } v ? ModelsPage.Size(v.Bytes) : "", 13, strong: true)), fit); right.VerticalAlignment = VerticalAlignment.Top;
+        var right = Down(3, Right(Txt(h.Fit.Variant != null ? ModelsPage.Size(h.Fit.Bytes) : "", 13, strong: true)), fit); right.VerticalAlignment = VerticalAlignment.Top;
         var row = Tile(Columns("auto * auto", 13, Logo(m.Maker, 40), about, right), $"{name} by {MakerName(m.Maker)}. {(h.Miss.Length > 0 ? h.Miss : h.Fit.Line.Text)}. {words}", () => { if (preview && !chosen) { discoverChosen = m.Id; ModelsChanged?.Invoke(); } else OpenModelOf(m); }, new Thickness(14, 11, 14, 11), chosen, Ink.Paper, Ink.Paper);
         foreach (FrameworkElement cell in ((Grid)row.Content).Children) cell.VerticalAlignment = VerticalAlignment.Top;
         row.Tag = m.Id; return row;

@@ -140,6 +140,7 @@ public sealed partial class MainWindow
         var fit = Discover.Fit(judged, build, pc, Loads, here, Reader().Known);
         // A file that is here is judged as the card does, from the file itself and what Mason has seen of it.
         if (file != null && ProfileOf(file) is { } own && (open ? OpenRoomFor(file) : RoomFor(file)) is { } room && Discover.Placed(build, TilesIn(file, room), RecordOf(file), own, room) is { } placed) fit = placed with { Here = here };
+        if (file != null) fit = fit with { OnDisk = file.OnDisk };
         if (here == "In use" && live != null) fit = fit with { Room = SetupOf(live).Context };
         // Until it is worked out nothing is said; what was only estimated could be another answer.
         if (here.Length == 0 && fit.Place is DiscoverPlace.Graphics or DiscoverPlace.Split or DiscoverPlace.TooBig && (Reader().Checking(m) || discoverArriving != null && loadedPreview == null && Reader().Known(m, build) == null)) fit = fit with { Checking = true };

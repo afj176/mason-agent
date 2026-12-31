@@ -425,6 +425,18 @@ static void test_model_folders() {
     // Every file is listed; one Mason can't run says why.
     const std::vector<LocalModel> files = scan_models();
     CHECK(files.size() == 2 && files[0].name == "Good-Q4_K_M" && files[0].startable() && !files[1].startable() && !files[1].problem.empty());
+    // The list is kept with what each model takes on the disk.
+    {
+        const fs::path beside = mine / "mmproj-F16.gguf", home = box.base / "reader-home";
+        std::ofstream(beside, std::ios::binary) << std::string(1'100'000, 'x');
+        fs::create_directories(home);
+        const std::vector<LocalModel> now = look_for_models(home);
+        const std::optional<ModelList> kept = last_models(home);
+        const auto one = [&](const std::vector<LocalModel>& all) { return *std::find_if(all.begin(), all.end(), [&](const LocalModel& model) { return model.path == files[0].path; }); };
+        CHECK(kept && one(now).on_disk() == files[0].bytes + 1'100'000 && one(kept->models).on_disk() == one(now).on_disk() && files[0].on_disk() == files[0].bytes);
+        fs::remove(beside);
+        CHECK(one(scan_models()).on_disk() == files[0].bytes);
+    }
     // The list is kept: it comes back whole, and an unchanged file isn't opened again.
     {
         const fs::path list = data_home() / kModelListFile, other = box.base / "other-home";

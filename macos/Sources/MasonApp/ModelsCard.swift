@@ -177,7 +177,7 @@ struct CardHead: View {
     }
 
     /// A Transformers folder has no builds to choose from.
-    var facts: String { (item.quantization.isEmpty ? item.format : item.quantization) + " · " + ModelsWords.gb(item.bytes) }
+    var facts: String { (item.quantization.isEmpty ? item.format : item.quantization) + " · " + ModelsWords.gb(item.onDisk) }
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {

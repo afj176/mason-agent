@@ -659,7 +659,7 @@ void ModelsPage::refresh_builds(const LocalModel& model) {
     kind_.set_visible(model.transformers);
     build_row_.set_visible(!model.transformers);
     if (model.transformers) return;
-    const std::string name = build_of(model), size = models_view::gb_text(static_cast<double>(model.bytes));
+    const std::string name = build_of(model), size = models_view::gb_text(static_cast<double>(model.on_disk()));
     build_name_.set_text(name);
     build_size_.set_text(size);
     accessible(build_button_, "Choose a build. " + name + ", " + size);
@@ -898,7 +898,7 @@ void ModelsPage::refresh_card() {
     show_state(open && sibling.empty() ? publisher : waiting ? "Loads when the running request ends" : state_line, card.state == model_card::State::InUse || (!sibling.empty() && !waiting) ? "mp-good" : loading ? "mp-accent" : "");
     name_label_.set_text(name);
     accessible(name_button_, name + ". Choose another model");
-    kind_.set_text("Safetensors · " + models_view::gb_text(static_cast<double>(model->bytes)));
+    kind_.set_text("Safetensors · " + models_view::gb_text(static_cast<double>(model->on_disk())));
     refresh_builds(*model);
     can_.set_visible(true);
     details_.set_visible(true);

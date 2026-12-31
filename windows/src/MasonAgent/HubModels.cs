@@ -34,6 +34,7 @@ public sealed record HubVariant(string Name, string Format, HubFile[] Files, str
     public long Bytes => Files.Sum(f => f.Size);
     /// <summary>The GGUF weights, without an image reader that comes with them.</summary>
     public HubFile[] Weights => Files.Where(f => f.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && !System.IO.Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)).ToArray();
+    public long WeightBytes => Weights.Sum(f => f.Size);
     public string Quality => ModelCompatibility.QuantQuality(Name);
     public override string ToString() => Name + " · " + HubFormat.Size(Bytes) + (Quality.Length > 0 ? " · " + Quality : "");
 }

@@ -56,6 +56,14 @@ static class ModelPagesChecks
         var pc = new DiscoverPc(new PcMemory(24, 64, "Card")); var none = new DiscoverModel { Id = "n/Nova-30B" }; var unread = none with { Unread = true, Missed = true };
         check(Discover.Fit(none, pc).Place == DiscoverPlace.NoBuild && Discover.Fit(unread, pc) is { Place: DiscoverPlace.Unread, Line.Text: "Couldn’t read its builds" }, "builds that couldn't be read aren't builds that don't exist");
         // A file that is here is judged and listed also while nothing on Hugging Face could be read.
+        // An older file of a build that has been replaced since, here in parts: it stands for the newer one, in its place.
+        HubFile Part(string folder, int n, double gib) => new($"{folder}Nova-30B-UD-IQ1_S-0000{n}-of-00002.gguf", (long)(gib * ModelsPage.GiB), new string('a', 64), true);
+        HubVariant parts = new("Nova-30B-UD-IQ1_S (split) + vision", "GGUF", [Part("UD-IQ1_S/", 1, 10), Part("UD-IQ1_S/", 2, 11), new("mmproj-F16.gguf", (long)ModelsPage.GiB, "", true)], "") { Role = AgentRole.Vision };
+        var older = new LocalModel("Nova-30B-UD-IQ1_S", @"C:\m\UD-IQ1_S\Nova-30B-UD-IQ1_S-00001-of-00002.gguf", "", "GGUF", "Chat", (long)(20 * ModelsPage.GiB), "");
+        var stands = Discover.Runnable(Discover.WithFiles(none with { Build = new("u/N", "", "", false, [Build("Q8_0", 28), parts, Build("Q2_K", 20.5)]) }, [older]).Build);
+        check(stands.Select(v => (Discover.BuildName(v), v.WeightBytes / ModelsPage.GiB)).SequenceEqual([("IQ1_S", 20d), ("Q2_K", 20.5), ("Q8_0", 28d)]), "a file here stands for a newer one of the same name, in parts too");
+        HubVariant[] alike = [Build("Q4_K_M", 15) with { Files = [new("a/model.gguf", (long)(15 * ModelsPage.GiB), "", true)] }, Build("Q8_0", 28) with { Files = [new("b/model.gguf", (long)(28 * ModelsPage.GiB), "", true)] }];
+        check(Discover.WithFiles(none with { Build = new("u/N", "", "", false, alike) }, [older with { Path = @"C:\m\model.gguf" }]).Build!.Variants.Length == 3, "of several builds with one file name none is replaced");
         LocalModel here = new("Nova", @"C:\m\Nova-30B-Q4_K_M.gguf", "", "GGUF", "Chat", (long)(15 * ModelsPage.GiB), ""); var with = Discover.WithFiles(unread, [here]);
         check(with.Build is { Variants: [{ Name: "Nova-30B-Q4_K_M.gguf" }] } && Discover.WithFiles(none with { Build = new("u/N", "", "", false, [Build("Q4_K_M", 15), a with { Name = "Nova-30B-Q8_0.gguf" }]) }, [here]).Build!.Variants.Length == 2 && Discover.WithFiles(none, []).Build == null, "the list has the files here, each once");
         var day = new DiscoverDay(DateTimeOffset.UtcNow, [], [], "", "") { Facts = DiscoverDay.CurrentFacts }; var now = day.At;

@@ -136,7 +136,7 @@ public struct DiscoverFit: Equatable {
     public static let inUse = "In use", onThisComputer = "On this computer"
     public var place: DiscoverPlace
     public var build: HubBuild?
-    /// What the build downloads.
+    /// The size shown: what the build downloads; for one that is here, what is on the disk.
     public var bytes: Int64 = 0
     public var room: Int?
     public var needGiB = 0.0
@@ -507,7 +507,9 @@ public enum Discover {
         if own.isEmpty { return m }
         let from = m.build ?? HubRepository(id: "", revision: "", license: "", gated: false, builds: [])
         var with = m
-        with.build = from.with(builds: from.builds.filter { build in !own.contains { $0.file == build.file } } + own)
+        // The file that is here stands for a newer one of the same name, whatever folder that is in. Where several builds have one name it can't be told which.
+        let names = Dictionary(grouping: from.builds) { file($0).lowercased() }
+        with.build = from.with(builds: from.builds.filter { build in names[file(build).lowercased()]?.count != 1 || !own.contains { same(file($0), file(build)) } } + own)
         return with
     }
     private static let flatLock = NSLock()
@@ -553,7 +555,7 @@ public enum Discover {
         let own = (model.path as NSString).lastPathComponent
         let build = m.build?.builds.first { !$0.isProjector && same(file($0), own) && $0.bytes == model.bytes } ?? HubBuild(file: own, bytes: model.bytes, sha256: "")
         if !quant.isEmpty, !same(build.variant, quant), !same(build.quant, quant) { return nil }
-        if let underGb, gigabytes(m.bytes(build)) > underGb { return nil }
+        if let underGb, gigabytes(model.onDisk) > underGb { return nil }
         return build
     }
     /// Which of the files here is meant when no build was named: the one that is running, else the best fit among them. Nil when
@@ -940,6 +942,7 @@ public struct DiscoverHere {
             fit = Discover.placed(build, bytes: fit.bytes, own.profile, memory: alone ? own.open ?? own.memory : own.memory, record: own.record)
             fit.here = here
         }
+        if let file { fit.bytes = file.onDisk }
         if used, let context { fit.room = context }
         // Until it is worked out nothing is said; what was only estimated could be another answer.
         if fit.here.isEmpty, judged, checking?(m) == true || arriving && known?(m, build) == nil { fit.checking = true }

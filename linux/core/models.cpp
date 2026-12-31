@@ -252,6 +252,13 @@ std::set<std::string> companion_files(const std::vector<LocalModel>& models) {
     return used;
 }
 
+int64_t together(const std::vector<const LocalModel*>& models) {
+    int64_t all = 0;
+    std::set<std::string> readers;
+    for (const LocalModel* model : models) all += model->bytes + (!model->reader.empty() && readers.insert(model->reader).second ? model->reader_bytes : 0);
+    return all;
+}
+
 bool in_folder(const LocalModel& model, const fs::path& folder) {
     const fs::path inside = fs::path(model.path).lexically_relative(folder);
     return !inside.empty() && *inside.begin() != ".." && inside != ".";
@@ -340,7 +347,15 @@ std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders) {
         }
     }
     std::vector<LocalModel> models;
-    for (auto& entry : found) models.push_back(std::move(entry.second));
+    for (auto& entry : found) {
+        LocalModel& model = entry.second;
+        std::error_code failure;
+        if (const std::string reader = model.role() == "vision" ? model.projector() : ""; !reader.empty()) {
+            const auto size = fs::file_size(reader, failure);
+            if (!failure) model.reader = reader, model.reader_bytes = static_cast<int64_t>(size);
+        }
+        models.push_back(std::move(model));
+    }
     std::sort(models.begin(), models.end(), [](const LocalModel& a, const LocalModel& b) {
         const int ka = a.startable() ? 0 : 1, kb = b.startable() ? 0 : 1;
         return ka != kb ? ka < kb : to_lower(a.name) < to_lower(b.name);
@@ -367,7 +382,7 @@ std::optional<ModelList> last_models(const fs::path& home, const std::vector<Mod
         if (saved.at("format") != kModelListFormat) return std::nullopt;
         ModelList list{saved.at("at").get<std::time_t>(), {}};
         for (const json& one : saved.at("models")) {
-            LocalModel model{one.at("name").get<std::string>(), one.at("path").get<std::string>(), one.at("bytes").get<int64_t>(), one.at("source").get<std::string>(), one.at("transformers").get<bool>(), one.at("problem").get<std::string>()};
+            LocalModel model{one.at("name").get<std::string>(), one.at("path").get<std::string>(), one.at("bytes").get<int64_t>(), one.at("source").get<std::string>(), one.at("transformers").get<bool>(), one.at("problem").get<std::string>(), one.value("reader", ""), one.value("reader_bytes", int64_t{0})};
             if (std::any_of(folders.begin(), folders.end(), [&](const ModelFolder& folder) { return in_folder(model, folder.path); })) list.models.push_back(std::move(model));
         }
         gguf::recall(saved.at("headers"));
@@ -389,7 +404,7 @@ std::vector<LocalModel> look_for_models(const fs::path& home, const std::vector<
     json models = json::array();
     std::set<std::string> files;
     for (const LocalModel& model : found) {
-        models.push_back({{"name", model.name}, {"path", model.path}, {"bytes", model.bytes}, {"source", model.source}, {"transformers", model.transformers}, {"problem", model.problem}});
+        models.push_back({{"name", model.name}, {"path", model.path}, {"bytes", model.bytes}, {"source", model.source}, {"transformers", model.transformers}, {"problem", model.problem}, {"reader", model.reader}, {"reader_bytes", model.reader_bytes}});
         if (model.transformers) continue;
         for (const fs::path& part : gguf_parts(model.path)) files.insert(part.string());
     }

@@ -395,7 +395,7 @@ public sealed partial class MainWindow
     /// <summary>"Build  Q4_K_M  17.2 GB ⌄" and how many of its builds are here.</summary>
     StackPanel BuildButton(LocalModel m)
     {
-        string name = BuildNameOf(m), size = ModelsPage.Size(m.Bytes); var model = BuildsOf(m, out bool whole); var files = ListedFiles();
+        string name = BuildNameOf(m), size = ModelsPage.Size(m.OnDisk); var model = BuildsOf(m, out bool whole); var files = ListedFiles();
         var button = new Button { Content = Across(10, Txt("Build", 13, Ink.Muted), Txt(name, 13, strong: true, mono: true), Txt(size, 13), Sign("\uE70D", 10, Ink.Muted)), Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), Margin = new Thickness(-10, 0, 0, 0), CornerRadius = new CornerRadius(8) };
         button.Click += (_, _) => OpenBuilds(button, m); Accessible(button, $"Choose a build. {name}, {size}");
         var builds = Discover.Runnable(model.Build); var here = Txt(ModelsCard.BuildsHere(builds.Count(v => OnThisPc(v, files) != null), whole ? builds.Length : null), 13, Ink.Muted);
@@ -450,7 +450,7 @@ public sealed partial class MainWindow
         var pick = new Button { Content = Columns("auto auto", 10, title, Sign("", 12, Ink.Muted)), Padding = new Thickness(10, 1, 12, 3), Margin = new Thickness(-10, 0, 0, 0), CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Left };
         pick.Click += (_, _) => OpenPicker(pick); Accessible(pick, "Choose a model. " + name);
 
-        var left = Down(6, told, pick, m.Format == "GGUF" ? BuildButton(m) : Txt(m.Format + " · " + ModelsPage.Size(m.Bytes), 12, Ink.Muted, mono: true));
+        var left = Down(6, told, pick, m.Format == "GGUF" ? BuildButton(m) : Txt(m.Format + " · " + ModelsPage.Size(m.OnDisk), 12, Ink.Muted, mono: true));
         var can = Across(16); can.Margin = new Thickness(0, 5, 0, 0);
         if (m.Launchable && Described(m) is { } about)
         {
@@ -594,7 +594,7 @@ public sealed partial class MainWindow
             var (text, good) = FitOf(m); says = text;
             var dot = Across(8, Spot(good ? Ink.Good : text.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn, 7), Txt(text, 13, Ink.Muted)); dot.Width = size ? 122 : 106; fit = dot;
         }
-        var content = size ? Columns("* auto 62", 8, words, fit, Right(Txt(ModelsPage.Size(m.Bytes), 13, Ink.Muted))) : Columns("* auto", 8, words, fit);
+        var content = size ? Columns("* auto 62", 8, words, fit, Right(Txt(ModelsPage.Size(m.OnDisk), 13, Ink.Muted))) : Columns("* auto", 8, words, fit);
         return RowButton(content, $"{name} {ModelLadder.QuantLabel(m)}. {(used ? "In use. " : live != null ? "Loaded. " : "")}{says}", pick, selected, height, radius);
     }
 

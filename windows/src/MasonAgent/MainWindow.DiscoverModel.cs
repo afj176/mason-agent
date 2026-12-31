@@ -34,7 +34,7 @@ public sealed partial class MainWindow
     /// <param name="narrow">What is here stands where the tag would, for lack of a place at the end. So it does with two columns.</param>
     Button BuildLine(BuildRow row, DiscoverFit fit, DiscoverFit? open, bool chosen, double height, Action pick, bool narrow)
     {
-        string name = Discover.BuildName(row.Variant), size = ModelsPage.Size(row.Variant.Bytes), tag = row.Tag.Length > 0 || open == null && !narrow ? row.Tag : fit.Here;
+        string name = Discover.BuildName(row.Variant), size = ModelsPage.Size(fit.Bytes), tag = row.Tag.Length > 0 || open == null && !narrow ? row.Tag : fit.Here;
         TextBlock Word(DiscoverFit f) => Txt(f.Word.Text, 13, f.Word.Tone is SizeTone.Plain or SizeTone.Good ? f.Checking ? Ink.Muted : Ink.Text : ToneInk(f.Word.Tone));
         FrameworkElement[] parts = [RoundMark(chosen), Txt(name, 13, strong: true, mono: true), Txt(tag, 12, tag is BuildRow.BestFit or BuildRow.BestNow || tag == fit.Here && tag.Length > 0 ? Ink.Good : tag == BuildRow.BestAlone ? Ink.Accent : Ink.Muted, strong: true),
             Right(Txt(size, 13)), Word(fit)]; if (!narrow) parts = [.. parts, open == null ? Txt(fit.Here, 13, Ink.Good) : Word(open)];

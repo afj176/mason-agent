@@ -53,6 +53,7 @@
 #include "browse.hpp"
 #include "shell.hpp"
 #include "sandbox.hpp"
+#include "model_panels.hpp"
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "saved_prompts.hpp"
@@ -504,6 +505,13 @@ static void test_sha_and_models() {
     for (const LocalModel& model : models) { names.push_back(model.name); roles.push_back(model.role()); CHECK(!model.verdict().empty()); }
     CHECK(names == (std::vector<std::string>{"Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8", "stub"}));
     CHECK(roles == (std::vector<std::string>{"coding", "coding", "vision", "projector", "embeddings", "coding"}));
+    // What a model takes on the disk: its own file and the image reader that goes with it, which two builds share.
+    CHECK(models[2].bytes == 1'100'000 && models[2].on_disk() == 2'200'000 && fs::path(models[2].reader).filename() == "mmproj-Seer-f16.gguf");
+    CHECK(models[1].on_disk() == models[1].bytes && models[3].on_disk() == models[3].bytes && models[4].on_disk() == models[4].bytes);
+    fs::copy_file(root / "vision/Seer-Q8_0.gguf", root / "vision/Seer-Q4_K_M.gguf");
+    const std::vector<LocalModel> both = scan_models({{ModelFolder::Kind::Added, "Test", root / "vision"}});
+    CHECK(both.size() == 3 && both[0].on_disk() == 2'200'000 && both[1].on_disk() == 2'200'000 && together({&both[0], &both[1]}) == 3'300'000);
+    CHECK(model_panels::held(both, companion_files(both)).bytes == 3'300'000 && model_panels::runnable_sizes(both, companion_files(both)).size() == 2);
     // A file that can't run stays in the list and says why.
     CHECK(models.back().name == "stub" && !models.back().startable() && !models.back().problem.empty() && models.back().verdict() == models.back().problem);
 
@@ -10547,7 +10555,6 @@ static void test_small_model_harness() {
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
 #include "discover.hpp"
-#include "model_panels.hpp"
 #include "models_tests.inc"
 #include "shared_memory_tests.inc"
 #include "hub_model_tests.inc"

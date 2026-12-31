@@ -28,7 +28,7 @@ public struct ModelRow: Equatable, Identifiable {
         let rows = models.map { model -> ModelRow in
             let why = model.cannotRun, said = declared[model.path]
             let reading = memory.reading(stopping: [model.path, inUse].compactMap { $0 })
-            return ModelRow(path: model.path, name: model.displayName, quant: model.quantization, bytes: model.bytes,
+            return ModelRow(path: model.path, name: model.displayName, quant: model.quantization, bytes: model.onDisk,
                             fit: why == nil ? ContextFit.of(profiles[model.path] ?? ModelMemory.read(model), memory: reading) : .none,
                             readsImages: why == nil && ModelAbilities.readsImages(server: nil, file: said),
                             images: AbilityMarks.images(model, declared: said),

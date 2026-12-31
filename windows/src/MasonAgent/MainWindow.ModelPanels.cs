@@ -135,7 +135,7 @@ public sealed partial class MainWindow
         });
     /// <summary>Review captures draw a disk of their own.</summary>
     (long Free, string Drive)? spacePreview;
-    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? SpaceHere(), Queue(), runs.Select(m => m.Bytes));
+    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? SpaceHere(), Queue(), runs.Select(m => m.OnDisk));
     (string Folder, DateTime At, (long Free, string Drive)? Space) spaceSeen = ("", default, null); bool spaceAsked;
     /// <summary>What the downloads' disk has left. A network folder is asked beside the window, because a computer that is
     /// away takes its time to say so; until there is an answer nothing is said.</summary>
@@ -157,7 +157,7 @@ public sealed partial class MainWindow
         var all = ListedFiles(); var runs = all.Where(m => m.Launchable && CantRun(m) == null).ToArray(); var parts = new List<FrameworkElement>();
         var add = Act("Add folder", () => _ = AddModelFolder()); add.FontSize = 13; add.Content = Across(7, Sign("\uE710", 11, Ink.Text), Txt("Add folder", 13));
         bool looking = all.Length == 0 && modelScan != null;
-        var head = PanelHead("\uE8B7", "Files", looking ? "Looking for models…" : all.Length == 0 ? "No models yet" : ModelsPage.Count(all.Length, all.Sum(m => m.Bytes)), add);
+        var head = PanelHead("\uE8B7", "Files", looking ? "Looking for models…" : all.Length == 0 ? "No models yet" : ModelsPage.Count(all.Length, LocalModel.Together(all)), add);
         var queue = Queue(); if (ModelPanels.First(queue) is { } job) parts.Add(PanelDownload(job, queue.Count(j => !j.Terminal) - 1));
         var disk = DiskNow(runs);
         if (disk.Low) parts.Add(PanelNotice(disk.Title, Txt(disk.Text, 12, Ink.Muted), Act("Free up space", () => OpenModels(ModelsView.Files)), true));
@@ -168,7 +168,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            var rows = Down(4); foreach (var m in ModelPanels.Others(runs.Where(m => m.Path != onCard?.Path), RoomOf, m => m.Bytes)) rows.Children.Add(PanelModel(m));
+            var rows = Down(4); foreach (var m in ModelPanels.Others(runs.Where(m => m.Path != onCard?.Path), RoomOf, m => m.OnDisk)) rows.Children.Add(PanelModel(m));
             if (rows.Children.Count > 0) parts.Add(rows);
         }
         return LivePanel(head, parts, Columns("* auto", 12, Txt(disk.Foot, 12, Ink.Muted), Link("All files and folders", () => OpenModels(ModelsView.Files), 13)));
@@ -177,7 +177,7 @@ public sealed partial class MainWindow
     {
         var (fit, good) = FitOf(m); var name = ModelsPage.Name(m); var title = Txt(name, 13, strong: true); ToolTipService.SetToolTip(title, name + " " + ModelLadder.QuantLabel(m));
         var choose = Act("Choose", () => { cardPath = m.Path; hubCard = null; modelsScroll?.ChangeView(null, 0, null); ModelsChanged?.Invoke(); }, false, 26); Accessible(choose, "Choose " + name + " " + ModelLadder.QuantLabel(m));
-        return new Border { Tag = m.Path, Height = 40, Child = Columns("* auto auto", 12, Down(0, title, Across(6, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn), Txt(fit, 12, Ink.Muted))), Txt(ModelsPage.Size(m.Bytes), 12, Ink.Muted), choose) };
+        return new Border { Tag = m.Path, Height = 40, Child = Columns("* auto auto", 12, Down(0, title, Across(6, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn), Txt(fit, 12, Ink.Muted))), Txt(ModelsPage.Size(m.OnDisk), 12, Ink.Muted), choose) };
     }
     Border PanelDownload(ModelDownload job, int more)
     {

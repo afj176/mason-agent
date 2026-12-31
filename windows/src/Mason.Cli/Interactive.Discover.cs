@@ -148,6 +148,7 @@ internal sealed partial class Interactive
             room = room with { At = DateTimeOffset.Now }; var record = RecordOf(file);
             if (Discover.Placed(build, Tiles(file, discoverReading with { Sample = room }, record), record, own, room) is { } placed) fit = placed with { Here = here };
         }
+        if (file != null) fit = fit with { OnDisk = file.OnDisk };
         if (here == "In use" && live != null) fit = fit with { Room = SetupOf(live).Context };
         // Until it is worked out nothing is said; what was only estimated could be another answer.
         if (here.Length == 0 && fit.Place is DiscoverPlace.Graphics or DiscoverPlace.Split or DiscoverPlace.TooBig && (Reader().Checking(m) || discoverArriving != null && Reader().Known(m, build) == null)) fit = fit with { Checking = true };
@@ -185,7 +186,7 @@ internal sealed partial class Interactive
         DiscoverPlace.NeedsEngine => "needs update", DiscoverPlace.Unread => "couldn’t read", _ => "no build yet"
     };
     static string LowerFirst(string text) => text.Length == 0 ? "" : char.ToLowerInvariant(text[0]) + text[1..];
-    static string SizeWord(DiscoverFit fit) => fit.Variant is { } v ? ModelsPage.Size(v.Bytes) : "";
+    static string SizeWord(DiscoverFit fit) => fit.Variant != null ? ModelsPage.Size(fit.Bytes) : "";
     string AboutLine(DiscoverModel m, bool licence = false) => string.Join(", ", new[] { MakerName(m.Maker), Discover.WeightBeside(m), Discover.Age(m.Created, DateTimeOffset.UtcNow), licence ? Plain(Discover.Licence(m.License)) : "" }.Where(x => x.Length > 0));
     /// <summary>"Reads images and calls tools. DeepSWE 74.1 from Meta."</summary>
     string ResultLine(DiscoverModel m)
@@ -269,7 +270,7 @@ internal sealed partial class Interactive
         {
             var now = FitHere(m, r.Variant); var open = differs ? FitHere(m, r.Variant, alone: true) : now; string tag = LowerFirst(r.Tag), here = LowerFirst(now.Here);
             string Tagged() => (tag.Length == 0 ? "" : Term.Paint(r.Tag == BuildRow.BestAlone ? Term.Accent : r.Tag.StartsWith("Best", StringComparison.Ordinal) || r.Tag.StartsWith("Closest", StringComparison.Ordinal) ? Term.Bold : Term.Dim, tag)) + (here.Length == 0 ? "" : (tag.Length > 0 ? Dim(", ") : "") + Term.Paint(Term.Green, here));
-            return (Name: Cut(Plain(Discover.BuildName(r.Variant)), 16), Size: ModelsPage.Size(r.Variant.Bytes), Now: now, Open: open, Tag: Tagged(), Marked: r.Variant.Name == marked);
+            return (Name: Cut(Plain(Discover.BuildName(r.Variant)), 16), Size: ModelsPage.Size(now.Bytes), Now: now, Open: open, Tag: Tagged(), Marked: r.Variant.Name == marked);
         }).ToArray();
         string Word(DiscoverFit fit, bool tight) => tight ? ShortWord(fit) : fit.Place == DiscoverPlace.NeedsEngine ? ShortWord(fit) : LowerFirst(fit.Word.Text);
         int name = cells.Max(c => Columns(c.Name)), size = cells.Max(c => Columns(c.Size)), tags = cells.Max(c => Columns(c.Tag));

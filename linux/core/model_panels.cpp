@@ -33,12 +33,13 @@ News files_news(const std::vector<Job>& jobs) {
 std::string Held::text() const { return std::to_string(models) + (models == 1 ? " model" : " models") + (models ? " · " + gb_text(bytes) : ""); }
 
 Held held(const std::vector<LocalModel>& models, const std::set<std::string>& companions, const fs::path& folder) {
-    Held sum;
+    std::vector<const LocalModel*> own;
     for (const LocalModel& model : models) {
-        if (companions.count(model.path) || (!folder.empty() && !in_folder(model, folder))) continue;
-        sum.models++;
-        sum.bytes += static_cast<double>(model.bytes);
+        if (!companions.count(model.path) && (folder.empty() || in_folder(model, folder))) own.push_back(&model);
     }
+    Held sum;
+    sum.models = static_cast<decltype(sum.models)>(own.size());
+    sum.bytes = static_cast<double>(together(own));
     return sum;
 }
 
@@ -56,7 +57,7 @@ double free_bytes(const fs::path& folder) {
 std::vector<double> runnable_sizes(const std::vector<LocalModel>& models, const std::set<std::string>& companions) {
     std::vector<double> sizes;
     for (const LocalModel& model : models) {
-        if (model.startable() && !companions.count(model.path)) sizes.push_back(static_cast<double>(model.bytes));
+        if (model.startable() && !companions.count(model.path)) sizes.push_back(static_cast<double>(model.on_disk()));
     }
     return sizes;
 }

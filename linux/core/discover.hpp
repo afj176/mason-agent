@@ -90,7 +90,7 @@ struct Fit {
     std::optional<HubBuild> build;
     int room = 0;
     double need_gib = 0;
-    /// All of the download: the build and the file for its images.
+    /// The size shown: all of the download, the build and the file for its images; for a build that is here, what is on the disk.
     double bytes = 0;
     /// "In use" or "On this computer" when a file of the model is here, else empty.
     std::string here;

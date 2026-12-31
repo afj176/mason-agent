@@ -119,6 +119,20 @@ void test_pages_fits() {
     listed.build->builds = {discover_build("Q4_K_M", 15), discover_build("Q8_0", 15)};
     CHECK(discover::with_files(listed, {&here}).build->builds.size() == 2 && !discover::with_files(none, {}).build);
 
+    // An older file of a build that has been replaced since, here in parts: it stands for the newer one, in its place.
+    LocalModel older = here;
+    older.name = "Nova-30B-UD-IQ1_S-00001-of-00002";
+    older.path = "/m/UD-IQ1_S/" + older.name + ".gguf";
+    older.bytes = static_cast<int64_t>(20 * kGiB);
+    HubBuild newer{"UD-IQ1_S/" + older.name + ".gguf", static_cast<int64_t>(21 * kGiB), "a"};
+    newer.parts = {{newer.file, static_cast<int64_t>(10 * kGiB), "a"}, {"UD-IQ1_S/Nova-30B-UD-IQ1_S-00002-of-00002.gguf", static_cast<int64_t>(11 * kGiB), "b"}};
+    listed.build->builds = {discover_build("Q8_0", 28), newer, discover_build("Q2_K", 20.5)};
+    const std::vector<HubBuild> stands = discover::runnable(discover::with_files(listed, {&older}).build);
+    CHECK(stands.size() == 3 && discover::build_name(stands[0]) == "IQ1_S" && stands[0].bytes == older.bytes && discover::build_name(stands[1]) == "Q2_K");
+    listed.build->builds = {{"a/model.gguf", static_cast<int64_t>(15 * kGiB), "a"}, {"b/model.gguf", static_cast<int64_t>(28 * kGiB), "b"}};
+    older.path = "/m/model.gguf";
+    CHECK(discover::with_files(listed, {&older}).build->builds.size() == 3);
+
     // A list with something missing is read again after an hour, one from an earlier Mason at once.
     discover::Day day;
     const std::time_t now = day.at = discover_now();

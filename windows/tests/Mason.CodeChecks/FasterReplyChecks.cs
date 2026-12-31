@@ -17,7 +17,7 @@ static class FasterReplyChecks
         while (folder != null && !File.Exists(Path.Combine(folder, "shared", "tests", "faster-replies.json"))) folder = Path.GetDirectoryName(folder);
         using var shared = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder ?? throw new FileNotFoundException("shared/tests/faster-replies.json"), "shared", "tests", "faster-replies.json")));
         var set = new[] { Kinds, Experts }.ToDictionary(v => v, Environment.GetEnvironmentVariable); foreach (var v in set.Keys) Environment.SetEnvironmentVariable(v, null);
-        try { Words(shared.RootElement, check); Files(shared.RootElement, check); Places(shared.RootElement, check); await Asked(root, check); await Started(root, check); }
+        try { Words(shared.RootElement, check); Files(shared.RootElement, check); Places(shared.RootElement, check); await Asked(root, check); await StartedAfresh(root, check); }
         finally { foreach (var (name, value) in set) Environment.SetEnvironmentVariable(name, value); }
     }
 
@@ -104,6 +104,14 @@ static class FasterReplyChecks
         Environment.SetEnvironmentVariable(Kinds, "none"); check(EngineOptions.Of(server) == new EngineOptions(false, false, false, true), "someone who chose the kinds for the engine gets those"); Environment.SetEnvironmentVariable(Kinds, null);
         Environment.SetEnvironmentVariable(Experts, "3"); check(EngineOptions.Of(server) == new EngineOptions(false, true, true, false), "and the same for the experts"); Environment.SetEnvironmentVariable(Experts, null);
         check(await EngineOptions.Ask(Path.Combine(root, "gone.exe"), default) == EngineOptions.None, "no build, nothing to tell it");
+    }
+
+    /// <summary>With a data folder of its own: what an earlier run on this computer recorded would count along.</summary>
+    static async Task StartedAfresh(string root, Action<bool, string> check)
+    {
+        var home = Environment.GetEnvironmentVariable("MASON_DATA_HOME");
+        Environment.SetEnvironmentVariable("MASON_DATA_HOME", Directory.CreateDirectory(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N"))).FullName);
+        try { await Started(root, check); } finally { Environment.SetEnvironmentVariable("MASON_DATA_HOME", home); }
     }
 
     static async Task Started(string root, Action<bool, string> check)

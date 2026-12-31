@@ -223,6 +223,15 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(Discover.mine(m, other)?.file, "Nova-30B-Q3_K_M.gguf"); XCTAssertEqual(m.bytes(Discover.mine(m, other)!), 7_000_000_000, "a file from elsewhere keeps its own size")
         XCTAssertNil(Discover.mine(m, own, quant: "Q8_0")); XCTAssertNil(Discover.mine(m, sharp, underGb: 15)); XCTAssertNotNil(Discover.mine(m, own, quant: "q4_k_m", underGb: 15))
 
+        // A build that is here is as large as what is on the disk; one that isn't is as large as its download.
+        var whole = own; whole.reader = "/m/mmproj-F16.gguf"; whole.readerBytes = 500_000_000
+        var seeing = m; seeing.build = HubRepository(id: m.build!.id, revision: "", license: "", gated: false, builds: [small, large, build("mmproj-F16", 1)], task: "image-text-to-text")
+        XCTAssertGreaterThan(seeing.bytes(small), small.bytes)
+        for one in [own, whole] { XCTAssertEqual(DiscoverHere(memory: memory, files: [one]).hit(seeing, build: small).fit.bytes, one.onDisk) }
+        XCTAssertEqual(DiscoverHere(memory: memory, files: [own]).hit(seeing, build: large).fit.bytes, seeing.bytes(large))
+        let between = (Double(own.onDisk) + 250_000_000) / 1_073_741_824
+        XCTAssertNotNil(Discover.mine(m, own, underGb: between)); XCTAssertNil(Discover.mine(m, whole, underGb: between))
+
         let best = DiscoverHere(memory: memory).hit(m).fit.build!
         for one in [other, best == small ? sharp : own] {
             let here = DiscoverHere(memory: memory, files: [one]), hit = here.hit(m)

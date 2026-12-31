@@ -125,6 +125,17 @@ final class ModelPagesTests: XCTestCase {
         XCTAssertEqual(DiscoverHere(memory: reading(24), files: [file]).hit(none).fit.here, "On this computer")
         XCTAssertEqual(Discover.withFiles(nova([a, build("Q8_0", 28)]), [file]).build?.builds.count, 2)
         XCTAssertNil(Discover.withFiles(DiscoverModel("n/Nova-30B"), []).build)
+
+        // An older file of a build that has been replaced since, here in parts: it stands for the newer one, in its place.
+        func gib(_ size: Double) -> Int64 { Int64(size * ModelMemory.gib) }
+        let name = "Nova-30B-UD-IQ1_S-00001-of-00002"
+        let older = LocalModel(name: name, path: "/m/UD-IQ1_S/\(name).gguf", bytes: gib(20), source: "")
+        let newer = HubBuild(file: "UD-IQ1_S/\(name).gguf", bytes: gib(21), sha256: "a", parts: [HubBuild(file: "UD-IQ1_S/\(name).gguf", bytes: gib(10), sha256: "a"),
+                                                                                                 HubBuild(file: "UD-IQ1_S/Nova-30B-UD-IQ1_S-00002-of-00002.gguf", bytes: gib(11), sha256: "b")])
+        let stands = Discover.runnable(Discover.withFiles(nova([build("Q8_0", 28), newer, build("Q2_K", 20.5)]), [older]).build)
+        XCTAssertEqual(stands.map(Discover.buildName), ["IQ1_S", "Q2_K", "Q8_0"]); XCTAssertEqual(stands.first?.bytes, older.bytes)
+        let alike = nova([HubBuild(file: "a/model.gguf", bytes: gib(15), sha256: "a"), HubBuild(file: "b/model.gguf", bytes: gib(28), sha256: "b")])
+        XCTAssertEqual(Discover.withFiles(alike, [LocalModel(name: "model", path: "/m/model.gguf", bytes: gib(20), source: "")]).build?.builds.count, 3, "of several builds with one file name none is replaced")
     }
 
     func testAListWithSomethingMissingIsReadAgainSooner() {

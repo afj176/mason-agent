@@ -180,7 +180,7 @@ public struct DiscoverBuilds: Equatable {
         public var chosen: Bool
         public var id: String { step.build.file }
         public var name: String { Discover.buildName(step.build) }
-        /// What it downloads, with its picture reader.
+        /// What it downloads, with its picture reader; for a build that is here, what is on the disk.
         public var size: String { ModelsWords.gb(fit.bytes) }
         /// "Best fit"; with two columns, where nothing stands behind them, what is here takes the place of no tag.
         public var tag: String { step.label.isEmpty && open != nil ? fit.here : step.label }

@@ -257,6 +257,12 @@ void test_discover_rules() {
     const auto small = discover::mine(two, here("Nova-30B-Q2_K.gguf", 10)), other = discover::mine(two, here("Nova-30B-Q3_K_M.gguf", 14));
     CHECK(small && small->file == two.build->builds[0].file && other && other->file == "Nova-30B-Q3_K_M.gguf" && discover::bytes_of(*two.build, *other) == static_cast<double>(gib(14)));
     CHECK(!discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") && !discover::mine(two, here("Nova-30B-Q4_K_M.gguf", 20), "", 15.0) && discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15.0));
+    // What counts for a file here is what it takes on the disk, with the image reader that is here, not the download.
+    LocalModel seeing = here("Nova-30B-Q2_K.gguf", 10);
+    CHECK(discover::mine(two, seeing, "", 10.5));
+    seeing.reader = "/m/mmproj-F16.gguf";
+    seeing.reader_bytes = gib(1);
+    CHECK(!discover::mine(two, seeing, "", 10.5) && discover::mine(two, seeing, "", 11.5));
     // Of two files here the best fit is meant, not the first by name, unless that one runs.
     const LocalModel low = here("Nova-30B-Q2_K.gguf", 10), good = here("Nova-30B-Q4_K_M.gguf", 20);
     const auto among = [&](const std::vector<const LocalModel*>& files, bool runs, const std::string& quant = "", std::optional<double> under = std::nullopt) {

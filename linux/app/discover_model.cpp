@@ -71,7 +71,7 @@ Gtk::Box* build_list(DiscoverState& state, const discover::Model& model, const s
     }
     for (const discover::BuildRow& one : rows) {
         const discover::Fit fit = state.fit(model, &one.build, nullptr, false, shown);
-        const std::string name = discover::build_name(one.build), size = models_view::gb_text(discover::bytes_of(*model.build, one.build));
+        const std::string name = discover::build_name(one.build), size = models_view::gb_text(fit.bytes);
         const bool on = one.build.file == chosen;
         auto* line = row(gap);
         line->append(*round_mark(on));

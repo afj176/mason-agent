@@ -496,7 +496,11 @@ Model with_files(Model model, const std::vector<const LocalModel*>& files) {
     }
     if (own.empty()) return model;
     if (!model.build) model.build.emplace();
-    std::erase_if(model.build->builds, [&](const HubBuild& other) { return std::any_of(own.begin(), own.end(), [&](const HubBuild& build) { return build.file == other.file; }); });
+    // The file that is here stands for a newer one of the same name, whatever folder that is in. Where several builds have one name it can't be told which.
+    const auto name = [](const HubBuild& build) { return to_lower(fs::path(build.file).filename().string()); };
+    std::map<std::string, int> names;
+    for (const HubBuild& other : model.build->builds) names[name(other)]++;
+    std::erase_if(model.build->builds, [&](const HubBuild& other) { return names[name(other)] == 1 && std::any_of(own.begin(), own.end(), [&](const HubBuild& build) { return name(build) == name(other); }); });
     std::move(own.begin(), own.end(), std::back_inserter(model.build->builds));
     return model;
 }
@@ -566,8 +570,10 @@ std::optional<HubBuild> mine(const Model& model, const LocalModel& file, const s
     for (const HubBuild& build : repository_of(model).builds) {
         if (build.bytes == file.bytes && to_lower(fs::path(build.files().front().file).filename().string()) == to_lower(name)) own = build;
     }
+    // All of its parts are here, under the name of the first one.
+    if (own.parts.empty() && models_view::split_part(own)) own.parts = {own};
     if (!quant.empty() && to_lower(discover::quant(own.file)) != to_lower(quant)) return std::nullopt;
-    if (under_gb && bytes_of(repository_of(model), own) / kGiB > *under_gb) return std::nullopt;
+    if (under_gb && static_cast<double>(file.on_disk()) / kGiB > *under_gb) return std::nullopt;
     return own;
 }
 std::optional<HubBuild> mine(const Model& model, const std::vector<const LocalModel*>& files, bool runs, const Pc& pc, const Known& known, const std::string& quant, const std::optional<double>& under_gb) {

@@ -22,7 +22,7 @@ extension CLI {
                                  record: ModelRecords.record(ModelRecords.key(file: file.path), home: home),
                                  graphics: Gpu.read().adapters.first?.name ?? "", packs: !file.transformers)
             card.open = LeastUsed.open(card.memory, stopping: [file.path], home: home)
-            let facts = [ModelPrecision.label(file), ModelsWords.gb(file.bytes), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
+            let facts = [ModelPrecision.label(file), ModelsWords.gb(file.onDisk), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, card.name) + Term.paint(Term.dim, "  " + facts))
             let marks = AbilityMarks.of(ModelAbilities.fromFile(file, home: home))
             Term.line("  " + marks.map { Term.paint($0.has ? Term.green : Term.dim, $0.has ? "✓ " : "✕ ") + $0.text }.joined(separator: "   "))
@@ -137,7 +137,7 @@ extension CLI {
             // A file Mason can't run has no speed to show, as it has no context that fits.
             let speed = model.cannotRun == nil ? ModelRecords.speedCell(records[ModelRecords.key(file: model.path)]) : ContextFit.none.text
             let name = Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, column(model.name, 40))
-            Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(speed, 14)) + ModelsWords.gb(model.bytes) + Term.paint(Term.green, state))
+            Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(speed, 14)) + ModelsWords.gb(model.onDisk) + Term.paint(Term.green, state))
             if let why = model.cannotRun { Term.line(Term.paint(Term.dim, "        " + why)) }
             else if !model.transformers, let why = RuntimeGate.check(model, runtime: runtime).text { Term.line(Term.paint(Term.yellow, "        " + why)) }
         }
@@ -151,7 +151,7 @@ extension CLI {
                                  update: Preferences.load().llamaServer == nil ? status.available?.tag : nil)
         let coming = getting.flatMap { $0.isRunning ? $0.progress : nil }.map { [DownloadJob(.running(fraction: $0.fraction), received: $0.received, total: $0.total)] } ?? []
         let runs = listed.filter { $0.role != .projector && $0.cannotRun == nil }
-        let disk = ModelPanels.disk(free: ModelLibrary.freeSpace(ModelLibrary.downloadFolder), coming: DownloadJob.coming(coming), models: runs.map(\.bytes))
+        let disk = ModelPanels.disk(free: ModelLibrary.freeSpace(ModelLibrary.downloadFolder), coming: DownloadJob.coming(coming), models: runs.map(\.onDisk))
         let feet = ModelPanels.foot(LibraryFolder.list(listed, places: .load(home: home)), disk: disk, engine: engine)
         let wide = feet.map(\.text.count).max() ?? 0
         Term.line()

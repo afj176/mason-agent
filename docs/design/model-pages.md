@@ -25,8 +25,12 @@ each build, smallest first: a round mark, the build's name, a tag, its size and 
   computer, stands among them in its place without a tag. **Show all 16 builds** opens the rest in place, and **Show
   fewer** closes it. With nothing that fits, "Best fit" reads "Closest fit".
 - **Picking never moves a row.** The ladder goes round the best fit, not round what was picked.
-- A build that is here but isn't in the repository (any more) is in the list too, once. What is here is judged with the card's own
+- A build that is here but isn't in the repository (any more) is in the list too, once. When the repository has a newer file of the same
+  name, the one that is here stands in its place. What is here is judged with the card's own
   figures, so both pages say the same.
+- **The size** of a build that is here is what it takes on this computer's disk: its file, and the image reader when that is here too. In use, Discover,
+  Files and the terminal all show this one number. A build that isn't here shows its whole download. In the totals of Files an image reader
+  that two builds share counts once.
 - Until a build is picked, the one that is here is chosen: the one that is running, or of several here the best fit among them.
 - A repository of builds that was asked for by its name or link shows its own builds, not those most people get.
 - **What fits** is "256K context", or in amber "Slower", or in red "Too big". A build that is here says so at the end of its row

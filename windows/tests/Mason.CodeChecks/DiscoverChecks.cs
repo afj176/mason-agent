@@ -111,6 +111,11 @@ internal static class DiscoverChecks
         check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10)) == two.Build!.Variants[0], "the build that is here is the one shown");
         check(Discover.Mine(two, Here("Nova-30B-Q3_K_M.gguf", 14)) is { Name: "Nova-30B-Q3_K_M.gguf" } other && other.Bytes == (long)(14 * ModelsPage.GiB), "a file from elsewhere keeps its own size");
         check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") == null && Discover.Mine(two, Here("Nova-30B-Q4_K_M.gguf", 20), "", 15) == null && Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15) != null, "a file that isn't what was asked for steps aside");
+        // A build that is here is as large as what is on the disk; one that isn't is as large as its download.
+        var seeing = two with { Build = two.Build! with { Variants = [two.Build!.Variants[0] with { Files = [.. two.Build!.Variants[0].Files, new("mmproj-F16.gguf", (long)ModelsPage.GiB, "", true)] }] } };
+        LocalModel bare = Here("Nova-30B-Q2_K.gguf", 10), whole = bare with { ImageReader = @"C:\m\mmproj-F16.gguf", ImageReaderBytes = (long)ModelsPage.GiB }; var fresh = Discover.Fit(seeing, pc);
+        check(fresh.Bytes == (long)(11 * ModelsPage.GiB) && (fresh with { OnDisk = bare.OnDisk }).Bytes == bare.Bytes && (fresh with { OnDisk = whole.OnDisk }).Bytes == fresh.Bytes, "a build that is here has its size on the disk");
+        check(Discover.Mine(seeing, bare, underGb: 10.5) == seeing.Build!.Variants[0] && Discover.Mine(seeing, whole, underGb: 10.5) == null, "a file here is under a size by what it takes on the disk");
         LocalModel[] pair = [Here("Nova-30B-Q2_K.gguf", 10), Here("Nova-30B-Q4_K_M.gguf", 20)]; var among = Discover.Fit(two, pc).Variant;
         check(among == two.Build!.Variants[1] && Discover.Mine(two, pair, false, pc) == among && Discover.Mine(two, [pair[1], pair[0]], false, pc) == among && Discover.Mine(two, pair, true, pc) == two.Build!.Variants[0], "of two files here the best fit is meant, not the first by name, unless one is running");
         check(Discover.Mine(two, pair, false, pc, quant: "Q2_K") == two.Build!.Variants[0] && Discover.Mine(two, pair, true, pc, underGb: 5) == null && Discover.Mine(two, [], false, pc) == null, "of two files here the one that was asked for is meant");

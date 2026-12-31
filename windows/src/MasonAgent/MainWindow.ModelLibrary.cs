@@ -311,9 +311,11 @@ public sealed partial class MainWindow
     async Task DeleteModel(LocalModel m)
     {
         if (LoadedModel(m) != null || modelServing.Starting?.Model.Path == m.Path) { await Notice("Delete model", "Unload " + ModelsPage.Name(m) + " first."); return; }
-        if (!await ConfirmRecycle(ModelsPage.Name(m), ModelsPage.Size(m.Bytes))) return;
+        // The image reader goes only when all of the download's folder does; other builds may use it.
+        var own = FilesToDelete(m); bool reader = m.ImageReaderBytes > 0 && own.Any(f => Under(m.ImageReader, f));
+        if (!await ConfirmRecycle(ModelsPage.Name(m), ModelsPage.Size(reader ? m.OnDisk : m.Bytes))) return;
         // In a Hugging Face cache the name is a link: the stored file behind it goes too, or nothing is freed.
-        var files = ModelDiscovery.WithStored(FilesToDelete(m));
+        var files = ModelDiscovery.WithStored(own);
         try
         {
             await Task.Run(() =>

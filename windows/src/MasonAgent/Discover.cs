@@ -82,6 +82,10 @@ public sealed record DiscoverFit(DiscoverPlace Place, HubVariant? Variant, int? 
 {
     /// <summary>"In use" or "On this computer" when a file of the model is here, else empty.</summary>
     public string Here { get; init; } = "";
+    /// <summary>What the file that is here takes on the disk, with the image reader that is here with it.</summary>
+    public long? OnDisk { get; init; }
+    /// <summary>The size shown: what is on the disk for a build that is here, else all of the download.</summary>
+    public long Bytes => OnDisk ?? Variant?.Bytes ?? 0;
     /// <summary>What it needs is still being worked out, so nothing is said about it yet.</summary>
     public bool Checking { get; init; }
     /// <summary>It fits with no room to spare (the card's "Just fits").</summary>
@@ -212,7 +216,7 @@ public static partial class Discover
         var all = made.ToArray();
         return (all.FirstOrDefault(b => !b.Gated && PlainCopy(b.Id, model)).Id ?? all.FirstOrDefault(b => !b.Gated).Id) ?? all.FirstOrDefault().Id;
     }
-    public static HubVariant[] Runnable(HubRepository? build) => build == null ? [] : ModelsPage.DiscoverRows(build.Variants, true).Select(r => r.Variant).Where(ModelsPage.RunsAlone).OrderBy(v => v.Bytes).ToArray();
+    public static HubVariant[] Runnable(HubRepository? build) => build == null ? [] : ModelsPage.DiscoverRows(build.Variants, true).Select(r => r.Variant).Where(ModelsPage.RunsAlone).OrderBy(v => v.WeightBytes).ToArray();
     /// <summary>Only files that hold the whole model: less than 0.7 bits for each parameter is a helper or an add-on lying beside it.</summary>
     public static HubRepository? Whole(HubRepository? build, long parameters)
     {
@@ -233,7 +237,7 @@ public static partial class Discover
     /// one that is best with nothing else open, that takes the place of its neighbour.</summary>
     public static (string Label, HubVariant Variant)[] Ladder(HubVariant[] builds, HubVariant best, bool fits, HubVariant? alone = null)
     {
-        var sorted = builds.OrderBy(v => v.Bytes).ToArray(); int at = Array.FindIndex(sorted, v => v.Name == best.Name);
+        var sorted = builds.OrderBy(v => v.WeightBytes).ToArray(); int at = Array.FindIndex(sorted, v => v.Name == best.Name);
         if (alone != null && alone.Name != best.Name && at >= 0 && Array.FindIndex(sorted, v => v.Name == alone.Name) is >= 0 and var other)
         {
             var around = new List<(string Label, HubVariant Variant)> { (fits ? BuildRow.BestNow : "Closest fit now", best), (BuildRow.BestAlone, alone) };
@@ -244,7 +248,7 @@ public static partial class Discover
         }
         if (at < 0) return [(fits ? "Best fit" : "Closest fit", best)];
         var steps = new List<(string, HubVariant)>();
-        var below = sorted[..at]; var above = sorted[(at + 1)..].Where(v => v.Bytes > best.Bytes && !FullPrecision(v)).ToArray();
+        var below = sorted[..at]; var above = sorted[(at + 1)..].Where(v => v.WeightBytes > best.WeightBytes && !FullPrecision(v)).ToArray();
         if (below.Length > 0) steps.Add(("Smallest", below[0]));
         if (below.Length > 1) steps.Add(("Smaller", below[^1]));
         steps.Add((fits ? "Best fit" : "Closest fit", best));
@@ -258,7 +262,7 @@ public static partial class Discover
     public static BuildRow[] Rows(HubVariant[] builds, HubVariant? best, bool fits, HubVariant? alone, Func<HubVariant, bool> also, bool all)
     {
         var tags = best == null ? [] : Ladder(builds, best, fits, alone); string Tag(HubVariant v) => tags.FirstOrDefault(t => t.Variant.Name == v.Name).Label ?? "";
-        return builds.Where(v => all || Tag(v).Length > 0 || also(v)).OrderBy(v => v.Bytes).Select(v => new BuildRow(v, Tag(v))).ToArray();
+        return builds.Where(v => all || Tag(v).Length > 0 || also(v)).OrderBy(v => v.WeightBytes).Select(v => new BuildRow(v, Tag(v))).ToArray();
     }
     /// <summary>"From Unsloth. Worked out by your engine, nothing downloaded."</summary>
     public static string HowKnown(string maker, ModelMemoryProfile? known, bool reading) => $"From {maker}. " + (known?.Exact != null ? "Worked out by your engine, nothing downloaded."
@@ -280,7 +284,7 @@ public static partial class Discover
     /// graphics; then room to spare beats just fitting; then the most context up to a long session; then the sharpest. Null when none fits. Full
     /// precision is only taken when there is nothing else.</summary>
     static HubVariant? Best(HubVariant[] builds, Func<HubVariant, DiscoverFit> judge) => builds.Where(v => !ModelsPage.BelowPickFloor(v)).Select(v => (Build: v, Fit: judge(v))).Where(v => v.Fit.Wholly)
-        .OrderByDescending(v => !Coarse(v.Build) && v.Fit.Enough).ThenBy(v => v.Fit.Tight).ThenByDescending(v => Math.Min(LongSession(), v.Fit.Room ?? 0)).ThenBy(v => FullPrecision(v.Build)).ThenByDescending(v => v.Build.Bytes).Select(v => v.Build).FirstOrDefault();
+        .OrderByDescending(v => !Coarse(v.Build) && v.Fit.Enough).ThenBy(v => v.Fit.Tight).ThenByDescending(v => Math.Min(LongSession(), v.Fit.Room ?? 0)).ThenBy(v => FullPrecision(v.Build)).ThenByDescending(v => v.Build.WeightBytes).Select(v => v.Build).FirstOrDefault();
     /// <summary>How the model's best build sits on this computer. <paramref name="known"/> gives what a build needs from the
     /// header of a file with the same shape; without it the estimate from the size is used.</summary>
     public static DiscoverFit Fit(DiscoverModel m, DiscoverPc pc, string quant = "", Func<string, bool?>? loads = null, string here = "", Func<DiscoverModel, HubVariant, ModelMemoryProfile?>? known = null, double? underGb = null)
@@ -328,7 +332,10 @@ public static partial class Discover
     public static DiscoverModel WithFiles(DiscoverModel m, IEnumerable<LocalModel> files)
     {
         var own = files.Where(f => f.Format == "GGUF" && f.Launchable).Select(f => Mine(m, f)!).Where(v => m.Build?.Variants.Contains(v) != true).DistinctBy(v => v.Name).ToArray(); if (own.Length == 0) return m;
-        var repo = m.Build ?? new HubRepository("", "", "", false, []); return m with { Build = repo with { Variants = [.. repo.Variants.Where(v => !own.Any(o => o.Name == v.Name)), .. own] } };
+        // The file that is here stands for a newer one of the same name, whatever folder that is in. Where several builds have one name it can't be told which.
+        static string File(HubVariant v) => Path.GetFileName(v.Weights is { Length: > 0 } w ? w[0].Path : v.Name).ToLowerInvariant();
+        var repo = m.Build ?? new HubRepository("", "", "", false, []); var newer = repo.Variants.GroupBy(File).Where(g => g.Count() == 1 && own.Any(o => File(o) == g.Key)).Select(g => g.Single()).ToArray();
+        return m with { Build = repo with { Variants = [.. repo.Variants.Except(newer), .. own] } };
     }
     /// <summary>A file on this computer is this model: the same name, or the very file of its build.</summary>
     public static bool IsFile(DiscoverModel m, LocalModel file)
@@ -343,7 +350,7 @@ public static partial class Discover
         string name = Path.GetFileName(file.Path);
         var v = m.Build?.Variants.FirstOrDefault(b => b.Weights is { Length: > 0 } w && Path.GetFileName(w[0].Path).Equals(name, StringComparison.OrdinalIgnoreCase) && w.Sum(f => f.Size) == file.Bytes)
             ?? new HubVariant(name, "GGUF", [new(name, file.Bytes, "", true)], "");
-        return quant.Length > 0 && !QuickSetup.Quant(v.Name).Equals(quant, StringComparison.OrdinalIgnoreCase) || underGb is { } gb && v.Bytes / ModelsPage.GiB > gb ? null : v;
+        return quant.Length > 0 && !QuickSetup.Quant(v.Name).Equals(quant, StringComparison.OrdinalIgnoreCase) || underGb is { } gb && file.OnDisk / ModelsPage.GiB > gb ? null : v;
     }
     /// <summary>Which of the files here is meant when no build was named: the first when it <paramref name="runs"/>, else the best fit among
     /// them. Null when none is what was asked for.</summary>
@@ -500,7 +507,7 @@ public static partial class Discover
     public static string[] Misses(DiscoverModel m, DiscoverFit fit, DiscoverAsk ask, string codingKey, DateTimeOffset now)
     {
         var misses = new List<string>();
-        if (ask.UnderGb is { } gb && fit.Variant is { } v && v.Bytes / ModelsPage.GiB > gb) misses.Add(ModelsPage.Size(v.Bytes) + ", over your " + gb.ToString("0.#", CultureInfo.InvariantCulture) + " GB");
+        if (ask.UnderGb is { } gb && fit.Variant != null && fit.Bytes / ModelsPage.GiB > gb) misses.Add(ModelsPage.Size(fit.Bytes) + ", over your " + gb.ToString("0.#", CultureInfo.InvariantCulture) + " GB");
         if (ask.Context is { } room && (m.Context ?? 0) < room) misses.Add(m.Context is > 0 and var most ? "Holds up to " + ContextSizes.Label((int)Math.Min(int.MaxValue, most)) : "Doesn’t say its context");
         if (ask.Images && m.Images != true) misses.Add("Can’t read images");
         if (ask.Audio && m.Audio != true) misses.Add("Can’t hear audio");
@@ -524,7 +531,7 @@ public static partial class Discover
         DiscoverOrder.Trending => all.OrderByDescending(x => x.Model.Trending).ThenByDescending(x => x.Model.Downloads),
         DiscoverOrder.Newest => all.OrderByDescending(x => x.Model.Created ?? DateTimeOffset.MinValue),
         DiscoverOrder.MostDownloaded => all.OrderByDescending(x => x.Model.Downloads),
-        DiscoverOrder.Smallest => all.OrderBy(x => x.Fit.Variant?.Bytes ?? long.MaxValue),
+        DiscoverOrder.Smallest => all.OrderBy(x => x.Fit.Variant == null ? long.MaxValue : x.Fit.Bytes),
         _ => all.OrderByDescending(x => Found(x.Model.Id, words)).ThenByDescending(x => x.Fit.Wholly).ThenByDescending(x => words.Length == 0 || !IsBuildName(x.Model.Id))
             .ThenByDescending(x => x.Fit.Enough || words.Length > 0 && x.Model.Context < ContextSizes.CodingFloor())
             .ThenByDescending(x => Score(x.Model, codingKey)?.Value ?? -1).ThenByDescending(x => x.Model.Trending).ThenByDescending(x => x.Model.Downloads)
@@ -534,7 +541,7 @@ public static partial class Discover
     public static DiscoverHit[] Spotlight(IEnumerable<DiscoverHit> day) => day.Where(h => (h.Fit.Enough || h.Fit.Checking) && h.Fit.Here.Length == 0).OrderByDescending(h => h.Model.Trending).Take(5).ToArray();
     public static DiscoverHit[] Trending(IEnumerable<DiscoverHit> day, int most) => day.OrderByDescending(h => h.Model.Trending).Take(most).ToArray();
     public static DiscoverHit[] BestAtCoding(IEnumerable<DiscoverHit> day, string key) => day.Where(h => h.Fit.Wholly && Score(h.Model, key) != null).OrderByDescending(h => Score(h.Model, key)!.Value).Take(5).ToArray();
-    public static DiscoverHit[] Small(IEnumerable<DiscoverHit> day) => day.Where(h => h.Fit is { Wholly: true, Variant: { } v } && v.Bytes / ModelsPage.GiB < SmallGb).OrderByDescending(h => h.Model.Trending).Take(4).ToArray();
+    public static DiscoverHit[] Small(IEnumerable<DiscoverHit> day) => day.Where(h => h.Fit is { Wholly: true, Variant: not null } && h.Fit.Bytes / ModelsPage.GiB < SmallGb).OrderByDescending(h => h.Model.Trending).Take(4).ToArray();
     public static string[] Makers(DiscoverDay day) => day.Models.GroupBy(m => m.Maker, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Sum(m => m.Trending)).Select(g => g.Key).Take(8).ToArray();
     public static string MakerName(DiscoverDay? day, string maker) => day != null && day.Makers.TryGetValue(maker, out var m) && m.Name.Length > 0 ? m.Name : maker;
     /// <summary>The ticks under the spotlight's fit: its coding score and what it can do.</summary>
@@ -551,10 +558,10 @@ public static partial class Discover
     /// <summary>Up to three others that fit and aren't of another class (over four times the size), each with one thing that differs.</summary>
     public static (DiscoverHit Hit, string Differs)[] Alike(DiscoverHit one, IEnumerable<DiscoverHit> day, DiscoverDay list)
     {
-        var found = new List<(DiscoverHit, string)>(); double size = one.Fit.Variant?.Bytes ?? 0; double own = Score(one.Model, list.CodingKey)?.Value ?? double.MaxValue;
+        var found = new List<(DiscoverHit, string)>(); double size = one.Fit.Bytes; double own = Score(one.Model, list.CodingKey)?.Value ?? double.MaxValue;
         foreach (var h in day.Where(h => h.Fit.Wholly && h.Model.Id != one.Model.Id).OrderByDescending(h => h.Model.Trending))
         {
-            double part = size > 0 ? h.Fit.Variant!.Bytes / size : 1; if (part > 4) continue;
+            double part = size > 0 ? h.Fit.Bytes / size : 1; if (part > 4) continue;
             string[] all =
             [
                 Score(h.Model, list.CodingKey) is { } s && s.Value > own ? "Scores higher on " + ScoreName(s, list) : "",
