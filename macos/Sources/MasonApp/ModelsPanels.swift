@@ -51,23 +51,12 @@ struct ModelsTabs: View {
             if showsGraphics {
                 // Left out when the tabs need the room.
                 ViewThatFits(in: .horizontal) {
-                    graphics
+                    GraphicsLine(page: page, state: model.discover, place: place)
                     Color.clear.frame(width: 0, height: 0)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-    }
-
-    @ViewBuilder var graphics: some View {
-        let name = DiscoverWords.graphics(page.graphics, page.memory)
-        HStack(spacing: 8) {
-            if !name.isEmpty {
-                Image(systemName: "cpu").font(.system(size: 14)).accessibilityHidden(true)
-                Text(name).font(.system(size: Size.ui)).lineLimit(1)
-            }
-        }
-        .foregroundStyle(Brand.muted)
     }
 
     func tab(_ name: String, _ at: ModelsPlace, _ news: ModelPanels.News = ModelPanels.News(), _ open: @escaping () -> Void) -> some View {
@@ -86,6 +75,133 @@ struct ModelsTabs: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(news.text.isEmpty ? name : name + ", " + news.text)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+extension AppModel {
+    /// "M4 Max, 21.4 of 36 GB free", when the model on the card would get another answer with nothing else open; else nil.
+    var cardFree: String? {
+        let page = modelsPage
+        var shown: ModelCard?
+        if let pick = page.hubPick { shown = hubCard(pick) } else if let item = cardModel { shown = card(item) }
+        guard let shown, shown.sizeView.aloneDiffers else { return nil }
+        let stopping = [shown.path, server?.modelPath].compactMap { $0 }
+        return page.memory.freeLine(page.graphics, stopping: stopping)
+    }
+}
+
+/// What stands on the right of the tabs: this Mac's graphics and, when other apps change the answer, how much of the memory is
+/// free (docs/design/model-pages.md, section 5). On Discover it opens what fits then.
+struct GraphicsLine: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
+    let place: ModelsPlace
+    @State private var open = false
+
+    var body: some View {
+        if place == .discover, model.discoverDiffers { chip } else { line }
+    }
+
+    @ViewBuilder var line: some View {
+        let freed = place == .card ? model.cardFree : nil
+        let words = freed ?? DiscoverWords.graphics(page.graphics, page.memory)
+        HStack(spacing: 8) {
+            if !words.isEmpty {
+                Image(systemName: "cpu").font(.system(size: 14)).accessibilityHidden(true)
+                Text(words).font(.system(size: Size.ui)).lineLimit(1)
+            }
+        }
+        .foregroundStyle(Brand.muted)
+    }
+
+    var chipWords: String {
+        let stopping = [model.server?.modelPath].compactMap { $0 }
+        guard model.discoverAlone, let room = model.discoverOpen else { return page.memory.freeLine(page.graphics, stopping: stopping) }
+        return DiscoverWords.alone + ", " + room.freeOnly(stopping: stopping)
+    }
+
+    var chip: some View {
+        let shape = RoundedRectangle(cornerRadius: 8), words = chipWords
+        return Button { open = true } label: {
+            HStack(spacing: 9) {
+                if model.discoverAlone { AloneRing() } else { Image(systemName: "cpu").font(.system(size: 14)) }
+                Text(words).font(.system(size: Size.ui).monospacedDigit()).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Brand.muted)
+            }
+            .foregroundStyle(Brand.ink)
+            .padding(.horizontal, 12).frame(height: 34)
+            .background(Brand.surface, in: shape)
+            .overlay(shape.strokeBorder(open ? Brand.accent : Brand.seam))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .help(DiscoverWords.showFits)
+        .accessibilityLabel(words + ". " + DiscoverWords.showFits)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            WhatFits(page: page, state: state) { open = false }.environmentObject(model)
+        }
+    }
+}
+
+/// "Show what fits": right now or with nothing else open, how many of the day's models fit in each, and what holds the memory.
+struct WhatFits: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
+    let close: () -> Void
+
+    var body: some View {
+        let memory = page.memory
+        let used: Double = memory.physical > 0 ? Double(memory.systemOthers) / Double(memory.physical) : 0
+        VStack(alignment: .leading, spacing: 12) {
+            Text(DiscoverWords.showFits).font(Brand.display(16, weight: .bold)).foregroundStyle(Brand.ink).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 8) {
+                choice(DiscoverWords.rightNow, memory, alone: false)
+                choice(DiscoverWords.withAlone, model.discoverOpen ?? memory, alone: true)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Text(memory.kind).foregroundStyle(Brand.ink)
+                    Spacer(minLength: 0)
+                    Text(memory.appsShare).foregroundStyle(Brand.muted)
+                }
+                SegmentBar(fraction: used, color: Brand.muted.opacity(0.6), height: 8)
+            }
+            .accessibilityElement(children: .combine)
+            Text(DiscoverWords.aloneNote).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: Size.ui))
+        .padding(.horizontal, 18).padding(.vertical, 17)
+        .frame(width: 428)
+    }
+
+    func choice(_ title: String, _ room: CardMemory, alone: Bool) -> some View {
+        let models = state.day?.models ?? [], on = model.discoverAlone == alone
+        let fits = Discover.fitting(models.map { model.discoverHit($0, alone: alone).fit })
+        let free = room.freeOnly(stopping: [model.server?.modelPath].compactMap { $0 }, kind: true)
+        let count = "\(fits) of \(models.count)", unit = models.count == 1 ? "model fits" : "models fit"
+        return Button { state.alone = alone; close() } label: {
+            HStack(spacing: 12) {
+                ChoiceMark(on: on)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink)
+                    Text(free).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                }
+                Spacer(minLength: 0)
+                if !models.isEmpty {
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text(count).font(Brand.display(18, weight: .bold)).foregroundStyle(Brand.ink)
+                        Text(unit).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                    }
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 11)
+            .discoverTile(chosen: on, fill: .clear, radius: 8)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(models.isEmpty ? "\(title). \(free)" : "\(title). \(free). \(count) \(unit)")
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }

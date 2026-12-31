@@ -36,11 +36,23 @@ public sealed record DiscoverModel
     public string Architecture { get; init; } = "";
     /// <summary>The repository its builds come from (section 3); null when there is no GGUF of it.</summary>
     public HubRepository? Build { get; init; }
+    /// <summary>Its builds couldn't be read, which is not the same as having none (docs/design/model-pages.md §2).</summary>
+    public bool Unread { get; init; }
+    /// <summary>Something else of it couldn't be read. It is asked for again the next time.</summary>
+    public bool Missed { get; init; }
     public string BuildMaker => Build is { } b && b.Id.Contains('/') ? b.Id[..b.Id.IndexOf('/')] : "";
 }
 public sealed record DiscoverMaker(string Name, string Picture);
 /// <summary>The day's list as read from Hugging Face.</summary>
-public sealed record DiscoverDay(DateTimeOffset At, DiscoverModel[] Models, Dictionary<string, DiscoverMaker> Makers, string CodingKey, string CodingName);
+public sealed record DiscoverDay(DateTimeOffset At, DiscoverModel[] Models, Dictionary<string, DiscoverMaker> Makers, string CodingKey, string CodingName)
+{
+    /// <summary>What it was read with: one kept by an earlier version is read again, since it took "couldn't read" for "there is none".</summary>
+    public int Facts { get; init; }
+    public const int CurrentFacts = 1;
+    /// <summary>What belongs together couldn't all be read, so the whole list is read again after an hour.</summary>
+    public bool Loose { get; init; }
+    public bool Old(DateTimeOffset now) => Facts != CurrentFacts || now - At > (Loose ? TimeSpan.FromHours(1) : DiscoverReader.Fresh) || now < At;
+}
 
 /// <summary>What someone asked for in the search box, read into filters (section 7).</summary>
 public sealed record DiscoverAsk
@@ -63,26 +75,45 @@ public sealed record DiscoverAsk
     public bool Empty => !AnyNeed && Name.Length == 0 && Repository.Length == 0 && Maker.Length == 0 && Quant.Length == 0;
 }
 public enum DiscoverOrder { BestMatch, Trending, Newest, MostDownloaded, Smallest }
-public enum DiscoverPlace { Graphics, Split, TooBig, NoBuild, NeedsAccess, NeedsEngine }
+public enum DiscoverPlace { Graphics, Split, TooBig, NoBuild, NeedsAccess, NeedsEngine, Unread }
 
 /// <summary>How a model sits on this computer now. <see cref="Room"/> is the context it is shown at.</summary>
 public sealed record DiscoverFit(DiscoverPlace Place, HubVariant? Variant, int? Room, double NeedGiB)
 {
     /// <summary>"In use" or "On this computer" when a file of the model is here, else empty.</summary>
     public string Here { get; init; } = "";
+    /// <summary>What it needs is still being worked out, so nothing is said about it yet.</summary>
+    public bool Checking { get; init; }
     /// <summary>It fits with no room to spare (the card's "Just fits").</summary>
     public bool Tight { get; init; }
     public bool Wholly => Place == DiscoverPlace.Graphics;
     public bool Enough => Wholly && Room >= ContextSizes.CodingFloor();
-    public (string Text, SizeTone Tone) Line => Here.Length > 0 ? (Here + (Here == "In use" && Room is { } used ? ", " + ContextSizes.Label(used) + " context" : ""), SizeTone.Good) : Place switch
+    public (string Text, SizeTone Tone) Line => Here.Length > 0 ? (Here + (Here == "In use" && Room is { } used ? ", " + ContextSizes.Label(used) + " context" : ""), SizeTone.Good) : Checking ? ("Checking the fit…", SizeTone.Plain) : Place switch
     {
         DiscoverPlace.Graphics => (ContextSizes.Label(Room ?? 0) + " context", SizeTone.Good),
         DiscoverPlace.Split => ("Slower: part in system memory", SizeTone.Warn),
         DiscoverPlace.TooBig => ("Too big, needs " + NeedGiB.ToString("0", CultureInfo.InvariantCulture) + " GB", SizeTone.Bad),
         DiscoverPlace.NeedsAccess => ("Needs access", SizeTone.Warn),
         DiscoverPlace.NeedsEngine => ("Needs a newer llama.cpp", SizeTone.Warn),
+        DiscoverPlace.Unread => ("Couldn’t read its builds", SizeTone.Plain),
         _ => ("No build to run yet", SizeTone.Plain)
     };
+    /// <summary>In the room of a row: "256K context", "Slower", "Too big". What is here is said beside it.</summary>
+    public (string Text, SizeTone Tone) Word => Place switch
+    {
+        _ when Checking => ("Checking…", SizeTone.Plain),
+        DiscoverPlace.Graphics => (ContextSizes.Label(Room ?? 0) + " context", SizeTone.Plain),
+        DiscoverPlace.Split => ("Slower", SizeTone.Warn),
+        DiscoverPlace.TooBig => ("Too big", SizeTone.Bad),
+        _ => Line
+    };
+    /// <summary>Another answer than <paramref name="other"/>: another build, another context, or it fits instead of not.</summary>
+    public bool Differs(DiscoverFit other) => Place != other.Place || Room != other.Room || Variant?.Name != other.Variant?.Name;
+}
+/// <summary>One line of the list builds are chosen from (docs/design/model-pages.md §1): the build and its tag, empty for one that is there because it was picked, is here or all are shown.</summary>
+public sealed record BuildRow(HubVariant Variant, string Tag)
+{
+    public const string BestFit = "Best fit", BestNow = "Best fit now", BestAlone = "Best alone";
 }
 /// <summary>This computer as Discover judges models: the memory there will be once the model in use has made room.
 /// <see cref="Room"/> is the reading the card uses.</summary>
@@ -139,11 +170,11 @@ public static partial class Discover
 
     /// <summary>What a repository was made from, as Hugging Face says.</summary>
     public sealed record Parent(string Relation, string[] Models);
-    static string Owner(string id) => id.Contains('/') ? id[..id.IndexOf('/')] : id;
+    public static string Owner(string id) => id.Contains('/') ? id[..id.IndexOf('/')] : id;
     static bool Named(string id, string[] words) => words.Length > 0 && words.All(w => Repo(id).Contains(w, StringComparison.OrdinalIgnoreCase));
-    /// <summary>The words name it or whoever made it.</summary>
     /// <summary>A repository of builds that names no original stands after the originals when a name was typed.</summary>
     static bool IsBuildName(string id) => Regex.IsMatch(id, "[-_.]gguf$", Any);
+    /// <summary>The words name it or whoever made it.</summary>
     static bool Found(string id, string[] words) => words.Length > 0 && words.All(w => id.Contains(w, StringComparison.OrdinalIgnoreCase));
     /// <summary>The model a repository belongs to. <paramref name="parent"/> reads another repository's parent (null when it can't be read).</summary>
     public static async Task<string> Root(string id, Parent? made, Func<string, Task<Parent?>> parent, string[] words)
@@ -163,7 +194,7 @@ public static partial class Discover
 
     /// <summary>A small model that only makes another one faster: a speed helper, never a model of its own.</summary>
     public static bool Helper(string id, IEnumerable<string> tags) => tags.Any(t => t.Equals("draft-model", StringComparison.OrdinalIgnoreCase))
-        || Repo(id).Split('-', '_', '.').Any(w => Regex.IsMatch(w, @"^(draft|drafter|speculator|eagle\d?|dflash\d?)$", Any));
+        || Repo(id).Split('-', '_', '.').Any(w => Regex.IsMatch(w, @"^(draft|drafter|speculator|eagle\d?|dflash\d?|dspark\d?)$", Any));
 
     // ---- builds (section 3) ------------------------------------------------------------------------------------
 
@@ -198,10 +229,19 @@ public static partial class Discover
     /// <summary>"30B", unless the model's name already says it.</summary>
     public static string WeightBeside(DiscoverModel m) => Weight(m.Parameters) is { Length: > 0 } weight && !Title(m.Id).Split(' ').Contains(weight, StringComparer.OrdinalIgnoreCase) ? weight : "";
     static bool FullPrecision(HubVariant v) => Regex.IsMatch(v.Name, @"(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", Any);
-    /// <summary>Up to five builds from smallest to sharpest around the one that is chosen as best.</summary>
-    public static (string Label, HubVariant Variant)[] Ladder(HubVariant[] builds, HubVariant best, bool fits)
+    /// <summary>Up to five builds from smallest to sharpest around the one that is chosen as best. With <paramref name="alone"/>, another
+    /// one that is best with nothing else open, that takes the place of its neighbour.</summary>
+    public static (string Label, HubVariant Variant)[] Ladder(HubVariant[] builds, HubVariant best, bool fits, HubVariant? alone = null)
     {
         var sorted = builds.OrderBy(v => v.Bytes).ToArray(); int at = Array.FindIndex(sorted, v => v.Name == best.Name);
+        if (alone != null && alone.Name != best.Name && at >= 0 && Array.FindIndex(sorted, v => v.Name == alone.Name) is >= 0 and var other)
+        {
+            var around = new List<(string Label, HubVariant Variant)> { (fits ? BuildRow.BestNow : "Closest fit now", best), (BuildRow.BestAlone, alone) };
+            void Add(string label, HubVariant? v) { if (v != null && !around.Any(a => a.Variant.Name == v.Name)) around.Add((label, v)); }
+            int low = Math.Min(at, other), high = Math.Max(at, other); var over = sorted[(high + 1)..].Where(v => !FullPrecision(v)).ToArray();
+            Add("Smallest", low > 0 ? sorted[0] : null); if (other > at) Add("Smaller", low > 1 ? sorted[low - 1] : null); else if (over.Length > 1) Add("Sharper", over[0]);
+            Add("Sharpest", over.LastOrDefault()); return [.. around.OrderBy(a => Array.IndexOf(sorted, a.Variant))];
+        }
         if (at < 0) return [(fits ? "Best fit" : "Closest fit", best)];
         var steps = new List<(string, HubVariant)>();
         var below = sorted[..at]; var above = sorted[(at + 1)..].Where(v => v.Bytes > best.Bytes && !FullPrecision(v)).ToArray();
@@ -211,6 +251,24 @@ public static partial class Discover
         if (above.Length > 1) steps.Add(("Sharper", above[0]));
         if (above.Length > 0) steps.Add(("Sharpest", above[^1]));
         return [.. steps];
+    }
+
+    /// <summary>The builds to choose from, smallest first: those of the ladder with their tags, and among them the ones <paramref name="also"/>
+    /// names (picked, or on this computer); or all of them. Picking one never moves a row.</summary>
+    public static BuildRow[] Rows(HubVariant[] builds, HubVariant? best, bool fits, HubVariant? alone, Func<HubVariant, bool> also, bool all)
+    {
+        var tags = best == null ? [] : Ladder(builds, best, fits, alone); string Tag(HubVariant v) => tags.FirstOrDefault(t => t.Variant.Name == v.Name).Label ?? "";
+        return builds.Where(v => all || Tag(v).Length > 0 || also(v)).OrderBy(v => v.Bytes).Select(v => new BuildRow(v, Tag(v))).ToArray();
+    }
+    /// <summary>"From Unsloth. Worked out by your engine, nothing downloaded."</summary>
+    public static string HowKnown(string maker, ModelMemoryProfile? known, bool reading) => $"From {maker}. " + (known?.Exact != null ? "Worked out by your engine, nothing downloaded."
+        : known != null ? "Worked out from the file on Hugging Face." : reading ? "Reading the file on Hugging Face…" : "Estimated from the file’s size.");
+    /// <summary>How many of the models fit: "9 of 24".</summary>
+    public static int Fitting(IEnumerable<DiscoverFit> all) => all.Count(f => f.Wholly);
+    /// <summary>"9 of today’s 24 models fit right now, 17 with nothing else open."; empty when it is the same number.</summary>
+    public static string FittingLine(IEnumerable<DiscoverFit> now, IEnumerable<DiscoverFit> open)
+    {
+        var all = now.ToArray(); int fit = Fitting(all), alone = Fitting(open); return fit == alone ? "" : $"{fit} of today’s {all.Length} models fit right now, {alone} with nothing else open.";
     }
 
     // ---- what fits (section 4) ---------------------------------------------------------------------------------
@@ -228,7 +286,7 @@ public static partial class Discover
     public static DiscoverFit Fit(DiscoverModel m, DiscoverPc pc, string quant = "", Func<string, bool?>? loads = null, string here = "", Func<DiscoverModel, HubVariant, ModelMemoryProfile?>? known = null, double? underGb = null)
     {
         var builds = Runnable(m.Build);
-        if (m.Build is not { } repo || builds.Length == 0) return new(DiscoverPlace.NoBuild, null, null, 0) { Here = here };
+        if (m.Build is not { } repo || builds.Length == 0) return new(m.Unread ? DiscoverPlace.Unread : DiscoverPlace.NoBuild, null, null, 0) { Here = here };
         // A size that was asked for picks among the builds under it; with none, the model comes close and says so.
         if (underGb is { } gb && builds.Where(v => v.Bytes / ModelsPage.GiB <= gb && !ModelsPage.BelowPickFloor(v)).ToArray() is { Length: > 0 } under) builds = under;
         var variant = (quant.Length > 0 ? builds.FirstOrDefault(v => QuickSetup.Quant(v.Name).Equals(quant, StringComparison.OrdinalIgnoreCase)) : null)
@@ -241,19 +299,36 @@ public static partial class Discover
         {
             // The very rules of the card, so opening the model never says something else.
             var tiles = ModelsCard.Tiles(profile, ModelsCard.Tuned(profile, new(0, true, new())), pc.Room, _ => null, systemFreeGiB: pc.Room.SystemFreeGiB);
-            int size = ModelsCard.Best(tiles, null).Tokens; var best = tiles.First(t => t.Tokens == size);
-            if (best.NeedGiB is { } need && !best.Processor)
-                return best.Good || best.OverGiB is <= 0 ? new(DiscoverPlace.Graphics, variant, best.Tokens, need) { Tight = !best.Good } : new(best.Verdict == ModelsCard.TooBigForComputer ? DiscoverPlace.TooBig : DiscoverPlace.Split, variant, null, Math.Max(need, ModelsCard.View(profile, pc.Room, new(size, true, new())).WholeGiB ?? 0) + profile.HostWeightBytes / ModelsPage.GiB);
+            if (Placed(variant, tiles, null, profile, pc.Room) is { } placed) return placed;
         }
-        var option = ModelsPage.Option(m.Build!.Id, variant, pc.Memory, new ModelDeclaration { TrainContext = m.Context });
+        var option = ModelsPage.Option(m.Build?.Id ?? m.Id, variant, pc.Memory, new ModelDeclaration { TrainContext = m.Context });
         return new(option.Room != null ? DiscoverPlace.Graphics : option.Fit == PcFitKind.GraphicsAndMemory ? DiscoverPlace.Split : DiscoverPlace.TooBig, variant, option.Room, option.NeededGiB);
     }
     public static DiscoverFit Fit(DiscoverModel m, HubVariant variant, DiscoverPc pc, Func<string, bool?>? loads = null, string here = "", Func<DiscoverModel, HubVariant, ModelMemoryProfile?>? known = null)
     {
-        var repo = m.Build!; var fit = Judge(m, variant, pc, known);
-        if (here.Length == 0 && repo.Gated) fit = fit with { Place = DiscoverPlace.NeedsAccess };
+        // A file on this computer is judged also while the builds on Hugging Face couldn't be read.
+        var fit = Judge(m, variant, pc, known);
+        if (here.Length == 0 && m.Build is { Gated: true }) fit = fit with { Place = DiscoverPlace.NeedsAccess };
         else if (here.Length == 0 && loads?.Invoke(m.Architecture) == false) fit = fit with { Place = DiscoverPlace.NeedsEngine };
         return fit with { Here = here };
+    }
+    /// <summary>The same from the sizes on the card; for a file on this computer they are the card's own, with what Mason has seen of it. Null when
+    /// they don't say what it needs, or it runs on the processor.</summary>
+    public static DiscoverFit? Placed(HubVariant variant, ContextTile[] tiles, ModelRecord? record, ModelMemoryProfile profile, GpuSample room)
+    {
+        int size = ModelsCard.Best(tiles, record).Tokens; if (tiles.FirstOrDefault(t => t.Tokens == size) is not { NeedGiB: { } need, Processor: false } best) return null;
+        return best.Good || best.OverGiB is <= 0 ? new(DiscoverPlace.Graphics, variant, best.Tokens, need) { Tight = !best.Good } : new(best.Verdict == ModelsCard.TooBigForComputer ? DiscoverPlace.TooBig : DiscoverPlace.Split, variant, null, Math.Max(need, ModelsCard.View(profile, room, new(size, true, new())).WholeGiB ?? 0) + profile.HostWeightBytes / ModelsPage.GiB);
+    }
+    /// <summary>What stands over a fit that is only worked out from the size, as the card would say it; empty where nothing can be said yet.</summary>
+    public static string LabelOf(DiscoverFit fit, bool own) => !own ? "Your choice" : fit.Place switch
+    {
+        DiscoverPlace.Graphics => ModelsCard.LabelText(FitLabel.Best), DiscoverPlace.Split => ModelsCard.LabelText(FitLabel.Suggested), DiscoverPlace.TooBig => ModelsCard.TooBigForComputer, _ => ""
+    };
+    /// <summary>A model with every build of it that is on this computer, also those its repository doesn't have (any more).</summary>
+    public static DiscoverModel WithFiles(DiscoverModel m, IEnumerable<LocalModel> files)
+    {
+        var own = files.Where(f => f.Format == "GGUF" && f.Launchable).Select(f => Mine(m, f)!).Where(v => m.Build?.Variants.Contains(v) != true).DistinctBy(v => v.Name).ToArray(); if (own.Length == 0) return m;
+        var repo = m.Build ?? new HubRepository("", "", "", false, []); return m with { Build = repo with { Variants = [.. repo.Variants.Where(v => !own.Any(o => o.Name == v.Name)), .. own] } };
     }
     /// <summary>A file on this computer is this model: the same name, or the very file of its build.</summary>
     public static bool IsFile(DiscoverModel m, LocalModel file)
@@ -269,6 +344,14 @@ public static partial class Discover
         var v = m.Build?.Variants.FirstOrDefault(b => b.Weights is { Length: > 0 } w && Path.GetFileName(w[0].Path).Equals(name, StringComparison.OrdinalIgnoreCase) && w.Sum(f => f.Size) == file.Bytes)
             ?? new HubVariant(name, "GGUF", [new(name, file.Bytes, "", true)], "");
         return quant.Length > 0 && !QuickSetup.Quant(v.Name).Equals(quant, StringComparison.OrdinalIgnoreCase) || underGb is { } gb && v.Bytes / ModelsPage.GiB > gb ? null : v;
+    }
+    /// <summary>Which of the files here is meant when no build was named: the first when it <paramref name="runs"/>, else the best fit among
+    /// them. Null when none is what was asked for.</summary>
+    public static HubVariant? Mine(DiscoverModel m, LocalModel[] files, bool runs, DiscoverPc pc, Func<DiscoverModel, HubVariant, ModelMemoryProfile?>? known = null, string quant = "", double? underGb = null)
+    {
+        if (runs && files.Length > 0 && Mine(m, files[0], quant, underGb) is { } used) return used;
+        var own = files.Select(f => Mine(m, f, quant, underGb)).OfType<HubVariant>().ToArray();
+        return own.Length > 1 && m.Build is { } repo && Fit(m with { Build = repo with { Variants = own } }, pc, known: known).Variant is { } best ? best : own.FirstOrDefault();
     }
     public static string[] CanDo(DiscoverModel m) => new[] { m.Tools == true ? "Calls tools" : "", m.Thinks == true ? "Thinks" : "", m.Images == true ? "Reads images" : "", m.Audio == true ? "Hears audio" : "" }.Where(x => x.Length > 0).ToArray();
     /// <summary>"Reads images, thinks and calls tools"; empty when nothing is declared.</summary>
@@ -405,6 +488,14 @@ public static partial class Discover
         ("Under 10 GB", new() { UnderGb = SmallGb, Fits = true }), ("New this month", new() { New = true, Fits = true }), ("Coding score", new() { Coding = true, Fits = true })
     ];
 
+    /// <summary>The models of the day's list whose name or maker is what was asked for; the other filters are judged by <see cref="Find"/>.</summary>
+    public static DiscoverModel[] OnTheList(IEnumerable<DiscoverModel> day, DiscoverAsk ask)
+    {
+        var words = ask.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return day.Where(m => words.All(w => (m.Id + " " + Title(m.Id)).Contains(w, StringComparison.OrdinalIgnoreCase))
+            // An owner/name typed by hand lists that model; pasted or with Enter it opens.
+            && (ask.Repository.Length == 0 || m.Id.StartsWith(ask.Repository, StringComparison.OrdinalIgnoreCase)) && (ask.Maker.Length == 0 || m.Maker.Equals(ask.Maker, StringComparison.OrdinalIgnoreCase))).ToArray();
+    }
     /// <summary>What the model misses of what was asked, in words.</summary>
     public static string[] Misses(DiscoverModel m, DiscoverFit fit, DiscoverAsk ask, string codingKey, DateTimeOffset now)
     {
@@ -417,7 +508,7 @@ public static partial class Discover
         if (ask.Thinks && m.Thinks != true) misses.Add("Doesn’t say it thinks");
         if (ask.Coding && Score(m, codingKey) == null) misses.Add("No coding score");
         if (ask.New && !IsNew(m, now)) misses.Add("Released " + (Age(m.Created, now) is { Length: > 0 } age ? age : "earlier"));
-        if (ask.Fits && !fit.Wholly && fit.Here.Length == 0) misses.Add(fit.Line.Text);
+        if (ask.Fits && !fit.Wholly && !fit.Checking && fit.Here.Length == 0) misses.Add(fit.Line.Text);
         return [.. misses];
     }
     /// <summary>The matches in order, then the ones that come close.</summary>
@@ -438,38 +529,18 @@ public static partial class Discover
             .ThenByDescending(x => x.Fit.Enough || words.Length > 0 && x.Model.Context < ContextSizes.CodingFloor())
             .ThenByDescending(x => Score(x.Model, codingKey)?.Value ?? -1).ThenByDescending(x => x.Model.Trending).ThenByDescending(x => x.Model.Downloads)
     };
-    /// <summary>"Reads images, is under 20 GB, runs wholly on your graphics here and has the top DeepSWE score of these results (74.1)."</summary>
-    public static string WhyFirst(DiscoverHit first, IReadOnlyList<DiscoverHit> matches, DiscoverAsk ask, DiscoverOrder order, DiscoverDay? day, DateTimeOffset now)
-    {
-        var why = new List<string>();
-        if (order == DiscoverOrder.BestMatch)
-        {
-            if (ask.Name.Length > 0 && Found(first.Model.Id, ask.Name.Split(' '))) why.Add("matches the name");
-            if (ask.Images) why.Add("reads images"); if (ask.Audio) why.Add("hears audio"); if (ask.Tools) why.Add("calls tools"); if (ask.Thinks) why.Add("thinks");
-            if (ask.UnderGb is { } gb) why.Add("is under " + gb.ToString("0.#", CultureInfo.InvariantCulture) + " GB");
-            if (first.Fit.Enough) why.Add("has room for coding sessions here"); else if (first.Fit.Wholly) why.Add("fits here");
-            var key = day?.CodingKey ?? ""; var own = Score(first.Model, key);
-            if (own != null && matches.Count > 1 && matches.All(m => (Score(m.Model, key)?.Value ?? -1) <= own.Value)) why.Add($"has the top {ScoreName(own, day)} score of these results ({ScoreText(own.Value)})");
-            else if (matches.Count > 1 && matches.All(m => m.Model.Trending <= first.Model.Trending)) why.Add("is the most trending of these");
-        }
-        else if (order != DiscoverOrder.Newest || first.Model.Created != null) why.Add(order switch { DiscoverOrder.Trending => "is the most trending of these", DiscoverOrder.Newest => "came out " + Age(first.Model.Created, now), DiscoverOrder.MostDownloaded => "has the most downloads, " + Count(first.Model.Downloads), _ => "is the smallest download" });
-        if (why.Count == 0) return "";
-        var text = Sentence([.. why]); return char.ToUpperInvariant(text[0]) + text[1..] + ".";
-    }
-
     // ---- the page's sections (section 6) -------------------------------------------------------------------------
 
-    public static DiscoverHit[] Spotlight(IEnumerable<DiscoverHit> day) => day.Where(h => h.Fit.Enough && h.Fit.Here.Length == 0).OrderByDescending(h => h.Model.Trending).Take(5).ToArray();
+    public static DiscoverHit[] Spotlight(IEnumerable<DiscoverHit> day) => day.Where(h => (h.Fit.Enough || h.Fit.Checking) && h.Fit.Here.Length == 0).OrderByDescending(h => h.Model.Trending).Take(5).ToArray();
     public static DiscoverHit[] Trending(IEnumerable<DiscoverHit> day, int most) => day.OrderByDescending(h => h.Model.Trending).Take(most).ToArray();
     public static DiscoverHit[] BestAtCoding(IEnumerable<DiscoverHit> day, string key) => day.Where(h => h.Fit.Wholly && Score(h.Model, key) != null).OrderByDescending(h => Score(h.Model, key)!.Value).Take(5).ToArray();
     public static DiscoverHit[] Small(IEnumerable<DiscoverHit> day) => day.Where(h => h.Fit is { Wholly: true, Variant: { } v } && v.Bytes / ModelsPage.GiB < SmallGb).OrderByDescending(h => h.Model.Trending).Take(4).ToArray();
     public static string[] Makers(DiscoverDay day) => day.Models.GroupBy(m => m.Maker, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Sum(m => m.Trending)).Select(g => g.Key).Take(8).ToArray();
     public static string MakerName(DiscoverDay? day, string maker) => day != null && day.Makers.TryGetValue(maker, out var m) && m.Name.Length > 0 ? m.Name : maker;
-    /// <summary>The ticks under the spotlight's words: where it runs, its coding score and what it can do.</summary>
+    /// <summary>The ticks under the spotlight's fit: its coding score and what it can do.</summary>
     public static string[] Facts(DiscoverHit h, DiscoverDay day, IEnumerable<DiscoverHit> all)
     {
         var facts = new List<string>();
-        if (h.Fit.Wholly) facts.Add(ContextSizes.Label(h.Fit.Room ?? 0) + " context. All on your graphics, full speed");
         if (Score(h.Model, day.CodingKey) is { } own) facts.Add(ScoreText(own.Value) + " on " + ScoreName(own, day) + (BestAtCoding(all, day.CodingKey).FirstOrDefault()?.Model.Id == h.Model.Id ? ", the top coding score of today’s models that fit here" : ""));
         if (Sentence(CanDo(h.Model)) is { Length: > 0 } can) facts.Add(can);
         return [.. facts];

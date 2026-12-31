@@ -76,11 +76,20 @@ struct Sampling {
     std::optional<double> temperature, top_p, top_k, min_p, repeat_penalty;
 };
 
+/// Where a file has its list of tensors, and what the first one is called.
+struct Place {
+    int64_t start = 0, end = 0;
+    std::string first;
+    int64_t alignment = 32;
+};
+
 struct Header {
     /// The metadata Mason uses, by key.
     std::map<std::string, Value> values;
     /// The list of tensors; nothing when it can't be read.
     std::optional<Tensors> tensors;
+    /// Where that list stands in the file; nothing when there is none.
+    std::optional<Place> place;
     /// The file ends inside its header.
     bool cut_off = false;
     Sampling sampling() const;
@@ -109,6 +118,11 @@ private:
 /// Reads a header. What was found before something that can't be read still counts; Invalid when that is not even the
 /// architecture.
 Header read(Source& source);
+/// The list of tensors of another build of a model, from the part of its file around where `like` has its own
+/// (docs/design/model-pages.md §4). `part` stands at `at` in a file of `length` bytes. The builds of one model name the same
+/// tensors, so the first name finds it, and it is whole when its last tensor ends where the file does. Nothing when it
+/// isn't there.
+std::optional<Tensors> list_in(const std::string& part, int64_t at, const Place& like, int64_t length);
 /// A file's header, read once for each version of the file; null when it isn't one Mason can read.
 std::shared_ptr<const Header> read(const fs::path& file);
 /// The headers that were read of these files, to keep for the next start; `recall` puts them back. A file whose size or

@@ -24,6 +24,10 @@ struct ModelsRoot: View {
             .task { await readGraphics() }
             .task { await model.readPython() }
             .task(id: model.runtimePath) { await readBuild() }
+            // On the card its own model comes first (ModelCardView).
+            .task(id: page.place == .card ? "" : [model.runtimePath ?? "", String(model.memoryProfiles.count), String(model.startingPath == nil)].joined(separator: "|")) {
+                if page.place != .card { await model.measureFiles() }
+            }
             // After a llama.cpp install with a model running: Reload <model> on b<new>?
             .alert(model.reloadAsk?.question ?? "", isPresented: Binding(get: { model.reloadAsk != nil }, set: { if !$0 { model.reloadAsk = nil } })) {
                 Button(RuntimeCheck.reload) { model.reloadOnNewRuntime() }
@@ -66,8 +70,8 @@ struct ModelsHome: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         ModelsNotices(shown: shown)
-                        if let pick = page.hubPick { HubCardView(page: page, pick: pick) }
-                        else if let item { ModelCardView(page: page, item: item) } else { NoModelsCard(page: page) }
+                        if let pick = page.hubPick { HubCardView(page: page, state: model.discover, pick: pick) }
+                        else if let item { ModelCardView(page: page, state: model.discover, item: item) } else { NoModelsCard(page: page) }
                         SplitRow(shares: [1, 1], spacing: 14, stretches: true, stacks: 700) {
                             ModelFilesPanel(page: page, card: shown) { path in
                                 page.select(path)

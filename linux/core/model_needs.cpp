@@ -7,6 +7,7 @@
 
 #include <unistd.h>
 
+#include "engine_devices.hpp"
 #include "planning.hpp"
 #include "rx.hpp"
 
@@ -32,7 +33,7 @@ std::string version(const std::string& path) {
 
 std::string key_of(const std::string& model, const std::string& server, const std::string& devices) {
     const std::string file = version(model), engine = version(server);
-    return file.empty() || engine.empty() ? "" : sha256_hex("1|" + file + "|" + engine + "|" + devices).substr(0, 32);
+    return file.empty() || engine.empty() ? "" : sha256_hex("2|" + file + "|" + engine + "|" + devices).substr(0, 32);
 }
 
 /// The kept figures, read once for a data folder. Called with the lock held.
@@ -108,6 +109,17 @@ std::optional<double> Table::bytes(const CachePlan& plan, bool cpu, int tokens, 
     return need ? std::optional<double>((need->model + need->context + need->compute + (shared && !cpu ? need->host : 0)) * kMiB) : std::nullopt;
 }
 
+Table Table::moved(double chip, double beside, double tied) const {
+    Table other;
+    for (const auto& [name, need] : figures) {
+        Need own = need;
+        if (starts_with(name, "cpu|")) own.model = std::max(0.0, own.model + chip - tied + beside);
+        else own.model = std::max(0.0, own.model + chip), own.host = std::max(0.0, own.host + beside);
+        other.figures[name] = own;
+    }
+    return other;
+}
+
 std::optional<double> Table::context_bytes(const CachePlan& plan, bool cpu, int tokens, int blocks) const {
     const auto need = setup_need(*this, plan, cpu, tokens, blocks, nullptr);
     return need ? std::optional<double>((need->context + need->compute) * kMiB) : std::nullopt;
@@ -150,13 +162,40 @@ std::vector<std::string> arguments(const std::string& tool, const std::string& m
                                      std::to_string(cpu ? kCpuMicrobatch : kGpuMicrobatch), "--parallel", "1", "--device", cpu ? "none" : devices};
     if (!cpu && devices.find(',') == std::string::npos) args.insert(args.end(), {"--split-mode", "none"});
     CachePlan{cpu ? "f16" : kv, -1}.apply(args);
+    // On the processor the engine rearranges some weights, and its printed lines leave those out. Asked not to, it counts them
+    // all, and they weigh the same.
+    if (cpu) args.push_back("--no-repack");
     args.insert(args.end(), {"--fit-print", "on"});
     return args;
 }
 
+std::vector<int> few_sizes(const MemoryProfile& profile) {
+    const std::vector<int> steps = ladder_steps(profile);
+    std::vector<int> sizes;
+    for (int tokens : {steps.front(), 131072, steps.back()}) {
+        if (tokens >= steps.front() && tokens <= steps.back() && std::find(sizes.begin(), sizes.end(), tokens) == sizes.end()) sizes.push_back(tokens);
+    }
+    return sizes;
+}
+
 std::shared_ptr<const Table> find(const std::string& model, const std::string& server, const std::string& devices, const fs::path& home) {
-    if (server.empty()) return nullptr;
-    const std::string key = key_of(model, server, devices);
+    return server.empty() ? nullptr : of(key_of(model, server, devices), home);
+}
+
+std::string hub_key(const std::string& shape, double bytes, const std::string& devices) {
+    char size[32];
+    std::snprintf(size, sizeof size, "%.0f", bytes);
+    return sha256_hex("hub|2|" + shape + "|" + size + "|" + devices::backend(devices) + "|" + std::to_string(kPromptBatch) + "|" + std::to_string(devices.empty() ? kCpuMicrobatch : kGpuMicrobatch)).substr(0, 32);
+}
+
+void forget(const std::string& key, const fs::path& home) {
+    std::lock_guard<std::mutex> guard(lock);
+    load(home).erase(key);
+    tables.erase(key);
+    std::erase_if(asked, [&](const std::string& one) { return starts_with(one, key); });
+}
+
+std::shared_ptr<const Table> of(const std::string& key, const fs::path& home) {
     if (key.empty()) return nullptr;
     std::lock_guard<std::mutex> guard(lock);
     const json& all = load(home);
@@ -174,8 +213,12 @@ std::shared_ptr<const Table> find(const std::string& model, const std::string& s
 }
 
 bool measure(const std::string& model, const std::string& server, const std::string& devices, bool cpu, const std::vector<int>& sizes, const CancelToken& cancel, const fs::path& home) {
-    const std::string program = tool(server), key = program.empty() ? "" : key_of(model, server, devices);
-    if (key.empty() || (!cpu && devices.empty())) return false;
+    return measure_as(tool(server).empty() ? "" : key_of(model, server, devices), model, server, devices, cpu, sizes, cancel, home);
+}
+
+bool measure_as(const std::string& key, const std::string& model, const std::string& server, const std::string& devices, bool cpu, const std::vector<int>& sizes, const CancelToken& cancel, const fs::path& home) {
+    const std::string program = tool(server);
+    if (key.empty() || program.empty() || (!cpu && devices.empty())) return false;
     bool fresh = false;
     for (int tokens : sizes) {
         const std::string name = Table::name("f16", cpu, -1, tokens);
@@ -200,7 +243,7 @@ bool measure(const std::string& model, const std::string& server, const std::str
         if (!all.contains(key) || !all[key].is_object() || !all[key].contains("figures") || !all[key]["figures"].is_object()) all[key] = {{"figures", json::object()}};
         all[key]["at"] = std::time(nullptr);
         all[key]["figures"][name] = {need->model, need->context, need->compute, need->host};
-        while (all.size() > 200) {
+        while (all.size() > 600) {
             auto oldest = all.begin();
             for (auto it = all.begin(); it != all.end(); ++it) {
                 const auto at = [](const json& item) { return item.is_object() && item.contains("at") && item["at"].is_number() ? item["at"].get<double>() : 0.0; };

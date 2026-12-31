@@ -1916,8 +1916,10 @@ std::vector<HubBuild> hub_builds(const json& siblings) {
         if (!file.is_object()) continue;
         const std::string name = file.value("rfilename", "");
         if (!ends_with(to_lower(name), ".gguf") || name.find("..") != std::string::npos || starts_with(name, "/")) continue;
-        // An importance matrix (imatrix*.gguf) is what the quantiser used, not a model.
-        if (starts_with(to_lower(fs::path(name).filename().string()), "imatrix")) continue;
+        // An importance matrix (imatrix*.gguf) is what the quantiser used, not a model. A build made with one may have the word in its
+        // name too, beside its quant.
+        const std::string own = to_lower(fs::path(name).filename().string());
+        if (starts_with(own, "imatrix") || ends_with(own, ".imatrix.gguf") || (own.find("imatrix") != std::string::npos && quant_in_name(own).empty())) continue;
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
         if (!rx::regex_match(hash, rx::regex("[a-f0-9]{64}"))) continue;

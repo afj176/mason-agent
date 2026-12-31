@@ -323,7 +323,10 @@ public struct HubRepository: Equatable, Codable {
     public var readsImages: Bool { task.lowercased() == "image-text-to-text" }
     /// The projector a download of a build of this repository brings along, when it reads images.
     public var projectorForDownload: HubBuild? { readsImages ? ModelPicks.projector(builds) : nil }
-
+    /// The same repository with other files.
+    func with(builds: [HubBuild]) -> HubRepository {
+        HubRepository(id: id, revision: revision, license: license, gated: gated, builds: builds, task: task, tags: tags, declared: declared)
+    }
 }
 
 public enum Hub {
@@ -390,7 +393,9 @@ public enum Hub {
                   let lfs = file["lfs"] as? [String: Any], let hash = lfs["sha256"] as? String, hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
                   let size = (lfs["size"] as? NSNumber ?? file["size"] as? NSNumber)?.int64Value, size >= 0, size <= GgufTensors.most else { continue }
             let base = (name as NSString).lastPathComponent.lowercased()
-            if ModelPicks.isPredictionHead(name) || base.contains("imatrix") { continue }
+            // A build made with an importance matrix may have the word in its name too, beside its quant.
+            let matrix = base.hasPrefix("imatrix") || base.hasSuffix(".imatrix.gguf") || base.contains("imatrix") && ModelMemory.quantization(base).isEmpty
+            if ModelPicks.isPredictionHead(name) || matrix { continue }
             let build = HubBuild(file: name, bytes: size, sha256: hash)
             if let match = splitPattern.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
                let stem = Range(match.range(at: 1), in: name), let index = Range(match.range(at: 2), in: name), let total = Range(match.range(at: 3), in: name),

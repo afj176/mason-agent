@@ -326,6 +326,7 @@ Header read(Source& source) {
             if (keep) header.values[key] = std::move(value);
         }
         whole = true;
+        const int64_t start = reader.position();
         std::vector<Listed> list(static_cast<size_t>(tensors));
         for (Listed& tensor : list) {
             tensor.name = reader.text(true);
@@ -339,6 +340,7 @@ Header read(Source& source) {
         const auto given = header.values.find("general.alignment");
         const int64_t alignment = given != header.values.end() && given->second.kind == Value::Kind::Number && given->second.number >= 1 && given->second.number <= 1 << 30 ? static_cast<int64_t>(given->second.number) : 32;
         header.tensors = add_up(list, (reader.position() + alignment - 1) / alignment * alignment, reader.length());
+        if (header.tensors) header.place = Place{start, reader.position(), list.empty() ? "" : list.front().name, alignment};
     } catch (const CutOff&) {
         if (!started) throw Invalid{};
         header.cut_off = true;
@@ -348,6 +350,51 @@ Header read(Source& source) {
         if (!whole && !known()) throw;
     }
     return header;
+}
+
+namespace {
+/// Where a tensor ends in the file; nothing for a type that isn't known.
+std::optional<int64_t> end_of(const Listed& tensor, int64_t data) {
+    const auto block = block_of(tensor.type);
+    const double bytes = block ? tensor.elements / block->first * block->second : 0;
+    if (!block || static_cast<double>(tensor.offset) > kLargest || !(bytes <= kLargest)) return std::nullopt;
+    return data + static_cast<int64_t>(tensor.offset) + static_cast<int64_t>(bytes);
+}
+}  // namespace
+
+std::optional<Tensors> list_in(const std::string& part, int64_t at, const Place& like, int64_t length) {
+    if (like.first.empty() || like.alignment <= 0) return std::nullopt;
+    std::string mark(8, '\0');
+    const uint64_t named = like.first.size();
+    std::memcpy(mark.data(), &named, sizeof named);
+    mark += like.first;
+    for (size_t found = part.find(mark); found != std::string::npos; found = part.find(mark, found + 1)) {
+        size_t here = found;
+        const auto room = [&](uint64_t bytes) { return bytes <= part.size() - here; };
+        const auto number = [&](auto value) {
+            std::memcpy(&value, part.data() + here, sizeof value);
+            here += sizeof value;
+            return value;
+        };
+        std::vector<Listed> list;
+        while (list.size() < kTensorLimit && room(8)) {
+            const uint64_t size = number(uint64_t{0});
+            if (size == 0 || size > 256 || !room(size + 4)) break;
+            Listed tensor;
+            tensor.name = part.substr(here, static_cast<size_t>(size));
+            here += static_cast<size_t>(size);
+            const uint32_t dimensions = number(uint32_t{0});
+            if (dimensions > 8 || !room(dimensions * 8ULL + 12)) break;
+            for (uint32_t i = 0; i < dimensions; i++) tensor.elements *= static_cast<double>(number(uint64_t{0}));
+            tensor.type = number(uint32_t{0});
+            tensor.offset = number(uint64_t{0});
+            list.push_back(std::move(tensor));
+            // Only the last tensor ends with the file, so the count, which stands at the file's start, isn't needed.
+            const int64_t data = (at + static_cast<int64_t>(here) + like.alignment - 1) / like.alignment * like.alignment;
+            if (const auto end = end_of(list.back(), data); end && *end <= length && length - *end < like.alignment) return list.front().offset == 0 ? add_up(list, data, length) : std::nullopt;
+        }
+    }
+    return std::nullopt;
 }
 
 namespace {

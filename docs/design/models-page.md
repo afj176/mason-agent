@@ -33,7 +33,8 @@ The dropdown's **See all in Discover** and **Find a model** open Discover too.
 One column, 880 wide, centred. A single card, top to bottom:
 
 1. State line: "Not loaded", "Loading", "Ready", "Not loaded · NAME is running" or "Loaded · NAME is in use".
-2. The model name as a dropdown button, then quant and size, then what it can do: Calls tools, Thinks, Reads images.
+2. The model name as a dropdown button, then a second one for its build, "Build **Q4_K_M** 17.2 GB", with how many builds are here
+   ([model-pages.md](model-pages.md) §1), then what it can do: Calls tools, Thinks, Reads images.
    A missing ability reads "Can't read images" with **Show ones that can**. A file that declares nothing says so.
    The bear on the right follows the state (choosing, loading, running).
 3. **The size in view**, on the left, with the buttons on the right. A small label, a large headline and three lines:
@@ -54,11 +55,12 @@ One column, 880 wide, centred. A single card, top to bottom:
 4. **The memory bar**, one slim bar: other apps, the model, its context, then any other loaded model. A sentence
    appears under it only when there is something to say: other apps are using graphics memory, another model is
    loaded ("Both together: N GB, which fits." or "which doesn't fit."), or part of this one goes to system memory.
-   It never reports zero of anything.
-5. **Other sizes**, with "Coding sessions need 64K or more" on the right (the number is the coding floor, below).
+   It never reports zero of anything. When the answer would be another one with nothing else open, one more line says which
+   ([model-pages.md](model-pages.md) §5).
+5. **Context size**, with "Coding sessions need 64K or more" on the right (the number is the coding floor, below).
    Four chips, each a size and one line: "Best fit", "Ran here before", "Short chats only", "Fits",
    "Just fits" (it fits with little room to spare), "Slower: 1.3 GB too big" ("1.3 GB too big" on a Mac) or, on the last chip, "Most this model holds". When the model has more sizes than the
-   chips show, two links sit under them: **All N sizes**, a list of every size with its memory and the same line, and
+   chips show, two links sit under them: **All N context sizes**, a list of every size with its memory and the same line, and
    **Custom size**, a box that takes `48k`, `200000` or `1m`.
 6. **How should it fit?** Only when the chosen size is too big for graphics memory and there are two answers:
    "128K is 1.3 GB too big for this card. How should it fit?"
@@ -184,7 +186,7 @@ call those functions.
   code session, times four, rounded up to the next size. A size also counts as enough when Mason's record shows
   coding runs finishing there without running out of room, and as too small when they mostly ran out.
 - **The four chips** are the best fit, the size below it, the size above it and the most the model holds. Duplicates
-  drop out and the nearest remaining sizes fill in. A size chosen from **All sizes** or **Custom size** takes the place
+  drop out and the nearest remaining sizes fill in. A size chosen from **All context sizes** or **Custom size** takes the place
   of the neighbour nearest to it.
 - **Placement is automatic.** A size that fits goes wholly on the graphics card. One that doesn't keeps as many layers
   on the card as fit and puts the rest in system memory, or packs the conversation (`q8_0`, then `q4_0`) when the

@@ -129,6 +129,9 @@ final class ModelFitTests: XCTestCase {
         let tool = ModelNeeds.arguments("/m.gguf", name: "f16", tokens: 8192)
         for flag in ["-m", "-c", "--parallel", "-ngl", "-b", "-ub"] { XCTAssertEqual(after(flag, tool), after(flag, start), "the tool gets what the start uses: \(flag)") }
         XCTAssertEqual(tool.suffix(2), ["--fit-print", "on"])
+        // Only the question leaves the processor's own arrangement out, so that every weight is counted.
+        XCTAssertTrue(ModelNeeds.arguments("/m.gguf", name: ModelNeeds.processorName, tokens: 8192).contains("--no-repack"))
+        XCTAssertFalse(tool.contains("--no-repack") || processor.contains("--no-repack"))
     }
 
     func testAProcessorChosenByHandIsKeptAndOneMasonMadeIsPlacedAgain() {
@@ -221,6 +224,20 @@ final class ModelFitTests: XCTestCase {
         XCTAssertEqual(ModelNeeds.known(model, runtime: other, home: home), [:])
         try Data("GGUF changed".utf8).write(to: URL(fileURLWithPath: model.path))
         XCTAssertEqual(ModelNeeds.known(model, runtime: runtime, home: home), [:])
+    }
+
+    func testAModelThatIsOnlyInAListIsAskedAboutAtThreeSizes() async throws {
+        let model = try modelFile(), runtime = try engine("echo \"$4\" >> '\(folder.path)/asked'; echo \"MTL0 1000 $4 24\"; echo \"Host $4 0 1\"")
+        var profile = ModelMemoryProfile(weightBytes: Double(gb), kvBytesPerToken: 1, workspaceBytes: Double(gb), maxContext: 262_144)
+        let least = try XCTUnwrap(ContextSizes.ladder(profile).first)
+        XCTAssertEqual(ModelNeeds.fewSizes(profile), [least, 131_072, 262_144])
+        let first = await ModelNeeds.measureFew(model, profile: profile, runtime: runtime, home: home)
+        XCTAssertEqual(first?["f16"]?.keys.sorted(), [least, 131_072, 262_144])
+        let again = await ModelNeeds.measureFew(model, profile: profile, runtime: runtime, home: home)
+        XCTAssertNil(again, "what is known isn't asked again")
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("asked"), encoding: .utf8).split(separator: "\n").count, 3)
+        profile.maxContext = 32_768
+        XCTAssertEqual(ModelNeeds.fewSizes(profile), [least, 32_768])
     }
 
     func testAToolThatFailsHangsOrIsMissingLeavesTheEstimate() async throws {

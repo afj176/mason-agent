@@ -82,6 +82,37 @@ struct Room {
 /// not where another setup of it would go.
 Room room_for(const Room& room, const LocalModel& model, const MemoryProfile& profile, const std::string& runtime, const ModelRecord* record = nullptr, bool as_it_runs = true);
 
+/// The memory there is once the model in use has made room and the others that are loaded stay: on every card with its own
+/// memory together, since a model that fits on none of them alone runs on all.
+MemoryReading emptied(const Room& room);
+
+// ---- another build of the same model (docs/design/model-pages.md §1) ----
+
+/// The state line while another build of the model on the card is in use: "Q4_K_M is in use".
+std::string build_in_use(const std::string& used);
+/// The buttons then: "Switch to Q6_K", the main one, and "Keep Q4_K_M". One that isn't here yet has its Get in the place of
+/// the switch.
+std::pair<std::string, std::string> switch_buttons(const std::string& used, const std::string& next);
+std::string keeps_running(const std::string& used, const std::string& next, bool here);
+/// "2 of 10 builds are on this computer"; empty when there is only the one that is here.
+std::string builds_here(int here, const std::optional<int>& all);
+
+// ---- nothing else open (docs/design/model-pages.md §5) ----
+
+inline constexpr const char* kFitsAlone = "Fits with nothing else open";
+/// The words over the headline when the answer is another one with nothing else open: they say which one it is.
+std::string when(const std::string& label, bool alone);
+/// "RTX 4090, 15.8 of 24 GB free", for the memory of `emptied`; empty when it can't be read.
+std::string free_line(const MemoryReading& free);
+/// "23.2 GB free", or with `kind` "23.2 GB graphics memory free".
+std::string free_only(const MemoryReading& free, bool kind = false);
+/// What other apps hold of each memory a model can go in: one that the graphics share is one memory.
+struct Hold {
+    std::string name;
+    double apps_gib = 0, total_gib = 0;
+};
+std::vector<Hold> apps_hold(const Room& room);
+
 /// One of the lines under the headline: a tick when it is good news, amber when it costs something.
 struct Line {
     std::string text;
@@ -91,7 +122,7 @@ struct Line {
 /// What a context is good for with this model, the first line of the card.
 Line coding_line(int tokens, const ModelRecord* record, const MemoryProfile& profile);
 
-/// A size and its one line: a chip under "Other sizes", and a row of "All N sizes" (where `need` is shown too).
+/// A size and its one line: a chip under "Context size", and a row of "All N context sizes" (where `need` is shown too).
 struct Chip {
     int tokens = 0;
     std::string label;  ///< "64K"
@@ -99,6 +130,8 @@ struct Chip {
     std::string need;   ///< "23.8 GB"
     Tone tone = Tone::Muted;
     bool chosen = false;
+    /// It is the best fit, and it fits where models run with no part of it elsewhere.
+    bool best = false, fits = false;
 };
 
 /// "How should it fit?": shown only when the chosen size is too big for graphics memory and there are two answers.
@@ -131,7 +164,7 @@ std::optional<Notice> engine_notice(const MemoryReading& memory, bool full_speed
 Notice reader_notice(const std::string& note, const std::string& update, bool managed);
 
 enum class State { NotLoaded, Loading, InUse, OtherInUse, Loaded };
-enum class Action { Load, Reload, Switch, Alongside, Use, Unload, TestSpeed };
+enum class Action { Load, Reload, Switch, Keep, Alongside, Use, Unload, TestSpeed };
 struct Button {
     Action action;
     std::string text;
@@ -154,7 +187,7 @@ struct Card {
     /// "Coding sessions need 64K or more".
     std::string floor_note;
     std::vector<Chip> chips;
-    /// Every size, for "All N sizes"; `all_sizes` is the link's words, empty when the chips already show them all.
+    /// Every size, for "All N context sizes"; `all_sizes` is the link's words, empty when the chips already show them all.
     std::vector<Chip> sizes;
     std::string all_sizes;
     std::optional<Question> question;
@@ -168,6 +201,19 @@ struct Card {
 /// `gguf` whether the file can be split between the card and system memory, and its conversation packed.
 Card card(const std::string& name, const std::string& path, const Settings& chosen, const std::function<MemoryProfile(const Settings&)>& at,
           const std::optional<Settings>& running, bool loading, const Room& room, const ModelRecord* record = nullptr, bool gguf = true);
+
+/// Another build of the model on the card is in use (`used`): the card says which one, what switching to `next` does, and
+/// that nothing stops until then. One that isn't on this computer has its Get in the place of the switch.
+void beside_build(Card& card, const std::string& used, const std::string& next, bool here);
+/// What the card would say with nothing else open, when that is something else (docs/design/model-pages.md §5).
+struct Alone {
+    /// The best fit then, "256K context", when it is another one. The label then says that it is for right now.
+    std::string answer;
+    /// Something on the card would be different, if only one of its sizes.
+    bool differs = false;
+};
+/// Compares the card with `open`, the same card with nothing else open. A size that only fits then says so.
+Alone beside_open(Card& card, const Card& open);
 
 /// "Up to 64K", "Spills at 32K", "Checked when it loads": the lists' fit for a model with these memory needs, in
 /// `memory` (Room::free_for): the most that fits (sizes::most_fit) when that sits wholly in the memory.

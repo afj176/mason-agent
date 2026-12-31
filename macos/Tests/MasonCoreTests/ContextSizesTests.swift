@@ -311,7 +311,7 @@ final class ContextSizesTests: XCTestCase {
         XCTAssertEqual(view.chips.map(\.label), ["32K", "64K", "128K", "1M"])
         XCTAssertEqual(view.chips.map(\.line), ["Fits", "Best fit", "512 MB too big", "Too big for this Mac"])
         XCTAssertEqual(view.chips.last?.tone, .bad)
-        XCTAssertEqual(view.allTitle, "All 10 sizes"); XCTAssertTrue(view.hasMore)
+        XCTAssertEqual(view.allTitle, "All 10 context sizes"); XCTAssertTrue(view.hasMore)
         XCTAssertEqual(view.all.last?.memory, "136.5 GB")
         XCTAssertEqual(card.custom("2m").problem, "Example-1M holds up to 1M.")
         var whole = card

@@ -65,7 +65,8 @@ MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const
     MemoryProfile seen = configured(profile, plan);
     // No graphics chip the engine can use: everything runs on the processor.
     seen.on_processor = settings.cpu || !memory.gpu;
-    if (!model.transformers) seen.exact = needs::find(model.path, runtime, memory.devices);
+    // A build that isn't here brings the engine's figures along, when it was asked (discover::Reader::known).
+    if (!model.transformers && !starts_with(model.path, "hf://")) seen.exact = needs::find(model.path, runtime, memory.devices);
     load_fit(seen, fit_file(model, runtime, memory, plan, settings.cpu));
     return seen;
 }
@@ -219,6 +220,50 @@ Room room_for(const Room& room, const LocalModel& model, const MemoryProfile& pr
         if (sizes::judge(under(model, profile, {}, runtime, best), best, floor, record) == sizes::Verdict::TooBig) own.memory = devices::on(room.memory, all->devices);
     }
     return own;
+}
+
+MemoryReading emptied(const Room& room) {
+    Room all = room;
+    if (all.memory.gpu && !all.memory.shared) all.memory = devices::together(all.memory).value_or(all.memory);
+    return all.free_for("");
+}
+
+// ---- another build of the same model ----------------------------------------------------------------------------
+
+std::string build_in_use(const std::string& used) { return used + " is in use"; }
+std::pair<std::string, std::string> switch_buttons(const std::string& used, const std::string& next) { return {"Switch to " + next, "Keep " + used}; }
+std::string keeps_running(const std::string& used, const std::string& next, bool here) {
+    return used + " keeps running until you switch." + (here ? " Mason unloads it first, then loads " + next + "." : "");
+}
+std::string builds_here(int here, const std::optional<int>& all) {
+    if (all && *all > 1) return std::to_string(here) + " of " + std::to_string(*all) + (here == 1 ? " builds is" : " builds are") + " on this computer";
+    return here > 1 ? std::to_string(here) + " builds are on this computer" : "";
+}
+
+// ---- nothing else open ------------------------------------------------------------------------------------------
+
+std::string when(const std::string& label, bool alone) { return replace_all(label, " for this computer", alone ? " with nothing else open" : " right now"); }
+
+std::string free_line(const MemoryReading& free) {
+    if (!free.usable()) return "";
+    return (free.gpu ? short_device_name(free.device) : "This computer") + ", " + gib_text(free.free_gib()) + " of " + std::to_string(std::llround(free.total_gib())) + " GB free";
+}
+
+std::string free_only(const MemoryReading& free, bool kind) {
+    return gb(free.free_gib()) + (!kind ? "" : !free.gpu ? " system memory" : free.shared ? " shared memory" : " graphics memory") + " free";
+}
+
+std::vector<Hold> apps_hold(const Room& room) {
+    std::vector<Hold> all;
+    if (room.memory.gpu && room.memory.usable()) {
+        Room cards = room;
+        if (!cards.memory.shared) cards.memory = devices::together(cards.memory).value_or(cards.memory);
+        all.push_back({cards.memory.shared ? "Shared memory" : "Graphics memory", cards.other_apps() / kGiB, cards.memory.total_gib()});
+        if (cards.memory.shared) return all;
+    }
+    const Room system = room.processor();
+    if (system.memory.usable()) all.push_back({"System memory", system.other_apps() / kGiB, system.memory.total_gib()});
+    return all;
 }
 
 std::optional<Notice> engine_notice(const MemoryReading& memory, bool full_speed) {
@@ -382,7 +427,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     }
     card.sentence = join(said, " ");
 
-    // Other sizes: every size has the same one line wherever it shows.
+    // The context sizes: every one has the same one line wherever it shows.
     card.floor_note = "Coding sessions need " + context_label(sizes::coding_floor()) + " or more";
     const std::vector<int> ladder = ladder_steps(full);
     std::vector<int> every = ladder;
@@ -399,6 +444,8 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
         if (readable) one.need = (sizes::known(full, tokens) ? "" : "About ") + gb(sizes::need_gib(full, free, tokens));
         const sizes::Verdict verdict = sizes::judge(full, free, tokens, record);
         const bool fits = verdict != sizes::Verdict::TooBig;
+        one.best = tokens == best.context;
+        one.fits = readable && fits;
         const sizes::Placement where = fits ? sizes::Placement{} : sizes::place(tokens, sizes::Answer::SystemMemory, [&](const CachePlan& cache) { return at({tokens, false, cache}); }, free, record, gguf);
         if (readable && !fits) one.need = (sizes::known(full, tokens) ? "" : "About ") + gb(where.needs_gib);
         // The most the model holds says so when it is on show only for that: not the best fit, nor the size above it.
@@ -425,7 +472,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     };
     for (int tokens : sizes::chips(ladder, best.context, chosen.context)) card.chips.push_back(chip(tokens));
     for (int tokens : every) card.sizes.push_back(chip(tokens));
-    if (ladder.size() > card.chips.size()) card.all_sizes = "All " + std::to_string(ladder.size()) + " sizes";
+    if (ladder.size() > card.chips.size()) card.all_sizes = "All " + std::to_string(ladder.size()) + " context sizes";
 
     // How should it fit? Only when the chosen size is too big for graphics memory, and there is something to choose:
     // with one answer the placement line has said it.
@@ -463,6 +510,43 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
             break;
     }
     return card;
+}
+
+void beside_build(Card& card, const std::string& used, const std::string& next, bool here) {
+    const auto [go, keep] = switch_buttons(used, next);
+    const auto own = std::find_if(card.buttons.begin(), card.buttons.end(), [](const Button& button) { return button.action == Action::Switch; });
+    const bool suggested = own == card.buttons.end() || own->accent;
+    card.state_line = build_in_use(used);
+    card.best = false;
+    if (card.label_tone != Tone::Over) card.label = "Your choice";
+    card.sentence = keeps_running(used, next, here);
+    card.buttons.clear();
+    if (here) card.buttons.push_back({Action::Switch, go, suggested});
+    card.buttons.push_back({Action::Keep, keep});
+}
+
+Alone beside_open(Card& card, const Card& open) {
+    const auto best_of = [](const Card& of) -> const Chip* {
+        const auto found = std::find_if(of.sizes.begin(), of.sizes.end(), [](const Chip& chip) { return chip.best; });
+        return found == of.sizes.end() ? nullptr : &*found;
+    };
+    Alone alone;
+    const Chip *now = best_of(card), *then = best_of(open);
+    if (now && then && then->fits && (then->tokens != now->tokens || !now->fits)) {
+        alone.answer = then->label + " context";
+        card.label = when(card.label, false);
+    }
+    alone.differs = !alone.answer.empty();
+    for (std::vector<Chip>* group : {&card.chips, &card.sizes}) {
+        for (Chip& chip : *group) {
+            const bool freed = !chip.best && !chip.fits && std::any_of(open.sizes.begin(), open.sizes.end(), [&](const Chip& other) { return other.tokens == chip.tokens && other.fits; });
+            if (!freed) continue;
+            alone.differs = true;
+            chip.line = kFitsAlone;
+            chip.tone = Tone::Muted;
+        }
+    }
+    return alone;
 }
 
 Line coding_line(int tokens, const ModelRecord* record, const MemoryProfile& profile) {

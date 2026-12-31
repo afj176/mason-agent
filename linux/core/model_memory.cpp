@@ -1,5 +1,6 @@
 #include "model_memory.hpp"
 #include "engine_devices.hpp"
+#include "least_used.hpp"
 #include "model_needs.hpp"
 #include "numbers.hpp"
 #include "planning.hpp"
@@ -536,6 +537,7 @@ MemoryReading read_memory() {
     reading.prompt_bytes = saved_prompts::room(server, system.system.total_bytes);
     reading.options = engine_options::of(server);
     for (MemoryReading& card : reading.cards) card.prompt_bytes = reading.prompt_bytes, card.options = reading.options;
+    least_used::learn(reading);
     std::lock_guard<std::mutex> guard(reading_lock);
     if (began == reading_age) last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
     return reading;
@@ -548,6 +550,20 @@ MemoryReading recent_memory(std::chrono::seconds max_age) {
     }
     return read_memory();
 }
+
+bool still(const MemoryReading& shown, const MemoryReading& now) {
+    const auto near = [](double a, double b, double within) { return std::abs(a - b) < within * kGiB; };
+    // System memory read as the place for a model moves by its own measure.
+    const auto same = [&](const MemoryReading& a, const MemoryReading& b) {
+        return a.device == b.device && a.devices == b.devices && a.gpu == b.gpu && a.shared == b.shared && a.total_bytes == b.total_bytes && a.aside_total_bytes == b.aside_total_bytes &&
+               a.system_total_bytes == b.system_total_bytes && near(a.free_bytes, b.free_bytes, a.gpu ? 0.25 : 0.5) && near(a.aside_free_bytes, b.aside_free_bytes, 0.25) && near(a.system_free_bytes, b.system_free_bytes, 0.5);
+    };
+    const auto points = [&](const std::shared_ptr<const MemoryReading>& a, const std::shared_ptr<const MemoryReading>& b) { return a && b ? same(*a, *b) : !a && !b; };
+    return shown.usable() && now.usable() && shown.engine == now.engine && shown.ambiguous == now.ambiguous && shown.prompt_bytes == now.prompt_bytes && shown.options == now.options && same(shown, now) &&
+           std::equal(shown.cards.begin(), shown.cards.end(), now.cards.begin(), now.cards.end(), same) && points(shown.chip, now.chip) && points(shown.python, now.python);
+}
+
+MemoryReading steady(const std::optional<MemoryReading>& shown, MemoryReading now) { return shown && still(*shown, now) ? *shown : now; }
 
 void forget_memory_reading() {
     {

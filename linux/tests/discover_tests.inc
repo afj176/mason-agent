@@ -73,15 +73,6 @@ void test_discover_examples() {
         for (const json& one : c["is"]) want.push_back("Nova-30B-" + one.get<std::string>() + ".gguf");
         same(joined_with(got, "|"), joined_with(want, "|"), "files that hold the model");
     }
-    for (const json& c : shared["ladders"]) {
-        std::vector<HubBuild> builds;
-        for (const json& one : c["builds"]) builds.push_back(discover_build(one[0], one[1]));
-        const auto best = std::find_if(builds.begin(), builds.end(), [&](const HubBuild& one) { return one.file.find(c["best"].get<std::string>()) != std::string::npos; });
-        std::vector<std::string> got, want;
-        for (const auto& [label, build] : discover::ladder(builds, *best, c["fits"])) got.push_back(label + "=" + build.file);
-        for (const json& one : c["is"]) want.push_back(one[0].get<std::string>() + "=Nova-30B-" + one[1].get<std::string>() + ".gguf");
-        same(joined_with(got, "|"), joined_with(want, "|"), "ladder");
-    }
     for (const json& c : shared["scores"]) {
         discover::Model model;
         for (const json& one : c["results"]) model.scores.push_back({"b/x", "t", one[0], one[1], one[2]});
@@ -182,7 +173,6 @@ void test_discover_rules() {
     same(ids_of(found.matches), "a/Strong-30B,b/Popular-27B", "matches in order of the coding score");
     CHECK(std::any_of(found.close.begin(), found.close.end(), [](const auto& one) { return one.model.id == "c/Tiny-3B" && one.miss == "Can’t read images"; }));
     CHECK(std::none_of(found.close.begin(), found.close.end(), [](const auto& one) { return one.model.id == "d/Wide-95B"; }));
-    same(discover::why_first(found.matches[0], found.matches, ask, discover::Order::BestMatch, &day, now), "Reads images, is under 20 GB, has room for coding sessions here and has the top SWE score of these results (74.1).", "why it's first");
     same(discover::find(all, ask, discover::Order::Trending, key, now).matches[0].model.id, "b/Popular-27B", "trending order");
     same(discover::find(all, {}, discover::Order::Smallest, key, now).matches[0].model.id, "c/Tiny-3B", "smallest order");
     // With a name, a match that misses more is still listed.
@@ -217,9 +207,9 @@ void test_discover_rules() {
     same(ids_of(discover::best_at_coding(hits, key)), "a/Strong-30B,b/Popular-27B,c/Tiny-3B", "best at coding");
     same(ids_of(discover::small_ones(hits)), "c/Tiny-3B", "small and quick");
     const auto facts = discover::facts(hit(strong), day, hits);
-    CHECK(facts.size() == 3);
-    same(facts.at(1), "74.1 on SWE, the top coding score of today’s models that fit here", "a fact");
-    same(facts.at(2), "Calls tools, thinks and reads images", "a fact");
+    CHECK(facts.size() == 2);
+    same(facts.at(0), "74.1 on SWE, the top coding score of today’s models that fit here", "a fact");
+    same(facts.at(1), "Calls tools, thinks and reads images", "a fact");
     const auto alike = discover::alike(hit(popular), hits, day);
     CHECK(alike.size() >= 2 && alike[0].second == "Scores higher on SWE" && (alike[1].second == "Longer context, 256K" || alike[1].second == "A fifth of the size or less"));
 
@@ -267,6 +257,14 @@ void test_discover_rules() {
     const auto small = discover::mine(two, here("Nova-30B-Q2_K.gguf", 10)), other = discover::mine(two, here("Nova-30B-Q3_K_M.gguf", 14));
     CHECK(small && small->file == two.build->builds[0].file && other && other->file == "Nova-30B-Q3_K_M.gguf" && discover::bytes_of(*two.build, *other) == static_cast<double>(gib(14)));
     CHECK(!discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") && !discover::mine(two, here("Nova-30B-Q4_K_M.gguf", 20), "", 15.0) && discover::mine(two, here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15.0));
+    // Of two files here the best fit is meant, not the first by name, unless that one runs.
+    const LocalModel low = here("Nova-30B-Q2_K.gguf", 10), good = here("Nova-30B-Q4_K_M.gguf", 20);
+    const auto among = [&](const std::vector<const LocalModel*>& files, bool runs, const std::string& quant = "", std::optional<double> under = std::nullopt) {
+        const auto build = discover::mine(two, files, runs, pc, nullptr, quant, under);
+        return build ? build->file : "";
+    };
+    CHECK(among({&low, &good}, false) == "Nova-30B-Q4_K_M.gguf" && among({&good, &low}, false) == "Nova-30B-Q4_K_M.gguf" && among({&low, &good}, true) == "Nova-30B-Q2_K.gguf");
+    CHECK(among({&low, &good}, false, "Q2_K") == "Nova-30B-Q2_K.gguf" && among({&low, &good}, true, "", 5.0).empty() && among({}, false).empty());
 }
 
 /// A stand-in for Hugging Face: one model with two copies, a page, scores, a benchmark and a maker.
@@ -326,6 +324,12 @@ void test_discover_reader() {
     const fs::path home = box.home / "discover";
     StandInHub hub;
     const discover::WebGet web = [&](const std::string& url, double, size_t, const CancelToken&) { return hub.answer(url); };
+    // One that gives up quickly when nothing answers.
+    const auto quick = [&] {
+        auto one = std::make_unique<discover::Reader>(home, web);
+        one->again = std::chrono::milliseconds(5);
+        return one;
+    };
     discover::Reader reader(home, web);
     CHECK(!reader.saved() && hub.count() == 0);  // Nothing is asked before Discover opens.
     const discover::Day day = reader.day(nullptr);
@@ -364,8 +368,8 @@ void test_discover_reader() {
     CHECK(discover::Reader(home, web).search(discover::parse("nova"), &day, nullptr).size() == 1 && hub.count() > before);  // After an hour it is asked again.
     older(2);
     hub.down = true;
-    CHECK(discover::Reader(home, web).search(discover::parse("nova"), &day, nullptr).size() == 1);  // Without a network the older answer is shown.
-    CHECK_THROWS(discover::Reader(home, web).search(discover::parse("other words"), &day, nullptr));
+    CHECK(quick()->search(discover::parse("nova"), &day, nullptr).size() == 1);  // Without a network the older answer is shown.
+    CHECK_THROWS(quick()->search(discover::parse("other words"), &day, nullptr));
     CHECK(read_file(searches).find("other words") == std::string::npos);  // No answer isn't kept.
     hub.down = false;
     write_file_atomic(searches, "[ broken");
@@ -385,7 +389,7 @@ void test_discover_reader() {
     before = hub.count();
     bool down = false;
     try {
-        discover::Reader(home, web).day(nullptr);
+        quick()->day(nullptr);
     } catch (const HubBusy&) {
     } catch (const Error&) {
         down = true;

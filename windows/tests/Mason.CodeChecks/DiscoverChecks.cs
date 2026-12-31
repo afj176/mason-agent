@@ -6,7 +6,7 @@ using Mason.Code;
 /// reader against a stand-in for Hugging Face.</summary>
 internal static class DiscoverChecks
 {
-    static string Shared()
+    internal static string Shared()
     {
         var root = AppContext.BaseDirectory;
         while (root != null && !File.Exists(Path.Combine(root, "shared", "discover", "rules.json"))) root = Path.GetDirectoryName(root);
@@ -45,7 +45,8 @@ internal static class DiscoverChecks
         foreach (var c in r.GetProperty("ladders").EnumerateArray())
         {
             var builds = c.GetProperty("builds").EnumerateArray().Select(b => Build(b[0].GetString()!, b[1].GetDouble())).ToArray(); var best = builds.First(b => b.Name.Contains(c.GetProperty("best").GetString()!));
-            Same(string.Join("|", Discover.Ladder(builds, best, c.GetProperty("fits").GetBoolean()).Select(s => s.Label + "=" + s.Variant.Name)), string.Join("|", c.GetProperty("is").EnumerateArray().Select(s => s[0] + "=Nova-30B-" + s[1] + ".gguf")), "ladder");
+            var alone = c.TryGetProperty("alone", out var lone) ? builds.First(b => b.Name.Contains(lone.GetString()!)) : null;
+            Same(string.Join("|", Discover.Ladder(builds, best, c.GetProperty("fits").GetBoolean(), alone).Select(s => s.Label + "=" + s.Variant.Name)), string.Join("|", c.GetProperty("is").EnumerateArray().Select(s => s[0] + "=Nova-30B-" + s[1] + ".gguf")), "ladder");
         }
         foreach (var c in r.GetProperty("scores").EnumerateArray())
             Same(Discover.Score(new() { Scores = c.GetProperty("results").EnumerateArray().Select(s => new DiscoverScore("b/x", "t", s[0].GetDouble(), s[1].GetBoolean(), s[2].GetString()!)).ToArray() }, "b/x|t")?.Value, c.GetProperty("is").GetDouble(), "score");
@@ -88,7 +89,6 @@ internal static class DiscoverChecks
         var ask = Discover.Parse("reads images, under 20 GB"); var (matches, close) = Discover.Find(all, ask, DiscoverOrder.BestMatch, key, Now);
         check(string.Join(",", matches.Select(m => m.Model.Id)) == "a/Strong-30B,b/Popular-27B", "matches in order of the coding score: " + string.Join(",", matches.Select(m => m.Model.Id)));
         check(close.Any(c => c.Model.Id == "c/Tiny-3B" && c.Miss == "Can’t read images") && close.All(c => c.Model.Id != "d/Wide-95B"), "a near miss says why, and two misses aren't near");
-        check(Discover.WhyFirst(matches[0], matches, ask, DiscoverOrder.BestMatch, day, Now) == "Reads images, is under 20 GB, has room for coding sessions here and has the top SWE score of these results (74.1).", "why it's first: " + Discover.WhyFirst(matches[0], matches, ask, DiscoverOrder.BestMatch, day, Now));
         check(Discover.Find(all, ask, DiscoverOrder.Trending, key, Now).Matches[0].Model.Id == "b/Popular-27B" && Discover.Find(all, new(), DiscoverOrder.Smallest, key, Now).Matches[0].Model.Id == "c/Tiny-3B", "the other orders");
         check(Discover.Find(all, Discover.Parse("huge under 10 gb with audio"), DiscoverOrder.BestMatch, key, Now).Close[0].Model.Id == "e/Huge-600B", "with a name, a match that misses more is still listed");
         var small = tiny with { Id = "o/Mini-1B", Context = 8192, Trending = 9, Scores = [] }; var copy = small with { Id = "q/Mini-1B-GGUF", Context = null, Trending = 1 }; var tuned = copy with { Id = "r/Mini-1B-Wild" };
@@ -100,7 +100,7 @@ internal static class DiscoverChecks
         check(string.Join(",", Discover.Spotlight(hits).Select(h => h.Model.Id)) == "b/Popular-27B,a/Strong-30B,c/Tiny-3B", "the spotlight fits and trends: " + string.Join(",", Discover.Spotlight(hits).Select(h => h.Model.Id)));
         check(Discover.Trending(hits, 2)[1].Model.Id == "e/Huge-600B", "trending hides nothing");
         check(string.Join(",", Discover.BestAtCoding(hits, key).Select(h => h.Model.Id)) == "a/Strong-30B,b/Popular-27B,c/Tiny-3B" && Discover.Small(hits) is [{ Model.Id: "c/Tiny-3B" }], "coding and small");
-        check(Discover.Facts(Hit(strong), day, hits) is [_, "74.1 on SWE, the top coding score of today’s models that fit here", "Calls tools, thinks and reads images"], "the spotlight's facts: " + string.Join(" / ", Discover.Facts(Hit(strong), day, hits)));
+        check(Discover.Facts(Hit(strong), day, hits) is ["74.1 on SWE, the top coding score of today’s models that fit here", "Calls tools, thinks and reads images"], "the spotlight's facts: " + string.Join(" / ", Discover.Facts(Hit(strong), day, hits)));
         check(Discover.Alike(Hit(popular), hits, day) is [{ Differs: "Scores higher on SWE" }, { Differs: "Longer context, 256K" } or { Differs: "A fifth of the size or less" }, ..], "if you like this: " + string.Join(" / ", Discover.Alike(Hit(popular), hits, day).Select(a => a.Hit.Model.Id + " " + a.Differs)));
 
         // The title bar.
@@ -111,8 +111,11 @@ internal static class DiscoverChecks
         check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10)) == two.Build!.Variants[0], "the build that is here is the one shown");
         check(Discover.Mine(two, Here("Nova-30B-Q3_K_M.gguf", 14)) is { Name: "Nova-30B-Q3_K_M.gguf" } other && other.Bytes == (long)(14 * ModelsPage.GiB), "a file from elsewhere keeps its own size");
         check(Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q4_K_M") == null && Discover.Mine(two, Here("Nova-30B-Q4_K_M.gguf", 20), "", 15) == null && Discover.Mine(two, Here("Nova-30B-Q2_K.gguf", 10), "Q2_K", 15) != null, "a file that isn't what was asked for steps aside");
+        LocalModel[] pair = [Here("Nova-30B-Q2_K.gguf", 10), Here("Nova-30B-Q4_K_M.gguf", 20)]; var among = Discover.Fit(two, pc).Variant;
+        check(among == two.Build!.Variants[1] && Discover.Mine(two, pair, false, pc) == among && Discover.Mine(two, [pair[1], pair[0]], false, pc) == among && Discover.Mine(two, pair, true, pc) == two.Build!.Variants[0], "of two files here the best fit is meant, not the first by name, unless one is running");
+        check(Discover.Mine(two, pair, false, pc, quant: "Q2_K") == two.Build!.Variants[0] && Discover.Mine(two, pair, true, pc, underGb: 5) == null && Discover.Mine(two, [], false, pc) == null, "of two files here the one that was asked for is meant");
 
-        await Reader(area, check);
+        await Reader(area, check); await ModelPagesChecks.Run(area, r, check);
     }
 
     /// <summary>A stand-in for Hugging Face: one model with two copies, a page, scores, a benchmark and a maker.</summary>
@@ -170,19 +173,21 @@ internal static class DiscoverChecks
     /// <summary>By hand only (--discover-live): today's list from Hugging Face.</summary>
     public static async Task Live(string area)
     {
-        Directory.CreateDirectory(area); using var hub = new HubClient(); var reader = new DiscoverReader(hub, area); var watch = System.Diagnostics.Stopwatch.StartNew(); var day = reader.Saved() is { } kept && DateTimeOffset.UtcNow - kept.At < DiscoverReader.Fresh ? kept : await reader.Day(default);
-        Console.WriteLine($"{day.Models.Length} models in {watch.Elapsed.TotalSeconds:0.0}s, coding score {day.CodingName} ({day.CodingKey})"); var live = new GpuReading("0", "Card", 0, 24576, 1024, 23552); var pc = new DiscoverPc(new PcMemory(24, 64, "Card"), new(DateTimeOffset.Now, [live], [], null, null) { Devices = [live], SystemTotalGiB = 64, SystemFreeGiB = 48 }); await reader.Learn(day.Models, 24, null, default); Console.WriteLine($"headers after {watch.Elapsed.TotalSeconds:0.0}s, coding floor {ContextSizes.CodingFloor()}"); var names = Discover.Titles(day.Models.Select(m => m.Id));
+        Directory.CreateDirectory(area); using var hub = new HubClient(); var reader = new DiscoverReader(hub, area); var watch = System.Diagnostics.Stopwatch.StartNew(); var day = reader.Saved() is { } kept && !kept.Old(DateTimeOffset.UtcNow) ? kept : await reader.Day(default);
+        // DISCOVER_ENGINE: a llama-server.exe, whose own tool then says what the models need.
+        if (Environment.GetEnvironmentVariable("DISCOVER_ENGINE") is { Length: > 0 } server) reader.Engine = new(server, "CUDA0", false);
+        Console.WriteLine($"{day.Models.Length} models in {watch.Elapsed.TotalSeconds:0.0}s, coding score {day.CodingName} ({day.CodingKey})"); var live = new GpuReading("0", "Card", 0, 24576, 1024, 23552); DiscoverPc Pc() => new(new PcMemory(24, 64, "Card"), new(DateTimeOffset.Now, [live], [], null, null) { Devices = [live], SystemTotalGiB = 64, SystemFreeGiB = 48 }); await reader.Learn(day.Models, 24, null, default, m => Discover.Fit(m, Pc(), known: reader.Known).Variant is { } best ? [best] : []); var pc = Pc(); Console.WriteLine($"headers after {watch.Elapsed.TotalSeconds:0.0}s, coding floor {ContextSizes.CodingFloor()}"); var names = Discover.Titles(day.Models.Select(m => m.Id));
         foreach (var m in day.Models) { var fit = Discover.Fit(m, pc, known: reader.Known); Console.WriteLine($"{m.Trending,5:0} {names[m.Id],-34} {Discover.MakerName(day, m.Maker),-18} {(fit.Variant is { } v ? ModelsPage.Size(v.Bytes) + " " + QuickSetup.Quant(v.Name) : "-"),-18} {fit.Line.Text,-30} {Discover.Score(m, day.CodingKey)?.Value} {string.Join("/", Discover.CanDo(m))} | {m.Build?.Id}\n      {m.Words}"); }
         if (Environment.GetEnvironmentVariable("DISCOVER_BUILDS") is { Length: > 0 } of && day.Models.FirstOrDefault(m => m.Id == of) is { } seen)
         {
-            foreach (var v in Discover.Runnable(seen.Build)) { var f = Discover.Fit(seen, v, pc, known: reader.Known); Console.WriteLine($"  {v.Name,-50} {ModelsPage.Size(v.Bytes)} reader {ModelsPage.Size(v.Bytes - v.Weights.Sum(w => w.Size))} {f.Place} {f.Room} {f.NeedGiB:0.0} known {reader.Known(seen, v) != null}"); }
+            await reader.Learn([seen], 1, null, default, m => Discover.Runnable(m.Build)); pc = Pc(); Console.WriteLine($"all lists after {watch.Elapsed.TotalSeconds:0.0}s");
+            foreach (var v in Discover.Runnable(seen.Build)) { var f = Discover.Fit(seen, v, pc, known: reader.Known); Console.WriteLine($"  {v.Name,-50} {ModelsPage.Size(v.Bytes)} reader {ModelsPage.Size(v.Bytes - v.Weights.Sum(w => w.Size))} {f.Place} {f.Room} {f.NeedGiB:0.0} {(reader.Known(seen, v)?.Exact?.At("f16", false, 32768) is { } n ? $"exact {n.Model:0} {n.Context:0} {n.Compute:0} host {n.Host:0}" : "estimate")}"); }
             return;
         }
         foreach (var text in new[] { "reads images, under 20 GB", "qwen coder", "small and new", "swarm" })
         {
             watch.Restart(); var ask = Discover.Parse(text); var (matches, close) = Discover.Find((await reader.Search(ask, day, default)).Select(m => (m, Discover.Fit(m, pc, known: reader.Known, underGb: ask.UnderGb))), ask, DiscoverOrder.BestMatch, day.CodingKey, DateTimeOffset.UtcNow);
             Console.WriteLine($"\n{text}  [{watch.Elapsed.TotalSeconds:0.0}s]"); foreach (var h in matches) Console.WriteLine("  " + h.Model.Id + "  " + h.Fit.Line.Text); foreach (var h in close) Console.WriteLine("  ~ " + h.Model.Id + "  " + h.Miss);
-            if (matches.Length > 0) Console.WriteLine("  " + Discover.WhyFirst(matches[0], matches, ask, DiscoverOrder.BestMatch, day, DateTimeOffset.UtcNow));
         }
     }
 }

@@ -42,7 +42,7 @@ static void test_model_card() {
     CHECK(labels(card.chips) == "32K 64K* 128K 256K " && card.chips[1].line == "Best fit" && card.chips[1].tone == Tone::Good);
     CHECK(card.chips[0].line == (sizes::enough_for_coding(32768, nullptr) ? "Fits" : "Short chats only"));
     CHECK(card.chips[2].line == "Just fits" && card.chips[2].tone == Tone::Tight && card.chips[3].line == "Most this model holds");
-    CHECK(card.sizes.size() == 8 && card.all_sizes == "All 8 sizes" && card.sizes.front().label == "2K" && card.sizes.front().line == "Short chats only" && card.sizes[5].need == "14.5 GB");
+    CHECK(card.sizes.size() == 8 && card.all_sizes == "All 8 context sizes" && card.sizes.front().label == "2K" && card.sizes.front().line == "Short chats only" && card.sizes[5].need == "14.5 GB");
     CHECK(card.floor_note == "Coding sessions need " + context_label(sizes::coding_floor()) + " or more" && card.remembers == "Mason places the model for you and remembers your choice for Coder.");
     // With nothing else on the card there is nothing to say under the bar, and never zero of anything.
     card = model_card::card("Coder", "/m/coder.gguf", chosen, at, std::nullopt, false, {{"NVIDIA GeForce RTX 5090 Laptop GPU", 24 * kGiB, 24 * kGiB, true}, {}, ""});
@@ -91,7 +91,7 @@ static void test_model_card() {
 
     // A size from All sizes or Custom size takes the place of the chip nearest to it.
     card = model_card::card("Coder", "/m/coder.gguf", placed(98304, sizes::Answer::SystemMemory, under, room.free_for("/m/coder.gguf"), nullptr, true), at, std::nullopt, false, room);
-    CHECK(labels(card.chips) == "32K 64K 96K* 256K " && card.sizes.size() == 9 && card.all_sizes == "All 8 sizes" && card.label == "Your choice");
+    CHECK(labels(card.chips) == "32K 64K 96K* 256K " && card.sizes.size() == 9 && card.all_sizes == "All 8 context sizes" && card.label == "Your choice");
 
     // Placed by hand in the terminal: the placement line says so.
     card = model_card::card("Coder", "/m/coder.gguf", {65536, true, {}}, at, std::nullopt, false, room);

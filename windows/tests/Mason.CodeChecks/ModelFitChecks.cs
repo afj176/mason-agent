@@ -107,8 +107,11 @@ internal static class ModelFitChecks
         // ---- llama.cpp's own figures ----------------------------------------------------------------------------------
         const string said = "CUDA0 16332 835 1575\nHost 469 0 126\n";
         check(ModelNeeds.Parse(said, false) == new ModelNeed(16332, 835, 1575, 595) && ModelNeeds.Parse("Host 16800 835 300\n", true) == new ModelNeed(16800, 835, 300) && ModelNeeds.Parse("failed to load", false) == null, "llama-fit-params says what goes where");
+        check(ModelNeeds.Arguments("m.gguf", "CUDA0", "f16", true, 16384).Contains("--no-repack") && !ModelNeeds.Arguments("m.gguf", "CUDA0", "f16", false, 16384).Contains("--no-repack") && !Args("CUDA0", false).Contains("--no-repack"), "on the processor every weight is counted, also the ones the engine rearranges; the start is left alone");
         var table = new ModelNeedTable(new Dictionary<string, ModelNeed> { ["f16|16384"] = new(16000, 1000, 1000), ["f16|65536"] = new(16000, 4000, 1000), ["cpu|16384"] = new(16500, 1000, 300) });
         check(table.At("f16", false, 32768) == new ModelNeed(16000, 2000, 1000) && table.At("f16", false, 131072) == null, "a size between two measured ones lies on the line between them; nothing is guessed outside");
+        int[] Few(int most) => ModelNeeds.FewSizes(new ModelMemoryProfile(GiB, 1, GiB, most, "test") { ContextDeclared = true });
+        check(Few(262144) is [var least, 131072, 262144] && Few(131072).SequenceEqual([least, 131072]) && Few(32768).SequenceEqual([least, 32768]), "three sizes say enough about a model here: the smallest, 128K and the most it holds");
         var measured = new ModelMemoryProfile(20 * GiB, .1 * GiB / 1024, GiB, 131072, "test") { Blocks = 40, Exact = table, ProjectorBytes = GiB };
         check(Math.Abs(ModelMemory.Assess(new CachePlan().Apply(measured), null, 16384).LowGiB!.Value - (18000 / 1024d + 1)) < .001 && Math.Abs(ModelMemory.Assess(new CachePlan("f16", 20).Apply(measured), null, 16384).LowGiB!.Value - (9500 / 1024d + 1)) < .001
             && Math.Abs(ModelMemory.Assess(ModelsCard.Tuned(measured, new(16384, false)), null, 16384).LowGiB!.Value - (17800 / 1024d + 1)) < .001 && ModelMemory.Assess(measured, null, 131072).LowGiB > 20,

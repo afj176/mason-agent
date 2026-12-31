@@ -102,9 +102,11 @@ public static class ModelsPage
 
     static readonly Regex Precision = new(@"(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     /// <summary>Files that are not models of their own: projectors (mmproj-, added by the picture-reader box), multi-token
-    /// prediction heads (mtp-) and importance matrices (imatrix).</summary>
+    /// prediction heads (mtp-) and importance matrices (imatrix). A build made with such a matrix may have the word in its name too,
+    /// beside its quant.</summary>
     public static bool Companion(string fileName) => fileName.Contains("mmproj", StringComparison.OrdinalIgnoreCase)
-        || fileName.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase) || fileName.Contains("imatrix", StringComparison.OrdinalIgnoreCase);
+        || fileName.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase) || fileName.StartsWith("imatrix", StringComparison.OrdinalIgnoreCase) || fileName.EndsWith(".imatrix.gguf", StringComparison.OrdinalIgnoreCase)
+        || fileName.Contains("imatrix", StringComparison.OrdinalIgnoreCase) && QuickSetup.Quant(fileName).Length == 0 && !Precision.IsMatch(fileName);
     /// <summary>
     /// One row per quant of the repository, at the top level or in a folder, a split file as one
     /// row. Projectors, prediction heads and importance matrices are never rows. With <paramref name="reader"/> each row

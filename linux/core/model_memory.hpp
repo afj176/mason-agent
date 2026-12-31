@@ -161,6 +161,11 @@ MemoryReading read_memory();
 /// The last reading when it is at most `max_age` old, else a new one: a model start does not run nvidia-smi again
 /// when the picker just did (docs/design/harness-speed.md §9).
 MemoryReading recent_memory(std::chrono::seconds max_age);
+/// The reading the pages show. One that moved by less than a quarter of a gigabyte on every device (half for system memory)
+/// since the one in view says the same, so nothing on them blinks (docs/design/model-pages.md §2).
+MemoryReading steady(const std::optional<MemoryReading>& shown, MemoryReading now);
+/// Whether a new reading says the same as the one in view.
+bool still(const MemoryReading& shown, const MemoryReading& now);
 /// Forgets the last reading: memory was freed or taken (a model stopped or started).
 void forget_memory_reading();
 /// A graphics chip's name without the brand words: "NVIDIA GeForce RTX 5090 Laptop GPU" → "RTX 5090 Laptop",

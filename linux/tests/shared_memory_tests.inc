@@ -371,6 +371,9 @@ static void test_same_memory_arguments() {
                 auto start = launch_arguments("llama-server", "/m/n.gguf", 8099, "n", 65536, cpu, cpu ? "" : ids);
                 CachePlan{cpu ? "f16" : kv, -1}.apply(start);
                 const auto asked = facts(needs::arguments("llama-fit-params", "/m/n.gguf", ids, kv, cpu, 65536)), started = facts(start);
+                // Only the question leaves the processor's own arrangement out, so that every weight is counted.
+                const auto question = needs::arguments("llama-fit-params", "/m/n.gguf", ids, kv, cpu, 65536);
+                CHECK(std::count(question.begin(), question.end(), "--no-repack") == (cpu ? 1 : 0) && std::count(start.begin(), start.end(), "--no-repack") == 0);
                 CHECK(asked == started && started.at("--parallel") == "1" && started.count("--split-mode") == (!cpu && std::string(ids) == "Vulkan0") && started.count("-ctk") == (!cpu && std::string(kv) != "f16"));
             }
         }
@@ -422,6 +425,11 @@ static void test_exact_needs() {
     CHECK(!needs::measure(model, server, "Vulkan0", false, {4096, 8192, 16384}, nullptr, box.home));
     const std::string asked = read_file(box.base / "asked");
     CHECK(std::count(asked.begin(), asked.end(), '\n') == 3 && asked.find("-c 4096 -ngl 999 -b 2048 -ub 1024 --parallel 1 --device Vulkan0 --split-mode none") != std::string::npos && asked.find("--fit-print on") != std::string::npos);
+    // Three sizes say enough about a model; a small one has fewer.
+    MemoryProfile size;
+    size.context_declared = true;
+    const auto few = [&](int most) { size.max_context = most; return needs::few_sizes(size); };
+    CHECK((few(262144) == std::vector<int>{ladder_steps(size).front(), 131072, 262144}) && (few(131072) == std::vector<int>{ladder_steps(size).front(), 131072}) && few(32768).back() == 32768 && few(32768).size() == 2);
     // A file that changed is another file.
     std::ofstream(model) << "longer";
     CHECK(!needs::find(model, server, "Vulkan0", box.home));

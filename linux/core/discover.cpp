@@ -17,7 +17,6 @@ namespace mason::discover {
 namespace {
 
 std::string repo(const std::string& id) { return id.substr(id.find('/') == std::string::npos ? 0 : id.find('/') + 1); }
-std::string owner(const std::string& id) { return id.substr(0, id.find('/')); }
 std::string upper(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return text;
@@ -95,7 +94,17 @@ std::vector<Hit> by_trending(std::vector<Hit> hits) {
     return hits;
 }
 
+/// The repository of a model's builds, or an empty one for files that are only here.
+const HubRepository& repository_of(const Model& model) {
+    static const HubRepository none;
+    return model.build ? *model.build : none;
+}
+
 }  // namespace
+
+std::string owner(const std::string& id) { return id.substr(0, id.find('/')); }
+
+bool Day::old(std::time_t now) const { return facts != kFacts || now - at > (loose ? 3600 : kFresh) || now < at; }
 
 std::string Model::maker() const { return id.find('/') == std::string::npos ? "" : owner(id); }
 std::string Model::build_maker() const { return build && build->id.find('/') != std::string::npos ? owner(build->id) : ""; }
@@ -204,7 +213,7 @@ bool chats(const std::string& task) {
 }
 
 bool helper(const std::string& id, const std::vector<std::string>& tags) {
-    static const rx::regex speeds(R"(^(draft|drafter|speculator|eagle\d?|dflash\d?)$)", rx::regex::icase);
+    static const rx::regex speeds(R"(^(draft|drafter|speculator|eagle\d?|dflash\d?|dspark\d?)$)", rx::regex::icase);
     const std::vector<std::string> words = parts_of(repo(id), "-_.");
     return std::any_of(tags.begin(), tags.end(), [](const std::string& tag) { return to_lower(tag) == "draft-model"; }) ||
            std::any_of(words.begin(), words.end(), [](const std::string& word) { return rx::regex_match(word, speeds); });
@@ -265,6 +274,16 @@ std::optional<HubRepository> whole_model(std::optional<HubRepository> repository
     return repository;
 }
 
+std::string label_of(const Fit& fit, bool own) {
+    if (!own) return "Your choice";
+    switch (fit.place) {
+        case Place::Graphics: return "Best fit for this computer";
+        case Place::Split: return "Suggested for this computer";
+        case Place::TooBig: return "Too big for this computer";
+        default: return "";
+    }
+}
+
 std::string build_name(const HubBuild& build) {
     if (const std::string own = quant(build.file); !own.empty()) return own;
     static const rx::regex full(R"((^|[^A-Z0-9])(BF16|F16|F32)(?![A-Z0-9]))", rx::regex::icase);
@@ -284,10 +303,29 @@ std::string weight_beside(const Model& model) {
     return std::find(words.begin(), words.end(), to_lower(own)) == words.end() ? own : "";
 }
 
-std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits) {
+std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits, const std::optional<HubBuild>& alone) {
     std::stable_sort(builds.begin(), builds.end(), [](const HubBuild& a, const HubBuild& b) { return a.bytes < b.bytes; });
     const std::string label = fits ? "Best fit" : "Closest fit";
-    const auto at = std::find_if(builds.begin(), builds.end(), [&](const HubBuild& build) { return build.file == best.file; });
+    const auto place = [&](const HubBuild& own) { return std::find_if(builds.begin(), builds.end(), [&](const HubBuild& build) { return build.file == own.file; }); };
+    const auto at = place(best);
+    if (const auto other = alone && alone->file != best.file && at != builds.end() ? place(*alone) : builds.end(); other != builds.end()) {
+        std::vector<std::pair<std::string, HubBuild>> around = {{label + " now", best}, {"Best alone", *alone}};
+        const auto add = [&](const char* tag, const HubBuild& build) {
+            if (std::none_of(around.begin(), around.end(), [&](const auto& one) { return one.second.file == build.file; })) around.push_back({tag, build});
+        };
+        const auto low = std::min(at, other), high = std::max(at, other);
+        std::vector<HubBuild> over;
+        std::copy_if(high + 1, builds.end(), std::back_inserter(over), [](const HubBuild& build) { return !full_precision(build); });
+        if (low != builds.begin()) add("Smallest", builds.front());
+        if (other > at) {
+            if (low - builds.begin() > 1) add("Smaller", *(low - 1));
+        } else if (over.size() > 1) {
+            add("Sharper", over.front());
+        }
+        if (!over.empty()) add("Sharpest", over.back());
+        std::stable_sort(around.begin(), around.end(), [&](const auto& a, const auto& b) { return place(a.second) < place(b.second); });
+        return around;
+    }
     std::vector<std::pair<std::string, HubBuild>> steps;
     std::vector<HubBuild> above;
     if (at != builds.end()) std::copy_if(at + 1, builds.end(), std::back_inserter(above), [&](const HubBuild& build) { return build.bytes > best.bytes && !full_precision(build); });
@@ -300,14 +338,37 @@ std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> build
     return steps;
 }
 
+std::vector<BuildRow> rows(std::vector<HubBuild> builds, const std::optional<HubBuild>& best, bool fits, const std::optional<HubBuild>& alone, const std::function<bool(const HubBuild&)>& also, bool all) {
+    std::stable_sort(builds.begin(), builds.end(), [](const HubBuild& a, const HubBuild& b) { return a.bytes < b.bytes; });
+    const std::vector<std::pair<std::string, HubBuild>> tags = best ? ladder(builds, *best, fits, alone) : std::vector<std::pair<std::string, HubBuild>>{};
+    std::vector<BuildRow> list;
+    for (HubBuild& build : builds) {
+        const auto own = std::find_if(tags.begin(), tags.end(), [&](const auto& one) { return one.second.file == build.file; });
+        if (all || own != tags.end() || (also && also(build))) list.push_back({std::move(build), own == tags.end() ? "" : own->first});
+    }
+    return list;
+}
+
+std::string how_known(const std::string& maker, const std::optional<MemoryProfile>& known, bool reading) {
+    return "From " + maker + ". " + (known && known->exact ? "Worked out by your engine, nothing downloaded." : known ? "Worked out from the file on Hugging Face." : reading ? "Reading the file on Hugging Face…" : "Estimated from the file’s size.");
+}
+
+int fitting(const std::vector<Fit>& all) { return static_cast<int>(std::count_if(all.begin(), all.end(), [](const Fit& fit) { return fit.wholly(); })); }
+
+std::string fitting_line(const std::vector<Fit>& now, const std::vector<Fit>& open) {
+    const int fit = fitting(now), alone = fitting(open);
+    return fit == alone ? "" : std::to_string(fit) + " of today’s " + std::to_string(now.size()) + " models fit right now, " + std::to_string(alone) + " with nothing else open.";
+}
+
 models_view::Found found_of(const Model& model, const HubBuild& build) {
+    const HubRepository& from = repository_of(model);
     models_view::Found found;
     found.name = title(model.id);
-    found.id = model.build->id;
-    found.repository = *model.build;
+    found.id = from.id;
+    found.repository = from;
     found.build = build;
-    found.companion = model.build->projector();
-    found.bytes = bytes_of(*model.build, build);
+    found.companion = from.projector();
+    found.bytes = bytes_of(from, build);
     return found;
 }
 
@@ -315,24 +376,37 @@ models_view::Found found_of(const Model& model, const HubBuild& build) {
 
 models_view::Fact Fit::line() const {
     if (!here.empty()) return {here + (here == "In use" && room > 0 ? ", " + context_label(room) + " context" : ""), Tone::Good};
+    if (checking) return {"Checking the fit…", Tone::Muted};
     switch (place) {
         case Place::Graphics: return {context_label(room) + " context", Tone::Good};
         case Place::Split: return {"Slower: part in system memory", Tone::Tight};
         case Place::TooBig: return {"Too big, needs " + fixed(need_gib, 0) + " GB", Tone::Over};
         case Place::NeedsAccess: return {"Needs access", Tone::Tight};
         case Place::NeedsEngine: return {"Needs a newer llama.cpp", Tone::Tight};
-        case Place::Unread: return {"Checked when it loads", Tone::Muted};
+        case Place::Unchecked: return {"Checked when it loads", Tone::Muted};
+        case Place::Unread: return {"Couldn’t read its builds", Tone::Muted};
         case Place::NoBuild: break;
     }
     return {"No build to run yet", Tone::Muted};
 }
 
+models_view::Fact Fit::word() const {
+    if (checking) return {"Checking…", Tone::Muted};
+    switch (place) {
+        case Place::Graphics: return {context_label(room) + " context", Tone::Muted};
+        case Place::Split: return {"Slower", Tone::Tight};
+        case Place::TooBig: return {"Too big", Tone::Over};
+        default: return line();
+    }
+}
+
+bool Fit::differs(const Fit& other) const {
+    return place != other.place || room != other.room || (build ? build->file : "") != (other.build ? other.build->file : "");
+}
+
 Pc pc_of(const model_card::Room& room) {
     Pc pc{room, 0, {}};
-    // A model that fits on none of two cards alone runs on both.
-    model_card::Room all = room;
-    if (all.memory.gpu && !all.memory.shared) all.memory = devices::together(all.memory).value_or(all.memory);
-    pc.free = all.free_for("");
+    pc.free = model_card::emptied(room);
     pc.usable = std::max(0.0, pc.free.free_bytes - std::max(0.5 * kGiB, pc.free.total_bytes * 0.06));
     return pc;
 }
@@ -344,24 +418,16 @@ namespace {
 Fit judge(const Model& model, const HubBuild& build, const Pc& pc, const Known& known) {
     Fit fit;
     fit.build = build;
-    fit.bytes = bytes_of(*model.build, build);
+    fit.bytes = bytes_of(repository_of(model), build);
     if (!pc.free.usable()) {
-        fit.place = Place::Unread;
+        fit.place = Place::Unchecked;
         return fit;
     }
-    const LocalModel file = hub::stand_in(*model.build, build);
+    const LocalModel file = hub::stand_in(repository_of(model), build);
     if (const std::optional<MemoryProfile> profile = known ? known(model, build) : std::nullopt) {
         // The very rules of the card, so opening the model never says something else.
         const MemoryReading memory = model_card::room_for(pc.room, file, *profile, "", nullptr, false).free_for(file.path);
-        MemoryProfile seen = configured(*profile, {});
-        seen.on_processor = !memory.gpu;
-        const sizes::BestFit best = sizes::best_fit(seen, memory, nullptr);
-        fit.processor = !memory.gpu;
-        fit.need_gib = sizes::need_gib(seen, memory, best.context);
-        fit.place = best.too_big ? Place::TooBig : best.partly || (best.processor && memory.gpu) ? Place::Split : Place::Graphics;
-        if (fit.wholly()) fit.room = best.context, fit.tight = !best.whole;
-        else if (profile->tensors && memory.gpu && !memory.shared) fit.need_gib += profile->tensors->host / kGiB;
-        return fit;
+        return placed(build, fit.bytes, *profile, memory, nullptr);
     }
     fit.processor = !pc.free.gpu;
     fit.room = models_view::catalog_room(fit.bytes, pc.usable, model.context);
@@ -391,11 +457,56 @@ std::optional<HubBuild> best_build(const std::vector<HubBuild>& builds, const st
 }
 }  // namespace
 
+Fit placed(const HubBuild& build, double bytes, const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record) {
+    Fit fit;
+    fit.build = build;
+    fit.bytes = bytes;
+    fit.processor = !memory.gpu;
+    if (!memory.usable()) {
+        fit.place = Place::Unchecked;
+        return fit;
+    }
+    MemoryProfile seen = configured(profile, {});
+    seen.on_processor = !memory.gpu;
+    const sizes::BestFit best = sizes::best_fit(seen, memory, record);
+    fit.need_gib = sizes::need_gib(seen, memory, best.context);
+    fit.place = best.too_big ? Place::TooBig : best.partly || (best.processor && memory.gpu) ? Place::Split : Place::Graphics;
+    if (fit.wholly()) fit.room = best.context, fit.tight = !best.whole;
+    else if (profile.tensors && memory.gpu && !memory.shared) fit.need_gib += profile.tensors->host / kGiB;
+    return fit;
+}
+
+std::vector<HubBuild> best_in(const Model& model, const std::vector<Pc>& rooms, const Known& known) {
+    std::vector<HubBuild> wanted;
+    for (const Pc& pc : rooms) {
+        const std::optional<HubBuild> best = fit(model, pc, "", nullptr, "", known).build;
+        if (best && std::none_of(wanted.begin(), wanted.end(), [&](const HubBuild& one) { return one.file == best->file; })) wanted.push_back(*best);
+    }
+    return wanted;
+}
+
+Model with_files(Model model, const std::vector<const LocalModel*>& files) {
+    std::vector<HubBuild> own;
+    for (const LocalModel* file : files) {
+        if (file->transformers || !file->startable()) continue;
+        std::optional<HubBuild> build = mine(model, *file);
+        const auto same = [&](const HubBuild& other) { return other.file == build->file; };
+        const bool listed = model.build && std::any_of(model.build->builds.begin(), model.build->builds.end(), [&](const HubBuild& other) { return same(other) && other.bytes == build->bytes; });
+        if (!listed && std::none_of(own.begin(), own.end(), same)) own.push_back(std::move(*build));
+    }
+    if (own.empty()) return model;
+    if (!model.build) model.build.emplace();
+    std::erase_if(model.build->builds, [&](const HubBuild& other) { return std::any_of(own.begin(), own.end(), [&](const HubBuild& build) { return build.file == other.file; }); });
+    std::move(own.begin(), own.end(), std::back_inserter(model.build->builds));
+    return model;
+}
+
 Fit fit(const Model& model, const Pc& pc, const std::string& quant_asked, const Loads& loads, const std::string& here, const Known& known, const std::optional<double>& under_gb) {
     std::vector<HubBuild> builds = runnable(model.build);
     if (builds.empty()) {
         Fit none;
         none.here = here;
+        if (model.unread) none.place = Place::Unread;
         return none;
     }
     // A size that was asked for picks among the builds under it; with none, the model comes close and says so.
@@ -419,7 +530,7 @@ Fit fit(const Model& model, const Pc& pc, const std::string& quant_asked, const 
 
 Fit fit_of(const Model& model, const HubBuild& build, const Pc& pc, const Loads& loads, const std::string& here, const Known& known) {
     Fit fit = judge(model, build, pc, known);
-    if (here.empty() && model.build->gated) fit.place = Place::NeedsAccess;
+    if (here.empty() && model.build && model.build->gated) fit.place = Place::NeedsAccess;
     else if (here.empty() && loads && !model.architecture.empty() && loads(model.architecture) == false) fit.place = Place::NeedsEngine;
     fit.here = here;
     return fit;
@@ -450,15 +561,30 @@ bool is_file(const Model& model, const LocalModel& file) {
 }
 
 std::optional<HubBuild> mine(const Model& model, const LocalModel& file, const std::string& quant, const std::optional<double>& under_gb) {
-    if (!model.build) return std::nullopt;
     const std::string name = fs::path(file.path).filename().string();
     HubBuild own{name, file.bytes, ""};
-    for (const HubBuild& build : model.build->builds) {
+    for (const HubBuild& build : repository_of(model).builds) {
         if (build.bytes == file.bytes && to_lower(fs::path(build.files().front().file).filename().string()) == to_lower(name)) own = build;
     }
     if (!quant.empty() && to_lower(discover::quant(own.file)) != to_lower(quant)) return std::nullopt;
-    if (under_gb && bytes_of(*model.build, own) / kGiB > *under_gb) return std::nullopt;
+    if (under_gb && bytes_of(repository_of(model), own) / kGiB > *under_gb) return std::nullopt;
     return own;
+}
+std::optional<HubBuild> mine(const Model& model, const std::vector<const LocalModel*>& files, bool runs, const Pc& pc, const Known& known, const std::string& quant, const std::optional<double>& under_gb) {
+    std::vector<HubBuild> own;
+    for (const LocalModel* file : files) {
+        std::optional<HubBuild> build = mine(model, *file, quant, under_gb);
+        if (!build) continue;
+        if (runs && file == files.front()) return build;
+        own.push_back(std::move(*build));
+    }
+    if (own.empty()) return std::nullopt;
+    if (own.size() > 1 && model.build) {
+        Model among = model;
+        among.build->builds = own;
+        if (std::optional<HubBuild> best = fit(among, pc, "", nullptr, "", known).build) return best;
+    }
+    return own.front();
 }
 
 std::vector<std::string> can_do(const Model& model) {
@@ -851,6 +977,17 @@ std::vector<std::pair<std::string, Ask>> quick() {
     return {{"Fits this computer", fits}, {"Reads images", images}, {"1M context", long_context}, {"Under 10 GB", small}, {"New this month", fresh}, {"Coding score", coding}};
 }
 
+std::vector<Model> on_the_list(const std::vector<Model>& day, const Ask& ask) {
+    const std::vector<std::string> words = parts_of(ask.name, " ");
+    std::vector<Model> list;
+    std::copy_if(day.begin(), day.end(), std::back_inserter(list), [&](const Model& model) {
+        return std::all_of(words.begin(), words.end(), [&](const std::string& word) { return contains_ci(model.id + " " + title(model.id), word); }) &&
+               // An owner/name typed by hand lists that model; pasted or with Enter it opens.
+               (ask.repository.empty() || starts_with(to_lower(model.id), to_lower(ask.repository))) && (ask.maker.empty() || to_lower(model.maker()) == to_lower(ask.maker));
+    });
+    return list;
+}
+
 std::vector<std::string> misses(const Model& model, const Fit& fit, const Ask& ask, const std::string& key, std::time_t now) {
     std::vector<std::string> list;
     if (ask.under_gb && fit.build && fit.bytes / kGiB > *ask.under_gb) list.push_back(models_view::gb_text(fit.bytes) + ", over your " + short_number(*ask.under_gb) + " GB");
@@ -864,7 +1001,7 @@ std::vector<std::string> misses(const Model& model, const Fit& fit, const Ask& a
         const std::string when = age(model.created, now);
         list.push_back("Released " + (when.empty() ? "earlier" : when));
     }
-    if (ask.fits && !fit.wholly() && fit.here.empty()) list.push_back(fit.line().text);
+    if (ask.fits && !fit.wholly() && !fit.checking && fit.here.empty()) list.push_back(fit.line().text);
     return list;
 }
 
@@ -901,41 +1038,9 @@ Results find(const std::vector<Hit>& all, const Ask& ask, Order order, const std
     return results;
 }
 
-std::string why_first(const Hit& first, const std::vector<Hit>& matches, const Ask& ask, Order order, const Day* day, std::time_t now) {
-    std::vector<std::string> why;
-    const auto most_trending = [&] { return std::all_of(matches.begin(), matches.end(), [&](const Hit& hit) { return hit.model.trending <= first.model.trending; }); };
-    switch (order) {
-        case Order::Trending: why.push_back("is the most trending of these"); break;
-        case Order::Newest: {
-            // Without a date there is nothing true to say.
-            if (const std::string when = age(first.model.created, now); !when.empty()) why.push_back("came out " + when);
-            break;
-        }
-        case Order::MostDownloaded: why.push_back("has the most downloads, " + count(first.model.downloads)); break;
-        case Order::Smallest: why.push_back("is the smallest download"); break;
-        case Order::BestMatch: {
-            if (!ask.name.empty() && names_it(first.model.id, parts_of(ask.name, " "))) why.push_back("matches the name");
-            if (ask.images) why.push_back("reads images");
-            if (ask.audio) why.push_back("hears audio");
-            if (ask.tools) why.push_back("calls tools");
-            if (ask.thinks) why.push_back("thinks");
-            if (ask.under_gb) why.push_back("is under " + short_number(*ask.under_gb) + " GB");
-            if (first.fit.enough()) why.push_back("has room for coding sessions here");
-            else if (first.fit.wholly()) why.push_back("fits here");
-            const std::string key = day ? day->coding_key : "";
-            const Score* own = score(first.model, key);
-            if (own && matches.size() > 1 && std::all_of(matches.begin(), matches.end(), [&](const Hit& hit) { return coding_score(hit.model, key) <= own->value; }))
-                why.push_back("has the top " + score_name(*own, day) + " score of these results (" + score_text(own->value) + ")");
-            else if (matches.size() > 1 && most_trending()) why.push_back("is the most trending of these");
-            break;
-        }
-    }
-    return why.empty() ? "" : upper_first(sentence(why)) + ".";
-}
-
 // ---- the page's sections --------------------------------------------------------------------------------------------
 
-std::vector<Hit> spotlight(const std::vector<Hit>& day) { return first_of(by_trending(kept(day, [](const Hit& hit) { return hit.fit.enough() && hit.fit.here.empty(); })), 5); }
+std::vector<Hit> spotlight(const std::vector<Hit>& day) { return first_of(by_trending(kept(day, [](const Hit& hit) { return (hit.fit.enough() || hit.fit.checking) && hit.fit.here.empty(); })), 5); }
 std::vector<Hit> trending(const std::vector<Hit>& day, size_t most) { return first_of(by_trending(day), most); }
 std::vector<Hit> best_at_coding(const std::vector<Hit>& day, const std::string& key) {
     std::vector<Hit> hits = kept(day, [&](const Hit& hit) { return hit.fit.wholly() && score(hit.model, key); });
@@ -968,8 +1073,6 @@ std::string maker_name(const Day* day, const std::string& maker) {
 
 std::vector<std::string> facts(const Hit& hit, const Day& day, const std::vector<Hit>& all) {
     std::vector<std::string> list;
-    // On a computer without a graphics chip nothing runs on the graphics.
-    if (hit.fit.wholly()) list.push_back(context_label(hit.fit.room) + " context. " + (hit.fit.processor ? "Runs on the processor" : "All on your graphics, full speed"));
     if (const Score* own = score(hit.model, day.coding_key)) {
         const std::vector<Hit> best = best_at_coding(all, day.coding_key);
         list.push_back(score_text(own->value) + " on " + score_name(*own, &day) + (!best.empty() && best.front().model.id == hit.model.id ? ", the top coding score of today’s models that fit here" : ""));
@@ -1055,6 +1158,8 @@ json to_json(const Day& day) {
                       {"fineTunes", model.fine_tunes}, {"addOns", model.add_ons}, {"speedHelpers", model.speed_helpers}, {"words", model.words}, {"tools", flag(model.tools)}, {"thinks", flag(model.thinks)},
                       {"images", flag(model.images)}, {"audio", flag(model.audio)}, {"context", model.context}, {"architecture", model.architecture}, {"scores", json::array()}};
         if (model.created) saved["created"] = *model.created;
+        if (model.unread) saved["unread"] = true;
+        if (model.missed) saved["missed"] = true;
         for (const Score& own : model.scores) saved["scores"].push_back({{"dataset", own.dataset}, {"task", own.task}, {"value", own.value}, {"verified", own.verified}, {"notes", own.notes}});
         if (model.build) {
             const HubRepository& from = *model.build;
@@ -1065,7 +1170,7 @@ json to_json(const Day& day) {
         models.push_back(std::move(saved));
     }
     for (const auto& [id, maker] : day.makers) makers[id] = {{"name", maker.name}, {"picture", maker.picture}};
-    return {{"version", kDayVersion}, {"at", day.at}, {"models", models}, {"makers", makers}, {"codingKey", day.coding_key}, {"codingName", day.coding_name}};
+    return {{"version", kDayVersion}, {"at", day.at}, {"models", models}, {"makers", makers}, {"codingKey", day.coding_key}, {"codingName", day.coding_name}, {"facts", day.facts}, {"loose", day.loose}};
 }
 
 std::optional<Day> day_from(const json& saved) {
@@ -1075,6 +1180,8 @@ std::optional<Day> day_from(const json& saved) {
         day.at = saved.value("at", std::time_t{0});
         day.coding_key = saved.value("codingKey", "");
         day.coding_name = saved.value("codingName", "");
+        day.facts = saved.value("facts", 0);
+        day.loose = saved.value("loose", false);
         for (const json& item : saved["models"]) {
             Model model;
             model.id = item.at("id").get<std::string>();
@@ -1094,6 +1201,8 @@ std::optional<Day> day_from(const json& saved) {
             model.audio = flag_from(item, "audio");
             model.context = item.value("context", int64_t{0});
             model.architecture = item.value("architecture", "");
+            model.unread = item.value("unread", false);
+            model.missed = item.value("missed", false);
             if (item.contains("created") && item["created"].is_number_integer()) model.created = item["created"].get<std::time_t>();
             for (const json& own : item.value("scores", json::array())) model.scores.push_back({own.value("dataset", ""), own.value("task", ""), own.value("value", 0.0), own.value("verified", false), own.value("notes", "")});
             if (item.contains("build") && item["build"].is_object()) {

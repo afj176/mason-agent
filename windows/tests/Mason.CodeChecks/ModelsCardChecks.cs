@@ -223,8 +223,8 @@ internal static class ModelsCardChecks
         {
             var code = File.ReadAllText(Path.Combine(page, "MainWindow.ModelsPage.cs")) + File.ReadAllText(Path.Combine(page, "MainWindow.ModelsKit.cs"));
             check(!code.Contains("\"Run on\"") && !code.Contains("\"Context memory\"") && !code.Contains("\"Graphics memory\"") && !code.Contains("\"Context window\"") && !code.Contains("StackPanel Option(")
-                && code.Contains("\"Other sizes\"") && code.Contains("\"Custom size\"") && code.Contains("ModelsCard.FitQuestion") && code.Contains("ContextSizes.Chips(") && code.Contains("second.TextTrimming = TextTrimming.None"),
-                "the page has no Run on or Context memory menus: it shows other sizes, All sizes, Custom size and the fit question");
+                && code.Contains("\"Context size\"") && !code.Contains("\"Other sizes\"") && code.Contains("BuildButton(m)") && code.Contains("\"Custom size\"") && code.Contains("ModelsCard.FitQuestion") && code.Contains("ContextSizes.Chips(") && code.Contains("second.TextTrimming = TextTrimming.None"),
+                "the page has no Run on or Context memory menus: it shows the build, the context sizes, All context sizes, Custom size and the fit question");
         }
 
         // ---- the setup ---------------------------------------------------------------------------------------------

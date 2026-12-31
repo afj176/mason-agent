@@ -36,6 +36,8 @@ struct ShellButtonStyle: ButtonStyle {
     var height: CGFloat = Size.control
     var size: CGFloat = 12
     var padding: CGFloat = 10
+    /// As wide as the room it stands in.
+    var wide = false
     /// Told when the button goes down and comes up again, for a button that is held.
     var pressed: ((Bool) -> Void)?
     @Environment(\.isEnabled) private var enabled
@@ -47,13 +49,14 @@ struct ShellButtonStyle: ButtonStyle {
             .lineLimit(1)
             .foregroundStyle(primary ? Brand.onAccent : Brand.ink)
             .padding(.horizontal, padding)
+            .frame(maxWidth: wide ? .infinity : nil)
             .frame(height: height)
             .background(primary ? Brand.accent : Brand.surface, in: shape)
             .overlay(shape.stroke(primary ? Color.clear : Brand.seam, lineWidth: 1))
             .contentShape(shape)
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
             .onChange(of: configuration.isPressed) { _, down in pressed?(down) }
-            .fixedSize()
+            .fixedSize(horizontal: !wide, vertical: true)
     }
 }
 

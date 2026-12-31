@@ -79,6 +79,8 @@ public static class HubFormat
 /// <summary>What the header of a build on Hugging Face says.</summary>
 public sealed record HubHeader(GgufHeader File, GgufTensors? Tensors, double Bytes)
 {
+    /// <summary>Every file has its stand-in, so the engine can be asked (<see cref="FitCheck"/>).</summary>
+    public bool Copied { get; init; }
     /// <summary>The estimate for this build, or for another of the same repository: the context costs the same, and the
     /// weights follow the size.</summary>
     public ModelMemoryProfile Profile(HubVariant variant) => Scale(ModelMemory.FromHeader(File, Tensors, Bytes), Bytes, variant);
@@ -98,14 +100,15 @@ public sealed record HubHeader(GgufHeader File, GgufTensors? Tensors, double Byt
     }
     public Mason.Code.ModelDeclaration Declared => Mason.Code.ModelDeclaration.FromFiles(File.Architecture, File.ContextLength, File.Parameters, false, File.AllTemplates);
 }
-/// <summary>A file read from the network, front to back: it knows how long the whole file is and stops at a limit.</summary>
-sealed class ForwardStream(Stream source, long length, long limit) : Stream
+/// <summary>A file read from the network, front to back: it knows how long the whole file is and stops at a limit. What arrives is
+/// also written to <paramref name="copy"/>.</summary>
+sealed class ForwardStream(Stream source, long length, long limit, FitCheck.Part? copy = null) : Stream
 {
     readonly byte[] buffer = new byte[1 << 16]; int start, end; long position;
     public override bool CanRead => true; public override bool CanSeek => true; public override bool CanWrite => false;
     public override long Length => length;
     public override long Position { get => position; set => Seek(value, SeekOrigin.Begin); }
-    bool Fill() { if (start < end) return true; start = 0; end = source.Read(buffer, 0, buffer.Length); return end > 0; }
+    bool Fill() { if (start < end) return true; start = 0; end = source.Read(buffer, 0, buffer.Length); copy?.Write(buffer.AsSpan(0, end)); return end > 0; }
     public override int Read(byte[] into, int offset, int count) => Read(into.AsSpan(offset, count));
     public override int Read(Span<byte> into)
     {
@@ -289,12 +292,14 @@ public sealed class HubClient : IDisposable
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, HubHeader> headers = new(StringComparer.Ordinal);
     /// <summary>The header of a GGUF build that isn't downloaded (docs/design/model-fit.md, section 9), kept while Mason is
     /// open: a ranged request for each part, stopped as soon as the list of tensors ends.</summary>
-    public async Task<HubHeader> Header(string id, string revision, HubVariant variant, CancellationToken ct)
+    /// <param name="copies">Keeps the headers as stand-ins for the files; they are read again for it.</param>
+    public async Task<HubHeader> Header(string id, string revision, HubVariant variant, CancellationToken ct, FitCheck? copies = null)
     {
         var weights = variant.Weights; if (variant.Format != "GGUF" || weights.Length is 0 or > 200) throw new InvalidDataException("This build has no GGUF file.");
         if (weights.Any(f => f.Size <= 0)) throw new InvalidDataException("This build has an empty file.");
         string key = id + "/" + revision + "/" + weights[0].Path;
-        if (headers.TryGetValue(key, out var known)) return known;
+        if (copies == null && headers.TryGetValue(key, out var known)) return known;
+        int copied = 0;
         using var few = new SemaphoreSlim(4);
         var parts = await Task.WhenAll(weights.Select(async file =>
         {
@@ -305,7 +310,11 @@ public sealed class HubClient : IDisposable
                 using var response = await Send(FileUrl(id, revision, file.Path), 0, timeout.Token, upTo: Math.Min(file.Size, HeaderLimit) - 1).ConfigureAwait(false);
                 await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
                 using var stop = timeout.Token.Register(response.Dispose);
-                return await Task.Run(() => GgufHeader.Read(new ForwardStream(body, file.Size, HeaderLimit)), timeout.Token).ConfigureAwait(false);
+                return await Task.Run(() =>
+                {
+                    using var copy = copies?.Add(file.Path, file.Size); var header = GgufHeader.Read(new ForwardStream(body, file.Size, HeaderLimit, copy));
+                    if (header.Tensors != null) copy?.Finish(); if (copy?.Whole == true) Interlocked.Increment(ref copied); return header;
+                }, timeout.Token).ConfigureAwait(false);
             }
             catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
             {
@@ -315,7 +324,36 @@ public sealed class HubClient : IDisposable
             finally { few.Release(); }
         })).ConfigureAwait(false);
         var first = parts[0]; if (first.Architecture.Length == 0) throw new InvalidDataException("The file's header couldn't be read.");
-        return headers[key] = new(first, GgufTensors.Sum(parts.Select(p => p.Tensors)), weights.Sum(f => (double)f.Size));
+        return headers[key] = new(first, GgufTensors.Sum(parts.Select(p => p.Tensors)), weights.Sum(f => (double)f.Size)) { Copied = copied == weights.Length };
+    }
+    /// <summary>How much is read around the place where another build has its list: their metadata differ by a few words.</summary>
+    const int ListBefore = 8192, ListAfter = 16384, PartHeader = 1 << 20, MostParts = 12;
+    /// <summary>The tensors of another build of a model whose header is known (docs/design/model-pages.md §4): about 80 KB instead of a
+    /// header of 11 MB. Null when they aren't where that one has them.</summary>
+    public async Task<GgufTensors?> Tensors(string id, string revision, HubVariant variant, GgufPlace like, CancellationToken ct)
+    {
+        var weights = variant.Weights; if (variant.Format != "GGUF" || weights.Length is 0 or > MostParts || weights.Any(f => f.Size <= 0) || like.End - like.Start > HeaderLimit) return null;
+        var parts = new GgufTensors?[weights.Length];
+        for (int i = 0; i < weights.Length; i++)
+        {
+            var file = weights[i];
+            // Only the first part has the model's metadata, and in some split builds it has nothing else.
+            if (i == 0 && weights.Length > 1 && file.Size <= like.Start + ListAfter) { parts[i] = new(0, 0, false, 0, [], 0, file.Size); continue; }
+            long from = i == 0 ? Math.Max(0, like.Start - ListBefore) : 0, to = Math.Min(file.Size, i == 0 ? like.End + ListAfter : PartHeader);
+            if (from >= to) return null;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(Limit);
+            try
+            {
+                using var response = await Send(FileUrl(id, revision, file.Path), from, timeout.Token, upTo: to - 1).ConfigureAwait(false);
+                if (from > 0 && response.StatusCode != HttpStatusCode.PartialContent) return null;
+                await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false); var part = new byte[to - from];
+                int read = await body.ReadAtLeastAsync(part, part.Length, false, timeout.Token).ConfigureAwait(false); if (read < part.Length) Array.Resize(ref part, read);
+                parts[i] = i == 0 ? GgufHeader.ListIn(part, from, like, file.Size) : GgufHeader.Read(new ForwardStream(new MemoryStream(part), file.Size, part.Length)).Tensors;
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested) { throw new HubSilentException(e); }
+            if (parts[i] == null) return null;
+        }
+        return GgufTensors.Sum(parts);
     }
     /// <summary>B1b: the entry's declarations before any download (GET /api/models/ID?expand[]=gguf&amp;expand[]=pipeline_tag&amp;expand[]=tags).</summary>
     public async Task<Mason.Code.ModelDeclaration> Declared(string id, CancellationToken ct)

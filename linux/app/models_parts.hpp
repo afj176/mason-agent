@@ -92,7 +92,14 @@ inline void open_uri(Gtk::Widget& from, const std::string& address) {
     }, nullptr);
 }
 
+/// What a widget is called for a screen reader. It stays on the widget, so a page that is drawn again can compare it.
+constexpr const char* kSaid = "mason-said";
+inline std::string said_of(const Gtk::Widget& widget) {
+    const auto* said = static_cast<const char*>(g_object_get_data(G_OBJECT(const_cast<Gtk::Widget&>(widget).gobj()), kSaid));
+    return said ? said : "";
+}
 inline void accessible(Gtk::Widget& widget, const std::string& text) {
+    g_object_set_data_full(G_OBJECT(widget.gobj()), kSaid, g_strdup(text.c_str()), g_free);
     gtk_accessible_update_property(GTK_ACCESSIBLE(widget.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, text.c_str(), -1);
 }
 

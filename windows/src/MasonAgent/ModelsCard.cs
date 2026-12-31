@@ -101,6 +101,43 @@ public static class ModelsCard
         _ => [("Load model", true)]
     };
 
+    // ---- another build of the same model (docs/design/model-pages.md §1) -------------------------------------------
+
+    /// <summary>The state line while another build of the model on the card is in use: "Q4_K_M is in use".</summary>
+    public static string BuildInUse(string used) => used + " is in use";
+    /// <summary>The buttons then. One that isn't here yet has its Get in the place of the switch.</summary>
+    public static (string Label, bool Main)[] SwitchButtons(string used, string next) => [("Switch to " + next, true), ("Keep " + used, false)];
+    public static string KeepsRunning(string used, string next, bool here) => used + " keeps running until you switch." + (here ? $" Mason unloads it first, then loads {next}." : "");
+    /// <summary>"2 of 10 builds are on this computer"; empty when there is only the one that is here.</summary>
+    public static string BuildsHere(int here, int? all) => all is { } n && n > 1 ? $"{here} of {n} builds {(here == 1 ? "is" : "are")} on this computer" : here > 1 ? $"{here} builds are on this computer" : "";
+
+    // ---- nothing else open (docs/design/model-pages.md §5) ----------------------------------------------------------
+
+    public const string FitsAlone = "Fits with nothing else open";
+    /// <summary>The words over the headline when the answer is another one with nothing else open: they say which one it is.</summary>
+    public static string When(string label, bool alone) => label.Replace(" for this computer", alone ? " with nothing else open" : " right now", StringComparison.Ordinal);
+    /// <summary>"RTX 4090, 15.8 of 24 GB free": what is free once the model in use has made room.</summary>
+    public static string FreeLine(GpuSample? room)
+    {
+        var chip = Chip(room); double total = chip != null ? TotalGiB(room) : room?.SystemTotalGiB ?? 0; if (total <= 0) return "";
+        double free = chip != null ? (chip.FreeMiB ?? 0) / 1024 : room?.SystemFreeGiB ?? 0;
+        return (chip != null && CardName(room) is { Length: > 0 } name ? name : "This computer") + $", {free.ToString("0.0", CultureInfo.InvariantCulture)} of {total.ToString("0", CultureInfo.InvariantCulture)} GB free";
+    }
+
+    /// <summary>"23.2 GB free", or with <paramref name="kind"/> "23.2 GB graphics memory free".</summary>
+    public static string FreeOnly(GpuSample? room, bool kind = false)
+    {
+        var chip = Chip(room); double free = chip != null ? (chip.FreeMiB ?? 0) / 1024 : room?.SystemFreeGiB ?? 0;
+        return ModelsPage.Gb(free) + (kind ? chip == null ? " system memory" : chip.Shared ? " shared memory" : " graphics memory" : "") + " free";
+    }
+    /// <summary>What other apps hold of each memory a model can go in: one that the graphics share is one memory.</summary>
+    public static (string Name, double AppsGiB, double TotalGiB)[] AppsHold(GpuSample? room)
+    {
+        var all = new List<(string, double, double)>(); double system = room?.SystemAppsGiB ?? SystemUsedGiB(room);
+        if (Chip(room) is { } chip && TotalGiB(room) > 0) all.Add((chip.Shared ? "Shared memory" : "Graphics memory", AppsGiB(room), TotalGiB(room)));
+        if (room?.SystemTotalGiB is > 0 and var total && !Shared(room)) all.Add(("System memory", system, total)); return [.. all];
+    }
+
     // ---- the setup ------------------------------------------------------------------------------------------------
 
     /// <summary>A remembered setup whose values this file can no longer take falls back to the full graphics card.</summary>
@@ -129,7 +166,8 @@ public static class ModelsCard
     /// stay hold, and the one the model goes on (docs/design/model-fit.md, section 1). A card with its own memory comes
     /// before a shared chip, then the one with the most free; cards are used together only when none takes the model
     /// wholly at a size enough for coding.</summary>
-    public static GpuSample? Room(GpuSample? sample, IReadOnlyList<HeldMemory> loaded, IReadOnlyList<HeldMemory> stays, ModelMemoryProfile? profile = null)
+    /// <param name="least">With nothing else open: other apps hold no more than the least they ever did (<see cref="LeastUsed"/>).</param>
+    public static GpuSample? Room(GpuSample? sample, IReadOnlyList<HeldMemory> loaded, IReadOnlyList<HeldMemory> stays, ModelMemoryProfile? profile = null, LeastUse? least = null)
     {
         if (sample is not { Error: null }) return sample;
         var devices = sample.Devices.Length > 0 ? sample.Devices : sample.Adapters;
@@ -142,14 +180,16 @@ public static class ModelsCard
         });
         var after = devices.Where(d => d is { TotalMiB: > 0, UsedMiB: not null }).Select(d =>
         {
-            double apps = Math.Max(0, d.UsedMiB!.Value - On(loaded, d) * 1024), used = Math.Min(d.TotalMiB!.Value, apps + On(stays, d) * 1024);
+            double apps = Math.Min(least?.On(d) ?? double.MaxValue, Math.Max(0, d.UsedMiB!.Value - On(loaded, d) * 1024)), used = Math.Min(d.TotalMiB!.Value, apps + On(stays, d) * 1024);
             // What the BIOS set aside for the chip fills first, with other apps and the models on it.
             return d with { AppsMiB = apps, UsedMiB = used, FreeMiB = d.TotalMiB - used, SetAsideMiB = Math.Max(0, d.SetAsideMiB - apps - On(stays, d, true) * 1024) };
         }).ToArray();
         // Models that leave the processor or a shared chip give system memory back.
         double Shares(IReadOnlyList<HeldMemory> held) => held.Where(h => h.Processor).Sum(h => h.GiB) + devices.Where(d => d.Shared).Sum(d => Math.Max(0, On(held, d, true) - d.SetAsideMiB / 1024));
         double? system = sample.SystemFreeGiB is { } now ? Math.Min(sample.SystemTotalGiB ?? double.MaxValue, now + Math.Max(0, Shares(loaded) - Shares(stays))) : null;
-        var next = sample with { At = DateTimeOffset.Now, SystemFreeGiB = system };
+        double? others = system is { } left && sample.SystemTotalGiB is { } all ? Math.Max(0, all - left - Shares(stays)) : null;
+        if (least?.SystemGiB is { } lowest && others > lowest) { system += others - lowest; others = lowest; }
+        var next = sample with { At = DateTimeOffset.Now, SystemFreeGiB = system, SystemAppsGiB = others };
         if (after.Length == 0) return next;
         var best = EngineDevices.Order(after).First();
         if (!best.Shared && profile != null && EngineDevices.Together(after) is { } together)

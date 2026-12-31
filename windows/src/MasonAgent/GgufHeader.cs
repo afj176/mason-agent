@@ -35,6 +35,8 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
     public long? Vocabulary { get; init; }
     /// <summary>The file's list of tensors; null when it can't be read.</summary>
     public GgufTensors? Tensors { get; init; }
+    /// <summary>Where that list stands in the file; null when there is none.</summary>
+    public GgufPlace? Place { get; init; }
     /// <summary>The file ends inside its header.</summary>
     public bool CutOff { get; init; }
     /// <summary>The settings the author recommends (general.sampling.*); null when the file has none.</summary>
@@ -125,7 +127,7 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             if (size > length - input.Position) throw new EndOfStreamException();
             input.Seek(size, SeekOrigin.Current); return NotKept;
         }
-        string chatTemplate = ""; var named = new List<string>(); bool whole = false, cut = false; GgufTensors? list = null;
+        string chatTemplate = ""; var named = new List<string>(); bool whole = false, cut = false; GgufTensors? list = null; GgufPlace? place = null;
         try
         {
             for (ulong i = 0; i < count; i++)
@@ -137,7 +139,7 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
                 var value = Value(key, type, keep); if (keep) values[key] = value;
             }
             whole = true;
-            var infos = new GgufTensor[tensors];
+            long start = input.Position; var infos = new GgufTensor[tensors];
             for (int i = 0; i < infos.Length; i++)
             {
                 var name = Text(true); var dimensions = reader.ReadUInt32(); if (dimensions > 8) throw new InvalidDataException("Invalid GGUF tensor.");
@@ -147,6 +149,7 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             Bound();
             long alignment = values.GetValueOrDefault("general.alignment") is uint and > 0 and var a ? a : 32;
             list = GgufTensors.From(infos, (input.Position + alignment - 1) / alignment * alignment, length);
+            if (list != null) place = new(start, input.Position, infos.Length > 0 ? infos[0].Name : "", alignment);
         }
         catch (EndOfStreamException) { cut = true; }
         catch (Exception e) when ((whole || values.ContainsKey("general.architecture")) && e is InvalidDataException or OverflowException) { }
@@ -159,8 +162,33 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             Parameters = Whole("general.parameter_count") is > 0 and var n ? n : null, FileType = Whole("general.file_type") is { } kind ? FileTypeName(kind) : null,
             ChatTemplate = chatTemplate, AllTemplates = string.Join("\n", named.Prepend(chatTemplate).Where(t => t.Length > 0)),
             SeesImages = values.GetValueOrDefault("clip.has_vision_encoder") as bool?, HearsAudio = values.GetValueOrDefault("clip.has_audio_encoder") as bool?,
-            Values = values, Vocabulary = vocabulary, Tensors = list, CutOff = cut
+            Values = values, Vocabulary = vocabulary, Tensors = list, Place = place, CutOff = cut
         };
+    }
+    /// <summary>The list of tensors of another build of a model, from the part of its file around where <paramref name="like"/> has its
+    /// own (docs/design/model-pages.md §4). The builds of one model name the same tensors, so the first name finds it, and it is
+    /// whole when its last tensor ends where the file does. Null when it isn't there.</summary>
+    /// <param name="length">How long the whole file is.</param>
+    public static GgufTensors? ListIn(byte[] part, long at, GgufPlace like, long length)
+    {
+        if (like.First.Length == 0) return null;
+        var name = Encoding.UTF8.GetBytes(like.First); var mark = new byte[8 + name.Length]; BitConverter.TryWriteBytes(mark, (ulong)name.Length); name.CopyTo(mark, 8);
+        for (int from = 0; part.AsSpan(from).IndexOf(mark) is >= 0 and var found; from += found + 1)
+        {
+            var infos = new List<GgufTensor>(); int here = from + found; bool Room(int bytes) => here + bytes <= part.Length;
+            while (infos.Count < TensorLimit && Room(8))
+            {
+                ulong size = BitConverter.ToUInt64(part, here); if (size is 0 or > 256 || !Room(12 + (int)size)) break;
+                var text = Encoding.UTF8.GetString(part, here + 8, (int)size); here += 8 + (int)size; uint dimensions = BitConverter.ToUInt32(part, here); here += 4;
+                if (dimensions > 8 || !Room((int)dimensions * 8 + 12)) break;
+                double elements = 1; for (int d = 0; d < dimensions; d++, here += 8) elements *= BitConverter.ToUInt64(part, here);
+                infos.Add(new(text, elements, BitConverter.ToUInt32(part, here), BitConverter.ToUInt64(part, here + 4))); here += 12;
+                // Only the last tensor ends with the file, so the count, which stands at the file's start, isn't needed.
+                long data = (at + here + like.Alignment - 1) / like.Alignment * like.Alignment;
+                if (GgufTensors.End(infos[^1], data) is { } end && end <= length && length - end < like.Alignment) return infos[0].Offset == 0 ? GgufTensors.From([.. infos], data, length) : null;
+            }
+        }
+        return null;
     }
     /// <summary>The files of a model: its own, or every part of a split one ("-00001-of-00003"). Null when a part is missing.</summary>
     public static string[]? Parts(string path)
@@ -188,6 +216,8 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
 }
 
 public readonly record struct GgufTensor(string Name, double Elements, uint Type, ulong Offset);
+/// <summary>Where a file has its list of tensors, and what the first one is called.</summary>
+public sealed record GgufPlace(long Start, long End, string First, long Alignment);
 
 /// <summary>A model's tensors by where llama.cpp puts them: the tables that always stay in system memory, the layers, and
 /// everything that goes with the output.</summary>
@@ -225,6 +255,8 @@ public sealed record GgufTensors(double Host, double Embedding, bool HasOutput, 
         23 => (256, 136), 24 => (1, 1), 25 => (1, 2), 26 => (1, 4), 27 => (1, 8), 28 => (1, 8), 29 => (256, 56), 30 => (1, 2), 34 => (256, 54), 35 => (256, 66), 39 => (32, 17),
         40 => (64, 36), 41 => (128, 18), 42 => (64, 18), 43 => (1, 1), _ => null
     };
+    /// <summary>Where a tensor ends in the file; null for a type that isn't known.</summary>
+    internal static long? End(GgufTensor t, long data) => t.Offset < long.MaxValue / 4 && Size(t.Type) is { } unit && t.Elements / unit.Values * unit.Bytes is var bytes && bytes < long.MaxValue / 4 ? data + (long)t.Offset + (long)bytes : null;
     /// <summary>A type weights are squeezed to. In a ternary or one-bit type a model is stored the way it was trained, and a
     /// type that isn't known says nothing.</summary>
     static bool Squeezes(uint type) => type is not (34 or 35 or 41 or 42) && Size(type) != null;

@@ -32,6 +32,8 @@ public sealed record GpuSample(DateTimeOffset At, GpuReading[] Adapters, GpuComp
     public GpuReading[] Driver { get; init; } = [];
     public double? SystemTotalGiB { get; init; }
     public double? SystemFreeGiB { get; init; }
+    /// <summary>What other apps hold of system memory, once the models Mason loaded are taken off (<see cref="ModelsCard.Room"/>).</summary>
+    public double? SystemAppsGiB { get; init; }
     /// <summary>What the prompts a llama.cpp model keeps may take of system memory (<see cref="SavedPrompts"/>). It is free for a
     /// model; the size Mason suggests leaves it when it can.</summary>
     public double PromptsGiB { get; init; }
@@ -46,6 +48,17 @@ public static class GpuTelemetry
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe")
     }.FirstOrDefault(File.Exists);
+
+    /// <summary>The reading the pages show. One that moved by less than a quarter of a gigabyte on every device (half for system
+    /// memory) since the one in view says the same, so nothing on them blinks (docs/design/model-pages.md §2).</summary>
+    public static GpuSample Steady(GpuSample? shown, GpuSample now)
+    {
+        static bool Near(double? a, double? b, double within) => a is { } x && b is { } y ? Math.Abs(x - y) < within : a == b;
+        static bool Same(GpuReading[] a, GpuReading[] b) => a.Length == b.Length && a.Zip(b).All(x => x.First.Id == x.Second.Id && x.First.Name == x.Second.Name && x.First.Device == x.Second.Device && x.First.Shared == x.Second.Shared
+            && x.First.TotalMiB == x.Second.TotalMiB && x.First.SetAsideMiB == x.Second.SetAsideMiB && Near(x.First.UsedMiB, x.Second.UsedMiB, 256));
+        return shown is { Error: null } && now.Error == null && shown.Engine == now.Engine && shown.Options == now.Options && shown.Listed.SequenceEqual(now.Listed) && shown.SystemTotalGiB == now.SystemTotalGiB
+            && Same(shown.Adapters, now.Adapters) && Same(shown.Devices, now.Devices) && Same(shown.Driver, now.Driver) && Near(shown.SystemFreeGiB, now.SystemFreeGiB, .5) ? shown with { At = now.At, Processes = now.Processes } : now;
+    }
 
     public static async Task<GpuSample> Read(CancellationToken ct)
     {

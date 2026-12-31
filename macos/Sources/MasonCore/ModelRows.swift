@@ -64,6 +64,8 @@ public struct HubRow: Equatable, Identifiable {
     public func bytes(_ build: HubBuild) -> Int64 { build.bytes + (repository.projectorForDownload?.bytes ?? 0) }
     /// "Get · 9.1 GB"; nil when there is nothing to download here.
     public var get: String? { repository.gated ? nil : build.map { "Get · \(ModelsWords.gb(bytes($0)))" } }
+    /// "Get Q4_K_M, 15.8 GB", on the card: it says which build it gets.
+    public var getNamed: String? { repository.gated ? nil : build.map { "Get \(Discover.buildName($0)), \(ModelsWords.gb(bytes($0)))" } }
     public var builds: [HubBuild] { HubRow.builds(repository) }
     /// The files that hold a model's weights, without the small companions some repositories add.
     static func builds(_ repository: HubRepository) -> [HubBuild] {

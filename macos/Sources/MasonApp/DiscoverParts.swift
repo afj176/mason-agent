@@ -158,11 +158,42 @@ struct MakerLogo: View {
 struct DiscoverFitLine: View {
     let text: String
     let tone: CardTone
+    var size: CGFloat = 12
     var body: some View {
         HStack(spacing: 8) {
             Circle().fill(sizeTone(tone)).frame(width: 7, height: 7)
-            Text(text).font(.system(size: 12, weight: .semibold)).foregroundStyle(sizeTone(tone)).lineLimit(1)
+            Text(text).font(.system(size: size, weight: .semibold)).foregroundStyle(sizeTone(tone)).lineLimit(1)
         }
+    }
+}
+
+/// How a model fits, in a card or a row. While Discover shows nothing else open, one that only fits then has the ring and what
+/// it is right now.
+struct DiscoverHitLine: View {
+    @EnvironmentObject var model: AppModel
+    let hit: DiscoverHit
+    var size: CGFloat = 12
+    /// Says which build it is about.
+    var build = false
+
+    var body: some View {
+        if let now = right {
+            HStack(spacing: 8) {
+                AloneRing(size: 8)
+                Text(named(hit.fit) + hit.fit.word.text).font(.system(size: size, weight: .semibold)).foregroundStyle(Brand.ink)
+                Text(named(now) + now.word.text.replacingOccurrences(of: " context", with: "") + " right now").font(.system(size: size)).foregroundStyle(Brand.muted)
+            }
+            .lineLimit(1)
+        } else {
+            DiscoverFitLine(text: named(hit.fit) + hit.fit.text, tone: hit.fit.tone, size: size)
+        }
+    }
+
+    /// What it is right now, when that is another answer than the one that is shown.
+    var right: DiscoverFit? { model.discoverAlone && hit.fit.here.isEmpty && hit.fit.wholly ? model.otherFit(hit.model) : nil }
+    func named(_ fit: DiscoverFit) -> String {
+        guard build, fit.wholly, fit.here.isEmpty, !fit.checking, let own = fit.build else { return "" }
+        return Discover.buildName(own) + ", "
     }
 }
 
@@ -216,12 +247,15 @@ struct DiscoverGetButton: View {
     let fit: DiscoverFit
     var primary = false
     var height: CGFloat = 34
+    /// Beside the builds it says which one it gets.
+    var named = false
+    var wide = false
 
     var name: String { Discover.title(m.id) }
     /// The file of the build that is shown, when it is on this Mac.
     var file: LocalModel? { fit.here.isEmpty ? nil : fit.build.flatMap { model.localFile(for: $0) } }
 
-    func style(_ primary: Bool) -> ShellButtonStyle { ShellButtonStyle(primary: primary, height: height, size: 13, padding: 16) }
+    func style(_ primary: Bool) -> ShellButtonStyle { ShellButtonStyle(primary: primary, height: height, size: 13, padding: 16, wide: wide) }
 
     @ViewBuilder var body: some View {
         if let file {
@@ -234,7 +268,7 @@ struct DiscoverGetButton: View {
             } else if let job = model.downloadState(of: build, in: repository.id) {
                 Button(DownloadsWords.cell(job)) { page.show(.files) }.buttonStyle(style(false)).help("Show the downloads").accessibilityLabel(DownloadsWords.cell(job) + ". " + name)
             } else {
-                let words = DiscoverWords.get(fit)
+                let words = named ? DiscoverWords.getNamed(fit) : DiscoverWords.get(fit)
                 Button { model.downloadModel(build, from: repository, projector: repository.projectorForDownload) } label: {
                     HStack(spacing: 9) { Image(systemName: "arrow.down.to.line").font(.system(size: 12)); Text(words) }
                 }

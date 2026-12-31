@@ -7,9 +7,9 @@ using Mason.Code;
 static class ModelHeaderChecks
 {
     const double MiB = 1048576;
-    sealed record Tensor(string Name, uint Type, params ulong[] Shape);
+    internal sealed record Tensor(string Name, uint Type, params ulong[] Shape);
     /// <summary>A real, small GGUF: metadata, the list of tensors and their (empty) data.</summary>
-    static byte[] Gguf((string Key, object Value)[] entries, Tensor[] tensors, Func<Tensor, long> size)
+    internal static byte[] Gguf((string Key, object Value)[] entries, Tensor[] tensors, Func<Tensor, long> size)
     {
         using var stream = new MemoryStream(); using var w = new BinaryWriter(stream, Encoding.UTF8);
         void Str(string s) { var b = Encoding.UTF8.GetBytes(s); w.Write((ulong)b.Length); w.Write(b); }

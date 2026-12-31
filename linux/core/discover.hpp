@@ -39,6 +39,10 @@ struct Model {
     std::string architecture;
     /// The repository its builds come from (section 3); nothing when there is no GGUF of it.
     std::optional<HubRepository> build;
+    /// Its builds couldn't be read, which is not the same as having none (docs/design/model-pages.md §2).
+    bool unread = false;
+    /// Something else of it couldn't be read. It is asked for again the next time.
+    bool missed = false;
     std::string maker() const;
     std::string build_maker() const;
 };
@@ -51,7 +55,15 @@ struct Day {
     std::vector<Model> models;
     std::map<std::string, Maker> makers;
     std::string coding_key, coding_name;
+    /// What it was read with: one kept by an earlier version is read again, since it took "couldn't read" for "there is none".
+    int facts = 0;
+    static constexpr int kFacts = 1;
+    /// What belongs together couldn't all be read, so the whole list is read again after an hour.
+    bool loose = false;
+    bool old(std::time_t now) const;
 };
+/// How long the day's list is good for.
+constexpr std::time_t kFresh = 24 * 3600;
 
 /// What someone asked for in the search box, read into filters (section 7).
 struct Ask {
@@ -69,7 +81,8 @@ struct Ask {
 enum class Order { BestMatch, Trending, Newest, MostDownloaded, Smallest };
 /// "Best match", "Trending", "Newest", "Most downloaded", "Smallest".
 const char* order_name(Order order);
-enum class Place { Graphics, Split, TooBig, NoBuild, NeedsAccess, NeedsEngine, Unread };
+/// `Unchecked`: how much memory there is can't be read. `Unread`: its builds couldn't be.
+enum class Place { Graphics, Split, TooBig, NoBuild, NeedsAccess, NeedsEngine, Unchecked, Unread };
 
 /// How a model sits on this computer now. `room` is the context it is shown at.
 struct Fit {
@@ -85,9 +98,23 @@ struct Fit {
     bool tight = false;
     /// There is no graphics chip to use: it runs on the processor, in system memory.
     bool processor = false;
+    /// What it needs is still being worked out, so nothing is said about it yet.
+    bool checking = false;
     bool wholly() const { return place == Place::Graphics; }
     bool enough() const { return wholly() && room >= sizes::coding_floor(); }
     models_view::Fact line() const;
+    /// In the room of a row: "256K context", "Slower", "Too big". What is here is said beside it.
+    models_view::Fact word() const;
+    /// Another answer than `other`: another build, another context, or it fits instead of not.
+    bool differs(const Fit& other) const;
+};
+/// One line of the list builds are chosen from (docs/design/model-pages.md §1): the build and its tag, empty for one that is
+/// there because it was picked, is here or all are shown.
+struct BuildRow {
+    HubBuild build;
+    std::string tag;
+    /// It is the best fit, now or with nothing else open.
+    bool best() const { return tag == "Best fit" || tag == "Best fit now" || tag == "Best alone"; }
 };
 /// This computer as Discover judges models: the memory there will be once the model in use has made room.
 struct Pc {
@@ -157,10 +184,24 @@ double bytes_of(const HubRepository& repository, const HubBuild& build);
 std::optional<HubRepository> whole_model(std::optional<HubRepository> repository, int64_t parameters);
 /// A build in a few letters: its quant, or the last part of its file's name ("NVFP4").
 std::string build_name(const HubBuild& build);
+/// What stands over a fit that is only worked out from the size, as the card would say it; empty where nothing can be said yet.
+std::string label_of(const Fit& fit, bool own);
 /// "30B", unless the model's name already says it.
 std::string weight_beside(const Model& model);
-/// Up to five builds from smallest to sharpest around the one that is chosen as best.
-std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits);
+/// Up to five builds from smallest to sharpest around the one that is chosen as best. With `alone`, another one that is
+/// best with nothing else open, that takes the place of its neighbour.
+std::vector<std::pair<std::string, HubBuild>> ladder(std::vector<HubBuild> builds, const HubBuild& best, bool fits, const std::optional<HubBuild>& alone = std::nullopt);
+/// The builds to choose from, smallest first: those of the ladder with their tags, and among them the ones `also` names
+/// (picked, or on this computer); or all of them. Picking one never moves a row.
+std::vector<BuildRow> rows(std::vector<HubBuild> builds, const std::optional<HubBuild>& best, bool fits, const std::optional<HubBuild>& alone, const std::function<bool(const HubBuild&)>& also, bool all);
+/// "From Unsloth. Worked out by your engine, nothing downloaded." `reading`: the file's header is being read.
+std::string how_known(const std::string& maker, const std::optional<MemoryProfile>& known, bool reading);
+/// How many of the models fit.
+int fitting(const std::vector<Fit>& all);
+/// "9 of today’s 24 models fit right now, 17 with nothing else open."; empty when it is the same number.
+std::string fitting_line(const std::vector<Fit>& now, const std::vector<Fit>& open);
+/// Who made the repository a build comes from: "unsloth" of "unsloth/Qwen4-GGUF".
+std::string owner(const std::string& id);
 /// The download as the rest of Mason takes it.
 models_view::Found found_of(const Model& model, const HubBuild& build);
 
@@ -170,7 +211,14 @@ models_view::Found found_of(const Model& model, const HubBuild& build);
 int long_session();
 /// How the model's best build sits on this computer. Without a known shape the estimate from the size is used.
 Fit fit(const Model& model, const Pc& pc, const std::string& quant = "", const Loads& loads = nullptr, const std::string& here = "", const Known& known = nullptr, const std::optional<double>& under_gb = std::nullopt);
-/// The same for one build.
+/// The builds that would be shown first in these rooms (now, and with nothing else open), each one once.
+std::vector<HubBuild> best_in(const Model& model, const std::vector<Pc>& rooms, const Known& known);
+/// The same from the card's own rules, for a build whose needs are known (`profile`, as it would run in `memory`); for a file
+/// on this computer with what Mason has seen of it.
+Fit placed(const HubBuild& build, double bytes, const MemoryProfile& profile, const MemoryReading& memory, const ModelRecord* record);
+/// A model with every build of it that is on this computer, also those its repository doesn't have (any more).
+Model with_files(Model model, const std::vector<const LocalModel*>& files);
+/// The same for one build. A file on this computer is judged also while the builds on Hugging Face couldn't be read.
 Fit fit_of(const Model& model, const HubBuild& build, const Pc& pc, const Loads& loads = nullptr, const std::string& here = "", const Known& known = nullptr);
 /// The model card for a build that isn't here, as it would sit on this computer: the same words, bar and rules. Nothing until
 /// the build's needs are `known` and the memory can be read.
@@ -180,6 +228,9 @@ bool is_file(const Model& model, const LocalModel& file);
 /// The build a file on this computer is, so the size and the fit shown are its own and not those of a build that isn't here.
 /// Nothing when it is not what was asked for.
 std::optional<HubBuild> mine(const Model& model, const LocalModel& file, const std::string& quant = "", const std::optional<double>& under_gb = std::nullopt);
+/// Which of the files here is meant when no build was named: the first when it `runs`, else the best fit among them. Nothing when
+/// none is what was asked for.
+std::optional<HubBuild> mine(const Model& model, const std::vector<const LocalModel*>& files, bool runs, const Pc& pc, const Known& known = nullptr, const std::string& quant = "", const std::optional<double>& under_gb = std::nullopt);
 std::vector<std::string> can_do(const Model& model);
 /// "Reads images, thinks and calls tools"; empty when nothing is declared.
 std::string sentence(const std::vector<std::string>& parts);
@@ -210,6 +261,8 @@ Ask joined(Ask typed, const Ask& kept);
 std::vector<std::pair<std::string, Ask>> chips(const Ask& ask, const std::string& maker_name = "");
 /// The quick filters above the page, with the ask each one starts.
 std::vector<std::pair<std::string, Ask>> quick();
+/// The models of the day's list whose name or maker is what was asked for; the other filters are judged by `find`.
+std::vector<Model> on_the_list(const std::vector<Model>& day, const Ask& ask);
 /// What the model misses of what was asked, in words.
 std::vector<std::string> misses(const Model& model, const Fit& fit, const Ask& ask, const std::string& coding_key, std::time_t now);
 struct Results {
@@ -218,8 +271,6 @@ struct Results {
 /// The matches in order, then the ones that come close.
 Results find(const std::vector<Hit>& all, const Ask& ask, Order order, const std::string& coding_key, std::time_t now);
 std::vector<Hit> ordered(std::vector<Hit> all, Order order, const std::string& coding_key, const std::vector<std::string>& words);
-/// "Reads images, is under 20 GB, fits here and has the top DeepSWE score of these results (74.1)."
-std::string why_first(const Hit& first, const std::vector<Hit>& matches, const Ask& ask, Order order, const Day* day, std::time_t now);
 
 // ---- the page's sections (section 6) --------------------------------------------------------------------------------
 
@@ -229,7 +280,7 @@ std::vector<Hit> best_at_coding(const std::vector<Hit>& day, const std::string& 
 std::vector<Hit> small_ones(const std::vector<Hit>& day);
 std::vector<std::string> makers(const Day& day);
 std::string maker_name(const Day* day, const std::string& maker);
-/// The ticks under the spotlight's words: where it runs, its coding score and what it can do.
+/// The ticks under the spotlight's fit: its coding score and what it can do.
 std::vector<std::string> facts(const Hit& hit, const Day& day, const std::vector<Hit>& all);
 /// "Acme · 30B · this week": what stands under a name, without what isn't known.
 std::string about(const Model& model, const Day* day, std::time_t now);

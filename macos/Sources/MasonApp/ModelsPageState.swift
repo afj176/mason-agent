@@ -74,6 +74,8 @@ final class ModelsPage: ObservableObject {
     @Published private(set) var remembered: [String: CardSetup] = [:]
     /// How the memory is shared now.
     @Published var memory = CardMemory.now(loaded: [])
+    /// The least other programs have held since Mason was installed (LeastUsed); nil while that isn't known.
+    @Published var least: Int64? = nil
     /// Earlier starts with the settings on the card, for "Ran here before".
     @Published var history: [String: [FitObservation]] = [:]
     /// Mason's record of each file's starts and runs here, for the coding floor and "Ran here before".
@@ -150,6 +152,9 @@ final class ModelsPage: ObservableObject {
     /// Picking a model on Hugging Face opens it on the card. Nothing is downloaded.
     func open(_ pick: HubPick) { hubPick = pick; hubAttempt += 1; hubFailed.remove(pick.key); picking = false; query = ""; imagesOnly = false }
 
+    /// The card shows the model in use again.
+    func showInUse() { selected = nil; hubPick = nil }
+
     func change(_ path: String, to setup: CardSetup) { drafts[path] = setup }
     func remember(_ path: String, _ setup: CardSetup) { if remembered[path] != setup { remembered[path] = setup } }
     /// A model loaded: the settings on the card are the ones it runs with.
@@ -206,9 +211,27 @@ extension AppModel {
         var own = self.profile(of: item)
         own.observations = modelsPage.history[historyKey(item, setup)] ?? []
         let inUse: (name: String, path: String?)? = endpoint == nil ? nil : (name: modelName, path: server?.modelPath)
-        return ModelCard(name: item.displayName, path: item.path, setup: setup, running: loaded.file(item.path)?.setup, inUse: inUse,
-                         loading: startingPath == item.path, memory: modelsPage.memory, profile: own,
-                         record: modelsPage.records[item.path], graphics: modelsPage.graphics, packs: !item.transformers)
+        var card = ModelCard(name: item.displayName, path: item.path, setup: setup, running: loaded.file(item.path)?.setup, inUse: inUse,
+                             loading: startingPath == item.path, memory: modelsPage.memory, profile: own,
+                             record: modelsPage.records[item.path], graphics: modelsPage.graphics, packs: !item.transformers)
+        card.open = openMemory(stopping: [item.path])
+        if !item.transformers {
+            card.build = Discover.buildName(item)
+            card.sibling = buildInUse(beside: item, family: Discover.family(item, among: discoverKnown))
+        }
+        return card
+    }
+
+    /// The memory with nothing else open, once the model in use and those at `paths` have made room; nil when that gives back
+    /// too little to speak of.
+    private func openMemory(stopping paths: [String]) -> CardMemory? {
+        let stopping = paths + [server?.modelPath].compactMap { $0 }
+        return LeastUsed.open(modelsPage.memory, stopping: stopping, least: modelsPage.least)
+    }
+    /// The build in use, when it is another one of this very model; else empty.
+    private func buildInUse(beside item: LocalModel, family: DiscoverModel?) -> String {
+        guard let used = server?.model, used.path != item.path else { return "" }
+        return Discover.siblings(item, family: family, files: [used]).isEmpty ? "" : Discover.buildName(used)
     }
 
     /// What the card needs from files: the settings remembered for the model, and earlier starts with these settings.
@@ -245,6 +268,22 @@ extension AppModel {
         }
     }
 
+    /// Then the other models here, at a few sizes each, so a list says what the card would say. One at a time, after the model
+    /// on the card and never beside a load.
+    func measureFiles() async {
+        guard let runtime = runtimePath, ModelNeeds.tool(beside: runtime) != nil else { return }
+        let home = dataHome
+        for item in localModels where item.startable && !item.transformers {
+            guard !Task.isCancelled, startingPath == nil else { return }
+            // One whose header isn't read yet waits for the next time.
+            guard let read = memoryProfiles[item.path], let needs = await ModelNeeds.measureFew(item, profile: read, runtime: runtime, home: home) else { continue }
+            guard runtime == runtimePath, var profile = memoryProfiles[item.path] else { return }
+            profile.needs = needs
+            memoryProfiles[item.path] = profile
+            refreshRows()
+        }
+    }
+
     // MARK: a model on Hugging Face
 
     /// Opens a result of the search on the card; the file on this Mac when it is already here.
@@ -254,27 +293,64 @@ extension AppModel {
         else { modelsPage.open(HubPick(row: row, build: build)) }
     }
 
-    /// Reads the header of the file picked, once while Mason is open.
+    /// The model a repository on the card belongs to: as Discover read it, else by itself.
+    func hubFamily(_ pick: HubPick) -> DiscoverModel {
+        if let known = Discover.family(pick.repository.id, among: discoverKnown) { return known }
+        let declared = pick.repository.declared
+        var alone = DiscoverModel(pick.repository.id)
+        alone.architecture = declared?.architecture ?? ""
+        alone.parameters = declared?.parameters ?? 0
+        alone.context = declared?.contextTrain
+        alone.build = Discover.whole(pick.repository, alone.parameters)
+        return alone
+    }
+
+    /// Reads the header of the file picked, once while Mason is open, then what its engine makes of it.
     func readHub(_ pick: HubPick) async {
         let page = modelsPage
-        guard page.hubFiles[pick.key] == nil else { return }
-        do {
-            let file = try await HubFile.read(pick.build, in: pick.repository)
-            page.hubFiles[pick.key] = file
-        } catch {
-            if !Task.isCancelled { page.hubFailed.insert(pick.key) }
+        if page.hubFiles[pick.key] == nil {
+            if let file = readBeside(pick) { page.hubFiles[pick.key] = file } else {
+                do {
+                    let file = try await HubFile.read(pick.build, in: pick.repository)
+                    page.hubFiles[pick.key] = file
+                } catch {
+                    if !Task.isCancelled { page.hubFailed.insert(pick.key) }
+                }
+            }
         }
+        guard !Task.isCancelled else { return }
+        await learnShapes([hubFamily(pick)], most: 1, every: true)
+    }
+    /// The header Mason read to work out what fits says the same of every build beside it, so it isn't read again for each.
+    private func readBeside(_ pick: HubPick) -> HubFile? {
+        guard let profile = discover.reader.known(hubFamily(pick), pick.build) else { return nil }
+        let builds = [pick.build] + Discover.runnable(pick.repository)
+        guard var file = builds.lazy.compactMap({ HubFile.kept($0, in: pick.repository) }).first else { return nil }
+        file.profile = profile
+        file.bytes = pick.build.bytes
+        return file
     }
 
     /// The card of a model on Hugging Face, once its file has been read.
     func hubCard(_ pick: HubPick) -> ModelCard? {
-        let page = modelsPage
-        guard let file = page.hubFiles[pick.key] else { return nil }
+        let page = modelsPage, family = hubFamily(pick)
+        // What Discover says of this build, so the two never differ; before that what its own header says.
+        guard let profile = discover.reader.known(family, pick.build) ?? page.hubFiles[pick.key]?.profile else { return nil }
         let stops: [String] = [server?.modelPath].compactMap { $0 }
-        let setup: CardSetup = page.drafts[pick.key] ?? CardSetup.placed(file.profile, memory: page.memory.reading(stopping: stops))
+        let setup: CardSetup = page.drafts[pick.key] ?? CardSetup.placed(profile, memory: page.memory.reading(stopping: stops))
         let inUse: (name: String, path: String?)? = endpoint == nil ? nil : (name: modelName, path: server?.modelPath)
-        return ModelCard(name: ModelPicks.name(pick.repository.id), path: pick.key, setup: setup, running: nil, inUse: inUse,
-                         memory: page.memory, profile: file.profile, graphics: page.graphics, repository: pick.repository.id)
+        var card = ModelCard(name: ModelPicks.name(pick.repository.id), path: pick.key, setup: setup, running: nil, inUse: inUse,
+                             memory: page.memory, profile: profile, graphics: page.graphics, repository: pick.repository.id)
+        card.open = openMemory(stopping: [])
+        card.build = Discover.buildName(pick.build)
+        card.sibling = buildInUse(of: family, named: card.name)
+        return card
+    }
+    /// The build in use, when it is one of this model on Hugging Face; else empty.
+    private func buildInUse(of family: DiscoverModel, named name: String) -> String {
+        guard let used = server?.model, !used.transformers else { return "" }
+        let same = used.displayName.caseInsensitiveCompare(name) == .orderedSame || Discover.isFile(family, used)
+        return same ? Discover.buildName(used) : ""
     }
 
     /// The download is in the library: the card shows the file on this Mac, at the size chosen before.
@@ -296,6 +372,7 @@ extension AppModel {
         case .use: pick(item)
         case .testSpeed: testSpeed()
         case .unload: unload(item.path)
+        case .keep: modelsPage.showInUse()
         }
     }
 
@@ -324,14 +401,18 @@ extension AppModel {
 
     // MARK: the lists
 
-    /// Reads the memory and builds every row again, off the main thread.
+    /// Reads the memory and builds every row again, off the main thread. A reading that moved by little changes nothing in view.
     func refreshRows() {
-        let page = modelsPage, uses = loaded.servers.map(\.use)
+        let page = modelsPage, uses = loaded.servers.map(\.use), home = dataHome
+        LeastUsed.learn(home: home)
+        let least = LeastUsed.read(home: home)
+        if page.least != least { page.least = least }
         var memory = CardMemory.now(loaded: uses)
         // While a model loads its memory is neither measured nor another app's.
         if startingPath != nil { memory.others = page.memory.others; memory.systemOthers = page.memory.systemOthers }
+        memory = CardMemory.steady(page.memory, memory)
         if page.memory != memory { page.memory = memory }
-        let models = localModels.filter { $0.role != .projector }, declared = fileDeclarations, profiles = memoryProfiles, inUse = server?.modelPath, home = dataHome, shared = memory
+        let models = localModels.filter { $0.role != .projector }, declared = fileDeclarations, profiles = memoryProfiles, inUse = server?.modelPath, shared = memory
         page.rowsTask?.cancel()
         page.rowsTask = Task {
             let rows = await Task.detached { ModelRow.list(models, declared: declared, profiles: profiles, memory: shared, inUse: inUse, home: home) }.value

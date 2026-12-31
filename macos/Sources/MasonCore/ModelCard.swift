@@ -1,7 +1,7 @@
 import Foundation
 
 // The card on the Models page (docs/design/models-page.md): what it says about the model chosen in its dropdown, the
-// size in view and the other sizes, which buttons it has, and how the memory is shared. Every size comes from
+// size in view and the context sizes, which buttons it has, and how the memory is shared. Every size comes from
 // ContextSizes, every number from ModelMemory and the memory read on this Mac.
 
 // MARK: where and how it runs
@@ -151,7 +151,8 @@ public enum CardState: Equatable {
     case loaded(inUse: String?, changed: Bool)
 }
 
-public enum CardAction: Equatable { case load, loadAlongside, switchTo, use, reload, testSpeed, unload }
+/// `keep`: the card goes back to the build that is in use.
+public enum CardAction: Equatable { case load, loadAlongside, switchTo, use, reload, testSpeed, unload, keep }
 
 public struct CardButton: Equatable {
     public var action: CardAction
@@ -169,12 +170,13 @@ public struct CardLine: Equatable {
     public init(_ tone: CardTone, _ text: String) { self.tone = tone; self.text = text }
 }
 
-/// One size, as a chip under "Other sizes" and as a row of "All sizes".
+/// One size, as a chip under "Context size" and as a row of all of them.
 public struct SizeChoice: Equatable, Identifiable {
     public var tokens: Int
     /// What it needs, such as "12.5 GB"; empty when that is not known.
     public var memory: String
-    /// "Best fit", "Ran here before", "Short chats only", "Fits", "Just fits", "3.5 GB too big" or "Most this model holds".
+    /// "Best fit", "Ran here before", "Short chats only", "Fits", "Just fits", "3.5 GB too big", "Most this model holds" or "Fits with
+    /// nothing else open".
     public var line: String
     public var tone: CardTone
     public var selected: Bool
@@ -211,13 +213,17 @@ public struct CardSizes: Equatable {
     /// "Coding sessions need 16K or more".
     public var floorNote: String
     public var chips: [SizeChoice]
-    /// Every size, for "All N sizes".
+    /// Every size, for "All N context sizes".
     public var all: [SizeChoice]
-    /// "All 10 sizes".
+    /// "All 10 context sizes".
     public var allTitle: String
     /// The model has more sizes than the chips show, so the two links are there.
     public var hasMore: Bool
     public var question: FitQuestion?
+    /// "256K context", when that is the best with nothing else open and it isn't right now; empty when the answer is the same.
+    public var alone = ""
+    /// With nothing else open the card would say something else, if only about one of the sizes.
+    public var aloneDiffers = false
 }
 
 /// One part of the memory bar.
@@ -233,7 +239,7 @@ public struct BarPart: Equatable, Identifiable {
 
 public struct ModelCard: Equatable {
     public static let customSize = "Custom size"
-    public static let otherSizes = "Other sizes"
+    public static let contextSizes = "Context size"
     public static let packTitle = "Pack the conversation tighter"
     public static let packDetail = "Stays on the graphics chip at full speed. Very long sessions can lose a little accuracy."
     public static let anywayTitle = "Load it at full accuracy anyway"
@@ -245,6 +251,8 @@ public struct ModelCard: Equatable {
     /// The label, the chip and the All sizes row of a size that no packing makes fit.
     public static let tooBigChip = "Too big for this Mac"
     static let suggested = "Suggested for this Mac"
+    static let yourChoice = "Your choice"
+    public static let fitsAlone = "Fits with nothing else open"
 
     public var name: String
     public var path: String
@@ -265,6 +273,11 @@ public struct ModelCard: Equatable {
     public var repository: String?
     /// False when the model's engine can't pack the conversation (a Transformers folder).
     public var packs: Bool
+    /// The memory with nothing else open; nil when that gives back too little to speak of (LeastUsed).
+    public var open: CardMemory?
+    /// The name of the build on the card, and of another build of this very model that is in use: the two are told apart by the build,
+    /// and one takes the other's place. Empty when there is none.
+    public var build = "", sibling = ""
 
     public init(name: String, path: String, setup: CardSetup, running: CardSetup?, inUse: (name: String, path: String?)?, loading: Bool = false,
                 memory: CardMemory, profile: ModelMemoryProfile, record: ModelRecord? = nil, graphics: String = "", packs: Bool = true, repository: String? = nil) {
@@ -277,18 +290,27 @@ public struct ModelCard: Equatable {
         a.name == b.name && a.path == b.path && a.setup == b.setup && a.running == b.running && a.inUse?.name == b.inUse?.name
             && a.inUse?.path == b.inUse?.path && a.loading == b.loading && a.memory == b.memory && a.profile == b.profile
             && a.record == b.record && a.graphics == b.graphics && a.packs == b.packs && a.repository == b.repository
+            && a.open == b.open && a.build == b.build && a.sibling == b.sibling
     }
 
     public var state: CardState {
         if loading { return .loading }
         if let running {
             let changed = running != setup
-            return inUse?.path == path ? .inUse(changed: changed) : .loaded(inUse: inUse?.name, changed: changed)
+            // Another build of this very model is called by its build.
+            return inUse?.path == path ? .inUse(changed: changed) : .loaded(inUse: sibling.isEmpty ? inUse?.name : sibling, changed: changed)
         }
         return .notLoaded(running: inUse?.path == nil ? nil : inUse?.name)
     }
 
+    /// Another build of this model is in use, and this one isn't loaded.
+    var besideSibling: Bool {
+        guard !sibling.isEmpty, case .notLoaded = state else { return false }
+        return true
+    }
+
     public var stateLine: String {
+        if besideSibling { return ModelCard.buildInUse(sibling) }
         if let repository { return HubCardWords.place(repository) }
         switch state {
         case .notLoaded(nil): return "Not loaded"
@@ -310,6 +332,11 @@ public struct ModelCard: Equatable {
     /// A size that nothing makes fit can still be loaded, but not with the button that invites it. A model that isn't
     /// downloaded has nothing to load.
     public var buttons: [CardButton] {
+        if besideSibling {
+            // One that isn't here yet has its Get in the place of the switch.
+            let change = CardButton(action: .switchTo, title: "Switch to " + build, primary: !tooBig), keep = CardButton(action: .keep, title: "Keep " + sibling, primary: false)
+            return repository == nil ? [change, keep] : [keep]
+        }
         if repository != nil { return [] }
         guard tooBig else { return usualButtons }
         return usualButtons.map { button in
@@ -452,6 +479,26 @@ public struct ModelCard: Equatable {
         }
     }
 
+    /// The same card with nothing else open; nil when there is nothing to say about that.
+    private var aloneCard: ModelCard? {
+        guard let open else { return nil }
+        var other = self
+        other.open = nil; other.memory = open
+        return other
+    }
+    /// Too big right now, and it would fit with nothing else open.
+    private func freed(_ tokens: Int, _ alone: ModelCard?) -> Bool {
+        guard let alone, case .tooBig = verdict(tokens) else { return false }
+        let then = alone.verdict(tokens)
+        return then == .fits || then == .ran
+    }
+    /// What a size's chip and row say, right now or freed with nothing else open.
+    private func choice(_ tokens: Int, best: ContextSizes.Best, alone: ModelCard?) -> SizeChoice {
+        var choice = self.choice(tokens, best: best)
+        if tokens != best.tokens, freed(tokens, alone) { choice.line = ModelCard.fitsAlone; choice.tone = .plain }
+        return choice
+    }
+
     func choice(_ tokens: Int, best: ContextSizes.Best) -> SizeChoice {
         let need = self.need(tokens).map(ModelsWords.gb) ?? "", selected = tokens == setup.context
         let verdict = self.verdict(tokens)
@@ -516,7 +563,7 @@ public struct ModelCard: Equatable {
 
     func label(_ best: ContextSizes.Best) -> String {
         if tooBig { return ModelCard.tooBigChip }
-        guard setup.context == best.tokens, !setup.byHand || memory.processor else { return "Your choice" }
+        guard setup.context == best.tokens, !setup.byHand || memory.processor, !besideSibling else { return ModelCard.yourChoice }
         if !best.fits { return ModelCard.suggested }
         guard memory.processor else { return "Best fit for this Mac" }
         return best.largest ? "Largest that fits in memory" : ModelCard.suggested
@@ -540,14 +587,39 @@ public struct ModelCard: Equatable {
                                    options: [FitQuestion.Option(kv: packed, title: ModelCard.packTitle, detail: ModelCard.packDetail, selected: setup.packed),
                                              FitQuestion.Option(kv: CachePlan().kv, title: ModelCard.anywayTitle, detail: ModelCard.anywayDetail, selected: !setup.packed)])
         }
-        let tooBig = self.tooBig
+        let tooBig = self.tooBig, card = aloneCard, open = card?.best
+        // The answer is another one when a size fits that doesn't now, or a larger one is the best.
+        let differs = open.map { $0.fits && ($0.tokens != best.tokens || !best.fits) } == true
+        let label = differs ? ModelCard.when(self.label(best), alone: false) : self.label(best)
         let lines = tooBig ? [CardLine(.caution, "This Mac has \(ModelsWords.gb(viewFree)) free for a model"), CardLine(.caution, ModelCard.likelyToFail)]
             : [coding, placement, memoryLine]
-        return CardSizes(label: label(best), tooBig: tooBig, isBest: tokens == best.tokens && best.fits && !setup.byHand,
+        return CardSizes(label: label, tooBig: tooBig, isBest: tokens == best.tokens && best.fits && !setup.byHand,
                          headline: tooBig ? needsLine : "\(ModelMemory.label(tokens)) context", lines: lines,
                          floorNote: "Coding sessions need \(ModelMemory.label(codingFloor)) or more",
-                         chips: shown.map { choice($0, best: best) }, all: all.map { choice($0, best: best) },
-                         allTitle: "All \(all.count) sizes", hasMore: all.count > shown.count, question: question)
+                         chips: shown.map { choice($0, best: best, alone: card) }, all: all.map { choice($0, best: best, alone: card) },
+                         allTitle: "All \(all.count) context sizes", hasMore: all.count > shown.count, question: question,
+                         alone: differs ? open.map { ModelMemory.label($0.tokens) + " context" } ?? "" : "",
+                         aloneDiffers: differs || all.contains { freed($0, card) })
+    }
+
+    // MARK: another build, and nothing else open (docs/design/model-pages.md, sections 1 and 5)
+
+    /// "Q4_K_M is in use".
+    public static func buildInUse(_ used: String) -> String { used + " is in use" }
+    /// "Q4_K_M keeps running until you switch. Mason unloads it first, then loads IQ3_XXS."
+    public static func keepsRunning(_ used: String, _ next: String, here: Bool) -> String {
+        used + " keeps running until you switch." + (here ? " Mason unloads it first, then loads \(next)." : "")
+    }
+    /// The sentence under the bar while another build of the model is in use; nil otherwise.
+    public var siblingNote: String? { besideSibling ? ModelCard.keepsRunning(sibling, build, here: repository == nil) : nil }
+    /// "2 of 10 builds are on this computer"; empty when there is only the one that is here. `all` is nil until the list was read.
+    public static func buildsHere(_ here: Int, _ all: Int?) -> String {
+        if let all, all > 1 { return "\(here) of \(all) builds \(here == 1 ? "is" : "are") on this computer" }
+        return here > 1 ? "\(here) builds are on this computer" : ""
+    }
+    /// The words over the headline when the answer is another one with nothing else open: they say which one it is.
+    public static func when(_ label: String, alone: Bool) -> String {
+        [" for this computer", " for this Mac"].reduce(label) { $0.replacingOccurrences(of: $1, with: alone ? " with nothing else open" : " right now") }
     }
 
     // MARK: exact needs
@@ -592,6 +664,7 @@ public struct ModelCard: Equatable {
     /// another loaded model adds. A size too big for the graphics says how much they can use. It never reports zero of
     /// anything, and on the processor it says nothing about graphics.
     public var barNote: String? {
+        if besideSibling { return nil }
         var said: [String] = []
         let memory = viewMemory
         if memory.processor {
