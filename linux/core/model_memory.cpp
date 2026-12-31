@@ -78,8 +78,11 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
 }
 
 void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors) {
+    if (!tensors) return;
+    profile.numbers = tensors->numbers;
+    profile.layer_bits = tensors->layer_bits();
     // A model whose context cost isn't known is judged by the size of its file.
-    if (!tensors || !profile.estimated()) return;
+    if (!profile.estimated()) return;
     // The prediction layers are for speculative decoding, which Mason doesn't use: llama.cpp leaves their weights out,
     // and -ngl still counts them.
     const auto found = header.values.find(profile.architecture + ".nextn_predict_layers");
@@ -286,11 +289,6 @@ std::string precision_label(const MemoryProfile& profile, const std::string& fil
     const std::optional<double> bits = profile.bits_per_weight();
     if (!bits) return quant;
     return (quant.empty() ? "" : quant + " · ") + fixed_text(*bits, 1) + " bits/weight";
-}
-
-std::string precision_warning(const MemoryProfile& profile) {
-    const std::optional<double> bits = profile.bits_per_weight();
-    return bits && *bits < kLowPrecisionBits ? kLowPrecision : "";
 }
 
 MemoryProfile read_transformers_profile(const fs::path& folder) {

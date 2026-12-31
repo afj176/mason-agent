@@ -97,6 +97,8 @@ public struct DiscoverFitBlock: Equatable {
     public var tooBig = false
     /// Under the headline, as the card says them.
     public var lines: [CardLine] = []
+    /// The model was squeezed too far, which is said where there is less room too.
+    public var squeezed: Bool { lines.first?.text == ModelCard.squeezedTooFar }
     /// The same in one sentence, where there is less room; or why there is no more to say.
     public var note = ""
     /// Something to do first.

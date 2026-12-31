@@ -46,6 +46,12 @@ struct MemoryProfile {
     double window_bytes = 0, projector_bytes = 0;
     /// The file's own list of tensors, every part together. Without it the weights are taken from the file's size.
     std::optional<gguf::Tensors> tensors;
+    /// How many numbers the model has and the bits for each in its layers, from that list; 0 when it doesn't say.
+    double numbers = 0, layer_bits = 0;
+    /// docs/design/repeating-replies.md §2: a model this small, with this few bits, no longer follows instructions. A large
+    /// one with as few still does.
+    static constexpr double kSmallNumbers = 10e9, kFewBits = 3;
+    bool squeezed_too_far() const { return numbers > 0 && numbers < kSmallNumbers && layer_bits > 0 && layer_bits < kFewBits; }
     /// False for a model that runs some of its layers several times: split between the chip and system memory, the
     /// engine's working memory is larger than the model.
     bool splits = true;
@@ -211,10 +217,7 @@ std::string quant_in_name(const std::string& name);
 std::string file_type_name(int type);
 /// "IQ1_S · 1.6 bits/weight": the header's quantisation (else the one in the file name) and bits per weight, when known.
 std::string precision_label(const MemoryProfile& profile, const std::string& file_name);
-/// Below this many bits per weight a file gets the low-precision line. A property of the file, not the model family.
-constexpr double kLowPrecisionBits = 3.0;
-inline constexpr const char* kLowPrecision = "Very low precision: coding tool calls are often unreliable.";
-/// kLowPrecision below 3.0 bits per weight, else empty.
-std::string precision_warning(const MemoryProfile& profile);
+/// What a model that was squeezed too far says, whatever its context (docs/design/repeating-replies.md §2).
+inline constexpr const char* kSqueezedTooFar = "Squeezed too far to follow instructions. Try a 4-bit size.";
 
 }  // namespace mason

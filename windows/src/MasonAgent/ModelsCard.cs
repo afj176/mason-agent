@@ -471,7 +471,7 @@ public static class ModelsCard
         {
             $"{name}  {size} context · " + (placed?.TooBig == true ? "too big for this computer" : setup.Context != best ? (setup.Gpu ? "best fit is " : largest ? "largest that fits is " : "suggested size is ") + ModelLadder.Label(best)
                 : !setup.Gpu && largest ? "largest that fits in memory" : !setup.Gpu || Shown(view.SystemGiB) ? "suggested for this computer" : "best fit for this computer"),
-            string.Join(" · ", CodingLine(setup.Context, record).Text, PlacementLine(setup, CardName(room), view.SystemGiB, profile?.Blocks ?? 0, view.Known, placed?.TooBig == true, shared, placed?.PackOnly == true, NoGraphics(room)).Text,
+            string.Join(" · ", CodingLine(setup.Context, record, profile).Text, PlacementLine(setup, CardName(room), view.SystemGiB, profile?.Blocks ?? 0, view.Known, placed?.TooBig == true, shared, placed?.PackOnly == true, NoGraphics(room)).Text,
                 MemoryLine(setup, view.NeedGiB, setup.Gpu ? TotalGiB(room) : room?.SystemTotalGiB ?? 0, view.FreeGiB, view.AtLeast, shared, InAll(view)).Text)
         };
         if (placed is not { Asks: true }) return lines.ToArray();
@@ -498,9 +498,11 @@ public static class ModelsCard
         return new($"Your engine can’t use your {name}", $"The {engine} engine can" + (whole ? ", and this model would run at full speed." : ". Models would run much faster."), $"Get the {engine} engine", QuickSetup.Backend(room));
     }
 
+    /// <summary>What a model that was squeezed too far says, whatever its context (docs/design/repeating-replies.md §2).</summary>
+    public const string SqueezedTooFar = "Squeezed too far to follow instructions. Try a 4-bit size.";
     /// <summary>The coding line: "Enough for coding sessions" or "Small for coding. Short chats only."</summary>
-    public static (string Text, SizeTone Tone) CodingLine(int tokens, ModelRecord? record) =>
-        ContextSizes.Enough(tokens, record) ? ("Enough for coding sessions", SizeTone.Good) : ("Small for coding. Short chats only.", SizeTone.Warn);
+    public static (string Text, SizeTone Tone) CodingLine(int tokens, ModelRecord? record, ModelMemoryProfile? profile) =>
+        profile?.SqueezedTooFar == true ? (SqueezedTooFar, SizeTone.Warn) : ContextSizes.Enough(tokens, record) ? ("Enough for coding sessions", SizeTone.Good) : ("Small for coding. Short chats only.", SizeTone.Warn);
 
     /// <summary>The placement line: "All on your RTX 5090 Laptop, full speed", "1.3 GB in system memory, slower replies",
     /// "Runs on the processor, slowest", or what was chosen by hand in the terminal.</summary>

@@ -26,6 +26,12 @@ public struct ModelMemoryProfile: Equatable, Codable {
     public var hostBytes = 0.0
     /// What each layer weighs; empty when that isn't known.
     public var layerBytes: [Double] = []
+    /// How many numbers the model has and the bits for each in its layers, from the file's list of tensors; 0 when it doesn't say.
+    public var numbers = 0.0, layerBits = 0.0
+    /// docs/design/repeating-replies.md §2: a model this small, with this few bits, no longer follows instructions. A large one
+    /// with as few still does.
+    public static let smallNumbers = 10e9, fewBits = 3.0
+    public var squeezedTooFar: Bool { numbers > 0 && numbers < Self.smallNumbers && layerBits > 0 && layerBits < Self.fewBits }
     /// The settings the author recommends (general.sampling), by the name a request has for them.
     public var sampling: [String: Double] = [:]
     public var kvBytesPerToken: Double
@@ -467,6 +473,7 @@ public enum ModelMemory {
             profile.weightBytes = tensors.host + tensors.tied + tensors.rest + tensors.layers.reduce(0, +)
         }
         // The facts beside the estimate are the same whichever way it was made.
+        if let tensors { profile.numbers = tensors.numbers; profile.layerBits = tensors.layerBits }
         if let kind = header.number("general.file_type"), kind >= 0, kind < 1000 { profile.fileType = Int(kind) }
         if let parameters = header.number("general.parameter_count"), parameters > 0 { profile.parameterCount = parameters }
         if case .flag(let reads)? = header.values["clip.has_vision_encoder"] { profile.companionVision = reads }

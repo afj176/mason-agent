@@ -25,7 +25,14 @@ void test_deep_json() {
     const std::string call = "{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":";
     const Session as_object = run({{200, odd_replies::wire_calls(call + "{\"path\":" + deep + "}}}") + odd_replies::kEnd, ""}, {200, stream_of("It adds."), ""}});
     CHECK(as_object.state == "Completed" && as_object.turns.back().answer == "It adds.");
-    for (const std::string& arguments : {"{\"path\":" + deep + "}", "{\"path\":\"calc.py\",\"limit\":" + std::string(200000, '['), deep}) {
+    // Numbered: the same bracket over and over is stopped before anyone reads it (repeating_reply_tests.inc).
+    std::string open, close;
+    for (int level = 0; level < 200000; level++) {
+        open += "[" + std::to_string(level) + ",";
+        close += "," + std::to_string(level) + "]";
+    }
+    const std::string counted = open + "0" + close;
+    for (const std::string& arguments : {"{\"path\":" + counted + "}", "{\"path\":\"calc.py\",\"limit\":" + open, counted}) {
         const Session as_text = run({{200, odd_replies::wire_calls(call + json(arguments).dump() + "}}") + odd_replies::kEnd, ""}, {200, stream_of("It adds."), ""}});
         CHECK(as_text.state == "Completed" && as_text.turns.back().answer == "It adds." && as_text.activities.size() == 1 && as_text.activities[0].state == "failed");
         // It would be sent again with every request.

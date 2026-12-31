@@ -55,6 +55,8 @@ public enum AgentEvent {
     case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?, draft: String? = nil)
     /// A model call is starting (`step`, `planning`, `compaction`): what streams next is a new item.
     case modelCallStarted(String)
+    /// The reply streaming now was thrown away, so what it showed goes too (docs/design/repeating-replies.md §1).
+    case replyDiscarded
     /// Output of the running command, as it arrives.
     case activityOutput(UUID, String)
     /// A named step Mason runs itself began: `Compacting the conversation`.
@@ -1172,6 +1174,8 @@ public final class Agent {
             var cutShort = false
             // Empty replies in a row, and whether the run pauses because of them.
             var empties = 0, noAnswer = false
+            // Replies in a row that repeated themselves and were stopped.
+            var loops = 0
             // After a summary that did not come, the prompt size from which it is asked for again (§7).
             var summaryAgainAt = 0
             // Failed calls since the last one that succeeded, and rejected paths in a row: a model that cannot get
@@ -1255,16 +1259,29 @@ public final class Agent {
                 if empties > 0 { Agent.addStepNote(Agent.emptyReply, to: &sent) }
                 var reply: ModelReply
                 do {
-                    reply = try await model.stream(messages: sent, tools: offered) { [emit] delta in
-                        thinking.see(delta)
-                        switch delta {
-                        case .text(let text): emit(.text(text))
-                        case .reasoning(let text): emit(.reasoning(text))
-                        case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
-                        case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                    reply = try await ModelPurpose.$onlyWords.withValue(true) {
+                        try await model.stream(messages: sent, tools: offered) { [emit] delta in
+                            thinking.see(delta)
+                            switch delta {
+                            case .text(let text): emit(.text(text))
+                            case .reasoning(let text): emit(.reasoning(text))
+                            case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
+                            case .toolArgs(let index, let bytes, let lines, let subject, let draft): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject, draft: draft))
+                            }
                         }
                     }
-                    tooLong = nil
+                    tooLong = nil; loops = 0
+                } catch let error as MasonError where error.repeated {
+                    // docs/design/repeating-replies.md §1: the reply is thrown away, so the model never reads its own loop. The
+                    // server took the prompt.
+                    tooLong = nil; loops += 1
+                    emit(.replyDiscarded)
+                    if loops > ReplyRepeats.retries { repeated = RepeatStop(tool: "", subject: "", times: loops, model: model.name); break }
+                    caught("loop", "The model's reply repeated itself; Mason stopped it and asked again.", session: &session)
+                    emit(.status("The model repeated itself · asking again · \(loops)/\(ReplyRepeats.retries)"))
+                    session.messages.append(ChatMessage(role: "user", content: ReplyRepeats.askAgain))
+                    persist(session)
+                    continue
                 } catch {
                     // Mason cannot count every prompt before it is sent. One the server refuses as too long is shortened and
                     // asked once more (docs/design/review-fixes.md §9).

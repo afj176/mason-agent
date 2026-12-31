@@ -140,6 +140,15 @@ public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToke
     public double TiedBytes { get; init; }
     /// <summary>What each layer weighs; empty when the file's list of tensors doesn't say.</summary>
     public double[] LayerBytes { get; init; } = [];
+    /// <summary>How many numbers the model has and the bits for each in its layers, from the file's list of tensors; 0 when it
+    /// doesn't say.</summary>
+    public double Numbers { get; init; }
+    public double LayerBits { get; init; }
+    /// <summary>docs/design/repeating-replies.md §2: a model this small, with this few bits, no longer follows instructions. A
+    /// large one with as few still does.</summary>
+    public const double SmallNumbers = 10e9, FewBits = 3;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool SqueezedTooFar => Numbers is > 0 and < SmallNumbers && LayerBits is > 0 and < FewBits;
     /// <summary>The part of the weights on the chip with the plan applied.</summary>
     public double WeightShare { get; init; } = 1;
     /// <summary>The part of the weights that goes on the chip with -ngl N: the output and the last N-1 layers.</summary>
@@ -256,7 +265,9 @@ public static class ModelMemory
         return FromHeader(header,GgufHeader.AllTensors(file),SplitBytes(file,FileBytes(file)));
     }
     /// <summary>The estimate for a GGUF from its header, its tensors and its size, whether it is on this PC or not.</summary>
-    public static ModelMemoryProfile FromHeader(GgufHeader header,GgufTensors? tensors,double bytes)
+    public static ModelMemoryProfile FromHeader(GgufHeader header,GgufTensors? tensors,double bytes)=>
+        Needs(header,tensors,bytes) with { Numbers=tensors?.Numbers??0, LayerBits=tensors?.LayerBits??0 };
+    static ModelMemoryProfile Needs(GgufHeader header,GgufTensors? tensors,double bytes)
     {
         var values=header.Values;
         var architecture=values.GetValueOrDefault("general.architecture") as string??"";
@@ -495,9 +506,6 @@ public static class ModelLadder
             :GgufHeader.TryRead(model.Path) is {} h?(h.FileType,h.Parameters):(null,null);
         return (Quant(model)??type,GgufHeader.BitsPerWeight(model.Bytes,parameters));
     }
-    /// <summary>Below this many bits per weight the file is very low precision (a property of the file, not the family).</summary>
-    public const double LowPrecisionBits=3.0;
-    public const string LowPrecisionNote="Very low precision: coding tool calls are often unreliable.";
     /// <summary>"IQ1_S · 1.6 bits/weight", "Q4_K_M" when the parameter count is unknown, or null.</summary>
     public static string? QuantLabel(LocalModel model)=>QuantLabel(Precision(model));
     public static string? QuantLabel((string? Quant,double? Bits) precision)
@@ -505,8 +513,6 @@ public static class ModelLadder
         var parts=new[]{precision.Quant,precision.Bits is {} bits?bits.ToString("0.0",System.Globalization.CultureInfo.InvariantCulture)+" bits/weight":null}.Where(x=>!string.IsNullOrEmpty(x)).ToArray();
         return parts.Length==0?null:string.Join(" · ",parts);
     }
-    /// <summary><see cref="LowPrecisionNote"/> below <see cref="LowPrecisionBits"/>, else null.</summary>
-    public static string? PrecisionWarning(LocalModel model)=>Precision(model).Bits is < LowPrecisionBits?LowPrecisionNote:null;
     /// <summary>The Hugging Face repository a local file came from: a Mason download record or the hub cache folder name.</summary>
     public static string? Repository(LocalModel model)
     {

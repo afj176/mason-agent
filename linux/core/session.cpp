@@ -54,10 +54,12 @@ std::string kept_or_not(bool kept) { return kept ? "Your work so far is kept." :
 }  // namespace
 
 std::string RepeatStop::detail() const {
+    if (tool.empty()) return who() + " kept repeating itself, so Mason stopped it. " + kept_or_not(kept);
     return who() + " kept repeating " + call() + " with the same result, so Mason stopped it. " + kept_or_not(kept);
 }
 
 std::string RepeatStop::explanation() const {
+    if (tool.empty()) return who() + " wrote the same text over and over" + (times > 1 ? ", " + std::to_string(times) + " replies in a row" : "") + ". Mason stopped here instead of looping. " + kept_or_not(kept);
     return who() + " asked for " + call() + " " + std::to_string(times) + " times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. " + kept_or_not(kept);
 }
 

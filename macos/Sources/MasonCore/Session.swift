@@ -80,14 +80,15 @@ public struct Activity: Codable, Equatable, Identifiable {
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }
 }
 
-/// Set when Mason stopped a request because the model kept making the same call and getting the same result.
+/// Set when Mason stopped a request because the model kept making the same call and getting the same result, or kept writing
+/// the same text (docs/design/repeating-replies.md §1).
 /// Cleared when the next request starts.
 public struct RepeatStop: Codable, Equatable {
-    /// The raw tool name, as the model called it.
+    /// The raw tool name, as the model called it; empty when it was its reply that repeated itself.
     public var tool: String
     /// What the call was about, as its activity row shows it: a path, a command…
     public var subject: String
-    /// How many times in a row the model asked for the call, the skipped one included.
+    /// How many times in a row the model asked for the call, the skipped one included; or how many replies in a row were stopped.
     public var times: Int
     /// The display name of the model that repeated itself, or empty when it is not known.
     public var model: String
@@ -117,11 +118,13 @@ public struct RepeatStop: Codable, Equatable {
 
     /// The session's detail line.
     public func detail(kept: Bool) -> String {
-        "\(speaker) kept repeating \(call) with the same result, so Mason stopped it. " + RepeatStop.ending(kept: kept)
+        if tool.isEmpty { return "\(speaker) kept repeating itself, so Mason stopped it. " + RepeatStop.ending(kept: kept) }
+        return "\(speaker) kept repeating \(call) with the same result, so Mason stopped it. " + RepeatStop.ending(kept: kept)
     }
     /// The sentences the terminal and the app show under the outcome.
     public func explanation(kept: Bool) -> String {
-        "\(speaker) asked for \(call) \(times) times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. " + RepeatStop.ending(kept: kept)
+        if tool.isEmpty { return "\(speaker) wrote the same text over and over" + (times > 1 ? ", \(times) replies in a row" : "") + ". Mason stopped here instead of looping. " + RepeatStop.ending(kept: kept) }
+        return "\(speaker) asked for \(call) \(times) times in a row and got the same result each time. Mason skipped the last one and stopped here instead of looping. " + RepeatStop.ending(kept: kept)
     }
 }
 

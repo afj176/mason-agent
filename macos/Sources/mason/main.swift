@@ -2085,7 +2085,7 @@ final class CLI: ModelSelection {
                 }
                 return cell(symbol, cpu ? Term.dim : tone(fits[at].state), selected: at == index && Term.styled, width: 6)
             }.joined()
-            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + (ModelPrecision.of(model)?.warning.map { ["  " + Term.paint(Term.yellow, $0)] } ?? []) + about + ["",
+            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + (profile.squeezedTooFar ? ["  " + Term.paint(Term.yellow, ModelCard.squeezedTooFar)] : []) + about + ["",
                        "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks,
                        "  " + Term.paint(Term.dim, "Here    ") + (steps[index] == agentSize ? Term.paint(Term.accent, "suggested · ") : "") + ContextAdvice.note(steps[index], profile: profile, memory: memory, record: record), ""]
             let fit = fits[index]

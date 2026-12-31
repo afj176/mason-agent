@@ -22,12 +22,14 @@ extension CLI {
                                  graphics: Gpu.read().adapters.first?.name ?? "", packs: !file.transformers)
             let facts = [ModelPrecision.label(file), ModelsWords.gb(file.bytes), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, card.name) + Term.paint(Term.dim, "  " + facts))
-            if let warning = ModelPrecision.of(file)?.warning { Term.line("  " + Term.paint(Term.yellow, warning)) }
             let marks = AbilityMarks.of(ModelAbilities.fromFile(file, home: home))
             Term.line("  " + marks.map { Term.paint($0.has ? Term.green : Term.dim, $0.has ? "✓ " : "✕ ") + $0.text }.joined(separator: "   "))
             // The size in view as the Models page says it: the size, then coding, placement and memory.
             let view = card.sizeView
-            Term.line(Term.paint(Term.dim, "  " + ([view.headline] + view.lines.map(\.text)).joined(separator: " · ")))
+            // Squeezed too far: that line stands alone, in the warning colour.
+            let told = view.lines.filter { $0.text != ModelCard.squeezedTooFar }
+            if told.count < view.lines.count { Term.line("  " + Term.paint(Term.yellow, ModelCard.squeezedTooFar)) }
+            Term.line(Term.paint(Term.dim, "  " + ([view.headline] + told.map(\.text)).joined(separator: " · ")))
             if let note = card.barNote { Term.line(Term.paint(Term.dim, "  " + note)) }
         } else {
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, endpointName) + Term.paint(Term.dim, "  Connected · " + hostAndPort(endpoint.url)))

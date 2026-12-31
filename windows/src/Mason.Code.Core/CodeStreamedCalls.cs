@@ -15,9 +15,13 @@ public sealed class CodeStreamedCalls
 
     sealed class Call { public int? Number; public string Id = "", Name = ""; public readonly StringBuilder Arguments = new(); }
     readonly List<Call> calls = [];
+    Call? watched; CodeReplyRepeats repeats = new(written: true);
 
     /// <summary>How many characters the arguments of all calls have so far.</summary>
     public int Arguments { get; private set; }
+    /// <summary>What is being written goes round in circles (docs/design/repeating-replies.md §1): the arguments of one call,
+    /// or the same call again and again.</summary>
+    public bool Repeats { get; private set; }
 
     /// <summary>Takes one piece. Returns the name of the call when it is new, and the arguments the piece brought.</summary>
     public (string? Name, string Arguments) Add(JsonElement piece)
@@ -32,11 +36,13 @@ public sealed class CodeStreamedCalls
             arguments = function.TryGetProperty("arguments", out var written) && written.ValueKind == JsonValueKind.Object ? written.GetRawText() : Text(function, "arguments");
         }
         var call = number == null ? calls.LastOrDefault() : calls.LastOrDefault(c => c.Number == number);
-        if (call == null || !Continues(call)) calls.Add(call = new() { Number = number });
+        if (call == null || !Continues(call)) { Finished(); calls.Add(call = new() { Number = number }); }
         bool begins = call.Name.Length == 0 && name.Length > 0;
         if (call.Id.Length == 0) call.Id = id;
         if (name != call.Name) call.Name += name;
         call.Arguments.Append(arguments); Arguments += arguments.Length;
+        if (call != watched) { watched = call; repeats = new(written: true); }
+        Repeats |= repeats.Add(arguments);
         return (begins ? name : null, arguments);
 
         // A piece without a name carries on with the call, whatever id it has. A name begins a new one, unless it is said
@@ -49,6 +55,13 @@ public sealed class CodeStreamedCalls
             // Both whole: the same tool twice.
             return !arguments.AsSpan().TrimStart().StartsWith('{') || !CodeWrittenJson.Parses(known.Arguments.ToString());
         }
+    }
+
+    /// <summary>Nothing more comes for the last call: another one begins, or the reply is over.</summary>
+    public void Finished()
+    {
+        if (calls.LastOrDefault() is not { Name.Length: > 0 } last) return;
+        Repeats |= calls.Count(c => c.Name == last.Name && c.Arguments.Equals(last.Arguments)) >= CodeReplyRepeats.SameCalls;
     }
 
     /// <summary>The calls of the whole reply: those with a name, up to the most that run. One without an id gets one.

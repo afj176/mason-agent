@@ -458,7 +458,8 @@ public final class DiscoverReader: @unchecked Sendable {
     // MARK: what models need
 
     /// Models of one architecture, parameter count and declared context have the same layers, so what one file's header says
-    /// about memory holds for all of them: most fine-tunes cost no reading at all.
+    /// about memory holds for all of them: most fine-tunes cost no reading at all. Those kept before a header said something new
+    /// can't be decoded, so they are read again.
     private struct Shape: Codable { var bytes: Int64; var profile: ModelMemoryProfile; var at: Date }
     private static func shape(_ m: DiscoverModel) -> String { m.architecture.isEmpty || m.parameters <= 0 ? "" : "\(m.architecture)|\(m.parameters)|\(m.context.map(String.init) ?? "")" }
     private func knownShape(_ key: String) -> Shape? {

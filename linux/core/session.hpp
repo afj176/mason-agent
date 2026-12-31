@@ -77,7 +77,7 @@ std::vector<std::pair<std::string, int>> breakdown(const std::vector<Caught>& en
 /// The model kept asking for the same tool call and got the same result each time, so Mason did not run the last one
 /// and stopped the request there. Cleared when the next request starts.
 struct RepeatStop {
-    std::string tool;     ///< The tool's name, as the model called it.
+    std::string tool;     ///< The tool's name, as the model called it; empty when its replies were the same text over and over.
     std::string subject;  ///< What the call was about, as the activity shows it: a path, a command.
     int times = 3;        ///< How many times in a row the model asked, the skipped call included.
     std::string model;    ///< The model that ran, or empty when it is not known.

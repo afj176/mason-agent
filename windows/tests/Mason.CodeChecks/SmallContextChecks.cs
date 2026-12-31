@@ -146,11 +146,11 @@ static class SmallContextChecks
         server = await Go(talk, "And that?", Server(1_048_576)); asked = Asked(server);
         check(talk.State == "Completed" && asked.Contains("Question 399 " + new string('q', 3_900)) && asked.Contains("Question 1 " + new string('q', 3_900)) && asked.Contains("src/module0/file0.cs"), $"in a larger context all of them are there again: {asked.Length:N0} characters, {talk.State}, {talk.Detail}");
 
-        var wordy = Grown(20, 4_000); server = Server(65_536, "## The request\n" + new string('s', 15_000));
+        var wordy = Grown(20, 4_000); server = Server(65_536, "## The request\n" + string.Concat(Enumerable.Range(10_000, 2_500).Select(i => i + " ")));
         await new CodeEngine(store, server.Coder(), (_, _) => Task.FromResult(true), () => { }).Compact(wordy, default);
         check(wordy.Checkpoints is [{ Summary.Length: > 15_000 }], "a long summary of a large context: " + wordy.Detail);
         server = await Go(wordy, "Go on.", Server(beside + 4_200));
-        check(wordy.State == "Completed" && Asked(server).Contains("Read the modules.") && !Asked(server).Contains("ssss"), $"it is shortened again where it is too long for a smaller one: {wordy.State}, {wordy.Detail}");
+        check(wordy.State == "Completed" && Asked(server).Contains("Read the modules.") && !Asked(server).Contains("11000 11001 11002"), $"it is shortened again where it is too long for a smaller one: {wordy.State}, {wordy.Detail}");
 
         var worn = Grown(60, 4_000); await Go(worn, "Go on.", Server(beside + 20_000)); var made = worn.Checkpoints.Single();
         while (worn.Checkpoints.Count < 256) worn.Checkpoints.Insert(0, JsonSerializer.Deserialize<CodeCheckpoint>(Json(made).Replace(made.Id.ToString(), Guid.NewGuid().ToString()))!);

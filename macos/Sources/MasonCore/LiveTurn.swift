@@ -1,7 +1,8 @@
 import Foundation
 
 /// One item of a turn as it happens (docs/design/live-runs.md, "The live turn: append-only items"): thinking, text,
-/// a tool call or a check. Items are only ever appended or updated by id; text is never cleared.
+/// a tool call or a check. Items are only ever appended or updated by id; text is never cleared, but for a reply that was
+/// thrown away.
 public struct LiveItem: Identifiable, Equatable {
     /// `marker` is a muted line of its own in the thread: "Context compacted · 26k → 14k" (small-model-harness.md §6).
     public enum Kind: String, Equatable { case thinking, text, tool, check, marker }
@@ -123,8 +124,13 @@ public struct LiveTurn: Equatable {
         }
     }
 
+    /// Whether an item shows what the reply streaming now wrote, and nothing Mason did with it.
+    fileprivate func streaming(_ item: LiveItem) -> Bool { item.call == call && item.activity == nil && [.text, .thinking, .tool].contains(item.kind) }
+
     public mutating func apply(_ event: AgentEvent, now: Date = Date()) {
         switch event {
+        case .replyDiscarded:
+            items.removeAll(where: streaming)
         case .modelCallStarted(let purpose):
             closeStreams(now, checks: purpose == "step")
             // A call the model wrote that Mason never started (refused, or cut short) stops counting here.
@@ -301,8 +307,24 @@ public struct LiveTranscript {
 
     /// Applies the events that arrived and returns what is now ready for scrollback.
     public mutating func take(_ events: [AgentEvent], now: Date = Date()) -> [Output] {
-        for event in events { turn.apply(event, now: now) }
-        return drain(now: now)
+        var out: [Output] = []
+        for event in events {
+            if case .replyDiscarded = event { out += discard() }
+            turn.apply(event, now: now)
+        }
+        return out + drain(now: now)
+    }
+
+    /// The reply's items go. What was printed of it stays in the scrollback: its last line ends there, and what was held back
+    /// is not printed.
+    private mutating func discard() -> [Output] {
+        var out: [Output] = []
+        if printed < turn.items.count, turn.streaming(turn.items[printed]), consumed > 0 {
+            if straight, !turn.items[printed].text.prefix(consumed).hasSuffix("\n") { out.append(.raw("\n")) }
+            consumed = 0; lines = StreamLines()
+        }
+        printed -= turn.items.prefix(printed).filter(turn.streaming).count
+        return out
     }
 
     /// The run ended: everything still open is printed as it stands.

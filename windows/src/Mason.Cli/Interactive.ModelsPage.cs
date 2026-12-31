@@ -93,10 +93,11 @@ internal sealed partial class Interactive
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
                 + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
             Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, memory?.ReaderSees == true && live.ReaderNote == null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
-            if (ModelLadder.PrecisionWarning(live.Model) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
+            // Squeezed too far: that line stands alone, in the warning colour.
+            var coding = ModelsCard.CodingLine(setup.Context, row.Record, memory); if (memory?.SqueezedTooFar == true) Term.Line("  " + Term.Paint(Term.Yellow, coding.Text));
             double held = HeldGiB(live, reading), total = live.OnGpu ? ModelsCard.TotalGiB(room) : room?.SystemTotalGiB ?? 0; bool shared = live.OnGpu && ModelsCard.Shared(room); var chip = ModelsCard.CardName(room);
-            Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsCard.CodingLine(setup.Context, row.Record).Text, ModelsCard.PlacementLine(setup, chip, view.SystemGiB, memory?.Blocks ?? 0, view.Known, shared: shared, noGraphics: ModelsCard.NoGraphics(room)).Text,
-                ModelsCard.MemoryLine(setup, live.OnGpu && held > 0 ? held : view.NeedGiB, total, double.MaxValue, view.AtLeast, shared, ModelsCard.InAll(view)).Text)));
+            Term.Line(Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { memory?.SqueezedTooFar == true ? "" : coding.Text, ModelsCard.PlacementLine(setup, chip, view.SystemGiB, memory?.Blocks ?? 0, view.Known, shared: shared, noGraphics: ModelsCard.NoGraphics(room)).Text,
+                ModelsCard.MemoryLine(setup, live.OnGpu && held > 0 ? held : view.NeedGiB, total, double.MaxValue, view.AtLeast, shared, ModelsCard.InAll(view)).Text }.Where(x => x.Length > 0))));
             if (total > 0 && live.OnGpu)
             {
                 var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held, setup.Context);

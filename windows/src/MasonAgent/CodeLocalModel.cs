@@ -19,11 +19,13 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith("Build completion rejected:", StringComparison.Ordinal);
     /// <summary>The tools this step may use: the step's own set when the harness narrowed it, otherwise every offered tool.</summary>
     static bool StepAllows(IReadOnlyList<CodeMessage> messages, string tool) => (messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages))?.Contains(tool) == true;
+    /// <summary>What keeps a model from writing the same text again when a reply went wrong.</summary>
+    const double LoopPenalty = 1.18;
     static void ApplyResponseRecovery(ChatGenerationOptions options, ChatServerInfo server, IReadOnlyList<CodeMessage> messages)
     {
         if (server.Llama && CodeProtocol.LastSaved(messages) is { Role: "user" } last &&
             last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal))
-            options.RepeatPenalty = 1.18;
+            options.RepeatPenalty = LoopPenalty;
     }
     static void Verify(ChatServerInfo server)
     {
@@ -76,12 +78,17 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             if (output < 256) throw new InvalidOperationException("The digest retry cannot fit its measured context. No checkpoint was committed.");
             var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
             var text = new StringBuilder();
-            var result = await Reply(() => client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server));
+            // A summary that repeats itself is one that was cut off (docs/design/repeating-replies.md §1).
+            AiChatResult? result = null; bool repeated = false;
+            try { result = await Reply(() => client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server)); }
+            catch (CodeReplyRepeatsException) { repeated = true; if (server.Llama) options.RepeatPenalty = LoopPenalty; }
             // Nothing, or only thinking: the caller asks once more (docs/design/review-fixes.md §7).
-            if (result == null || CodeThinkSplitter.Words(text.ToString()).Length == 0) return new("", attempt, rejectedHash);
-            InferenceCompleted?.Invoke(result);
-            var feedback = ChatCompletionFeedback.From(result, plan);
-            if (feedback.State == "Complete") return new(text.ToString(), attempt, rejectedHash);
+            if (!repeated && (result == null || CodeThinkSplitter.Words(text.ToString()).Length == 0)) return new("", attempt, rejectedHash);
+            if (result != null)
+            {
+                InferenceCompleted?.Invoke(result);
+                if (ChatCompletionFeedback.From(result, plan).State == "Complete") return new(text.ToString(), attempt, rejectedHash);
+            }
             var hash = CodeProtocol.Hash(Encoding.UTF8.GetBytes(text.ToString()));
             if (attempt == 2) throw new InvalidDataException("The model's summary of the work was still incomplete after two tries, so no checkpoint was saved.");
             rejectedHash = hash;
@@ -322,7 +329,7 @@ public static class CodeJsonProtocol
 public static class CodeNativeProtocol
 {
     public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null)=>server.NativeTools
-        ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available),ParallelToolCalls=true,TimeoutMinutes=15 }
+        ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available),ParallelToolCalls=true,OnlyWords=true,TimeoutMinutes=15 }
         :new() { Purpose="mason:step",Reasoning=reasoning,JsonOutput=server.Llama,TimeoutMinutes=15 };
     /// <summary>The result of a call whose real result was never saved.</summary>
     public const string NoResult="No result was saved for this call. Do not assume it ran.";

@@ -23,7 +23,10 @@ struct DiscoverFitView: View {
                 Text(block.headline).font(Brand.display(whole ? 36 : 26, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
                 if whole, !block.lines.isEmpty {
                     VStack(alignment: .leading, spacing: 6) { ForEach(block.lines, id: \.text) { line in CardLineView(line: line) } }.padding(.top, 6)
-                } else { DiscoverProse(text: block.note, color: block.card == nil ? Brand.muted : Brand.ink) }
+                } else {
+                    if block.squeezed { CardLineView(line: block.lines[0]) }
+                    DiscoverProse(text: block.note, color: block.card == nil ? Brand.muted : Brand.ink)
+                }
             }
             .accessibilityElement(children: .combine)
             if let card = block.card { CardMemoryBar(card: card) }

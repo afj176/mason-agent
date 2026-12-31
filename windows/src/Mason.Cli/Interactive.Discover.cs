@@ -165,6 +165,7 @@ internal sealed partial class Interactive
             var (weights, context) = ModelsCard.Shares(shared ? profile : ModelsCard.Tuned(profile, setup), shared && ModelsCard.Shown(view.SystemGiB) && view.WholeGiB is { } all ? all : need, tokens, shared);
             lines.Add(Bar(Math.Min(40, width), ((setup.Gpu ? ModelsCard.AppsGiB(room) : ModelsCard.SystemUsedGiB(room)) / total, Term.Dim), (weights / total, Term.Accent), (context / total, Term.Cyan)));
         }
+        if (profile.SqueezedTooFar) Say(ModelsCard.SqueezedTooFar, SizeTone.Warn);
         var place = ModelsCard.PlacementLine(setup, ModelsCard.CardName(room), view.SystemGiB, profile.Blocks, view.Known, false, shared, placed.PackOnly, ModelsCard.NoGraphics(room)); Say(place.Text, place.Tone);
         var memory = ModelsCard.MemoryLine(setup, view.NeedGiB, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view)); Say(memory.Text, memory.Tone);
         return lines;

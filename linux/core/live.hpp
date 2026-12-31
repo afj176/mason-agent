@@ -52,6 +52,8 @@ public:
     void tool_args(size_t index, size_t bytes, size_t lines, const std::string& head);
     /// A new model call: the open text closes, so what it writes next is a new item.
     void model_call();
+    /// The reply streaming since model_call was thrown away: its text, thinking and tool rows that never ran go.
+    void discard();
     /// The run ended: every open item closes, running rows end.
     void finish();
     /// The phase on the one activity line under the last item: Getting ready, Thinking, Writing, Working (a tool),
@@ -72,6 +74,8 @@ private:
     void close_open();
     void end_preparing();
     int step_ = 0;
+    /// Where the items of the reply streaming now begin.
+    size_t reply_from_ = 0;
     std::string phrase_, wanted_;
     Clock::time_point phrase_at_ = {};
     int phrase_kind_ = -1;

@@ -41,7 +41,8 @@ One column, 880 wide, centred. A single card, top to bottom:
      this computer" when nothing fits wholly on the graphics, or on the processor when a larger size would fit too,
      "Largest that fits in memory" on the processor when none does, and "Too big for this computer" in red.
    - Headline: "64K context".
-   - Coding: "Enough for coding sessions", or "Small for coding. Short chats only."
+   - Coding: "Enough for coding sessions", or "Small for coding. Short chats only." A model that was squeezed too far says
+     "Squeezed too far to follow instructions. Try a 4-bit size." at every size ([repeating-replies.md](repeating-replies.md) §2).
    - Placement: "All on your RTX 5090 Laptop, full speed", "1.3 GB in system memory, slower replies" or
      "Runs on the processor, slowest".
    - Memory: "23.8 of 23.9 GB graphics memory", "61.9 of 160.0 GB shared memory" when the chip shares the computer's

@@ -172,9 +172,6 @@ struct CardHead: View {
                 name
                 Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                 abilities.padding(.top, 2)
-                if let warning = item.precision?.warning {
-                    Text(warning).font(.system(size: 12)).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
-                }
                 runtimeNeed
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 
+#include "reply_repeats.hpp"
 #include "session.hpp"
 
 namespace mason {
@@ -136,6 +137,9 @@ struct StreamSink {
     std::function<void(size_t index, size_t bytes, size_t lines, const std::string& head)> tool_args;
     /// A tool call's name and all of its arguments so far, as they stream: a design frame fills in as it is written.
     std::function<void(size_t index, const std::string& name, const std::string& arguments)> tool_partial = nullptr;
+    /// The answer's text is the words between tool calls, not something written for the user that may hold the same line
+    /// many times on purpose (docs/design/repeating-replies.md §1).
+    bool only_words = false;
 };
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
@@ -192,8 +196,10 @@ std::string remote_command(const std::string& arguments, const fs::path& home);
 /// Assembles a streamed chat completion from server-sent events. Separate from the network so it can be tested with recorded lines.
 class StreamAssembler {
 public:
+    explicit StreamAssembler(bool only_words = false) : answer_repeats_(!only_words) {}
     /// Feeds one line of the event stream. Returns newly received assistant text, if any (without <think> parts).
     /// With a sink, reasoning, tool-call starts and argument sizes are reported as they arrive.
+    /// Throws ReplyRepeated once the reply goes round in circles; closing the connection ends it.
     std::string feed(const std::string& line, const StreamSink* sink = nullptr);
     ModelReply finish();
     /// Whether the stream said it was over ([DONE] or a finish_reason). One that stopped without it was cut off.
@@ -210,6 +216,10 @@ private:
     std::string split_thinking(const std::string& piece, std::string& reasoning);
     /// Takes one piece of a tool call.
     void add_call(const json& piece, const StreamSink* sink);
+    /// Nothing more comes for the last call: another one begins, or the reply is over.
+    void call_finished() const;
+    ReplyRepeats answer_repeats_, thought_repeats_{false}, call_repeats_{true};
+    size_t watched_ = 0;
     ModelReply reply_;
     std::vector<Streamed> calls_;
     bool in_think_ = false;

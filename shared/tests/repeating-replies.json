@@ -1,0 +1,41 @@
+{
+  "about": "docs/design/repeating-replies.md. A text is its parts one after the other, each [text, times]; {n} in a part is the number of the copy, from 1. lists: the tensors of a file, each [name, numbers, type, offset], the file is as long as they say. kind: words (thinking, and the words of a coding session) or written (tool arguments, Chat answers, JSON). keeps: how many UTF-16 units stay when it is stopped, or null when it must not be stopped. The result is the same however the text is cut into pieces.",
+  "texts": [
+    { "name": "one line over and over", "kind": "words", "parts": [["I will build it.\n\n", 1], ["- The site will be a simple, single-page, and will have no external links.\n", 60]], "keeps": 93 },
+    { "name": "a sentence without line breaks", "kind": "words", "parts": [["So 17 + 26 is 43. ", 1], ["The answer is therefore 43. ", 80]], "keeps": 46 },
+    { "name": "a whole paragraph", "kind": "words", "parts": [["First I look at the folder. It is empty, so every file has to be made. Then I write the page, the styles and the script, and I look at the result in the browser before I say that it is done. The page needs a heading, a form and a list.\n\n", 9]], "keeps": 237 },
+    { "name": "letters with accents", "kind": "words", "parts": [["Plan:\n", 1], ["Größe und Überschrift prüfen.\n", 60]], "keeps": 36 },
+    { "name": "words without spaces", "kind": "words", "parts": [["サイトは一つのページだけで外部リンクはありません。\n", 70]], "keeps": 26 },
+    { "name": "smileys are two units each", "kind": "words", "parts": [["Done 🙂 with every step now.\n", 60]], "keeps": 29 },
+    { "name": "three copies are not enough", "kind": "words", "parts": [["First I look at the folder. It is empty, so every file has to be made. Then I write the page, the styles and the script, and I look at the result in the browser before I say that it is done. The page needs a heading, a form and a list. That is the whole plan for this step, and nothing else is needed for now.\n\n", 3]], "keeps": null },
+    { "name": "a short line a few times", "kind": "words", "parts": [["Let me check that again.\n", 20]], "keeps": null },
+    { "name": "lines that count", "kind": "words", "parts": [["{n}. Page {n} of the site lists the permits of district {n}.\n", 80]], "keeps": null },
+    { "name": "a ruler", "kind": "words", "parts": [["Results\n", 1], ["-", 1500], ["\nAll checks passed.\n", 1]], "keeps": null },
+    { "name": "it got out of it", "kind": "words", "parts": [["Checking the next file.\n", 12], ["Every file was read, and the third one holds the form that has to change. I will write it again with the new fields.\n", 1]], "keeps": null },
+    { "name": "closing tags without an end", "kind": "written", "parts": [["{\"path\":\"index.html\",\"content\":\"<!DOCTYPE html>\\n<html>\\n<body>\\n<h1>Permits</h1>\\n", 1], ["</body>\\n</html>\\n", 400]], "keeps": 98 },
+    { "name": "closing tags in the words of a session", "kind": "words", "parts": [["</body>\n</html>\n", 400]], "keeps": 16 },
+    { "name": "a list written on purpose", "kind": "written", "parts": [["<ul>\n", 1], ["  <li>Lorem ipsum dolor sit amet</li>\n", 60], ["</ul>\n", 1]], "keeps": null },
+    { "name": "a table of zeros", "kind": "written", "parts": [["const table = [", 1], ["0x00, ", 256], ["];\n", 1]], "keeps": null },
+    { "name": "nineteen long copies", "kind": "written", "parts": [["<article class=\"card\"><h2>Deer permit</h2><p>Valid from September to January in every district of the state, for one animal. Bring the permit and a photo.</p><a href=\"apply.html\">Apply for this permit</a></article>\n", 19]], "keeps": null },
+    { "name": "a file that keeps going the same way", "kind": "written", "parts": [["<main>\n", 1], ["<article class=\"card\"><h2>Deer permit</h2><p>Valid from September to January in every district of the state, for one animal. Bring the permit and a photo.</p><a href=\"apply.html\">Apply for this permit</a></article>\n", 40]], "keeps": 222 }
+  ],
+  "calls": [
+    { "name": "the same call without an end", "calls": [["view_design", "{\"path\":\"design/design.html\"}", 5]], "stops": true },
+    { "name": "two calls taking turns", "calls": [["read_file", "{\"path\":\"a.txt\"}", 1], ["read_file", "{\"path\":\"b.txt\"}", 1], ["read_file", "{\"path\":\"a.txt\"}", 1], ["read_file", "{\"path\":\"b.txt\"}", 1], ["read_file", "{\"path\":\"a.txt\"}", 1], ["read_file", "{\"path\":\"b.txt\"}", 1], ["read_file", "{\"path\":\"a.txt\"}", 1], ["read_file", "{\"path\":\"b.txt\"}", 1], ["read_file", "{\"path\":\"a.txt\"}", 1]], "stops": true },
+    { "name": "four times", "calls": [["view_design", "{\"path\":\"design/design.html\"}", 4]], "stops": false },
+    { "name": "one tool, many files", "calls": [["read_file", "{\"path\":\"{n}.txt\"}", 30]], "stops": false }
+  ],
+  "squeezed": [
+    { "name": "Qwen3.5-4B UD-IQ2_XXS", "numbers": 4.21e9, "layerBits": 2.40, "tooFar": true },
+    { "name": "Qwen3.5-4B UD-Q4_K_XL", "numbers": 4.21e9, "layerBits": 5.4, "tooFar": false },
+    { "name": "Qwen4-35B-A3B UD-IQ1_S", "numbers": 35.9e9, "layerBits": 2.10, "tooFar": false },
+    { "name": "at the edges", "numbers": 10e9, "layerBits": 2.9, "tooFar": false },
+    { "name": "three bits", "numbers": 4e9, "layerBits": 3.0, "tooFar": false },
+    { "name": "nothing known", "numbers": 0, "layerBits": 0, "tooFar": false }
+  ],
+  "lists": [
+    { "name": "two bits in the layers, more in the tables", "tensors": [["token_embd.weight", 2560, 12, 0], ["blk.0.attn_q.weight", 25600, 16, 1440], ["blk.0.attn_norm.weight", 256, 0, 8040], ["output.weight", 2560, 14, 9064]], "file": 11164, "numbers": 30976, "layerBits": 2.359 },
+    { "name": "trained with three values", "tensors": [["token_embd.weight", 2560, 12, 0], ["blk.0.attn_q.weight", 25600, 35, 1440], ["blk.0.attn_norm.weight", 256, 0, 8040], ["output.weight", 2560, 14, 9064]], "file": 11164, "numbers": 30976, "layerBits": 32 },
+    { "name": "a type nobody knows yet", "tensors": [["token_embd.weight", 2560, 12, 0], ["blk.0.attn_q.weight", 25600, 199, 1440], ["output.weight", 2560, 14, 8040]], "file": 10140, "numbers": 30720, "layerBits": 0 }
+  ]
+}

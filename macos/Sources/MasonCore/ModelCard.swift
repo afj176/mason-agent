@@ -517,11 +517,17 @@ public struct ModelCard: Equatable {
         return best.largest ? "Largest that fits in memory" : ModelCard.suggested
     }
 
+    /// What a model that was squeezed too far says, whatever its context (docs/design/repeating-replies.md §2).
+    public static let squeezedTooFar = "Squeezed too far to follow instructions. Try a 4-bit size."
+    static func codingLine(_ tokens: Int, record: ModelRecord?, profile: ModelMemoryProfile) -> CardLine {
+        if profile.squeezedTooFar { return CardLine(.caution, squeezedTooFar) }
+        return ContextSizes.enoughForCoding(tokens, record: record) ? CardLine(.good, "Enough for coding sessions") : CardLine(.caution, "Small for coding. Short chats only.")
+    }
+
     /// The size in view, the chips, every size and the fit question.
     public var sizeView: CardSizes {
         let best = self.best, tokens = setup.context, all = sizes
-        let enough = ContextSizes.enoughForCoding(tokens, record: record)
-        let coding = enough ? CardLine(.good, "Enough for coding sessions") : CardLine(.caution, "Small for coding. Short chats only.")
+        let coding = ModelCard.codingLine(tokens, record: record, profile: profile)
         let shown = ContextSizes.chips(ContextSizes.ladder(profile), best: best.tokens, chosen: tokens)
         var question: FitQuestion?
         if !setup.byHand, !self.tooBig, case .tooBig(let bytes) = verdict(tokens), let packed = pack(for: tokens) {

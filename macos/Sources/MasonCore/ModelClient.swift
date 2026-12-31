@@ -147,7 +147,12 @@ public struct StreamAssembler {
     public private(set) var ended = false
     /// Something arrived at all.
     public private(set) var received = false
-    public init() {}
+    /// Whether the answer, the thinking and the arguments of the call at `watched` go round in circles.
+    private var answerRepeats: ReplyRepeats, thoughtRepeats = ReplyRepeats(written: false), callRepeats = ReplyRepeats(written: true)
+    private var watched = 0
+    /// `onlyWords`: the answer's text is the words between tool calls, not something written for the user that may hold the
+    /// same line many times on purpose (docs/design/repeating-replies.md §1).
+    public init(onlyWords: Bool = false) { answerRepeats = ReplyRepeats(written: !onlyWords) }
 
     /// Feeds one line of the event stream. Returns newly received assistant text, if any.
     public mutating func feed(line: String) throws -> String? {
@@ -156,6 +161,7 @@ public struct StreamAssembler {
     }
 
     /// Feeds one line of the event stream. Returns what it brought: text, thinking, tool calls starting and growing.
+    /// Throws once the reply goes round in circles; closing the connection ends it.
     public mutating func deltas(line: String) throws -> [ModelDelta] {
         guard line.hasPrefix("data:") else {
             if let error = ServerWords.error(on: line) { throw error }
@@ -188,26 +194,26 @@ public struct StreamAssembler {
         guard let delta = choice["delta"] as? [String: Any] else { return [] }
         var out: [ModelDelta] = []
         for key in ["reasoning_content", "reasoning"] {
-            if let thought = delta[key] as? String, !thought.isEmpty { reply.reasoning += thought; out.append(.reasoning(thought)); break }
+            if let thought = delta[key] as? String, !thought.isEmpty { reply.reasoning += thought; out.append(.reasoning(thought)); try thoughtRepeats.watch(thought); break }
         }
         if let text = delta["content"] as? String, !text.isEmpty {
             for piece in thinkTags.feed(text) {
                 switch piece {
-                case .text(let answer): reply.text += answer
-                case .reasoning(let thought): reply.reasoning += thought
+                case .text(let answer): reply.text += answer; try answerRepeats.watch(answer)
+                case .reasoning(let thought): reply.reasoning += thought; try thoughtRepeats.watch(thought)
                 default: break
                 }
                 out.append(piece)
             }
         }
         for piece in delta["tool_calls"] as? [Any] ?? [] {
-            if let piece = piece as? [String: Any] { out += add(piece) }
+            if let piece = piece as? [String: Any] { out += try add(piece) }
         }
         return out
     }
 
     /// Takes one piece of a tool call. Returns what it brought: the call starting, its arguments growing.
-    private mutating func add(_ piece: [String: Any]) -> [ModelDelta] {
+    private mutating func add(_ piece: [String: Any]) throws -> [ModelDelta] {
         let function = piece["function"] as? [String: Any], number = piece["index"] as? Int
         let id = piece["id"] as? String ?? "", name = function?["name"] as? String ?? ""
         var arguments = function?["arguments"] as? String ?? ""
@@ -217,7 +223,8 @@ public struct StreamAssembler {
         // id, and all of that can still be read (docs/design/review-fixes.md §7).
         var index = calls.count
         if let last = calls.lastIndex(where: { number == nil || $0.number == number }), goesOn(last, number: number, id: id, name: name, arguments: arguments) { index = last }
-        else { calls.append(Streamed(number: number)) }
+        else { try callFinished(); calls.append(Streamed(number: number)) }
+        if index != watched { watched = index; callRepeats = ReplyRepeats(written: true) }
         // What no longer runs is not shown either.
         let shown = index < ModelReply.mostCalls
         var out: [ModelDelta] = []
@@ -230,6 +237,7 @@ public struct StreamAssembler {
         guard !arguments.isEmpty else { return out }
         calls[index].call.arguments += arguments
         calls[index].meter.add(arguments)
+        try callRepeats.watch(arguments)
         guard shown, !calls[index].call.name.isEmpty else { return out }
         // A frame under design/ being written comes with its text so far, every kilobyte or so, so the Design tab draws it as
         // it streams (design-tools.md §4.1).
@@ -243,6 +251,13 @@ public struct StreamAssembler {
         }
         out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject, draft: draft))
         return out
+    }
+
+    /// Nothing more comes for the last call: another one begins, or the reply is over. The same call many times in one reply
+    /// goes round in circles too.
+    func callFinished() throws {
+        guard let last = calls.last?.call, !last.name.isEmpty else { return }
+        if calls.filter({ $0.call.name == last.name && $0.call.arguments == last.arguments }).count >= ReplyRepeats.sameCalls { throw ReplyRepeats.stopped }
     }
 
     /// Whether a piece belongs to the call at a place. One without a name does, whatever id it has. A name begins a new call,
@@ -357,6 +372,8 @@ public enum ModelPurpose {
     @TaskLocal public static var maxTokens: Int? = nil
     /// Thinking off for this call only, whatever the model's setting.
     @TaskLocal public static var thinkingOff: Bool = false
+    /// The reply is a step of a coding session: beside its tool calls it holds only words (StreamAssembler).
+    @TaskLocal public static var onlyWords: Bool = false
     public static let header = "X-Mason-Purpose"
 }
 
@@ -482,6 +499,8 @@ public final class OpenAIClient: ChatModel {
         ]
         // What a caller asked for beyond the usual: an output limit, a reasoning level.
         for (name, value) in extraBody { body[name] = value }
+        // Asked again after a reply that repeated itself: the server holds the model back from saying the same again.
+        if messages.reversed().prefix(while: { $0.role == "user" }).contains(where: { $0.content.hasPrefix(ReplyRepeats.askAgain) }) { body["repeat_penalty"] = ReplyRepeats.penalty }
         if thinksToPlan { PlanningThinking.apply(messages: messages, tools: !tools.isEmpty, to: &body) }
         if let limit = ModelPurpose.maxTokens { body["max_tokens"] = limit }
         if ModelPurpose.thinkingOff {
@@ -521,9 +540,11 @@ public final class OpenAIClient: ChatModel {
         var retry = 0
         while true {
             do {
+                // Without tools[] the calls are written in the text, and what they write may hold copies on purpose.
+                let onlyWords = ModelPurpose.onlyWords && !toolsRejected
                 // One GPU: the request waits for its turn and holds it only while it runs.
                 return try await GpuLock.withTurn {
-                    let stream = EventStream(onDelta: onDelta)
+                    let stream = EventStream(onlyWords: onlyWords, onDelta: onDelta)
                     return try await stream.run(request)
                 }
             } catch let error as MasonError where !toolsRejected && !tools.isEmpty && OpenAIClient.rejectsTools(error) {
@@ -612,7 +633,7 @@ final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable 
 /// the continuation and task, shared with the caller, are guarded by the lock.
 final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let onDelta: (ModelDelta) -> Void
-    var assembler = StreamAssembler()
+    var assembler: StreamAssembler
     var buffer = Data()
     /// The beginning of what came in place of a reply.
     var errorBody = Data()
@@ -625,7 +646,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var task: URLSessionDataTask?
     let lock = NSLock()
 
-    init(onDelta: @escaping (ModelDelta) -> Void) { self.onDelta = onDelta }
+    init(onlyWords: Bool = false, onDelta: @escaping (ModelDelta) -> Void) { assembler = StreamAssembler(onlyWords: onlyWords); self.onDelta = onDelta }
 
     func run(_ request: URLRequest) async throws -> ModelReply {
         // One URLSession for every model request (its connection to the server is kept), with each task's events
@@ -721,6 +742,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             pending.resume(throwing: cut)
             return
         }
+        do { try assembler.callFinished() } catch { pending.resume(throwing: error); return }
         assembler.flushDeltas().forEach(onDelta)
         pending.resume(returning: assembler.finish())
     }

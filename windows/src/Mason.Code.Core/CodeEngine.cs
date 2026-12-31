@@ -404,7 +404,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             throw;
         }
         Changed();
-        int repairs = 0, emptyReplies = 0, repeatedActions = 0, pathErrors = 0;
+        int repairs = 0, repeatedReplies = 0, emptyReplies = 0, repeatedActions = 0, pathErrors = 0;
         void Caught(string kind, Guid? activity, string detail) => Catch(session, kind, activity, detail);
         CodeAction? lastAction = null;
         // Results of the identical calls in a row ending with the latest one, and whether each was a patient wait.
@@ -676,6 +676,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     endCode = CodeRunEnding.ModelUnavailable;
                     throw new HttpRequestException("The model stopped answering before it finished its response.", error);
                 }
+                catch (CodeReplyRepeatsException)
+                {
+                    // docs/design/repeating-replies.md §1: the model never reads its own loop. The server took the prompt.
+                    repeatedReplies++; turnedDown = null; session.LiveMessage = ""; session.Live?.Discard(liveMark);
+                    if (!Assists || repeatedReplies > CodeReplyRepeats.Retries)
+                    {
+                        session.RepeatStop = new("", "", repeatedReplies, ModelName); session.State = "Stopped"; endCode = CodeRunEnding.ModelLoop;
+                        session.Detail = session.RepeatStop.Detail(delivered); Save(); return;
+                    }
+                    Caught(CodeCaught.Loop, null, "The model's reply repeated itself; Mason stopped it and asked again.");
+                    session.Messages.Add(new("user", CodeProtocol.ResponseRepairPrefix + CodeReplyRepeats.AskAgain));
+                    session.Detail = $"The model repeated itself · asking again · {repeatedReplies}/{CodeReplyRepeats.Retries}"; Save(); continue;
+                }
                 catch (CodeResponseException error)
                 {
                     repairs++; session.LiveMessage = "";
@@ -689,7 +702,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         "Avoid repeated text and resume from saved tool receipts."));
                     session.Detail = $"Correcting model response · {repairs}/2"; Save(); continue;
                 }
-                repairs = 0;
+                repairs = 0; repeatedReplies = 0;
                 cancellation.ThrowIfCancellationRequested();
                 session.LiveMessage = "";
                 if (action.IsEmpty)
