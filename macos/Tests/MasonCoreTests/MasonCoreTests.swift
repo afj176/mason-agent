@@ -2672,11 +2672,12 @@ final class LanguageCheckTests: XCTestCase {
         try wrong.write(to: file, atomically: true, encoding: .utf8)
         let workspace = try Workspace(path: base.path)
         let sessions = LanguageSessions()
-        let found = try await LanguageServers.errors(workspace, server: server, path: "Sources/demo/main.swift", text: wrong, sandboxed: false, sessions: sessions)
+        // A slow Mac needs more than an edit's 15 seconds to load even this package. "No errors" too early still fails at once.
+        let found = try await LanguageServers.errors(workspace, server: server, path: "Sources/demo/main.swift", text: wrong, sandboxed: false, sessions: sessions, wait: 90)
         XCTAssertTrue(found?.contains("Sources/demo/main.swift:1:") ?? false, found ?? "nothing")
         XCTAssertTrue(found?.contains("error") ?? false)
         try right.write(to: file, atomically: true, encoding: .utf8)
-        let clean = try await LanguageServers.errors(workspace, server: server, path: "Sources/demo/main.swift", text: right, sandboxed: false, sessions: sessions)
+        let clean = try await LanguageServers.errors(workspace, server: server, path: "Sources/demo/main.swift", text: right, sandboxed: false, sessions: sessions, wait: 90)
         XCTAssertNil(clean, clean ?? "")
         await sessions.stopAll()
     }

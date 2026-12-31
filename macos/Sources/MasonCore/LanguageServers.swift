@@ -289,13 +289,13 @@ public enum LanguageServers {
     }
 
     /// The errors a server reports for a file that was just written, as a note for the model, or nil when it
-    /// reports none or does not answer in time.
-    static func errors(_ workspace: Workspace, server: Server, path: String, text: String, sandboxed: Bool, sessions: LanguageSessions) async throws -> String? {
+    /// reports none or does not answer in time: 15 seconds for a server that has only just started, 6 for one that runs.
+    static func errors(_ workspace: Workspace, server: Server, path: String, text: String, sandboxed: Bool, sessions: LanguageSessions, wait: TimeInterval? = nil) async throws -> String? {
         guard text.utf8.count <= 1_000_000 else { return nil }
         let file = try workspace.resolve(path)
         let (session, fresh) = try await sessions.session(server, workspace: workspace, sandboxed: sandboxed)
         let before = session.sync(file, text: text, languageId: server.languageId)
-        guard let items = await session.diagnostics(for: file, after: before, wait: fresh ? 15 : 6) else { return nil }
+        guard let items = await session.diagnostics(for: file, after: before, wait: wait ?? (fresh ? 15 : 6)) else { return nil }
         var lines: [String] = []
         for item in items where (item["severity"] as? Int ?? 1) == 1 {
             let entry = line(item, path: path)
