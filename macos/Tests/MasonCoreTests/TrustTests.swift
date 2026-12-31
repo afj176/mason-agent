@@ -109,6 +109,8 @@ final class TrustTests: XCTestCase {
         var run = try store.create(workspace: home.appendingPathComponent("background-tasks/0123abcd/worktree").path)
         run.project = area.appendingPathComponent("project").path
         try store.save(run)
+        // The index is written after the sessions: until it is, it lists this one without its project.
+        try store.flush(run.id)
         // A session the index doesn't list, as an older Mason leaves it.
         try put("data/sessions/\(UUID().uuidString).json", #"{"workspace": "\#(area.appendingPathComponent("older").path)", "turns": "in a form this test doesn't write"}"#)
         let schedule = Schedule(name: "nightly", workspace: area.appendingPathComponent("nightly").path, prompt: "Tidy", endpoint: ModelEndpoint(url: "http://127.0.0.1:1", model: "m"), auto: false, cadence: .daily, hour: 2, minute: 0)
