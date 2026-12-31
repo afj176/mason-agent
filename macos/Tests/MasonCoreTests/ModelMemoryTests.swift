@@ -421,7 +421,7 @@ final class ModelMemoryTests: XCTestCase {
     func testListSummary() {
         let summary = ModelMemory.summary(profile, memory: memory, role: .coding)
         XCTAssertEqual(summary.symbols, "●●●◐○")
-        XCTAssertEqual(summary.note, "up to 8K")
+        XCTAssertEqual(summary.note, "just fits at 16K", "8K fits with room to spare, but it is too small for coding")
         let heavy = ModelMemoryProfile(weightBytes: 6 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)
         XCTAssertEqual(ModelMemory.summary(heavy, memory: memory, role: .coding).note, "just fits at 8K", "the largest size that just fits, as the Files table says it")
         let huge = ModelMemoryProfile(weightBytes: 9 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)

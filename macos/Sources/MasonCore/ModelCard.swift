@@ -115,11 +115,14 @@ public struct ContextFit: Equatable {
     /// It fits with little room to spare.
     public var tight = false
 
-    /// The one rule every list of models uses: the largest size that fits with reserve, or, when none does, the
-    /// largest that just fits.
+    /// The one rule every list of models uses: the largest size that fits with reserve. When that is too small for coding
+    /// and a size that isn't just fits, that one, as the card has it. When none fits with reserve, the largest that just fits.
     public static func largest(_ profile: ModelMemoryProfile, memory: MemoryReading?) -> (tokens: Int, justFits: Bool)? {
         let states = ContextSizes.ladder(profile).map { (tokens: $0, state: ModelMemory.assess(profile, memory: memory, context: $0).state) }
-        if let fits = states.last(where: { $0.state == .likelyFits }) { return (fits.tokens, false) }
+        if let fits = states.last(where: { $0.state == .likelyFits }) {
+            if !ContextSizes.enoughForCoding(fits.tokens, record: nil), let coding = states.first(where: { ContextSizes.enoughForCoding($0.tokens, record: nil) }), coding.state == .tight { return (coding.tokens, true) }
+            return (fits.tokens, false)
+        }
         return states.last { $0.state == .tight }.map { ($0.tokens, true) }
     }
 
@@ -564,7 +567,7 @@ public struct ModelCard: Equatable {
     func label(_ best: ContextSizes.Best) -> String {
         if tooBig { return ModelCard.tooBigChip }
         guard setup.context == best.tokens, !setup.byHand || memory.processor, !besideSibling else { return ModelCard.yourChoice }
-        if !best.fits { return ModelCard.suggested }
+        if !best.sits { return ModelCard.suggested }
         guard memory.processor else { return "Best fit for this Mac" }
         return best.largest ? "Largest that fits in memory" : ModelCard.suggested
     }
@@ -589,11 +592,11 @@ public struct ModelCard: Equatable {
         }
         let tooBig = self.tooBig, card = aloneCard, open = card?.best
         // The answer is another one when a size fits that doesn't now, or a larger one is the best.
-        let differs = open.map { $0.fits && ($0.tokens != best.tokens || !best.fits) } == true
+        let differs = open.map { $0.sits && ($0.tokens != best.tokens || !best.sits) } == true
         let label = differs ? ModelCard.when(self.label(best), alone: false) : self.label(best)
         let lines = tooBig ? [CardLine(.caution, "This Mac has \(ModelsWords.gb(viewFree)) free for a model"), CardLine(.caution, ModelCard.likelyToFail)]
             : [coding, placement, memoryLine]
-        return CardSizes(label: label, tooBig: tooBig, isBest: tokens == best.tokens && best.fits && !setup.byHand,
+        return CardSizes(label: label, tooBig: tooBig, isBest: tokens == best.tokens && best.sits && !setup.byHand,
                          headline: tooBig ? needsLine : "\(ModelMemory.label(tokens)) context", lines: lines,
                          floorNote: "Coding sessions need \(ModelMemory.label(codingFloor)) or more",
                          chips: shown.map { choice($0, best: best, alone: card) }, all: all.map { choice($0, best: best, alone: card) },

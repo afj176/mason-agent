@@ -115,7 +115,7 @@ internal sealed partial class Interactive
             if (OpenRoomFor(live.Model, reading) is { } open)
             {
                 var alone = Tiles(live.Model, reading with { Sample = open }, row.Record); int best = ModelsCard.Best(alone, row.Record).Tokens, now = ModelsCard.Best(row.Tiles, row.Record).Tokens;
-                if (alone.FirstOrDefault(t => t.Tokens == best)?.Good == true && (best != now || row.Tiles.FirstOrDefault(t => t.Tokens == now)?.Good != true)) Term.Line(Dim("  With nothing else open: ") + ModelLadder.Label(best) + " context");
+                if (alone.FirstOrDefault(t => t.Tokens == best)?.Sits == true && (best != now || row.Tiles.FirstOrDefault(t => t.Tokens == now)?.Sits != true)) Term.Line(Dim("  With nothing else open: ") + ModelLadder.Label(best) + " context");
             }
         }
         else if (profile is { } connected) Term.Line("  " + Term.Paint(Term.Green, "● In use") + "  " + Term.Paint(Term.Bold, connected.DisplayName) + Term.Paint(Term.Dim, "  connected at " + connected.Endpoint));

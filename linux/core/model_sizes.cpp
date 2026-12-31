@@ -112,9 +112,20 @@ BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const 
         }
     }
     std::sort(sizes.rbegin(), sizes.rend());
+    const auto enough = std::find_if(sizes.rbegin(), sizes.rend(), [&](int size) { return enough_for_coding(size, record); });
+    const int least = enough == sizes.rend() ? 0 : *enough;
     BestFit best;
-    // The largest that is enough for coding and sits wholly there; with none, the largest that sits wholly. `judged`
-    // is the record as far as it speaks for this place.
+    // A size that fits there with no reserve left. It is the largest only when no other one does the same.
+    const auto just_fits = [&](const MemoryProfile& needs, const MemoryReading& where, const ModelRecord* judged, int size, const std::string& name) {
+        if (judge(needs, where, size, judged) != Verdict::JustFits) return false;
+        best.context = size;
+        best.why = "just fits " + name;
+        best.largest = most && std::none_of(sizes.begin(), sizes.end(), [&](int other) { return other > size && judge(needs, where, other, judged) == Verdict::JustFits; });
+        return true;
+    };
+    // The largest that is enough for coding and sits wholly there; with none, the smallest that is enough for coding, when
+    // that just fits; with none of those, the largest that sits wholly. `judged` is the record as far as it speaks for this
+    // place.
     const auto largest = [&](const MemoryProfile& needs, const MemoryReading& where, const ModelRecord* judged, const std::string& name) {
         for (const bool coding : {true, false}) {
             best.largest = most;
@@ -130,6 +141,7 @@ BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const 
                            : best.largest ? "largest that fits " + name : "fits " + name + " with room to spare";
                 return true;
             }
+            if (coding && least > 0 && just_fits(needs, where, judged, least, name)) return true;
         }
         return false;
     };
@@ -155,10 +167,7 @@ BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const 
     }
     if (memory.gpu) {
         if (largest(profile, memory, record, memory.shared ? "the graphics chip" : "the graphics card")) return best;
-        if (judge(profile, memory, floor, record) == Verdict::JustFits) {
-            best.why = "just fits the " + chip;
-            return best;
-        }
+        if (just_fits(profile, memory, record, floor, "the " + chip)) return best;
         const Placement placed = on_chip(floor);
         if (!placed.too_big && (!placed.cpu || !memory.processor().usable())) {
             placed_there(placed);
@@ -189,11 +198,7 @@ BestFit fit_in(const MemoryProfile& profile, const MemoryReading& memory, const 
     for (int size : sizes) {
         // The coding floor, else the largest smaller size that isn't too big. A smaller one can still go partly on the chip.
         if (size > floor) continue;
-        if (judge(needs, system, size, judged) == Verdict::JustFits) {
-            best.context = size;
-            best.why = "just fits in system memory";
-            return best;
-        }
+        if (just_fits(needs, system, judged, size, "in system memory")) return best;
         if (const Placement smaller = memory.gpu && size < floor ? on_chip(size) : Placement{}; memory.gpu && size < floor && !smaller.cpu && !smaller.too_big) {
             best.processor = false;
             placed_there(smaller);

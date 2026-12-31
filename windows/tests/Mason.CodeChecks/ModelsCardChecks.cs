@@ -64,6 +64,9 @@ internal static class ModelsCardChecks
         check(ContextSizes.BestFit(million, t => t <= 8192, t => t >= 16384, 16384) == (8192, BestFitKind.Fits) && ContextSizes.BestFit(million, _ => false, t => t >= 16384, 16384) == (16384, BestFitKind.Overflows)
             && ContextSizes.BestFit([2048, 4096], _ => false, t => t >= 16384, 16384) == (4096, BestFitKind.Overflows) && ContextSizes.BestFit(ContextSizes.Ladder(40960), _ => false, t => t >= 32768, 32768).Tokens == 32768,
             "with no size that is enough for coding, the largest that fits; with none that fits, the coding floor with the overflow in system memory");
+        check(ContextSizes.BestFit(million, t => t <= 8192, t => t >= 16384, 16384, t => t is 16384 or 32768) == (16384, BestFitKind.JustFits) && ContextSizes.BestFit(million, t => t <= 16384, t => t >= 16384, 16384, t => t == 32768) == (16384, BestFitKind.Coding)
+            && ContextSizes.BestFit([2048, 4096], t => t <= 2048, t => t >= 16384, 16384, t => t == 4096) == (2048, BestFitKind.Fits),
+            "one that is enough for coding and just fits comes before a smaller one with room to spare, and before nothing else");
         GpuSample Card(double freeGiB, string name = "Test card") => new(DateTimeOffset.Now, [new GpuReading("0", name, 0, 24 * 1024, (24 - freeGiB) * 1024, freeGiB * 1024)], [], null, null);
         var setup = new LaunchPreset(16384, true, new());
         ContextTile[] Tiles(ModelMemoryProfile profile, GpuSample room, ModelRecord? record = null) => ModelsCard.Tiles(profile, ModelsCard.Tuned(profile, setup), room, t => ModelsCard.Past(record, null, setup, t));
@@ -141,7 +144,19 @@ internal static class ModelsCardChecks
         var close = tiles.First(t => t.Tokens == 65536);
         check(close is { Verdict: "Just fits", Good: false } && ModelsCard.Place(memory, Card(22.9), 65536) is { Asks: false, TooBig: false, SystemGiB: 0, Setup: { Gpu: true, Cache: { Kv: "f16", Layers: -1 } } }
             && best < 65536 && ModelsCard.Line(close, best, sizes) == ("Just fits", SizeTone.Warn),
-            "a size whose lower estimate fits with no reserve reads Just fits, loads wholly on the card with no question, and is never the best fit");
+            "a size whose lower estimate fits with no reserve reads Just fits, loads wholly on the card with no question, and isn't the best fit where a smaller one is enough for coding");
+        // The coding floor just fits and half of it fits with room to spare. A conversation of 4 GB leaves no room for twice the floor, one of 0.5 GB does.
+        (ContextTile[] Tiles, GpuSample Room) Snug(ModelMemoryProfile p) { for (double free = 22.9; ; free -= .05) if (Tiles(p, Card(free)) is var all && !all.First(t => t.Tokens == floor).Good) return (all, Card(free)); }
+        ModelMemoryProfile Talks(double gib) => new(8 * GiB, gib * GiB / floor, .5 * GiB, 4 * floor, "test") { Blocks = 32 };
+        var snug = Snug(Talks(4)); var both = Snug(Talks(.5)); string named = ContextSizes.Label(floor);
+        check(snug.Tiles.First(t => t.Tokens == floor / 2).Good && snug.Tiles.First(t => t.Tokens == floor) is { Verdict: "Just fits", Sits: true, LargerFits: false } own && ModelsCard.Best(snug.Tiles) == (floor, BestFitKind.JustFits)
+            && ModelsCard.Short(snug.Tiles) == ("Just fits at " + named, false) && ModelsCard.LabelOf(own) == FitLabel.Best && ModelsCard.Place(Talks(4), snug.Room, floor) is { Asks: false, SystemGiB: 0 },
+            "too little context to work with isn't the best fit when enough just fits: " + string.Join(" ", snug.Tiles.Select(t => t.Label + "=" + t.Verdict)));
+        check(both.Tiles.First(t => t.Tokens == 2 * floor) is { Verdict: "Just fits" } && ModelsCard.Best(both.Tiles).Tokens == floor && both.Tiles.First(t => t.Tokens == floor).LargerFits,
+            "of two that just fit it is the smaller one, which isn't called the largest: " + string.Join(" ", both.Tiles.Select(t => t.Label + "=" + t.Verdict)));
+        var failedThere = new ModelRecord { Contexts = { [floor.ToString()] = new() { StartFailures = 1, LastStartError = "Not enough GPU memory" } } };
+        check(ModelsCard.Best(Tiles(Talks(4), snug.Room, failedThere), failedThere) == (floor / 2, BestFitKind.Fits) && ModelsCard.Short(Tiles(Talks(4), snug.Room, failedThere), failedThere) == ("Up to " + ContextSizes.Label(floor / 2), true),
+            "once it failed to start there, it is the largest that fits again");
 
         // ---- a model Mason can't estimate --------------------------------------------------------------------------
         var blind = new ModelMemoryProfile(3 * GiB, 0, 0, 262144, "", "The file does not give the sizes.");

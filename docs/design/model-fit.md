@@ -129,7 +129,8 @@ The estimate adds up the file's own list of tensors (section 6) instead of takin
 
 - **Best fit** is said only of a size that sits wholly on the graphics chip.
 - On the processor the size Mason picks is the largest one enough for coding that fits free system memory with the
-  reserve, not the coding floor. When part goes to the chip it stays the coding floor, since a larger one is slower.
+  reserve, not the coding floor. The smallest one enough for coding also counts when it just fits and none has the reserve
+  ([models-page.md](models-page.md)). When part goes to the chip it stays the coding floor, since a larger one is slower.
 - The size Mason suggests also leaves room for the prompts the server keeps, as long as a size enough for coding still
   fits then ([review-fixes.md](review-fixes.md), section 21). Whether a size *fits* is judged without them.
 - **Too big** compares with system memory once. With a card that has its own memory, the overflow must fit in free

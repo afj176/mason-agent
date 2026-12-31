@@ -140,6 +140,46 @@ final class ContextSizesTests: XCTestCase {
         XCTAssertEqual(best(fits: 0, [2048, 4096, 8192]), ContextSizes.Best(tokens: 8192, fits: false, enough: false), "or the most the model holds")
     }
 
+    func testOneThatIsEnoughForCodingAndJustFitsComesBeforeASmallerOneWithRoomToSpare() {
+        func best(_ sizes: [Int], fits: Int, tight: Set<Int>) -> ContextSizes.Best {
+            ContextSizes.bestFit(sizes, floor: 16384, fits: { $0 <= fits }, enough: { $0 >= 16384 }, tight: tight.contains)
+        }
+        let sizes = ContextSizes.ladder(upTo: 131072)
+        XCTAssertEqual(best(sizes, fits: 8192, tight: [16384]), ContextSizes.Best(tokens: 16384, fits: false, enough: true, tight: true))
+        XCTAssertEqual(best(sizes, fits: 8192, tight: [16384, 32768]), ContextSizes.Best(tokens: 16384, fits: false, enough: true, largest: false, tight: true), "the smaller of the two")
+        XCTAssertEqual(best(sizes, fits: 16384, tight: [32768]), ContextSizes.Best(tokens: 16384, fits: true, enough: true), "before nothing else")
+        XCTAssertEqual(best([2048, 4096], fits: 2048, tight: [4096]), ContextSizes.Best(tokens: 2048, fits: true, enough: false))
+
+        // The coding floor just fits and half of it fits with room to spare.
+        let floor = ContextSizes.codingFloor(), name = ModelMemory.label(floor), model = profile(max: 4 * floor, kv: 4 * gib / Double(floor))
+        var free = 24.0
+        while ModelMemory.assess(model, memory: memory(free: free, total: 24), context: floor).state == .likelyFits { free -= 0.05 }
+        let snug = memory(free: free, total: 24)
+        XCTAssertEqual(ContextSizes.ladder(model).suffix(4).map { ModelMemory.assess(model, memory: snug, context: $0).state }, [.likelyFits, .tight, .tooLarge, .tooLarge])
+        XCTAssertEqual(ContextSizes.bestFit(model, memory: snug, record: nil), ContextSizes.Best(tokens: floor, fits: false, enough: true, tight: true))
+        XCTAssertEqual(ContextSizes.bestFit(model, memory: memory(free: free - 1, total: 24), record: nil).tokens, floor, "with less room too, as before")
+        XCTAssertEqual(ContextAdvice.suggest(ContextSizes.ladder(model), profile: model, memory: snug, record: nil), floor)
+        let advice = ContextAdvice.recommend(model, memory: snug, record: nil)
+        XCTAssertEqual(advice.context, floor); XCTAssertTrue(advice.gpu)
+        XCTAssertTrue(advice.text.hasPrefix("Best fit: \(name) · ") && advice.text.hasSuffix("just fits"), advice.text)
+        // Every list says the same.
+        XCTAssertEqual(ContextFit.of(model, memory: snug).text, "Just fits at \(name)")
+        XCTAssertEqual(ModelMemory.summary(model, memory: snug, role: .coding).note, "just fits at \(name)")
+        let found = Discover.placed(HubBuild(file: "m-Q4_K_M.gguf", bytes: Int64(8 * gib), sha256: ""), bytes: Int64(8 * gib), model, memory: snug)
+        XCTAssertEqual(found.room, floor); XCTAssertTrue(found.tight)
+        // And the card, right now or with nothing else open.
+        let gb = 1_073_741_824.0
+        func held(_ others: Double) -> CardMemory { CardMemory(ceiling: Int64(24 * gb), physical: Int64(32 * gb), others: Int64(others * gb), loaded: []) }
+        var card = ModelCard(name: "m", path: "/m/m.gguf", setup: CardSetup(context: floor), running: nil, inUse: nil, memory: held(24 - free), profile: model, record: nil)
+        XCTAssertEqual(card.sizeView.label, "Best fit for this Mac"); XCTAssertTrue(card.sizeView.isBest); XCTAssertNil(card.sizeView.question)
+        card.memory = held(20); card.open = held(24 - free)
+        XCTAssertEqual(card.sizeView.alone, "\(name) context", "it fits then, if only just")
+        // Once it failed to start there it is the largest that fits again.
+        var record = ModelRecord(name: "m"), failed = ModelRecord.Context()
+        failed.startFailures = 1; failed.lastStartError = "Not enough GPU memory"; record.contexts[String(floor)] = failed
+        XCTAssertEqual(ContextSizes.bestFit(model, memory: snug, record: record).tokens, floor / 2)
+    }
+
     func testBestFitGoesPast128KWhenMemoryAllows() {
         // 16 KiB of context a token: 1M is 16 GiB on top of 8.5.
         let million = profile(max: 1_048_576)
@@ -205,11 +245,11 @@ final class ContextSizesTests: XCTestCase {
         XCTAssertEqual(bare.sizeView.all.first { $0.tokens == 32768 }?.line, "Just fits", "without the record its estimate alone says so")
     }
 
-    func testJustFitsLoadsWithNoQuestionAndIsNeverBestFit() {
+    func testJustFitsLoadsWithNoQuestionAndIsNotBestFitWhereASmallerOneIsEnough() {
         // As above: with 14 GiB free 32K just fits by its estimate, and 16K (10.5–12.3 GiB) fits.
         let model = profile(max: 131072, kv: 131072), tight = memory(free: 14, total: 32)
         XCTAssertEqual(ModelMemory.assess(model, memory: tight, context: 32768).state, .tight)
-        XCTAssertEqual(ContextSizes.bestFit(model, memory: tight, record: nil).tokens, 16384, "a size that just fits is never the best fit")
+        XCTAssertEqual(ContextSizes.bestFit(model, memory: tight, record: nil).tokens, 16384, "a size that just fits isn't the best fit where a smaller one is enough for coding")
         XCTAssertEqual(ContextAdvice.recommend(model, memory: tight, record: nil).context, 16384)
         let gb: Int64 = 1_073_741_824
         var card = ModelCard(name: "m", path: "/m/m.gguf", setup: CardSetup(context: 32768), running: nil, inUse: nil,

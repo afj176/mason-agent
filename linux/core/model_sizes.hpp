@@ -60,7 +60,8 @@ struct BestFit {
     std::string why;
 };
 /// The one rule for the size Mason picks: the largest that is enough for coding and sits wholly on the graphics chip;
-/// with none, the largest that sits wholly. When only part can go to the chip it is the coding floor (or all the model
+/// with none, the smallest that is enough for coding, when it just fits there; with none of those, the largest that sits
+/// wholly. When only part can go to the chip it is the coding floor (or all the model
 /// holds when that is less), since a larger one is slower. On the processor it is the largest that fits free system
 /// memory, by the same rule. When the coding floor is too big for the computer it is the largest smaller size that isn't;
 /// `too_big` only when every size is. It has no ceiling of its own. A size that is enough for coding and leaves room for

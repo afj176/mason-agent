@@ -215,12 +215,13 @@ static void test_model_sizes() {
     four.max_context = 4194304;
     four.kv_bytes_per_token = 1024;
     CHECK(best_fit(four, large, nullptr).context == 4194304 && best_fit(four, {"System memory", 60 * kGiB, 64 * kGiB, false}, nullptr).processor);
-    // Enough for coding comes first; with no such size, the largest that sits wholly; with none, the coding floor.
+    // Enough for coding comes first, with the reserve or else just fitting; with no such size, the largest that sits wholly;
+    // with none, the coding floor.
     MemoryProfile heavy = million;
     heavy.weight_bytes = 8 * kGiB;
     heavy.kv_bytes_per_token = 4 * kGiB / 65536;
     const BestFit little = best_fit(heavy, medium, nullptr);
-    CHECK(little.whole && little.context < floor ? !enough_for_coding(little.context, nullptr) : little.whole);
+    CHECK(judge(heavy, medium, floor, nullptr) == Verdict::JustFits && sits_wholly(heavy, medium, floor / 2, nullptr) && little.context == floor && !little.whole && !little.partly);
     heavy.weight_bytes = 20 * kGiB;
     const BestFit none = best_fit(heavy, medium, nullptr);
     CHECK(!none.whole && none.context == floor && place(floor, Answer::SystemMemory, [&](const CachePlan& plan) { return configured(heavy, plan); }, medium, nullptr, true).over_gib > 9);
@@ -266,7 +267,7 @@ static void test_model_sizes() {
     placed = place(1048576, Answer::SystemMemory, under, medium, nullptr, true);
     CHECK(placed.over_gib == placed.split_gib && placed.over_gib == placed.moved_gib && !placed.too_big && !placed.no_room);
 
-    // Just fits: the lower estimate fits with no reserve left. It loads wholly with no question and is never the best fit.
+    // Just fits: the lower estimate fits with no reserve left. It loads wholly with no question and isn't the best fit where a smaller size is enough for coding.
     const Under close_under = [&](const CachePlan& plan) { return configured(close, plan); };
     CHECK(judge(close, medium, 1048576, nullptr) == Verdict::JustFits && judge(close, medium, 524288, nullptr) == Verdict::Fits && judge(million, medium, 1048576, nullptr) == Verdict::TooBig);
     placed = place(1048576, Answer::SystemMemory, close_under, medium, nullptr, true);

@@ -228,7 +228,7 @@ public sealed partial class MainWindow
         // The same sizes with nothing else open, said only where they give another answer.
         var openTiles = OpenRoomFor(m) is { } openRoom ? TilesIn(m, openRoom, setup.Context) : []; string apps2 = openTiles.Length > 0 ? LeastUsed.AppsLine(room, OpenRoomFor(m)) : "";
         bool Freed(ContextTile t) => !t.Good && t.OverGiB is > 0 && openTiles.FirstOrDefault(o => o.Tokens == t.Tokens)?.Good == true;
-        int openBest = openTiles.Length == 0 ? 0 : ModelsCard.Best(openTiles.Where(t => sizes.Contains(t.Tokens)).ToArray(), record).Tokens; bool differs = openTiles.FirstOrDefault(t => t.Tokens == openBest)?.Good == true && (openBest != best || tiles.FirstOrDefault(t => t.Tokens == best)?.Good == false); cardDiffers = differs || tiles.Any(Freed);
+        int openBest = openTiles.Length == 0 ? 0 : ModelsCard.Best(openTiles.Where(t => sizes.Contains(t.Tokens)).ToArray(), record).Tokens; bool differs = openTiles.FirstOrDefault(t => t.Tokens == openBest)?.Sits == true && (openBest != best || tiles.FirstOrDefault(t => t.Tokens == best)?.Sits == false); cardDiffers = differs || tiles.Any(Freed);
         (string Text, SizeTone Tone) LineOf(ContextTile t) => Freed(t) && t.Tokens != best ? (ModelsCard.FitsAlone, SizeTone.Plain) : ModelsCard.Line(t, best, sizes, record);
         var stays = Staying(m).Where(s => s.OnGpu == setup.Gpu || ModelsCard.Shared(room)).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s))).Where(s => s.Item2 > 0).ToArray();
         // The memory it goes in: the graphics chip's, or the system's for a model on the processor.

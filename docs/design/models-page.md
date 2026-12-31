@@ -180,8 +180,10 @@ call those functions.
 - **Fit never goes backwards.** When a size is known or estimated to fit, every smaller size fits too. A smaller size
   is never shown as tighter than a larger one.
 - **Best fit** is the largest size that is enough for coding and is known or estimated to sit wholly in graphics
-  memory. With none, it is the largest size that sits wholly in graphics memory. With none of those either, it is the
-  coding floor, with the overflow in system memory. It has no ceiling of its own.
+  memory. With none, it is the smallest size that is enough for coding, when that just fits: little room to spare is
+  better than too little context to work with. With none, it is the largest size that sits wholly in graphics memory.
+  With none of those either, it is the coding floor, with the overflow in system memory. It has no ceiling of its own.
+  The lists of models say the same: "Just fits at 16K", not "Up to 4K".
 - **The coding floor** is measured, not written down: the size of Mason's own instructions and tool descriptions for a
   code session, times four, rounded up to the next size. A size also counts as enough when Mason's record shows
   coding runs finishing there without running out of room, and as too small when they mostly ran out.
@@ -200,8 +202,8 @@ call those functions.
   ("Too big for this Mac") and the card says what the model needs. **Load anyway** stays; Mason says what happened if the
   load fails. Memory the chip shares with the computer is counted once.
 - **Just fits.** A size whose lower estimate fits but leaves no reserve reads "Just fits" on every platform. It loads
-  wholly on the graphics card with no question, and is never the best fit. If it fails to start, Mason steps down as
-  it does today and says so.
+  wholly on the graphics card with no question. It is the best fit only when no size that is enough for coding fits
+  with the reserve. If it fails to start, Mason steps down as it does today and says so, and that size is not picked again.
 - **A model Mason can't estimate** from its file is judged by the rough estimate from its size that the downloads
   list already uses, plus the record: sizes that started fit, sizes that failed don't. With no memory reading at all,
   nothing is said to fit and the best fit is the coding floor.

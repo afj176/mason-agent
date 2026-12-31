@@ -43,6 +43,8 @@ public sealed record ContextTile(int Tokens, double? NeedGiB, string Verdict, bo
     public bool Crowded { get; init; }
     /// <summary>A larger size fits as well, so this one isn't called the largest.</summary>
     public bool LargerFits { get; init; }
+    /// <summary>It fits, if only just.</summary>
+    public bool Sits => Good || Verdict == ModelsCard.JustFits;
     public string Need => NeedGiB is { } n ? AtLeast ? ModelsPage.Gb(n).Replace(" ", "+ ") : ModelsPage.Gb(n) : "";
 }
 
@@ -294,7 +296,9 @@ public static class ModelsCard
             }
         }
         int largest = Array.FindLastIndex(tiles, t => t.Good);
-        return tiles.Select((t, i) => t with { Crowded = t.Good && roomy?[i].Good == false, LargerFits = i < largest }).ToArray();
+        // Nor is one that just fits the largest, when another one does the same.
+        int tight = Array.FindLastIndex(tiles, t => t.Sits);
+        return tiles.Select((t, i) => t with { Crowded = t.Good && roomy?[i].Good == false, LargerFits = i < largest || !t.Good && i < tight }).ToArray();
     }
     /// <summary>Whether the model runs on the processor whatever the size: no graphics chip, or one too small for any of it at
     /// a size enough for coding.</summary>
@@ -352,7 +356,7 @@ public static class ModelsCard
         (int Tokens, BestFitKind Kind) Among(Func<ContextTile, bool> fits)
         {
             var good = tiles.Where(fits).Select(t => t.Tokens).ToHashSet();
-            return ContextSizes.BestFit(tiles.Select(t => t.Tokens).ToArray(), good.Contains, t => ContextSizes.Enough(t, record, floor), floor);
+            return ContextSizes.BestFit(tiles.Select(t => t.Tokens).ToArray(), good.Contains, t => ContextSizes.Enough(t, record, floor), floor, t => tiles.Any(o => o.Tokens == t && o.Verdict == JustFits));
         }
         if (Among(t => t.Good && !t.Crowded) is { Kind: BestFitKind.Coding } roomy) return roomy;
         var best = Among(t => t.Good);
@@ -373,12 +377,12 @@ public static class ModelsCard
         FitLabel.Largest => ("Largest that fits", best.Verdict == "Fits" ? SizeTone.Good : SizeTone.Warn), _ => (TooBigForComputer, SizeTone.Bad)
     };
     /// <summary>"Up to 64K", "Just fits at 16K", "Spills at 16K": the fit in a list row, and whether it is good. With nothing
-    /// that fits it speaks of the best fit, which is the coding floor.</summary>
+    /// that fits, or when the best fit just does, it speaks of the best fit.</summary>
     public static (string Text, bool Good) Short(IReadOnlyList<ContextTile> tiles, ModelRecord? record = null)
     {
-        if (tiles.LastOrDefault(t => t.Good) is { } best) return ("Up to " + best.Label, true);
         if (tiles.Count == 0) return (Unchecked, false);
         int at = Best(tiles, record).Tokens; var tile = tiles.First(t => t.Tokens == at);
+        if (tile.Verdict != JustFits && tiles.LastOrDefault(t => t.Good) is { } best) return ("Up to " + best.Label, true);
         if (tile.Verdict == TooBigForComputer) return (TooBigForComputer, false);
         return tile.OverGiB is not { } over ? (Unchecked, false) : ((over > 0 ? "Spills at " : "Just fits at ") + tile.Label, false);
     }
