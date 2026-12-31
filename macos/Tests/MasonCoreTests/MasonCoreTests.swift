@@ -2621,14 +2621,50 @@ final class LanguageCheckTests: XCTestCase {
         await sessions.stopAll()
     }
 
+    func testNoErrorsFromAServerThatIsStillReadingTheProjectIsNotBelieved() async throws {
+        let (base, workspace, _) = try project(", \"--early\"")
+        defer { try? FileManager.default.removeItem(at: base); unsetenv("MASON_LANGUAGE_SERVERS") }
+        let server = try XCTUnwrap(LanguageServers.server(for: "c"))
+        let sessions = LanguageSessions()
+        let found = try await LanguageServers.errors(workspace, server: server, path: "sum.c", text: "int total() {\n\n    return count;\n}\n", sandboxed: false, sessions: sessions)
+        XCTAssertTrue(found?.contains("sum.c:3:12  error  use of undeclared identifier 'count'") ?? false, found ?? "nothing")
+        let clean = try await LanguageServers.errors(workspace, server: server, path: "sum.c", text: "int total() { return 1; }\n", sandboxed: false, sessions: sessions)
+        XCTAssertNil(clean)
+        await sessions.stopAll()
+    }
+
+    func testAServerThatPublishesIsNotWaitedForWhileItReadsTheRest() async throws { try await cleanFile("--busy") }
+
+    func testAServerThatIsAskedAndSaysNothingOfReadingIsBelievedSoon() async throws { try await cleanFile("--pull") }
+
+    /// A clean file's first check ends well before the 15 seconds a new server gets.
+    private func cleanFile(_ mode: String) async throws {
+        let (base, workspace, _) = try project(", \"\(mode)\"")
+        defer { try? FileManager.default.removeItem(at: base); unsetenv("MASON_LANGUAGE_SERVERS") }
+        let server = try XCTUnwrap(LanguageServers.server(for: "c"))
+        let sessions = LanguageSessions(), began = Date()
+        let clean = try await LanguageServers.errors(workspace, server: server, path: "sum.c", text: "int total() { return 1; }\n", sandboxed: false, sessions: sessions)
+        XCTAssertNil(clean)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 8, "what it says is taken, not waited on until the time is up")
+        await sessions.stopAll()
+    }
+
     /// With real servers on this computer: the ones that come with Swift.
-    func testARealLanguageServerReportsATypeErrorInAnEditedFile() async throws {
+    func testARealLanguageServerReportsATypeErrorInAnEditedFile() async throws { try await realTypeError(manifest: "") }
+
+    /// Most packages take longer to load than sourcekit-lsp waits before it first publishes, and it then says "no errors".
+    func testARealLanguageServerReportsATypeErrorInAPackageThatLoadsSlowly() async throws {
+        try await realTypeError(manifest: "import Foundation\nThread.sleep(forTimeInterval: 3)\n")
+    }
+
+    private func realTypeError(manifest slow: String) async throws {
         unsetenv("MASON_LANGUAGE_SERVERS")
         guard let server = LanguageServers.server(for: "swift") else { throw XCTSkip("No sourcekit-lsp on this computer.") }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("mason-real-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         try FileManager.default.createDirectory(at: base.appendingPathComponent("Sources/demo"), withIntermediateDirectories: true)
-        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"demo\", targets: [.executableTarget(name: \"demo\")])\n"
+        // The name keeps SwiftPM from using what it kept of an earlier run's manifest.
+        let manifest = "// swift-tools-version:5.9\n// \(base.lastPathComponent)\nimport PackageDescription\n\(slow)let package = Package(name: \"demo\", targets: [.executableTarget(name: \"demo\")])\n"
         try manifest.write(to: base.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
         let wrong = "let total: Int = \"seven\"\nprint(total)\n"
         let right = "let total: Int = 7\nprint(total)\n"

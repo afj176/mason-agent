@@ -476,11 +476,18 @@ final class LanguageSession: @unchecked Sendable {
     private var input: FileHandle?
     private var task: Task<Void, Never>?
     private var ended = false
-    /// True when the server answers a request for a file's diagnostics rather than only publishing them.
-    private var pulls = false
+    /// True when the server offered at the start to answer a request for a file's diagnostics, and the sign-ups for it that came
+    /// later. A server with neither only publishes them.
+    private var offersPull = false
+    private var pullSignUps: Set<String> = []
+    private var pulls: Bool { offersPull || !pullSignUps.isEmpty }
     /// How often the server asked to be asked again for diagnostics, and whether any were asked for yet.
     private var refreshes = 0
     private var checkedOnce = false
+    /// The work the server says it is doing now, such as reading the project.
+    private var working: Set<String> = []
+    /// Goes up each time what the server said before may be out of date.
+    private var changes = 0
 
     init(server: LanguageServers.Server) { self.server = server }
 
@@ -502,8 +509,9 @@ final class LanguageSession: @unchecked Sendable {
         }
         let root = workspace.root
         let capabilities: [String: Any] = [
-            "textDocument": ["publishDiagnostics": [:] as [String: Any], "diagnostic": [:] as [String: Any], "synchronization": ["didSave": true]] as [String: Any],
+            "textDocument": ["publishDiagnostics": [:] as [String: Any], "diagnostic": ["dynamicRegistration": true], "synchronization": ["didSave": true]] as [String: Any],
             "workspace": ["workspaceFolders": true, "diagnostics": ["refreshSupport": true]] as [String: Any],
+            "window": ["workDoneProgress": true],
         ]
         let params: [String: Any] = ["processId": NSNull(), "rootUri": root.absoluteString, "rootPath": root.path, "capabilities": capabilities,
                                      "workspaceFolders": [["uri": root.absoluteString, "name": root.lastPathComponent]]]
@@ -512,7 +520,7 @@ final class LanguageSession: @unchecked Sendable {
             throw MasonError("\(server.name) did not start: it gave no answer to the first message.")
         }
         let offered = (greeting["result"] as? [String: Any])?["capabilities"] as? [String: Any]
-        locked { pulls = offered?["diagnosticProvider"] != nil && !(offered?["diagnosticProvider"] is NSNull) }
+        locked { offersPull = offered?["diagnosticProvider"] != nil && !(offered?["diagnosticProvider"] is NSNull) }
         send(["jsonrpc": "2.0", "method": "initialized", "params": [:] as [String: Any]])
     }
 
@@ -530,7 +538,8 @@ final class LanguageSession: @unchecked Sendable {
                 // The server asks something of its own. It gets an empty answer, so it does not wait for one.
                 var result: Any = NSNull()
                 // The server has finished reading the project, so what it said before may be out of date.
-                if method == "workspace/diagnostic/refresh" { refreshes += 1 }
+                if method == "workspace/diagnostic/refresh" { refreshes += 1; changes += 1 }
+                if method == "client/registerCapability" || method == "client/unregisterCapability" { signUp(message["params"] as? [String: Any]) }
                 if method == "workspace/configuration" {
                     let items = (message["params"] as? [String: Any])?["items"] as? [Any] ?? []
                     result = items.map { _ in NSNull() }
@@ -538,12 +547,28 @@ final class LanguageSession: @unchecked Sendable {
                 answers.append(["jsonrpc": "2.0", "id": id, "result": result])
             } else if let id = message["id"] as? Int {
                 replies[id] = message
+            } else if method == "$/progress", let params = message["params"] as? [String: Any], let token = params["token"] {
+                switch (params["value"] as? [String: Any])?["kind"] as? String {
+                case "begin": working.insert("\(token)")
+                case "end": if working.remove("\(token)") != nil { changes += 1 }
+                default: break
+                }
             } else if method == "textDocument/publishDiagnostics", let params = message["params"] as? [String: Any], let path = LanguageServers.path(of: params["uri"] as? String ?? "") {
                 published[path] = ((published[path]?.count ?? 0) + 1, Date(), params["diagnostics"] as? [[String: Any]] ?? [])
             }
         }
         lock.unlock()
         for answer in answers { send(answer) }
+    }
+
+    /// The server signs up to be asked for diagnostics, or takes that back. Called with the lock held.
+    private func signUp(_ params: [String: Any]?) {
+        for entry in params?["registrations"] as? [[String: Any]] ?? [] where entry["method"] as? String == "textDocument/diagnostic" {
+            pullSignUps.insert(entry["id"] as? String ?? "")
+            changes += 1
+        }
+        // The protocol spells it this way.
+        for entry in params?["unregisterations"] as? [[String: Any]] ?? [] { pullSignUps.remove(entry["id"] as? String ?? "") }
     }
 
     func send(_ object: [String: Any]) {
@@ -591,28 +616,33 @@ final class LanguageSession: @unchecked Sendable {
         return before
     }
 
-    /// The file's diagnostics once the server has read it again, or nil when it says nothing in time.
+    /// The file's diagnostics once the server has read it again, or nil when it says nothing in time or is still reading the
+    /// project by then.
     func diagnostics(for file: URL, after before: Int, wait: TimeInterval) async -> [[String: Any]]? {
         let key = file.resolvingSymlinksInPath().path, uri = file.absoluteString
         let deadline = Date().addingTimeInterval(wait)
         // A request for the file's symbols is answered once the server has read the file, which is when it publishes.
         _ = await request("textDocument/documentSymbol", ["textDocument": ["uri": uri]], wait: wait)
         var pulled: [[String: Any]]?
-        let (asks, first, refreshedBefore): (Bool, Bool, Int) = locked { let was = checkedOnce; checkedOnce = true; return (pulls, !was, refreshes) }
-        var seen = refreshedBefore
+        let (asksNow, first, changedBefore): (Bool, Bool, Int) = locked { let was = checkedOnce; checkedOnce = true; return (pulls, !was, changes) }
+        var seen = changedBefore
         func pull() async -> [[String: Any]]? {
             let answer = await request("textDocument/diagnostic", ["textDocument": ["uri": uri]], wait: max(1, deadline.timeIntervalSinceNow))
             return (answer?["result"] as? [String: Any])?["items"] as? [[String: Any]]
         }
-        if asks { pulled = await pull() }
+        if asksNow { pulled = await pull() }
         // What it publishes may come in more than one part; it is taken once it has been quiet for a moment.
         // A server that answered the request may publish nothing at all, so it is not waited on for long.
-        // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp
-        // does), and asks to be asked again once it has. So on its first answer, an empty one waits for that.
+        // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp does
+        // while a package loads), and asks to be asked again once it has. So its first empty answer waits for that, as long
+        // as the server says it is working. One that says nothing of the kind is asked once more after a moment, and believed.
         let settle: TimeInterval = 0.4
         var grace = Date().addingTimeInterval(1.5)
+        let moment = Date().addingTimeInterval(3)
+        var askedOnceMore = false
         while true {
-            let (state, gone, now): ((count: Int, at: Date, items: [[String: Any]])?, Bool, Int) = locked { (published[key], ended, refreshes) }
+            let (state, gone, now): ((count: Int, at: Date, items: [[String: Any]])?, Bool, Int) = locked { (published[key], ended, changes) }
+            let (asks, refreshed, busy): (Bool, Bool, Bool) = locked { (pulls, refreshes > 0, !working.isEmpty) }
             if asks, now > seen {
                 seen = now
                 pulled = await pull() ?? pulled
@@ -625,10 +655,22 @@ final class LanguageSession: @unchecked Sendable {
                 fresh = state.items
                 quiet = Date().timeIntervalSince(state.at) >= settle
             }
-            if let fresh, quiet || Date() >= deadline { return fresh + (pulled ?? []) }
-            if gone || Task.isCancelled || Date() >= deadline { return pulled }
-            let unread = first && now == 0 && pulled?.isEmpty == true
-            if fresh == nil, pulled != nil, !unread, Date() >= grace { return pulled }
+            let late = Date() >= deadline
+            if asks, !refreshed, pulled?.isEmpty == true, fresh?.isEmpty ?? true, !gone, !Task.isCancelled {
+                if late { return busy ? nil : pulled }
+                if busy || first && Date() < moment {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    continue
+                }
+                if first, !askedOnceMore {
+                    askedOnceMore = true
+                    pulled = await pull() ?? pulled
+                    continue
+                }
+            }
+            if let fresh, quiet || late { return fresh + (pulled ?? []) }
+            if gone || Task.isCancelled || late { return pulled }
+            if fresh == nil, pulled != nil, Date() >= grace { return pulled }
             try? await Task.sleep(nanoseconds: 30_000_000)
         }
     }

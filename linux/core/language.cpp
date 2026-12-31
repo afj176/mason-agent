@@ -570,7 +570,8 @@ void LanguageSession::start(const Workspace& workspace, bool sandboxed, const Ca
         ended_ = true;
     });
     const std::string root = file_uri(workspace.root());
-    const json capabilities = {{"textDocument", {{"publishDiagnostics", json::object()}, {"diagnostic", json::object()}, {"synchronization", {{"didSave", true}}}}}, {"workspace", {{"workspaceFolders", true}, {"diagnostics", {{"refreshSupport", true}}}}}};
+    const json capabilities = {{"textDocument", {{"publishDiagnostics", json::object()}, {"diagnostic", {{"dynamicRegistration", true}}}, {"synchronization", {{"didSave", true}}}}}, {"workspace", {{"workspaceFolders", true}, {"diagnostics", {{"refreshSupport", true}}}}},
+                               {"window", {{"workDoneProgress", true}}}};
     const json params = {{"processId", nullptr}, {"rootUri", root}, {"rootPath", workspace.root()}, {"capabilities", capabilities},
                          {"workspaceFolders", json::array({{{"uri", root}, {"name", fs::path(workspace.root()).filename().string()}}})}};
     const std::optional<json> greeting = request("initialize", params, 60, cancel);
@@ -582,7 +583,7 @@ void LanguageSession::start(const Workspace& workspace, bool sandboxed, const Ca
     {
         std::lock_guard<std::mutex> guard(lock_);
         const json offered = greeting->contains("result") && (*greeting)["result"].is_object() && (*greeting)["result"].contains("capabilities") ? (*greeting)["result"]["capabilities"] : json::object();
-        pulls_ = offered.is_object() && offered.contains("diagnosticProvider") && !offered["diagnosticProvider"].is_null() && offered["diagnosticProvider"] != false;
+        offers_pull_ = offered.is_object() && offered.contains("diagnosticProvider") && !offered["diagnosticProvider"].is_null() && offered["diagnosticProvider"] != false;
     }
     send({{"jsonrpc", "2.0"}, {"method", "initialized"}, {"params", json::object()}});
 }
@@ -607,7 +608,11 @@ void LanguageSession::receive(const char* data, size_t size) {
                 // The server asks something of its own. It gets an empty answer, so it does not wait for one.
                 json result = nullptr;
                 // The server has finished reading the project, so what it said before may be out of date.
-                if (method == "workspace/diagnostic/refresh") refreshes_++;
+                if (method == "workspace/diagnostic/refresh") {
+                    refreshes_++;
+                    changes_++;
+                }
+                if ((method == "client/registerCapability" || method == "client/unregisterCapability") && message.contains("params")) sign_up(message["params"]);
                 if (method == "workspace/configuration") {
                     result = json::array();
                     const json items = message.contains("params") && message["params"].is_object() && message["params"].contains("items") ? message["params"]["items"] : json::array();
@@ -616,6 +621,13 @@ void LanguageSession::receive(const char* data, size_t size) {
                 answers.push_back({{"jsonrpc", "2.0"}, {"id", message["id"]}, {"result", result}});
             } else if (message.contains("id") && message["id"].is_number_integer()) {
                 replies_[message["id"].get<int>()] = message;
+            } else if (method == "$/progress" && message.contains("params") && message["params"].is_object()) {
+                const json& params = message["params"];
+                if (!params.contains("token") || !params.contains("value") || !params["value"].is_object()) continue;
+                const std::string token = params["token"].dump();
+                const json kind = params["value"].value("kind", json());
+                if (kind == "begin") working_.insert(token);
+                else if (kind == "end" && working_.erase(token) > 0) changes_++;
             } else if (method == "textDocument/publishDiagnostics" && message.contains("params") && message["params"].is_object()) {
                 const json& params = message["params"];
                 const std::optional<std::string> path = path_of(params.value("uri", ""));
@@ -631,6 +643,22 @@ void LanguageSession::receive(const char* data, size_t size) {
         }
     }
     for (const json& answer : answers) send(answer);
+}
+
+void LanguageSession::sign_up(const json& params) {
+    const auto each = [&](const char* list, const auto& act) {
+        if (!params.is_object() || !params.contains(list) || !params[list].is_array()) return;
+        for (const json& entry : params[list]) {
+            if (entry.is_object() && entry.contains("id")) act(entry, entry["id"].dump());
+        }
+    };
+    each("registrations", [&](const json& entry, const std::string& id) {
+        if (entry.value("method", json()) != "textDocument/diagnostic") return;
+        pull_sign_ups_.insert(id);
+        changes_++;
+    });
+    // The protocol spells it this way.
+    each("unregisterations", [&](const json&, const std::string& id) { pull_sign_ups_.erase(id); });
 }
 
 void LanguageSession::send(const json& message) {
@@ -710,14 +738,14 @@ std::optional<std::vector<json>> LanguageSession::diagnostics(const std::string&
     // A request for the file's symbols is answered once the server has read the file, which is when it publishes.
     request("textDocument/documentSymbol", {{"textDocument", {{"uri", uri}}}}, wait_seconds, cancel);
     std::optional<std::vector<json>> pulled;
-    bool pulls, first;
+    bool asks, first;
     int seen;
     {
         std::lock_guard<std::mutex> guard(lock_);
-        pulls = pulls_;
+        asks = pulls();
         first = !checked_once_;
         checked_once_ = true;
-        seen = refreshes_;
+        seen = changes_;
     }
     const auto pull = [&]() -> std::optional<std::vector<json>> {
         const double left = std::max(1.0, std::chrono::duration<double>(deadline - Clock::now()).count());
@@ -727,15 +755,18 @@ std::optional<std::vector<json>> LanguageSession::diagnostics(const std::string&
         for (const json& item : (*answer)["result"]["items"]) items.push_back(item);
         return items;
     };
-    if (pulls) pulled = pull();
+    if (asks) pulled = pull();
     // What it publishes may come in more than one part; it is taken once it has been quiet for a moment.
     // A server that answered the request may publish nothing at all, so it is not waited on for long.
-    // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp
-    // does), and asks to be asked again once it has. So on its first answer, an empty one waits for that.
+    // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp does
+    // while a package loads), and asks to be asked again once it has. So its first empty answer waits for that, as long
+    // as the server says it is working. One that says nothing of the kind is asked once more after a moment, and believed.
     Clock::time_point grace = Clock::now() + std::chrono::milliseconds(1500);
+    const Clock::time_point moment = Clock::now() + std::chrono::seconds(3);
+    bool asked_once_more = false;
     while (true) {
         std::optional<std::vector<json>> fresh;
-        bool quiet = false, gone;
+        bool quiet = false, gone, refreshed, busy;
         int now;
         {
             std::lock_guard<std::mutex> guard(lock_);
@@ -745,22 +776,36 @@ std::optional<std::vector<json>> LanguageSession::diagnostics(const std::string&
                 quiet = Clock::now() - found->second.at >= std::chrono::milliseconds(400);
             }
             gone = ended_;
-            now = refreshes_;
+            now = changes_;
+            asks = pulls();
+            refreshed = refreshes_ > 0;
+            busy = !working_.empty();
         }
-        if (pulls && now > seen) {
+        if (asks && now > seen) {
             seen = now;
             if (std::optional<std::vector<json>> again = pull()) pulled = std::move(again);
             grace = Clock::now() + std::chrono::milliseconds(1500);
             continue;
         }
         const bool late = Clock::now() >= deadline;
+        if (asks && !refreshed && pulled && pulled->empty() && (!fresh || fresh->empty()) && !gone && !is_cancelled(cancel)) {
+            if (late) return busy ? std::nullopt : pulled;
+            if (busy || (first && Clock::now() < moment)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                continue;
+            }
+            if (first && !asked_once_more) {
+                asked_once_more = true;
+                if (std::optional<std::vector<json>> again = pull()) pulled = std::move(again);
+                continue;
+            }
+        }
         if (fresh && (quiet || late)) {
             if (pulled) fresh->insert(fresh->end(), pulled->begin(), pulled->end());
             return fresh;
         }
         if (gone || late || is_cancelled(cancel)) return pulled;
-        const bool unread = first && now == 0 && pulled && pulled->empty();
-        if (!fresh && pulled && !unread && Clock::now() >= grace) return pulled;
+        if (!fresh && pulled && Clock::now() >= grace) return pulled;
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
 }

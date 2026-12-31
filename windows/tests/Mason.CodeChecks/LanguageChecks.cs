@@ -91,13 +91,13 @@ static class LanguageChecks
                 await new CodeEngine(store, new Actions(Action("create_file", new { path = "bad.c", content = bad }), Action("create_file", new { path = "good.c", content = good })), (approval, _) => { asked.Add(approval.Description); return Task.FromResult(true); }, () => { }).Run(session, "Write two C files in this disposable workspace.", default);
                 var written = session.Activities.Where(a => a.Tool == "write_file").ToArray();
                 check(asked.Count == 1 && asked[0] == "Start " + server.Name + " to check this request's edits?", "starting the server is asked about once in a request: " + string.Join(" | ", asked));
-                check(written.Length == 2 && written[0].State == "Completed" && written[0].Result.Contains("language_server") && written[0].Result.Contains("reports 1 error in bad.c after this edit") && written[0].Result.Contains("bad.c:3:12  error  use of undeclared identifier"), "the errors a server finds in an edit go back with its result: " + (written.Length > 0 ? written[0].Result : "no activity"));
-                check(written.Length == 2 && !written[1].Result.Contains("language_server"), "a clean file adds nothing to the result");
+                check(written.Length == 2 && written[0].State == "Completed" && written[0].Result.Contains("language server: ") && written[0].Result.Contains("reports 1 error in bad.c after this edit") && written[0].Result.Contains("bad.c:3:12  error  use of undeclared identifier"), "the errors a server finds in an edit go back with its result: " + (written.Length > 0 ? written[0].Result : "no activity"));
+                check(written.Length == 2 && !written[1].Result.Contains("language server: "), "a clean file adds nothing to the result");
 
                 var declined = store.New(workspace); declined.Permission = CodePermission.WorkspaceEdits; int questions = 0;
                 await new CodeEngine(store, new Actions(Action("create_file", new { path = "third.c", content = bad }), Action("create_file", new { path = "fourth.c", content = bad })), (_, _) => { questions++; return Task.FromResult(false); }, () => { }).Run(declined, "Write two more C files.", default);
                 var refused = declined.Activities.Where(a => a.Tool == "write_file").ToArray();
-                check(questions == 1 && refused.Length == 2 && refused.All(a => a.State == "Completed" && !a.Result.Contains("language_server")) && File.Exists(Path.Combine(workspace, "fourth.c")), "a declined server is not started, not asked about again, and the edits still land");
+                check(questions == 1 && refused.Length == 2 && refused.All(a => a.State == "Completed" && !a.Result.Contains("language server: ")) && File.Exists(Path.Combine(workspace, "fourth.c")), "a declined server is not started, not asked about again, and the edits still land");
 
                 var looking = store.New(workspace); looking.Permission = CodePermission.WorkspaceEdits; var lookups = new List<string>();
                 var ask = Action("inspect_symbol", new { path = "sum.c", line = 4, column = 21, mode = "definitions" });
@@ -112,8 +112,27 @@ static class LanguageChecks
                     await new CodeEngine(store, new Actions(Action("create_file", new { path = "One.hs", content = "module One where\n" }), Action("create_file", new { path = "Two.hs", content = "module Two where\n" }), Action("create_file", new { path = "data.json", content = "{}\n" })),
                         (_, _) => throw new Exception("nothing to ask about"), () => { }).Run(missing, "Write three files.", default);
                     var made = missing.Activities.Where(a => a.Tool == "write_file").ToArray();
-                    check(made.Length == 3 && made[0].Result.Contains("No language server for Haskell is installed") && !made[1].Result.Contains("No language server") && !made[2].Result.Contains("language_server"), "a missing server is said once in a request, and not at all for data files: " + string.Join(" | ", made.Select(a => a.Result)));
+                    check(made.Length == 3 && made[0].Result.Contains("No language server for Haskell is installed") && !made[1].Result.Contains("No language server") && !made[2].Result.Contains("language server: "), "a missing server is said once in a request, and not at all for data files: " + string.Join(" | ", made.Select(a => a.Result)));
                 }
+            }
+
+            // "No errors" from a server that is still reading the project is not believed: it is asked again once it is done.
+            Environment.SetEnvironmentVariable("MASON_LANGUAGE_SERVERS", JsonSerializer.Serialize(new Dictionary<string, string[]> { ["c"] = [python, fake, "--early"] }));
+            var early = CodeLanguageServers.Server("c", home, workspace) ?? throw new Exception("the early stand-in was not found");
+            await using (var sessions = new CodeLanguageSessions())
+            {
+                var found = await CodeLanguageServers.Errors(scope, early, "sum.c", "int total() {\n\n    return count;\n}\n", sessions, default) ?? "nothing";
+                check(found.Contains("sum.c:3:12  error  use of undeclared identifier 'count'") && await CodeLanguageServers.Errors(scope, early, "sum.c", "int total() { return 1; }\n", sessions, default) == null, "\"no errors\" from a server that is still reading the project is not believed: " + found);
+            }
+            // A clean file's first check ends well before the time is up: what a server publishes is taken while it reads the
+            // rest of the project, and one that is asked and says nothing of reading is believed soon.
+            foreach (var mode in new[] { "--busy", "--pull" })
+            {
+                Environment.SetEnvironmentVariable("MASON_LANGUAGE_SERVERS", JsonSerializer.Serialize(new Dictionary<string, string[]> { ["c"] = [python, fake, mode] }));
+                var busy = CodeLanguageServers.Server("c", home, workspace) ?? throw new Exception("the busy stand-in was not found");
+                await using var sessions = new CodeLanguageSessions();
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                check(await CodeLanguageServers.Errors(scope, busy, "sum.c", "int total() { return 1; }\n", sessions, default) == null && watch.Elapsed.TotalSeconds < 8, "a clean file's first check ends well before the time is up (" + mode + "): " + watch.Elapsed.TotalSeconds.ToString("0.0") + " s");
             }
 
             // A server that only answers when asked is asked for the file's diagnostics.
