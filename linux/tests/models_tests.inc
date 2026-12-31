@@ -243,9 +243,9 @@ static void test_model_sizes() {
     Placement placed = place(524288, Answer::SystemMemory, under, medium, nullptr, true);
     CHECK(placed.whole && !placed.cpu && placed.cache.layers == -1 && placed.cache.kv == "f16" && placed.over_gib == 0 && placed.moved_gib == 0);
     placed = place(1048576, Answer::SystemMemory, under, medium, nullptr, true);
-    CHECK(!placed.whole && !placed.cpu && placed.cache.layers == placed.split_layers && placed.split_layers > 0 && placed.split_layers < 32 && placed.over_gib > 3 && placed.moved_gib > 3);
+    CHECK(!placed.whole && !placed.cpu && placed.part && placed.cache == *placed.part && placed.part->layers > 0 && placed.part->layers < 32 && placed.over_gib > 3 && placed.moved_gib > 3);
     // The layers kept are the most that fit: one more would not.
-    CHECK(sits_wholly(under({"f16", placed.split_layers}), medium, 1048576, nullptr) && !sits_wholly(under({"f16", placed.split_layers + 1}), medium, 1048576, nullptr));
+    CHECK(sits_wholly(under({"f16", placed.part->layers}), medium, 1048576, nullptr) && !sits_wholly(under({"f16", placed.part->layers + 1}), medium, 1048576, nullptr));
     CHECK(placed.pack_kv == "q8_0" && !placed.packed);
     placed = place(1048576, Answer::Pack, under, medium, nullptr, true);
     CHECK(placed.packed && placed.cache.kv == "q8_0" && placed.cache.layers == -1 && placed.moved_gib == 0 && !placed.whole);
@@ -256,7 +256,7 @@ static void test_model_sizes() {
     CHECK(placed.pack_kv.empty() && !placed.packed && (placed.cache.layers > 0 || placed.cpu));
     // A file that can't be split runs on the processor; without a card everything does; an unread memory is left alone.
     placed = place(1048576, Answer::SystemMemory, under, medium, nullptr, false);
-    CHECK(placed.cpu && placed.processor && placed.pack_kv.empty() && placed.split_layers == 0);
+    CHECK(placed.cpu && placed.processor && placed.pack_kv.empty() && !placed.part);
     placed = place(65536, Answer::SystemMemory, under, {"System memory", 30 * kGiB, 32 * kGiB, false}, nullptr, true);
     CHECK(placed.cpu && placed.processor && placed.whole);
     placed = place(65536, Answer::SystemMemory, under, {}, nullptr, true);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 #include "engine_devices.hpp"
 #include "model_needs.hpp"
@@ -19,7 +20,7 @@ std::string gb(double gib) { return gib_text(std::max(0.0, gib)) + " GB"; }
 Settings settings_of(const sizes::Placement& placed) { return {placed.context, placed.cpu, placed.cache}; }
 
 sizes::Answer answer_of(const Settings& settings) {
-    return !settings.cpu && settings.cache.kv != "f16" && settings.cache.layers < 0 ? sizes::Answer::Pack : sizes::Answer::SystemMemory;
+    return !settings.cpu && settings.cache.kv != "f16" && !settings.cache.partly() ? sizes::Answer::Pack : sizes::Answer::SystemMemory;
 }
 
 Settings placed(int context, sizes::Answer answer, const sizes::Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf) {
@@ -56,7 +57,11 @@ Settings placed_again(const LocalModel& model, const std::string& runtime, const
 }
 
 MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const Settings& settings, const std::string& runtime, const MemoryReading& memory) {
-    const CachePlan plan = settings.cpu || model.transformers ? CachePlan{} : settings.cache;
+    CachePlan plan = settings.cache;
+    if (settings.cpu || model.transformers) {
+        plan = {};
+        plan.predicts = settings.cache.predicts && !model.transformers;
+    }
     MemoryProfile seen = configured(profile, plan);
     // No graphics chip the engine can use: everything runs on the processor.
     seen.on_processor = settings.cpu || !memory.gpu;
@@ -65,14 +70,21 @@ MemoryProfile under(const LocalModel& model, const MemoryProfile& profile, const
     return seen;
 }
 
+/// What a setup keeps off the chip. The prediction layers are no part of what the size needs, on either side.
+static double kept_off(const Settings& settings, const std::function<double(const CachePlan&)>& need) {
+    if (settings.cpu || !settings.cache.partly()) return 0;
+    CachePlan bare = settings.cache;
+    bare.predicts = false;
+    return std::max(0.0, need({}) - need(bare));
+}
+
 Loaded loaded(const std::string& name, const std::string& path, const std::function<MemoryProfile(const Settings&)>& at, const Settings& settings, const MemoryReading& memory,
               const std::string& devices, bool in_use) {
-    const double here = sizes::need_gib(at(settings), memory, settings.context) * kGiB;
-    const double all = settings.cpu ? here : sizes::need_gib(at({settings.context, false, {}}), memory, settings.context) * kGiB;
+    const auto need = [&](const CachePlan& plan) { return sizes::need_gib(at({settings.context, settings.cpu, plan}), memory, settings.context) * kGiB; };
+    const double here = need(settings.cache), moved = kept_off(settings, need);
     Loaded model{name, path, here, in_use, 0, devices};
     if (settings.cpu || !memory.gpu) model.system_bytes = here;
-    else if (memory.shared) model.system_bytes = settings.cache.layers > 0 ? all : here;
-    else if (settings.cache.layers > 0) model.system_bytes = std::max(0.0, all - here);
+    else model.system_bytes = memory.shared ? here + moved : moved;
     // One memory: what runs on the processor takes it from the chip too.
     if (memory.shared) model.bytes = model.system_bytes;
     else if (settings.cpu && memory.gpu) model.bytes = 0;
@@ -273,16 +285,16 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     const sizes::BestFit best = sizes::best_fit(full, free, record);
     const sizes::Answer answer = answer_of(chosen);
     const sizes::Placement automatic = sizes::place(chosen.context, answer, plan, free, record, gguf);
-    const bool split = !chosen.cpu && chosen.cache.layers > 0, packed = !chosen.cpu && chosen.cache.kv != "f16";
+    const bool split = !chosen.cpu && chosen.cache.partly(), packed = !chosen.cpu && chosen.cache.kv != "f16";
     // Placed by hand in the terminal: something Mason's own placement would not do for this size.
     const bool by_hand = chosen.cpu ? !automatic.cpu
-                         : split ? automatic.whole || automatic.unread || packed
+                         : split ? chosen.cache.layers > 0 && (automatic.whole || automatic.unread || packed)
                          : packed ? automatic.pack_kv.empty()
                          : !automatic.whole && !automatic.unread;
-    const double all = sizes::need_gib(full, free, chosen.context), need = sizes::need_gib(profile, free, chosen.context);
-    const double moved = split ? std::max(0.0, all - need) : 0;
+    const double need = sizes::need_gib(profile, free, chosen.context);
+    const double moved = kept_off(chosen, [&](const CachePlan& cache) { return sizes::need_gib(plan(cache), free, chosen.context); });
     // With shared memory the part on the processor is in the same memory.
-    const double taken = shared && split ? all : need;
+    const double taken = shared ? need + moved : need;
     const std::string about = sizes::known(full, chosen.context) ? "" : "About ";
     const bool too_big = automatic.too_big && !by_hand;
 
@@ -420,7 +432,7 @@ Card card(const std::string& name, const std::string& path, const Settings& chos
     if (readable && has_gpu && !automatic.whole && !automatic.too_big && !automatic.no_room && !automatic.pack_kv.empty()) {
         Question question;
         question.title = size + " is " + gb(automatic.over_gib) + " too big for " + (shared ? yours : "this card") + ". How should it fit?";
-        const bool layers = automatic.split_layers > 0;
+        const bool layers = automatic.part.has_value();
         question.options.push_back({sizes::Answer::SystemMemory, !layers ? "Run it on the processor" : shared ? "Run " + gb(automatic.split_gib) + " on the processor" : "Put " + gb(automatic.split_gib) + " in system memory",
                                     layers ? "Full accuracy. Replies are slower." : "Full accuracy. The slowest way to run it.", !by_hand && answer == sizes::Answer::SystemMemory});
         question.options.push_back({sizes::Answer::Pack, "Pack the conversation tighter", std::string("Stays on the graphics ") + (shared ? "chip" : "card") + " at full speed. Very long sessions can lose a little accuracy.",

@@ -24,6 +24,7 @@
     <Compile Include="../../src/MasonAgent/ModelDownloads.cs" Link="ModelDownloads.cs" />
     <Compile Include="../../src/MasonAgent/DownloadRetry.cs" Link="DownloadRetry.cs" />
     <Compile Include="../../src/MasonAgent/SavedPrompts.cs" Link="SavedPrompts.cs" />
+    <Compile Include="../../src/MasonAgent/EngineOptions.cs" Link="EngineOptions.cs" />
     <Compile Include="../../src/MasonAgent/ModelServing.cs" Link="ModelServing.cs" />
     <Compile Include="../../src/MasonAgent/DiskSpace.cs" Link="DiskSpace.cs" />
     <Compile Include="../../src/MasonAgent/ModelAdapters.cs" Link="ModelAdapters.cs" />

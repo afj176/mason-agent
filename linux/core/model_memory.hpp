@@ -3,6 +3,7 @@
 // and Linux, so the numbers a person sees match on every computer.
 #pragma once
 #include <chrono>
+#include "engine_options.hpp"
 #include "gguf_file.hpp"
 #include "models.hpp"
 #include <map>
@@ -17,6 +18,13 @@ constexpr double kGiB = 1073741824.0;
 constexpr int kSmallestContext = 2048;
 /// A model that declares no context gets sizes up to this; Custom size still takes more.
 constexpr int kUndeclaredContext = 32768;
+
+/// The layers a model has to guess its own next tokens (docs/design/faster-replies.md §2): how many, and what they weigh,
+/// what they add to each token of context, and the model's embedding length, which their working memory follows.
+struct Prediction {
+    int layers = 0;
+    double weight_bytes = 0, kv_bytes_per_token = 0, hidden = 0;
+};
 
 /// What a model needs, per its metadata. When `unknown` is set there is no estimate, only the reason, though
 /// `weight_bytes`, `max_context` and `context_declared` may still be known.
@@ -46,6 +54,11 @@ struct MemoryProfile {
     double window_bytes = 0, projector_bytes = 0;
     /// The file's own list of tensors, every part together. Without it the weights are taken from the file's size.
     std::optional<gguf::Tensors> tensors;
+    /// The file's own prediction layers, which `tensors` leaves out of its layers; nothing when it has none.
+    std::optional<Prediction> prediction;
+    /// What they add where the model runs, when the plan uses them: their weights, working memory and, beside a figure of
+    /// the engine's, their context, which the estimate from the header already counts.
+    double prediction_bytes(int tokens, bool context) const;
     /// How many numbers the model has and the bits for each in its layers, from that list; 0 when it doesn't say.
     double numbers = 0, layer_bits = 0;
     /// docs/design/repeating-replies.md §2: a model this small, with this few bits, no longer follows instructions. A large
@@ -80,7 +93,7 @@ MemoryProfile read_gguf_profile(const fs::path& file);
 /// part of a file. A null header is one that can't be read.
 MemoryProfile header_profile(const gguf::Header* header, double weight_bytes);
 /// Gives a profile the tensors of all of its parts.
-void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors);
+void add_tensors(MemoryProfile& profile, std::optional<gguf::Tensors> tensors);
 /// Reads a Transformers folder's config.json and safetensors headers.
 MemoryProfile read_transformers_profile(const fs::path& folder);
 MemoryProfile read_profile(const LocalModel& model);
@@ -122,6 +135,8 @@ struct MemoryReading {
     /// What the prompts a model's server keeps may take of the computer's memory (saved_prompts.hpp). It is free for a
     /// model; the size Mason suggests leaves it when it can.
     double prompt_bytes = 0;
+    /// What the engine can be told at a start.
+    EngineOptions options = {};
     /// System memory as a reading: where a model on the processor runs.
     MemoryReading processor() const;
     bool usable() const { return total_bytes > 0 && free_bytes >= 0 && free_bytes <= total_bytes; }

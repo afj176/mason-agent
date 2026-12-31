@@ -20,6 +20,14 @@ public sealed class ModelLoadException(string reason, string? log = null, string
     public string? Architecture => architecture;
 }
 
+/// <summary>A start failed with guessing ahead on, and nothing says that this wasn't the reason: it is tried again with less of it
+/// (docs/design/faster-replies.md §4).</summary>
+/// <param name="layers">The model's own prediction layers were in use.</param>
+public sealed class ModelGuessException(bool layers, string reason) : InvalidOperationException(reason)
+{
+    public bool Layers => layers;
+}
+
 /// <summary>The picture reader beside a model didn't load; the model itself may. <see cref="TooNew"/> when this llama.cpp doesn't
 /// know the reader, so a newer one may.</summary>
 public sealed class ModelReaderException(bool tooNew, string reason) : InvalidOperationException(reason)

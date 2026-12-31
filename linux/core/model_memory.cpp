@@ -14,7 +14,9 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <set>
+#include <utility>
 
 namespace mason {
 
@@ -73,30 +75,45 @@ int64_t gguf_total_bytes(const fs::path& file) {
 MemoryProfile read_gguf_profile(const fs::path& file) {
     const auto header = gguf::read(file);
     MemoryProfile profile = header_profile(header.get(), static_cast<double>(gguf_total_bytes(file)));
-    if (header) add_tensors(profile, *header, gguf::all_tensors(file));
+    if (header) add_tensors(profile, gguf::all_tensors(file));
     return profile;
 }
 
-void add_tensors(MemoryProfile& profile, const gguf::Header& header, std::optional<gguf::Tensors> tensors) {
+void add_tensors(MemoryProfile& profile, std::optional<gguf::Tensors> tensors) {
+    std::optional<Prediction> ahead = std::exchange(profile.prediction, std::nullopt);
     if (!tensors) return;
     profile.numbers = tensors->numbers;
     profile.layer_bits = tensors->layer_bits();
     // A model whose context cost isn't known is judged by the size of its file.
     if (!profile.estimated()) return;
-    // The prediction layers are for speculative decoding, which Mason doesn't use: llama.cpp leaves their weights out,
-    // and -ngl still counts them.
-    const auto found = header.values.find(profile.architecture + ".nextn_predict_layers");
-    const double unused = found != header.values.end() && found->second.kind == Value::Kind::Number ? found->second.number : 0;
-    const double blocks = profile.blocks;
-    if (unused > 0 && unused < blocks) {
-        // A file may leave them out altogether.
-        tensors->layers.resize(std::max(tensors->layers.size(), static_cast<size_t>(blocks)));
-        for (size_t i = static_cast<size_t>(blocks - unused); i < tensors->layers.size(); i++) tensors->layers[i] = 0;
+    if (!profile.experts || std::accumulate(tensors->experts.begin(), tensors->experts.end(), 0.0) <= 0) tensors->experts.clear();
+    else tensors->experts.resize(static_cast<size_t>(profile.blocks));
+    // llama.cpp loads the prediction layers only when it is told to guess with them, so they are counted apart, and -ngl
+    // counts them either way.
+    if (ahead) {
+        const size_t trunk = static_cast<size_t>(profile.blocks - ahead->layers);
+        tensors->layers.resize(std::max(tensors->layers.size(), static_cast<size_t>(profile.blocks)));
+        for (size_t i = trunk; i < tensors->layers.size(); i++) ahead->weight_bytes += std::exchange(tensors->layers[i], 0);
+        // A file may leave them out altogether, whatever its header says.
+        if (!tensors->predicts || ahead->weight_bytes <= 0) {
+            ahead.reset();
+            for (size_t i = trunk; i < tensors->experts.size(); i++) tensors->experts[i] = 0;
+        }
     }
     tensors->even = tensors->layers.size() != static_cast<size_t>(profile.blocks);
     // A list with nothing for the chip says nothing.
     if (tensors->chip() <= 0) return;
     profile.tensors = std::move(tensors);
+    profile.prediction = ahead;
+}
+
+double MemoryProfile::prediction_bytes(int tokens, bool context) const {
+    if (!plan.predicts || !prediction) return 0;
+    double away = 0;
+    if (tensors && !on_processor) {
+        for (int i = blocks - prediction->layers; i < std::min(plan.experts_out, static_cast<int>(tensors->experts.size())); i++) away += tensors->experts[static_cast<size_t>(i)];
+    }
+    return prediction->weight_bytes - away + (on_processor ? kCpuMicrobatch : kGpuMicrobatch) * prediction->hidden * 128 + (context ? prediction->kv_bytes_per_token * plan.scale() * tokens : 0);
 }
 
 MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
@@ -156,6 +173,13 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
         if (!whole(layers)) return unavailable(insufficient);
         profile.blocks = static_cast<int>(layers);
         profile.experts = number("expert_count") > 1;
+        if (const double ahead = number("nextn_predict_layers"); ahead > 0 && ahead < layers && whole(ahead)) {
+            const auto* each = per_layer("attention.head_count_kv");
+            double heads_there = 0;
+            for (size_t i = static_cast<size_t>(layers - ahead); i < static_cast<size_t>(layers); i++) heads_there += !each ? kv_heads : i < each->size() ? each->at(i) : 0;
+            // What they weigh is in the list of tensors.
+            profile.prediction = Prediction{static_cast<int>(ahead), 0, heads_there * (key_length + value_length) * 2, hidden};
+        }
         const double shared = number("attention.shared_kv_layers");
         if (!whole(shared) || shared >= layers) return unavailable(insufficient);
         const bool loop = architecture == "inkling2_loop" || values.count(architecture + ".loop.count");
@@ -192,7 +216,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
         }
         if (architecture == "qwen35" && !per_layer("attention.recurrent_layers") && !per_layer("attention.head_count_kv")) {
             if (kv_heads <= 0 || kv_heads > 1024 || key_length <= 0 || key_length > 8192 || value_length <= 0 || value_length > 8192) return unavailable(insufficient);
-            // One request at a time, no speculative decoder. A second FP32 state allowance is included.
+            // One request at a time. A second FP32 state allowance is included.
             if (values.count("qwen35.attention.recurrent_layers")) return unavailable("Custom recurrent-layer maps need a dedicated estimate.");
             const double mtp = number("nextn_predict_layers"), trunk = layers - mtp, interval = number("full_attention_interval");
             const double state = number("ssm.state_size"), inner = number("ssm.inner_size"), groups = number("ssm.group_count"), kernel = number("ssm.conv_kernel"), rank = number("ssm.time_step_rank");
@@ -206,7 +230,7 @@ MemoryProfile header_profile(const gguf::Header* header, double weight_bytes) {
             profile.kv_bytes_per_token = (attention + mtp) * kv_heads * (key_length + value_length) * 2;
             profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
             profile.basis = "Qwen hybrid: " + fixed_text(attention, 0) + " full-attention + " + fixed_text(recurrent, 0) + " recurrent layers; " + fixed_text(mtp, 0) +
-                            " optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding";
+                            " prediction blocks' context counted. FP16 KV + two FP32 recurrent-state allowances; one slot";
             return profile;
         }
         // Which layers keep a per-token cache. A per-layer KV head count says it directly (0 for a recurrent layer);
@@ -450,6 +474,7 @@ MemoryReading MemoryReading::processor() const {
     system.system_free_bytes = system_free_bytes;
     system.system_total_bytes = system_total_bytes;
     system.prompt_bytes = prompt_bytes;
+    system.options = options;
     return system;
 }
 
@@ -509,7 +534,8 @@ MemoryReading read_memory() {
     const auto engine = devices::ask(server, [&](const std::vector<EngineDevice>& named) { return devices::measured(named, system); });
     MemoryReading reading = devices::combine(engine, server.empty() ? "" : llama::backend_of(server), system);
     reading.prompt_bytes = saved_prompts::room(server, system.system.total_bytes);
-    for (MemoryReading& card : reading.cards) card.prompt_bytes = reading.prompt_bytes;
+    reading.options = engine_options::of(server);
+    for (MemoryReading& card : reading.cards) card.prompt_bytes = reading.prompt_bytes, card.options = reading.options;
     std::lock_guard<std::mutex> guard(reading_lock);
     if (began == reading_age) last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
     return reading;
@@ -546,7 +572,8 @@ std::string fit_label(Fit fit) {
 }
 
 void CachePlan::validate(int blocks) const {
-    if ((kv != "f16" && kv != "q8_0" && kv != "q4_0") || (layers != -1 && (layers < 1 || layers > blocks)))
+    if ((kv != "f16" && kv != "q8_0" && kv != "q4_0") || (layers != -1 && (layers < 1 || layers > blocks)) ||
+        experts_out < 0 || (experts_out > 0 && (layers != -1 || experts_out > blocks)))
         throw Error("Use --kv f16, q8_0 or q4_0 and --gpu-layers between 1 and the model's block count.");
 }
 
@@ -555,6 +582,7 @@ void CachePlan::apply(std::vector<std::string>& args) const {
         auto found = std::find(args.begin(), args.end(), "-ngl");
         if (found != args.end() && ++found != args.end()) *found = std::to_string(layers);
     }
+    if (experts_out > 0) args.insert(args.end(), {engine_options::kExperts, std::to_string(experts_out)});
     if (kv != "f16") args.insert(args.end(), {"-ctk", kv, "-ctv", kv, "-fa", "on"});
 }
 
@@ -565,7 +593,7 @@ MemoryProfile configured(MemoryProfile p, const CachePlan& plan) {
     const double scale = plan.scale();
     const double share = plan.layers < 0 ? 1. : static_cast<double>(plan.layers) / p.blocks;
     const double all = p.tensors ? p.tensors->chip() : 0;
-    p.weight_bytes *= all > 0 ? p.tensors->chip(plan.layers, p.blocks) / all : share;
+    p.weight_bytes *= all > 0 ? p.tensors->chip(plan.layers, p.blocks, plan.experts_out) / all : share;
     p.kv_bytes_per_token *= scale * share;
     p.workspace_bytes += p.window_bytes * (scale * share - 1);
     return p;
@@ -573,8 +601,11 @@ MemoryProfile configured(MemoryProfile p, const CachePlan& plan) {
 
 std::string plan_detail(const CachePlan& plan, const MemoryProfile& p) {
     std::string label = "KV " + plan.kv + " / ";
-    label += plan.layers < 0 ? "all layers" : std::to_string(plan.layers) + "/" + std::to_string(p.blocks) + " layers, about " +
-        gib_text((p.tensors ? p.tensors->chip() - p.tensors->chip(plan.layers, p.blocks) : (1. - static_cast<double>(plan.layers) / p.blocks) * p.weight_bytes) / kGiB) + " GiB weights in RAM";
+    const auto away = [&] {
+        return ", about " + gib_text((p.tensors ? p.tensors->chip() - p.tensors->chip(plan.layers, p.blocks, plan.experts_out) : (1. - static_cast<double>(plan.layers) / p.blocks) * p.weight_bytes) / kGiB) +
+               " GiB weights in RAM";
+    };
+    label += plan.experts_out > 0 ? "all layers, the experts of " + std::to_string(plan.experts_out) + " in RAM" + away() : plan.layers < 0 ? "all layers" : std::to_string(plan.layers) + "/" + std::to_string(p.blocks) + " layers" + away();
     if (p.projector_bytes) label += " / projector " + gib_text(p.projector_bytes / kGiB) + " GiB";
     if (p.experts) label += " / all expert weights counted";
     return label;
@@ -584,6 +615,8 @@ fs::path fit_file(const LocalModel& model, const std::string& runtime, const Mem
     if (model.transformers || runtime.empty() || (!cpu && (!memory.gpu || memory.ambiguous || !memory.usable()))) return {};
     try {
         json key = {1, cpu ? "CPU" : memory.device, cpu ? 0. : memory.total_bytes, plan.layers, plan.kv, kGpuMicrobatch};
+        if (!cpu && plan.experts_out > 0) key.push_back({"experts out", plan.experts_out});
+        if (!cpu && plan.predicts) key.push_back("predicts");
         // Two cards can have one name: which of them it was matters then.
         if (!cpu && memory.cards.size() > 1) key.push_back(memory.devices);
         auto files = gguf_parts(model.path);
@@ -639,7 +672,7 @@ double weights_at(const MemoryProfile& profile, const MemoryReading& memory) {
     if (!profile.tensors) return profile.weight_bytes;
     if (profile.on_processor || (memory.usable() && !memory.gpu)) return profile.tensors->all();
     // The tables llama.cpp keeps in system memory take nothing from a card with its own.
-    return profile.tensors->chip(profile.plan.layers, profile.blocks) + (memory.shared ? profile.tensors->host : 0);
+    return profile.tensors->chip(profile.plan.layers, profile.blocks, profile.plan.experts_out) + (memory.shared ? profile.tensors->host : 0);
 }
 
 FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, int context) {
@@ -648,13 +681,15 @@ FitAssessment assess(const MemoryProfile& profile, const MemoryReading& memory, 
     out.tokens = profile.context_declared ? std::min(context, profile.max_context) : context;
     const double weights = weights_at(profile, memory);
     out.weight_gib = weights / kGiB;
-    // What llama.cpp itself works out replaces the estimate; the image reader is loaded beside it.
+    // What llama.cpp itself works out replaces the estimate; the image reader is loaded beside it, and the prediction
+    // layers, which it can't be asked about.
     const std::optional<double> exact = profile.exact ? profile.exact->bytes(profile.plan, profile.on_processor, out.tokens, profile.blocks, memory.shared, profile.tensors ? &*profile.tensors : nullptr) : std::nullopt;
     if (profile.estimated() || exact) {
         const double cache = profile.kv_bytes_per_token * out.tokens;
         const double work = profile.workspace_bytes + profile.workspace_per_token * out.tokens;
-        out.low_gib = exact ? (*exact + profile.projector_bytes) / kGiB : (weights + cache + work) / kGiB;
-        out.high_gib = exact ? out.low_gib : (weights * (profile.tensors && !profile.tensors->even ? 1.02 : 1.12) + cache * 1.15 + work * 1.5) / kGiB;
+        const double guessing = profile.prediction_bytes(out.tokens, exact.has_value());
+        out.low_gib = exact ? (*exact + guessing + profile.projector_bytes) / kGiB : (weights + cache + work + guessing) / kGiB;
+        out.high_gib = exact ? out.low_gib : (weights * (profile.tensors && !profile.tensors->even ? 1.02 : 1.12) + cache * 1.15 + work * 1.5 + guessing) / kGiB;
         if (auto found = profile.observations.find(out.tokens); found != profile.observations.end()) {
             std::vector<double> valid;
             for (double value : found->second)

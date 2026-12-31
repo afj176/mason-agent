@@ -21,16 +21,16 @@ static void saved_prompts_amount(const Sandbox& box) {
     const auto times = [](const std::string& server) { return static_cast<int>(split(trim(read_file(server + ".asked")), '\n', false).size()); };
     const std::string current = engine("current", "-cram, --cache-ram N   set the maximum cache size in MiB"), old = engine("old", "-c, --ctx-size N   size of the prompt context");
     CHECK(saved_prompts::room(old, 64 * kGiB) == 8 * kGiB);  // one that wasn't asked yet counts as having it
-    CHECK(saved_prompts::limited(current) && saved_prompts::limited(current) && times(current) == 1);
-    CHECK(!saved_prompts::limited(old) && saved_prompts::room(old, 64 * kGiB) == 0 && saved_prompts::room(current, 64 * kGiB) == 8 * kGiB);
-    CHECK(!saved_prompts::limited((box.base / "none").string()) && !saved_prompts::limited("") && saved_prompts::room("", 64 * kGiB) == 8 * kGiB);
+    CHECK(saved_prompts::limited(engine_options::ask(current)) && saved_prompts::limited(engine_options::ask(current)) && times(current) == 1);
+    CHECK(!saved_prompts::limited(engine_options::ask(old)) && saved_prompts::room(old, 64 * kGiB) == 0 && saved_prompts::room(current, 64 * kGiB) == 8 * kGiB);
+    CHECK(!saved_prompts::limited(engine_options::ask((box.base / "none").string())) && !saved_prompts::limited(engine_options::ask("")) && saved_prompts::room("", 64 * kGiB) == 8 * kGiB);
     // An amount the user set is left alone, and is the room they get.
     setenv(kPromptsVariable, "512", 1);
-    CHECK(!saved_prompts::limited(current) && saved_prompts::room(current, 64 * kGiB) == 0.5 * kGiB);
+    CHECK(!saved_prompts::limited(engine_options::ask(current)) && saved_prompts::room(current, 64 * kGiB) == 0.5 * kGiB);
     setenv(kPromptsVariable, "0", 1);
     CHECK(saved_prompts::room(current, 64 * kGiB) == 0);
     setenv(kPromptsVariable, "-1", 1);
-    CHECK(!saved_prompts::limited(current) && saved_prompts::room(current, 64 * kGiB) == 8 * kGiB);
+    CHECK(!saved_prompts::limited(engine_options::ask(current)) && saved_prompts::room(current, 64 * kGiB) == 8 * kGiB);
     setenv(kPromptsVariable, "999999999", 1);
     CHECK(saved_prompts::room(current, 64 * kGiB) == 64 * kGiB);
     unsetenv(kPromptsVariable);

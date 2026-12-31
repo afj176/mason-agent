@@ -157,6 +157,7 @@ public struct HubFile: Equatable {
         other.hostBytes = host
         other.tiedBytes = profile.tiedBytes * share
         other.layerBytes = profile.layerBytes.map { $0 * share }
+        other.prediction?.weightBytes *= share
         // The same numbers in fewer or more bits.
         other.layerBits = profile.layerBits * share
         return other

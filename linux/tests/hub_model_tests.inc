@@ -116,7 +116,7 @@ static void test_tensor_estimate() {
     CHECK(moved.cpu && !moved.too_big && std::abs(moved.moved_gib - 13) < 0.01 && moved.over_gib == moved.moved_gib);
     CHECK(none_fits.cpu && std::abs(none_fits.moved_gib - 13) < 0.01);
     CHECK(tight.cpu && tight.too_big);
-    CHECK(!part_of_it.cpu && !part_of_it.too_big && part_of_it.moved_gib < 5 && part_of_it.split_layers >= 1);
+    CHECK(!part_of_it.cpu && !part_of_it.too_big && part_of_it.moved_gib < 5 && part_of_it.part);
     CHECK(no_room.too_big);
     // What it says it needs is all of it, where it goes: 8 GB and the tables beside the card or on the processor.
     for (const sizes::Placement* one : {&moved, &none_fits, &tight, &part_of_it, &no_room}) CHECK(std::abs(one->needs_gib - 13) < 0.01);

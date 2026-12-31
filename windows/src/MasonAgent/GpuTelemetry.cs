@@ -35,6 +35,8 @@ public sealed record GpuSample(DateTimeOffset At, GpuReading[] Adapters, GpuComp
     /// <summary>What the prompts a llama.cpp model keeps may take of system memory (<see cref="SavedPrompts"/>). It is free for a
     /// model; the size Mason suggests leaves it when it can.</summary>
     public double PromptsGiB { get; init; }
+    /// <summary>What the engine can be told at a start; one that wasn't asked yet counts as a current one.</summary>
+    public EngineOptions Options { get; init; } = EngineOptions.Current;
 }
 
 /// <summary>Read-only NVIDIA telemetry. Never loads weights or changes driver configuration.</summary>

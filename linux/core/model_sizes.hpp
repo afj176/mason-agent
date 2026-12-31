@@ -3,6 +3,9 @@
 // sizes: the sizes come from the model (ladder_steps and context_label in model_memory), the coding floor is measured,
 // and the best fit has no ceiling of its own.
 #pragma once
+#include <functional>
+#include <optional>
+
 #include "abilities.hpp"
 #include "model_memory.hpp"
 
@@ -112,8 +115,8 @@ struct Placement {
     double over_gib = 0;
     /// What "Put N GB in system memory" moves, and what the answer in force moves.
     double split_gib = 0, moved_gib = 0;
-    /// The layers that stay on the card under "Put N GB in system memory"; 0 when none fits.
-    int split_layers = 0;
+    /// What stays on the card under "Put N GB in system memory"; nothing when no part of it fits.
+    std::optional<CachePlan> part;
     /// "q8_0" or "q4_0" when packing makes the size fit, else empty: the second answer is offered only then.
     std::string pack_kv;
 };
@@ -121,8 +124,13 @@ struct Placement {
 MemoryProfile on_processor(MemoryProfile profile);
 /// The model's profile under a cache and layer choice, with the starts Mason saw at it.
 using Under = std::function<MemoryProfile(const CachePlan&)>;
-/// The one rule for placement. A size that sits wholly goes wholly on the graphics card. One that doesn't keeps the
-/// most layers on the card that fit (by the partial-offload estimate) and puts the rest in system memory, or packs
+/// The plan with the model's own prediction layers guessing ahead, when there is room for them beside the model
+/// (docs/design/faster-replies.md §2). A model wholly on the chip, or on the processor, needs the reserve free as well: it
+/// does without them before it gives anything else up.
+CachePlan predicting(CachePlan plan, bool cpu, int context, const Under& under, const MemoryReading& memory);
+/// The one rule for placement. A size that sits wholly goes wholly on the graphics card. One that doesn't keeps what fits
+/// on the card and puts the rest in system memory: every layer without the experts of the first ones, as few as it takes,
+/// else the most whole layers. Either leaves room for the model's own prediction layers first. Or it packs
 /// the conversation (q8_0, then q4_0) when that is the answer and makes it fit. Too big is judged against system memory
 /// once: with a card's own memory the overflow has to fit there, with shared memory the whole model does. `gguf`: the file can be split and packed.
 Placement place(int context, Answer answer, const Under& under, const MemoryReading& memory, const ModelRecord* record, bool gguf);

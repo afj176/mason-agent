@@ -1971,7 +1971,7 @@ final class CLI: ModelSelection {
             let suggested = ContextAdvice.recommend(profile, memory: memory, record: record)
             let size = context ?? saved?.context ?? suggested.context
             Term.line("  \(model.name)  \(size) tokens  \(processor || intel ? "CPU" : "Metal")")
-            let fit = ContextAdvice.assess(size, profile: profile, memory: memory, record: record)
+            let fit = ContextAdvice.assess(size, profile: profile.predicting(in: memory, context: size), memory: memory, record: record)
             let card = ModelMemory.card(fit, step: size, architecture: profile.architecture, cpu: processor, running: false)
             if !processor && !intel && !model.transformers {
                 Term.line("  " + plan.detail(profile))

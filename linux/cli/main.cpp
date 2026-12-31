@@ -3740,7 +3740,11 @@ private:
             choices.push_back("  " + size + " is too big for this computer's memory.");
         } else if (too_big) {
             choices.push_back("  " + size + " is " + gib_text(placed.over_gib) + " GB too big for " + (memory_.shared ? "your " + short_device_name(memory_.device) : "this card") + ".");
-            if (!placed.no_room) choices.push_back(placed.split_layers > 0 ? (memory_.shared ? "    Run " + gib_text(placed.split_gib) + " GB on the processor: --gpu-layers " : "    Put " + gib_text(placed.split_gib) + " GB in system memory: --gpu-layers ") + std::to_string(placed.split_layers) : "    Run it on the processor: cpu");
+            if (!placed.no_room) {
+                const std::string part = "    " + std::string(memory_.shared ? "Run " : "Put ") + gib_text(placed.split_gib) + (memory_.shared ? " GB on the processor" : " GB in system memory");
+                // Mason does that by itself; whole layers can also be asked for.
+                choices.push_back(!placed.part ? "    Run it on the processor: cpu" : placed.part->layers > 0 ? part + ": --gpu-layers " + std::to_string(placed.part->layers) : part);
+            }
             if (!placed.pack_kv.empty()) choices.push_back("    Pack the conversation tighter: --kv " + placed.pack_kv);
         } else if (placed.just) {
             choices.push_back("  " + size + " just fits.");

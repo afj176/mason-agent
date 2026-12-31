@@ -99,8 +99,11 @@ The estimate adds up the file's own list of tensors (section 6) instead of takin
   of it on the chip. That copy is counted.
 - **Layers are not all the same size.** With `-ngl N` the last N-1 layers and the output go to the chip, so a part of the
   model weighs what those layers weigh, for the estimate and for a figure from llama.cpp alike.
-- **Prediction layers are not loaded.** The last `nextn_predict_layers` blocks are for speculative decoding, which Mason
-  doesn't use. llama.cpp leaves their weights out, so they weigh nothing, though `-ngl` still counts them.
+- **Prediction layers count only when they are used.** The last `nextn_predict_layers` blocks predict tokens ahead. Without
+  them llama.cpp leaves their weights out, though `-ngl` still counts them. When Mason uses them, what they take is added,
+  to the estimate and to a figure from llama.cpp alike ([faster-replies.md](faster-replies.md), section 2).
+- **Experts** are part of their layer, and known apart from it: a model with experts is split by them
+  ([faster-replies.md](faster-replies.md), section 3).
 - **A looped model is never split.** One whose header has `loop.count` above 1 runs some of its layers several times.
   Splitting it makes the engine's working memory larger than the model (17 GB for Inkling 2 Mini), so it goes wholly on
   the chip, packed if that helps, or on the processor.
@@ -133,6 +136,9 @@ The estimate adds up the file's own list of tensors (section 6) instead of takin
 - "This card" is said only of a card with its own memory. Otherwise it is "your NAME".
 - Too big for the computer: two lines, "This computer has N GB free for a model" and "It is likely to fail or stop
   responding if you load it", and the button is **Load anyway**, not the accent one.
+
+A model that is split keeps as many whole layers on the chip as fit. One with experts, on a card with its own memory, keeps
+all layers there and moves the experts of as few layers as it takes ([faster-replies.md](faster-replies.md), section 3).
 
 A remembered size is placed again each time, so a model once put on the processor by mistake moves to the graphics chip.
 

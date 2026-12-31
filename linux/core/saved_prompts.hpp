@@ -12,9 +12,8 @@ int limit_mib(double memory_bytes);
 /// `left_bytes` isn't known.
 int amount_mib(double memory_bytes, const std::optional<double>& left_bytes);
 
-/// Whether a start says how much: not to a build that doesn't know the option, nor when the user set an amount. The build
-/// is asked once, from its own help; one that doesn't answer starts without it. Not for the main loop.
-bool limited(const std::string& server);
+/// Whether a start says how much: not to a build that doesn't know the option, nor when the user set an amount.
+bool limited(const EngineOptions& engine);
 /// What such a start gets, with what is free now beside the model's own share of the computer's memory (nothing: not known).
 std::vector<std::string> arguments(const std::optional<double>& share_bytes);
 

@@ -100,7 +100,7 @@ public sealed class ModelServing : IDisposable
             // Large batches read long prompts much faster; ModelMemory counts the bigger compute buffer.
             common.AddRange(ModelMemory.ChatBatchArguments(gpu)); // Thinking is always available: each message says how much to use (CodeThinking), so changing it never reloads.
             common.AddRange(new[] { "--reasoning", "auto" });
-            common.AddRange(new[] { "--spec-type", "none" });
+            common.AddRange(EngineOptions.Guessing(options.GuessAhead, options.Cache.Predicts));
             if(companion!=null)common.AddRange(new[] { "--mmproj", companion });
             return common.ToArray();
         }
@@ -134,11 +134,15 @@ public sealed class ModelServing : IDisposable
             var reader = ModelAdapters.UsesPython(model) ? null : Projector(model.Path);
             string Off(bool tooNew) => ModelLoadLog.ReaderOff(tooNew, GgufHeader.TryRead(reader!) is not { } read || (read.SeesImages ?? read.HearsAudio != true));
             if (reader != null && LlamaRuntime.Lacks(Store.Root, server).Contains(model.Path)) readerOff = Off(true);
+            // Guessing ahead only makes replies sooner, so a start that fails goes again without it before anything else changes.
+            bool conversation = true, unusable = false, layers = !ModelAdapters.UsesPython(model) && !LlamaRuntime.Unpredicted(Store.Root, server, model.Path);
             while (true)
             {
                 try
                 {
-                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path, replacing, reader != null && readerOff == null);
+                    var served = await StartCore(model, settings, gpu, scriptDirectory, cancel.Token, progress, options, Phase, path => log = path, replacing, reader != null && readerOff == null, conversation, layers);
+                    // Only now is it known that the prediction layers were the reason.
+                    if (unusable) LlamaRuntime.SaveUnpredicted(Store.Root, server, model.Path);
                     if (readerOff != null) served = Update(served with { ReaderNote = readerOff });
                     if (options != null && options.ContextTokens < asked)
                     {
@@ -153,6 +157,11 @@ public sealed class ModelServing : IDisposable
                     if (e.TooNew) LlamaRuntime.SaveLack(Store.Root, server, model.Path);
                     readerOff = Off(e.TooNew);
                     progress?.Invoke(readerOff);
+                }
+                catch (ModelGuessException e) when (e.Layers ? layers : conversation)
+                {
+                    if (!e.Layers) conversation = unusable = false;
+                    else { layers = false; unusable = !ModelLadder.OutOfMemory(e.Message); }
                 }
                 catch (ModelLoadException e) when (gpu && options != null && ModelLadder.OutOfMemory(e.Message) && ModelLadder.StepDown(options.ContextTokens) is int smaller)
                 {
@@ -170,7 +179,7 @@ public sealed class ModelServing : IDisposable
         finally { if (startCancel == cancel) startCancel = null; starting = null; StateChanged?.Invoke(); }
     }
 
-    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged, ServedModel? replacing, bool withReader)
+    async Task<ServedModel> StartCore(LocalModel model, ModelLibrarySettings settings, bool gpu, string scriptDirectory, CancellationToken ct, Action<string>? progress, ModelLaunchOptions? options, Action<ModelStartupPhase> phase, Action<string> logged, ServedModel? replacing, bool withReader, bool conversation, bool layers)
     {
         phase(ModelStartupPhase.Inspecting);
         options ??= new(); options.Validate();
@@ -184,8 +193,8 @@ public sealed class ModelServing : IDisposable
         if (!HasRuntime(model, settings))
             throw new ArgumentException(ModelAdapters.UsesPython(model) ? "Choose an existing Python executable in Setup." : "Choose an existing llama-server.exe in Setup.");
         bool python = ModelAdapters.UsesPython(model); GpuReading? chip = null; GpuSample? place = null;
-        // The engine is asked about it beside the other questions, so it takes no time of its own.
-        var limited = python ? Task.FromResult(false) : SavedPrompts.Limited(runtime, ct);
+        // The engine is asked what it knows beside the other questions, so it takes no time of its own.
+        var asking = python ? Task.FromResult(EngineOptions.None) : EngineOptions.Ask(runtime, ct);
         // Every load path comes through here, so the architecture check here covers them all.
         await CheckArchitecture(model, runtime, ct);
         // The device is settled before anything is stopped: the one the caller placed it on, or the best there is.
@@ -224,7 +233,6 @@ public sealed class ModelServing : IDisposable
         ModelLog.Prune(Path.Combine(Store.Root, "model-servers"), ModelLog.Kept - 1);
         var folder = Path.Combine(Store.Root, "model-servers", id.ToString("N"));
         Directory.CreateDirectory(folder); var log = Path.Combine(folder, "runtime.log"); logged(log);
-        var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options,withReader);
         // GGUF models run inside Mason unless the setting is off or this build cannot be embedded now.
         string? processReason = null;
         bool embed = !python && settings.EmbedGguf;
@@ -241,13 +249,25 @@ public sealed class ModelServing : IDisposable
         var beforeReading = gpu ? GpuMiB(chip, python, ct) : Task.FromResult<(double? Used, double? Free, string Device)>((null,null,"CPU"));
         var cudaLibraries = !gpu || python ? null : embed ? CheckEmbedded(runtime, settings.Python, options.Device, progress) : EngineDevices.Libraries(runtime);
         var before = await beforeReading;
-        if (await limited)
+        var engine = await asking;
+        // Where the driver measures the card, what it says now counts.
+        if (place != null) place = place with { At = DateTimeOffset.Now, Options = engine, Adapters = [place.Adapters[0] is { Shared: false } card && before.Used != null ? card with { FreeMiB = before.Free } : place.Adapters[0]] };
+        if (!python)
         {
-            // Where the driver measures the card, what it says now counts.
-            if (place != null) place = place with { At = DateTimeOffset.Now, Adapters = [place.Adapters[0] is { Shared: false } card && before.Used != null ? card with { FreeMiB = before.Free } : place.Adapters[0]] };
-            var exact = ModelNeeds.For(Store.Root, model.Path, runtime, options.Device);
-            argv = [.. argv, .. SavedPrompts.Arguments(ModelsCard.SystemShare(metadata with { Exact = exact }, new(options.ContextTokens, gpu, options.Cache), place))];
+            var (total, free) = SystemMemory.Read();
+            metadata = metadata with { Exact = ModelNeeds.For(Store.Root, model.Path, runtime, options.Device) };
+            var cache = options.Cache;
+            // It was placed before this build was asked, and it can't leave only experts out: whole layers then.
+            if (cache.ExpertsOut > 0 && !engine.ExpertsOut)
+                cache = ModelsCard.Place(metadata, place, options.ContextTokens, systemFreeGiB: place?.SystemFreeGiB).Setup is { Gpu: true, Cache: { } other } ? other : new("f16", 1);
+            // The room there is now says whether the model's own prediction layers are used, whoever placed the model.
+            var setup = new LaunchPreset(options.ContextTokens, gpu, cache);
+            setup = ModelsCard.Predicting(metadata, setup, gpu ? place : new(DateTimeOffset.Now, [], [], null, null) { Options = engine, SystemTotalGiB = total, SystemFreeGiB = free });
+            if (!layers) setup = setup with { Cache = setup.Cache! with { Predicts = false } };
+            options = options with { Cache = setup.Cache!, GuessAhead = conversation && engine.GuessAhead };
         }
+        var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options,withReader);
+        if (SavedPrompts.Limited(engine)) argv = [.. argv, .. SavedPrompts.Arguments(ModelsCard.SystemShare(metadata, new(options.ContextTokens, gpu, options.Cache), place))];
         File.WriteAllText(Path.Combine(folder,"launch.json"),System.Text.Json.JsonSerializer.Serialize(new { Runtime=runtime, Host=embed?"embedded":"process", ProcessReason=processReason, Arguments=argv, CudaLibraries=cudaLibraries, Python=settings.Python, SettingsRead=SettingsReadDiagnostics(), AppVersion=typeof(ModelServing).Assembly.GetName().Version?.ToString() },new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         ct.ThrowIfCancellationRequested();
         phase(ModelStartupPhase.Loading);
@@ -288,7 +308,11 @@ public sealed class ModelServing : IDisposable
             double? usedAfter = afterSample.Device == before.Device ? afterSample.Used : null;
             double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
             if (!string.IsNullOrEmpty(before.Device))
+            {
                 FitHistory.Open(Store.Root, model, runtime, before.Device, gpu ? options.Cache : new())?.Save(recordContext, memory);
+                // It fits without its prediction layers too, which is what a size is judged by.
+                if (gpu && options.Cache.Predicts) FitHistory.Open(Store.Root, model, runtime, before.Device, options.Cache with { Predicts = false })?.Save(recordContext, null);
+            }
             Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", withReader || Projector(model.Path) == null ? memory : null); // what it took without its reader isn't what it takes
             Mason.Code.ModelRecords.SaveLaunch(Store.Root, profileId, model.Path);
             await declaring;
@@ -297,6 +321,9 @@ public sealed class ModelServing : IDisposable
         catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();string slow=$"Loading took longer than {ModelLadder.LoadLimit(model.Bytes).TotalMinutes:0} minutes. Try a smaller model or a shorter context.";Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,slow);throw new ModelLoadException(slow,log);}
         catch (OperationCanceledException) { owner.Dispose(); throw; }
         catch (ModelReaderException) { owner.Dispose(); throw; }   // it starts again without the reader
+        // Nothing is known to be wrong but the guessing: that goes first, and the try is not held against the model.
+        catch (ModelLoadException e) when (e.Architecture == null && ModelCompatibility.UnknownArchitecture(Tail(log)) == null && (options.Cache.Predicts || options.GuessAhead && !ModelLadder.OutOfMemory(e.Message)))
+        { owner.Dispose(); throw new ModelGuessException(options.Cache.Predicts, e.Message); }
         catch (ModelLoadException e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
         catch (Exception e) { owner.Dispose(); Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
     }

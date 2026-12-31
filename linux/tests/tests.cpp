@@ -5191,6 +5191,11 @@ if '--list-devices' in args:
     if 'MASON_FAKE_DEVICES' not in os.environ: sys.exit(1)
     print('Available devices:\n' + os.environ['MASON_FAKE_DEVICES'], flush=True); sys.exit(0)
 if '--help' in args: print(os.environ.get('MASON_FAKE_HELP', '-h')); sys.exit(0)
+if 'MASON_FAKE_TRIES' in os.environ:
+    open(os.environ['MASON_FAKE_TRIES'], 'a').write(' '.join(args[1:]) + '\n')
+    name = os.path.basename(args[args.index('-m') + 1]); kinds = args[args.index('--spec-type') + 1] if '--spec-type' in args else ''
+    if 'refuses-start' in name or 'refuses-guess' in name and kinds or '-layers' in name and 'draft-mtp' in kinds:
+        print('ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory' if 'memory' in name else 'E srv load_model: failed to create MTP context', flush=True); sys.exit(1)
 if 'MASON_FAKE_ARGS' in os.environ: open(os.environ['MASON_FAKE_ARGS'], 'w').write(' '.join(args[1:]))
 port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
 mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
@@ -10593,6 +10598,7 @@ static void test_small_model_harness() {
 #include "written_value_tests.inc"
 #include "parameter_end_tests.inc"
 #include "repeating_reply_tests.inc"
+#include "faster_reply_tests.inc"
 #include "deep_json_tests.inc"
 #include "hook_limit_tests.inc"
 #include "silent_server_tests.inc"
@@ -10681,6 +10687,8 @@ int main(int argc, char** argv) {
         {"design live: a file that can't be read", test_design_live_unreadable},
         {"downloads that break", test_downloads_that_break},
         {"saved prompts", test_saved_prompts},
+        {"faster replies: what a build can be told", test_faster_replies_words}, {"faster replies: files", test_faster_replies_files},
+        {"faster replies: where a model goes", test_faster_replies_places}, {"faster replies: starts", test_faster_replies_starts},
         {"replaced llama.cpp builds", test_replaced_builds},
         {"model server keys", test_server_keys},
         {"MCP servers: programs", test_mcp_programs}, {"MCP servers: conversation", test_mcp_conversation}, {"MCP servers: over HTTP", test_mcp_over_http}, {"MCP servers: import", test_mcp_import},

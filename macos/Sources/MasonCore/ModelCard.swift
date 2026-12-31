@@ -72,20 +72,23 @@ public struct CardMemory: Equatable {
     /// What the prompts a model's server keeps may take of all the memory (SavedPrompts). It is free for a model; the size
     /// Mason suggests leaves it when it can.
     public var prompts: Int64
-    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse], processor: Bool = false, systemOthers: Int64? = nil, prompts: Int64 = 0) {
+    /// The engine can use a model's own prediction layers.
+    public var predicts: Bool
+    public init(ceiling: Int64, physical: Int64, others: Int64, loaded: [LoadedUse], processor: Bool = false, systemOthers: Int64? = nil, prompts: Int64 = 0, predicts: Bool = true) {
         self.ceiling = ceiling; self.physical = physical; self.others = others; self.loaded = loaded
         self.processor = processor; self.systemOthers = systemOthers ?? others; self.prompts = prompts
+        self.predicts = predicts
     }
 
     /// Other apps hold what is neither available now nor taken by the models Mason loaded.
     public static func now(loaded: [LoadedUse], mac: MacMemory = MacMemory.read(), prompts: Int64? = nil) -> CardMemory {
-        let held = loaded.reduce(Int64(0)) { $0 + $1.bytes }
+        let held = loaded.reduce(Int64(0)) { $0 + $1.bytes }, runtime = LlamaRuntime.find()
         return CardMemory(ceiling: mac.ceiling, physical: mac.physical, others: max(0, mac.ceiling - mac.free - held), loaded: loaded,
-                          processor: mac.processor, systemOthers: max(0, mac.physical - mac.systemFree - held), prompts: prompts ?? SavedPrompts.room(mac.physical))
+                          processor: mac.processor, systemOthers: max(0, mac.physical - mac.systemFree - held), prompts: prompts ?? SavedPrompts.room(mac.physical, runtime: runtime), predicts: EngineOptions.of(runtime).predicts)
     }
 
     /// The same memory as the processor sees it, which Metal's limit doesn't hold back.
-    public var system: CardMemory { CardMemory(ceiling: physical, physical: physical, others: systemOthers, loaded: loaded, processor: true, prompts: prompts) }
+    public var system: CardMemory { CardMemory(ceiling: physical, physical: physical, others: systemOthers, loaded: loaded, processor: true, prompts: prompts, predicts: predicts) }
 
     /// What is left for a model when the loaded ones at `paths` stop first.
     public func free(stopping paths: [String]) -> Int64 {
@@ -96,7 +99,7 @@ public struct CardMemory: Equatable {
         let left = free(stopping: paths), all = system.free(stopping: paths)
         let roomy = max(0, min(left, all - prompts))
         return MemoryReading(freeBytes: Double(left), totalBytes: Double(physical), label: processor ? MemoryReading.system : MemoryReading.shared,
-                             ceilingBytes: Double(ceiling), processor: processor, promptBytes: Double(left - roomy))
+                             ceilingBytes: Double(ceiling), processor: processor, promptBytes: Double(left - roomy), predicts: predicts)
     }
 }
 
@@ -355,10 +358,12 @@ public struct ModelCard: Equatable {
     func need(_ context: Int, kv: String = CachePlan().kv) -> Int64? {
         ModelMemory.assess(plan(kv), memory: nil, context: context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
-    /// What the model takes: measured while it runs as the card says, estimated otherwise.
+    /// What the model takes: measured while it runs as the card says, estimated otherwise, with its own prediction layers
+    /// when they will be used.
     var taken: Int64? {
         if let running, running == setup, let use = memory.loaded.first(where: { $0.path == path }) { return use.bytes }
-        return ModelMemory.assess(viewProfile, memory: nil, context: setup.context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
+        let profile = viewProfile.predicting(in: viewMemory.reading(stopping: stopping), context: setup.context)
+        return ModelMemory.assess(profile, memory: nil, context: setup.context).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
     }
 
     // MARK: sizes

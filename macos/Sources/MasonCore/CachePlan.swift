@@ -14,6 +14,7 @@ public struct CachePlan: Equatable, Codable, Sendable {
         p.scoped = true
         let scale = kv == "q8_0" ? 34.0 / 64 : kv == "q4_0" ? 18.0 / 64 : 1
         p.kvBytesPerToken *= scale
+        p.prediction?.kvBytesPerToken *= scale
         p.workspaceBytes += p.windowBytes * (scale - 1)
         // The engine's figures are for a model wholly on the graphics; a number of layers placed by hand has none.
         p.needName = layers > 0 ? "" : kv

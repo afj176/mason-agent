@@ -512,6 +512,8 @@ public enum Projector {
 public final class ModelServer {
     public private(set) var cache = CachePlan()
     public private(set) var cpuOnly = false
+    /// Its own prediction layers guess ahead (docs/design/faster-replies.md §2).
+    public private(set) var predicts = false
     /// The memory it took once it had loaded, when that could be read.
     public private(set) var measuredBytes: Int64?
     public let model: LocalModel
@@ -628,6 +630,8 @@ public final class ModelServer {
     /// Thinking is always available: each session says with its requests how much it wants (ThinkingLevel).
     public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, cache requested: CachePlan = CachePlan(), stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
+        // The engine is asked what it knows beside the other questions, so it takes no time of its own.
+        async let asked = EngineOptions.ask(model.transformers ? "" : runtime)
         let key = ModelRecords.key(file: model.path)
         var size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         // On an Intel Mac every model runs on the processor, which keeps the conversation at full accuracy. Nobody placed
@@ -642,10 +646,22 @@ public final class ModelServer {
         let reader = !model.transformers && model.role == .vision ? model.projector : nil
         func off(_ tooNew: Bool) -> String { ReaderWords.off(tooNew: tooNew, sees: reader.map(ModelMemory.companion)?.vision ?? true) }
         var readerNote = reader != nil && RuntimeCheck.lacks(runtime: runtime).contains(model.path) ? off(true) : nil
+        // Guessing ahead only makes replies sooner, so a start that fails goes again without it before anything else changes.
+        let engine = await asked
+        var conversation = engine.guessAhead, unusable = false, ahead = engine.predicts && !RuntimeCheck.unpredicted(runtime: runtime).contains(model.path)
         while true {
+            var predicts = false, more: [String] = []
+            if !model.transformers {
+                let profile = planned(model, runtime: runtime, tokens: size, processor: cpuOnly || processor, cache: cache, reader: reader != nil && readerNote == nil, ahead: ahead)
+                predicts = profile.predicts
+                more = EngineOptions.guessing(conversation: conversation, layers: predicts)
+                if SavedPrompts.limited(engine) { more += SavedPrompts.arguments(beside: needed(profile, tokens: size)) }
+            }
             do {
-                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, reader: readerNote == nil ? reader : nil, stage: stage, progress: progress)
-                server.cache = cache; server.cpuOnly = cpuOnly; server.readerNote = readerNote
+                let server = try await startServer(model, runtime: runtime, context: model.transformers ? context : size, cpuOnly: cpuOnly, cache: cache, reader: readerNote == nil ? reader : nil, more: more, stage: stage, progress: progress)
+                server.cache = cache; server.cpuOnly = cpuOnly; server.readerNote = readerNote; server.predicts = predicts
+                // Only now is it known that the prediction layers were the reason.
+                if unusable { RuntimeCheck.saveUnpredicted(model.path, runtime: runtime) }
                 // It has answered, so the builds this one replaces can go (docs/design/review-fixes.md §21).
                 if !model.transformers { Task.detached(priority: .background) { LlamaBuilds.pruneOlder(than: runtime) } }
                 // Every start goes on the model's record, and what the server declares about the model is read once now.
@@ -653,7 +669,8 @@ public final class ModelServer {
                 // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
                 let measured = measuredGiB(pidFile: server.pidFile, measure: measureBytes)
                 server.measuredBytes = measured.map { Int64(bounded: $0 * ModelMemory.gib) }
-                FitObservation.save(history, tokens: server.context, gib: measured)
+                // A size is judged by what the model takes without its prediction layers.
+                FitObservation.save(history, tokens: server.context, gib: predicts ? nil : measured)
                 ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: readerNote == nil ? measured : nil)  // what it took without its reader isn't what it takes
                 if var declared = await ModelAbilities.fromServer(server.endpoint) {
                     // Where the server doesn't say whether the model thinks, its file does.
@@ -669,9 +686,15 @@ public final class ModelServer {
                 readerNote = off(failed.tooNew)
                 progress(readerNote!)
             } catch {
-                ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
+                let reason = (error as? LoadFailed)?.reason ?? error, memory = ContextStart.outOfMemory(reason)
+                // Nothing is known to be wrong but the guessing: that goes first, and the try is not held against the model.
+                if error is LoadFailed, predicts || (conversation && !memory) {
+                    if predicts { ahead = false; unusable = !memory } else { conversation = false; unusable = false }
+                    continue
+                }
+                ModelRecords.recordStart(key: key, name: model.name, context: size, error: (reason as? MasonError)?.description ?? reason.localizedDescription)
                 // Out of memory at this size: the failure is recorded, and the start goes again at half the size, down to the coding floor.
-                guard !model.transformers, ContextStart.outOfMemory(error), let smaller = ContextStart.smaller(than: size) else { throw error }
+                guard !model.transformers, memory, let smaller = ContextStart.smaller(than: size) else { throw reason }
                 didNotFit = size
                 size = smaller
                 progress(ContextStart.retrying(smaller, failed: didNotFit!))
@@ -679,7 +702,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), reader: URL? = nil, stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, cache: CachePlan = CachePlan(), reader: URL? = nil, more: [String] = [], stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         if let incomplete = model.incomplete { throw MasonError(incomplete) }
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
@@ -689,8 +712,6 @@ public final class ModelServer {
             stage(.ready)
             return server
         }
-        // The engine is asked about it beside the other questions, so it takes no time of its own.
-        async let limited = SavedPrompts.limited(runtime)
         // A build that does not know the model's architecture is not started at all.
         try RuntimeGate.require(model, runtime: runtime)
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
@@ -712,11 +733,7 @@ public final class ModelServer {
         let processor = cpuOnly || MacMemory.read().processor
         // A started model with a companion file reads pictures or sound (run-fixes.md §4).
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime]
-        arguments += engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader)
-        if await limited {
-            let need = needed(model, runtime: runtime, tokens: tokens, processor: processor, cache: cache, reader: reader != nil)
-            arguments += SavedPrompts.arguments(beside: need)
-        }
+        arguments += engineArguments(model.path, port: port, alias: alias, tokens: tokens, processor: processor, cache: cache, projector: reader) + more
         process.arguments = arguments
         OwnPrograms.ready(process, from: await LoginPath.shared.readyEnvironment())
         // The watcher appends the server's output to the log itself.
@@ -750,23 +767,36 @@ public final class ModelServer {
                 if reader != nil, ReaderWords.failed(in: said) { throw ReaderFailed(tooNew: ReaderWords.unknown(in: said)) }
                 // The same need and the same free memory as the Models page shows.
                 let need = ModelMemory.assess(cache.configured(ModelMemory.read(model, runtime: runtime)), memory: nil, context: tokens).lowGiB.map { Int64(bounded: $0 * ModelMemory.gib) }
-                throw ModelReadiness.failure(log: said, managed: managed,
-                                             neededBytes: cpuOnly ? nil : need ?? MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
+                let reason = ModelReadiness.failure(log: said, managed: managed,
+                                                    neededBytes: cpuOnly ? nil : need ?? MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
+                if reason is RuntimeTooOld { throw reason }
+                throw LoadFailed(reason: reason)
             }
             if (error as? MasonError)?.description == ModelReadiness.timedOut { throw MasonError("\(model.name) did not get ready in \(Int(loadLimit(model.bytes) / 60)) minutes. Log: \(log.path)") }
-            throw error
+            throw LoadFailed(reason: error)
         }
         stage(.ready)
         return server
     }
 
-    /// All a start takes of this Mac's memory, as the Models page counts it. Of a file Mason can't estimate it is the rough
-    /// estimate from its size; nil when the file says nothing.
-    static func needed(_ model: LocalModel, runtime: String, tokens: Int, processor: Bool, cache: CachePlan, reader: Bool) -> Int64? {
+    /// What is free for a model now. A server that was told to stop holds its part only for a moment.
+    static func room(processor: Bool) -> MemoryReading {
+        let mac = MacMemory.read(), leaving = leavingBytes
+        let free = processor ? min(mac.physical, mac.systemFree + leaving) : min(mac.ceiling, mac.free + leaving)
+        return MemoryReading(freeBytes: Double(free), totalBytes: Double(mac.physical), label: processor ? MemoryReading.system : MemoryReading.shared, processor: processor)
+    }
+    /// The model as a start loads it: with its own prediction layers when there is room for them now, and the engine has no
+    /// trouble with them (`ahead`).
+    static func planned(_ model: LocalModel, runtime: String, tokens: Int, processor: Bool, cache: CachePlan, reader: Bool, ahead: Bool = false) -> ModelMemoryProfile {
         var profile = ModelMemory.read(model, runtime: runtime)
         if !reader { profile = profile.withoutProjector }
-        let seen = processor ? profile.onProcessor : cache.configured(profile)
-        if let low = ModelMemory.assess(seen, memory: nil, context: tokens).lowGiB { return Int64(bounded: low * ModelMemory.gib) }
+        profile = processor ? profile.onProcessor : cache.configured(profile)
+        return ahead ? profile.predicting(in: room(processor: processor), context: tokens) : profile
+    }
+    /// All a start takes of this Mac's memory, as the Models page counts it. Of a file Mason can't estimate it is the rough
+    /// estimate from its size; nil when the file says nothing.
+    static func needed(_ profile: ModelMemoryProfile, tokens: Int) -> Int64? {
+        if let low = ModelMemory.assess(profile, memory: nil, context: tokens).lowGiB { return Int64(bounded: low * ModelMemory.gib) }
         guard profile.weightBytes > 0 else { return nil }
         return PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)
     }

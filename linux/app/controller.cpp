@@ -2353,7 +2353,7 @@ void Controller::read_memory_now() {
             // While a model loads it fills the memory: the reading from before says what it will have.
             if (!starting_path.empty() && memory.usable()) return;
             const bool moved = now.device != memory.device || now.devices != memory.devices || now.engine != memory.engine || std::abs(now.total_bytes - memory.total_bytes) > 0.04 * kGiB ||
-                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB || now.prompt_bytes != memory.prompt_bytes;
+                               std::abs(now.system_free_bytes - memory.system_free_bytes) > 0.04 * kGiB || std::abs(now.free_bytes - memory.free_bytes) > 0.04 * kGiB || now.prompt_bytes != memory.prompt_bytes || now.options != memory.options;
             memory = now;
             if (moved) memory_changed.emit();
         }, false);
@@ -2780,7 +2780,7 @@ void Controller::start_model(const LocalModel& model, model_card::Settings setti
                 // A placement made by hand in the terminal stays one while it is loaded unchanged.
                 const auto before = preferences.setups.find(model.path);
                 const bool by_hand = before != preferences.setups.end() && before->second.by_hand && before->second.cpu == started->cpu_only && before->second.cache.kv == started->cache.kv &&
-                                     before->second.cache.layers == started->cache.layers;
+                                     before->second.cache.layers == started->cache.layers && before->second.cache.experts_out == started->cache.experts_out;
                 preferences.setups[model.path] = {started->context, started->cpu_only, started->cache, by_hand};
             }
             try {

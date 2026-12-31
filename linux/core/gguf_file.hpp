@@ -45,9 +45,14 @@ struct Tensors {
     double squeezed_numbers = 0, squeezed_bytes = 0;
     /// The bits for each number in the layers; 0 when nothing tells (docs/design/repeating-replies.md §2).
     double layer_bits() const { return squeezed_numbers > 0 ? squeezed_bytes * 8 / squeezed_numbers : 0; }
+    /// What the experts of each layer weigh, which `layers` counts too.
+    std::vector<double> experts;
+    /// It holds layers that guess the next tokens.
+    bool predicts = false;
     /// The bytes on the graphics chip. `-ngl N` puts the output and the last N-1 of the model's `blocks` layers there;
-    /// -1 is all of them. A file with no output table of its own has a copy of token_embd there.
-    double chip(int gpu_layers = -1, int blocks = 0) const;
+    /// -1 is all of them. `--n-cpu-moe N` leaves the experts of the first N layers out. A file with no output table of
+    /// its own has a copy of token_embd there.
+    double chip(int gpu_layers = -1, int blocks = 0, int experts_out = 0) const;
     /// Everything, as it is on the processor.
     double all() const;
     /// The same model in a build of another size. The tables in system memory don't grow with a larger build, so the

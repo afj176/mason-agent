@@ -112,7 +112,12 @@ public static class ModelsCard
         return new(Math.Max(1, context), setup.Gpu, cache) { ByHand = setup.ByHand };
     }
     /// <summary>Whether two setups load the same server.</summary>
-    public static bool Same(LaunchPreset a, LaunchPreset b) => a.Context == b.Context && a.Gpu == b.Gpu && (!a.Gpu || (a.Cache ?? new()) == (b.Cache ?? new()));
+    public static bool Same(LaunchPreset a, LaunchPreset b)
+    {
+        // Mason settles by itself, at every start, whether there is room for guessing ahead: that isn't another setup.
+        static CachePlan Chosen(LaunchPreset setup) => (setup.Cache ?? new()) with { Predicts = false };
+        return a.Context == b.Context && a.Gpu == b.Gpu && (!a.Gpu || Chosen(a) == Chosen(b));
+    }
 
     // ---- context sizes ---------------------------------------------------------------------------------------------
 
@@ -170,7 +175,7 @@ public static class ModelsCard
     public static ModelMemoryProfile? Tuned(ModelMemoryProfile? profile, LaunchPreset setup, FitHistory? history = null)
     {
         if (profile == null) return null;
-        if (!setup.Gpu) return profile with { History = null, OnProcessor = true, Plan = new() };
+        if (!setup.Gpu) return profile with { History = null, OnProcessor = true, Plan = new() { Predicts = setup.Cache?.Predicts == true } };
         return (setup.Cache ?? new()).Apply(profile) with { History = history };
     }
 
@@ -261,9 +266,9 @@ public static class ModelsCard
         return Chip(room) != null && !Place(profile, room, floor, FitChoice.SystemMemory, gguf, history).Setup.Gpu && !Place(profile, room, ModelLadder.Steps(profile)[0], FitChoice.SystemMemory, gguf, history).Setup.Gpu;
     }
     /// <summary>What a size needs in system memory when it runs on the processor.</summary>
-    static double? ProcessorNeed(ModelMemoryProfile? profile, int tokens)
+    static double? ProcessorNeed(ModelMemoryProfile? profile, int tokens, CachePlan? plan = null)
     {
-        var fit = ModelMemory.Assess(Tuned(profile, new(tokens, false, new())), null, tokens);
+        var fit = ModelMemory.Assess(Tuned(profile, new(tokens, false, plan)), null, tokens);
         return fit.LowGiB == null ? null : fit.Estimated ? fit.LowGiB : ModelsPage.CatalogNeed((long)profile!.WeightBytes, tokens);
     }
     static ContextTile ProcessorTile(ModelMemoryProfile? profile, GpuSample? room, int tokens, double? systemFreeGiB)
@@ -294,7 +299,7 @@ public static class ModelsCard
     public static bool? Past(ModelRecord? record, FitHistory? history, LaunchPreset setup, int tokens)
     {
         if (history?.Evidence(tokens).Length > 0) return true;
-        if (!setup.Gpu || setup.Cache is { Layers: > 0 } or { Kv: not "f16" } || record?.At(tokens) is not { } at) return null;
+        if (!setup.Gpu || setup.Cache is { Split: true } or { Kv: not "f16" } || record?.At(tokens) is not { } at) return null;
         // A measured start was on the graphics card; a failure counts only when it was for memory.
         return at.MemoryGiB != null ? true : at.Starts == 0 && at.StartFailures > 0 && ModelLadder.OutOfMemory(at.LastStartError) ? false : null;
     }
@@ -367,8 +372,41 @@ public static class ModelsCard
     /// <summary>Whether an amount is worth saying: it never reads "0.0 GB".</summary>
     public static bool Shown(double gib) => gib >= .05;
 
-    /// <summary>Places a size by itself. One that fits goes wholly on the graphics card. One that doesn't keeps as many
-    /// layers on the card as the partial-offload estimate says fit and puts the rest in system memory, or packs the
+    /// <summary>The setup with the model's own prediction layers guessing ahead, when there is room for them beside the model
+    /// (docs/design/faster-replies.md §2). A model wholly on the card, or on the processor, needs the reserve free as well:
+    /// it does without them before it gives anything else up.</summary>
+    public static LaunchPreset Predicting(ModelMemoryProfile? profile, LaunchPreset setup, GpuSample? room, double? systemFreeGiB = null)
+    {
+        var cache = (setup.Cache ?? new()) with { Predicts = false }; var plain = setup with { Cache = cache };
+        if (profile?.Prediction == null || room is not { Options.Predicts: true }) return plain;
+        var with = setup with { Cache = cache with { Predicts = true } };
+        if (!setup.Gpu)
+            return (systemFreeGiB ?? room.SystemFreeGiB) is { } free && ProcessorNeed(profile, setup.Context, with.Cache) is { } need && need + Math.Max(.5, (room.SystemTotalGiB ?? free) * .05) <= free ? with : plain;
+        try { return ModelMemory.Assess(with.Cache!.Apply(profile), room, setup.Context) is { Estimated: true, LowGiB: { } low, FreeGiB: { } left } fit && (cache.Split ? low <= left : fit.State == ModelFit.Fits) ? with : plain; }
+        catch (ArgumentException) { return plain; }
+    }
+    /// <summary>The part of a model that stays on the card when it doesn't fit whole: every layer without the experts of the first
+    /// ones, as few as it takes, or else as many whole layers as fit. Either leaves room for the model's own prediction
+    /// layers first, which make up for the little more that goes. Null when nothing of it fits.</summary>
+    static CachePlan? Split(ModelMemoryProfile profile, GpuSample? room, Func<CachePlan, bool> fits)
+    {
+        // More layers never need less, so the edge is found by halving.
+        int Least(int most, Func<int, bool> good) { int low = 1, high = most + 1; while (low < high) { int middle = (low + high) / 2; if (good(middle)) high = middle; else low = middle + 1; } return low; }
+        bool predicts = profile.Prediction != null && room?.Options.Predicts == true; bool[] ways = predicts ? [true, false] : [false];
+        // Several cards share the layers by themselves, and a chip in the computer's own memory gains no room by this.
+        if (room?.Options.ExpertsOut == true && Chip(room) is { Shared: false } chip && !chip.Device.Contains(',') && profile.ExpertBytes.Sum() > 0)
+            foreach (var ahead in ways)
+            {
+                int most = profile.Blocks - (ahead ? 0 : profile.Prediction?.Layers ?? 0), out_ = Least(most, n => fits(new() { ExpertsOut = n, Predicts = ahead }));
+                if (out_ <= most) return new() { ExpertsOut = out_, Predicts = ahead };
+            }
+        foreach (var ahead in ways)
+            if (Least(profile.Blocks - 1, gone => fits(new("f16", profile.Blocks - gone) { Predicts = ahead })) is var away && away < profile.Blocks) return new("f16", profile.Blocks - away) { Predicts = ahead };
+        return null;
+    }
+
+    /// <summary>Places a size by itself. One that fits goes wholly on the graphics card. One that doesn't keeps as much on
+    /// the card as <see cref="Split"/> says and puts the rest in system memory, or packs the
     /// conversation (q8_0, then q4_0) when <paramref name="choice"/> says so and packing makes it fit.
     /// <paramref name="room"/> is the reading from <see cref="Room"/>; <paramref name="history"/> the measured starts of
     /// the whole-card setup.</summary>
@@ -381,7 +419,7 @@ public static class ModelsCard
         {
             // The engine can use no graphics chip: the processor, whatever the size.
             if (ProcessorNeed(profile, tokens) is not { } all) return new(whole with { Gpu = false }, null, 0, null);
-            return new(whole with { Gpu = false }, null, all, null) { MoveGiB = all, TooBig = systemFreeGiB is { } left && all > left };
+            return new(Predicting(profile, whole with { Gpu = false }, room, systemFreeGiB), null, all, null) { MoveGiB = all, TooBig = systemFreeGiB is { } left && all > left };
         }
         var fit = ModelMemory.Assess(Tuned(profile, whole, history), room, tokens);
         if (profile == null || fit.LowGiB is not { } need || fit.FreeGiB is not { } free) return new(whole, null, 0, null);
@@ -390,37 +428,41 @@ public static class ModelsCard
         bool rough = Rough(profile, fit, tokens) is not null; if (rough) need = Rough(profile, fit, tokens)!.Value;
         double over = need - free;
         // The lower estimate fits (a size that just fits too): wholly on the card, no question.
-        if (over <= 0 || ran) return new(whole, Math.Min(0, over), 0, null);
+        if (over <= 0 || ran) return new(Predicting(profile, whole, room), Math.Min(0, over), 0, null);
         double? Need(CachePlan plan) { try { return ModelMemory.Assess(plan.Apply(profile), room, tokens).LowGiB; } catch (ArgumentException) { return null; } }
         string? pack = gguf && fit.Estimated ? CachePlan.Formats.Skip(1).FirstOrDefault(kv => Need(new(kv)) <= free) : null;
-        // In system memory: the most layers that fit stay on the card. A file Mason can't split stays whole and the
-        // driver moves what doesn't fit.
+        // In system memory: what fits stays on the card. A file Mason can't split stays whole and the driver moves what
+        // doesn't fit.
         var system = new Placement(whole, over, over, pack) { MoveGiB = over };
         if (gguf && !rough && profile.Blocks > 1)
         {
             // Not even one layer fits beside what the card already holds: it runs on the processor.
             double all = ProcessorNeed(profile, tokens) ?? need;
-            system = new(whole with { Gpu = false }, over, all, pack) { MoveGiB = all };
-            for (int layers = profile.Blocks - 1; profile.Splits && layers >= 1; layers--)
-                if (Need(new("f16", layers)) is { } part && part <= free) { system = new(whole with { Cache = new("f16", layers) }, over, need - part, pack) { MoveGiB = need - part }; break; }
+            system = new(Predicting(profile, whole with { Gpu = false }, room, systemFreeGiB), over, all, pack) { MoveGiB = all };
+            if (profile.Splits && Split(profile, room, plan => Need(plan) <= free) is { } part)
+            {
+                // Without the prediction layers, which are no part of what the size needs, on both sides.
+                double moved = need - Need(part with { Predicts = false })!.Value;
+                system = new(whole with { Cache = part }, over, moved, pack) { MoveGiB = moved };
+            }
         }
         // System memory is checked too: when it can't take the overflow, packing is the only answer, if it helps. A shared
         // chip's memory is system memory, so there the whole model has to fit in it (and in what the BIOS set aside).
         // The tables that always stay in system memory need room beside the layers that go there.
         bool shared = Shared(room); double beside = system.Setup.Gpu ? system.MoveGiB + profile.HostWeightBytes / ModelsPage.GiB : system.MoveGiB;
         if (systemFreeGiB is { } spare && (shared ? need > spare + Chip(room)!.SetAsideMiB / 1024 : beside > spare))
-            return pack != null ? new(whole with { Cache = new(pack) }, over, 0, pack) { MoveGiB = system.MoveGiB, PackOnly = true } : system with { TooBig = true };
-        return choice == FitChoice.Pack && pack != null ? new(whole with { Cache = new(pack) }, over, 0, pack) { MoveGiB = system.MoveGiB } : system;
+            return pack != null ? new(Predicting(profile, whole with { Cache = new(pack) }, room), over, 0, pack) { MoveGiB = system.MoveGiB, PackOnly = true } : system with { TooBig = true };
+        return choice == FitChoice.Pack && pack != null ? new(Predicting(profile, whole with { Cache = new(pack) }, room), over, 0, pack) { MoveGiB = system.MoveGiB } : system;
     }
 
     /// <summary>What a setup that is loaded, or was placed by hand, puts in system memory: the layers kept off the card.</summary>
     public static double SystemGiB(ModelMemoryProfile? profile, LaunchPreset setup)
     {
-        if (profile == null || !setup.Gpu || setup.Cache is not { Layers: > 0 } cache) return 0;
+        if (profile == null || !setup.Gpu || setup.Cache is not { Split: true } cache) return 0;
         try
         {
-            var whole = ModelMemory.Assess((cache with { Layers = -1 }).Apply(profile), null, setup.Context).LowGiB;
-            var part = ModelMemory.Assess(cache.Apply(profile), null, setup.Context).LowGiB;
+            var plain = cache with { Predicts = false }; var whole = ModelMemory.Assess((plain with { Layers = -1, ExpertsOut = 0 }).Apply(profile), null, setup.Context).LowGiB;
+            var part = ModelMemory.Assess(plain.Apply(profile), null, setup.Context).LowGiB;
             return whole is { } w && part is { } p ? Math.Max(0, w - p) : 0;
         }
         catch (ArgumentException) { return 0; }
@@ -450,10 +492,10 @@ public static class ModelsCard
     public static SizeView View(ModelMemoryProfile? profile, GpuSample? room, LaunchPreset setup, FitHistory? history = null)
     {
         var fit = ModelMemory.Assess(Tuned(profile, setup, history), setup.Gpu ? room : null, setup.Context);
-        if (!setup.Gpu) return new(ProcessorNeed(profile, setup.Context) ?? fit.LowGiB, room?.SystemFreeGiB ?? 0, fit.LowGiB != null, 0, false) { WholeGiB = ProcessorNeed(profile, setup.Context) ?? fit.LowGiB };
+        if (!setup.Gpu) return new(ProcessorNeed(profile, setup.Context, setup.Cache) ?? fit.LowGiB, room?.SystemFreeGiB ?? 0, fit.LowGiB != null, 0, false) { WholeGiB = ProcessorNeed(profile, setup.Context, setup.Cache) ?? fit.LowGiB };
         bool known = fit.LowGiB != null && fit.FreeGiB != null && !Unasked(room);
-        double system = setup.Cache is { Layers: > 0 } ? SystemGiB(profile, setup) : known ? Math.Max(0, fit.LowGiB!.Value - fit.FreeGiB!.Value) : 0;
-        return new(fit.LowGiB, fit.FreeGiB ?? 0, known, system, !fit.Estimated) { WholeGiB = fit.LowGiB + (setup.Cache is { Layers: > 0 } ? system + (Shared(room) ? 0 : (profile?.HostWeightBytes ?? 0) / ModelsPage.GiB) : 0) };
+        double system = setup.Cache is { Split: true } ? SystemGiB(profile, setup) : known ? Math.Max(0, fit.LowGiB!.Value - fit.FreeGiB!.Value) : 0;
+        return new(fit.LowGiB, fit.FreeGiB ?? 0, known, system, !fit.Estimated) { WholeGiB = fit.LowGiB + (setup.Cache is { Split: true } ? system + (Shared(room) ? 0 : (profile?.HostWeightBytes ?? 0) / ModelsPage.GiB) : 0) };
     }
     /// <summary>For <see cref="MemoryLine"/>: all of a model whose parts share one memory, when part of it is off the chip; else 0.</summary>
     public static double InAll(SizeView view) => Shown(view.SystemGiB) ? view.WholeGiB ?? 0 : 0;

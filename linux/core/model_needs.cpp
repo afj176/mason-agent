@@ -82,7 +82,9 @@ std::optional<Need> setup_need(const Table& table, const CachePlan& plan, bool c
         if (moved) moved->model += std::exchange(moved->host, 0);
         return moved;
     }
-    if (const auto need = table.at(plan.kv, false, plan.layers, tokens)) return need;
+    if (plan.experts_out == 0) {
+        if (const auto need = table.at(plan.kv, false, plan.layers, tokens)) return need;
+    }
     auto need = table.at(plan.kv, false, -1, tokens);
     if (!need) {
         need = table.at("f16", false, -1, tokens);
@@ -95,6 +97,8 @@ std::optional<Need> setup_need(const Table& table, const CachePlan& plan, bool c
         need->model *= all > 0 ? tensors->chip(plan.layers, blocks) / all : share;
         need->context *= share;
     }
+    // Every layer is on the chip, and with it the conversation: only the experts of the first ones aren't.
+    if (const double all = tensors ? tensors->chip() : 0; need && plan.experts_out > 0 && all > 0) need->model *= tensors->chip(-1, blocks, plan.experts_out) / all;
     return need;
 }
 }  // namespace

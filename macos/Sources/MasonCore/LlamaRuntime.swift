@@ -361,6 +361,8 @@ public struct RuntimeTooOld: Error, LocalizedError, CustomStringConvertible {
 
 /// The picture reader (mmproj) beside a model didn't load; the model itself may. `tooNew`: this llama.cpp doesn't know it.
 struct ReaderFailed: Error { let tooNew: Bool }
+/// The server started and didn't get as far as answering, for a reason of its own.
+struct LoadFailed: Error { let reason: Error }
 
 /// What llama.cpp says about the reader beside a model, and what a model that started without it says.
 public enum ReaderWords {
@@ -422,6 +424,9 @@ public enum RuntimeCheck {
         /// The models a build (`lacksIn`, its path and time) turned out too old for, wholly or for their images.
         public var lacks: [String]?
         public var lacksIn: String?
+        /// The models whose own prediction layers a build (`unpredictedIn`) couldn't use.
+        public var unpredicted: [String]?
+        public var unpredictedIn: String?
         public init() {}
     }
 
@@ -445,6 +450,19 @@ public enum RuntimeCheck {
         var cache = load(home: home)
         cache.lacks = known + [model]; cache.lacksIn = stamp(runtime)
         cache.checkedAt = nil  // asked again now, for a build that is newer than the stable one
+        save(cache, home: home)
+    }
+
+    /// The models whose own prediction layers this build turned out not to be able to use (docs/design/faster-replies.md §4).
+    static func unpredicted(home: URL = DataHome.url, runtime: String) -> [String] {
+        let cache = load(home: home)
+        return cache.unpredictedIn == stamp(runtime) ? cache.unpredicted ?? [] : []
+    }
+    static func saveUnpredicted(_ model: String, home: URL = DataHome.url, runtime: String) {
+        let known = unpredicted(home: home, runtime: runtime)
+        guard !known.contains(model) else { return }
+        var cache = load(home: home)
+        cache.unpredicted = known + [model]; cache.unpredictedIn = stamp(runtime)
         save(cache, home: home)
     }
 
@@ -489,6 +507,7 @@ public enum RuntimeCheck {
         // A model found too new while GitHub was asked is not forgotten.
         let meanwhile = load(home: home)
         cache.lacks = meanwhile.lacks; cache.lacksIn = meanwhile.lacksIn
+        cache.unpredicted = meanwhile.unpredicted; cache.unpredictedIn = meanwhile.unpredictedIn
         save(cache, home: home)
         return cache
     }

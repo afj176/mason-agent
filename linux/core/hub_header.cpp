@@ -51,7 +51,11 @@ MemoryProfile scaled(MemoryProfile other, double from, const HubBuild& build, co
         other.weight_bytes = static_cast<double>(build.bytes);
         other.file_type = -1;
         const double before = other.tensors ? other.tensors->squeezed_bytes : 0;
-        if (other.tensors) other.tensors = other.tensors->resized(from, other.weight_bytes);
+        if (other.tensors) {
+            const double chip = other.tensors->chip();
+            other.tensors = other.tensors->resized(from, other.weight_bytes);
+            if (other.prediction && chip > 0) other.prediction->weight_bytes *= other.tensors->chip() / chip;
+        }
         // Another build has the same numbers in fewer or more bits.
         other.layer_bits *= before > 0 ? other.tensors->squeezed_bytes / before : other.weight_bytes / from;
     }
@@ -114,7 +118,7 @@ Header read(const HubRepository& repository, const HubBuild& build, const Cancel
     found.bytes = static_cast<double>(build.bytes);
     found.profile = header_profile(&*first, found.bytes);
     if (found.profile.architecture.empty()) throw Error("The header of this file could not be read.");
-    add_tensors(found.profile, *first, gguf::sum(tensors));
+    add_tensors(found.profile, gguf::sum(tensors));
     // The file says what the model can do, and the repository's entry what its card says.
     found.declared = abilities::from_profile(found.profile, found.profile.chat_template);
     const DeclaredAbilities entry = abilities::parse_hub(repository.entry);
