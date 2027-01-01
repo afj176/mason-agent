@@ -428,6 +428,7 @@ extension AppModel {
         do { try UpdateCheck.setEnabled(on, home: dataHome) } catch { notice = describe(error); return }
         refreshUpdateNotice()
         if on { startUpdateCheck() }
+        lookForNewer()
     }
 
     /// Settings, General: Install updates automatically.

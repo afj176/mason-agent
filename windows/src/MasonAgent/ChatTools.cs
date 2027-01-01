@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Mason.Code;
 
@@ -265,12 +266,12 @@ public static class ChatTools
                 output = (await client.PlanChat(profile, key, messages, limit, options, server, ct)).Output;
             }
             onRound();
-            AiChatResult? result = null; bool begun = false;
+            AiChatResult? result = null; bool begun = false; var thought = new StringBuilder();
             while (result == null)
             {
                 try
                 {
-                    result = await client.StreamChat(profile, key, messages, output, piece => { begun = true; onText(piece); }, ct, onReasoning == null ? null : piece => { begun = true; onReasoning(piece); }, options, server,
+                    result = await client.StreamChat(profile, key, messages, output, piece => { begun = true; onText(piece); }, ct, onReasoning == null && !server.KeepsThinking ? null : piece => { begun = true; thought.Append(piece); onReasoning?.Invoke(piece); }, options, server,
                         onToolName: onToolStarted == null ? null : name => { begun = true; onToolStarted(name); });
                 }
                 catch (Exception error) when (!begun && shorter != null && CodePromptRefusal.Of(error) is { } refusal)
@@ -295,7 +296,7 @@ public static class ChatTools
                 answer = CodeResultBudget.FitIn(call.Name, step.Failed ? "Failed" : "Completed", said, most);
             }
             onStep(step);
-            messages.Add(new("assistant", "") { ToolCalls = [call] });
+            messages.Add(new("assistant", "") { ToolCalls = [call], ReasoningContent = server.KeepsThinking && thought.Length > 0 ? thought.ToString() : null });
             messages.Add(new("tool", answer.Length == 0 ? "(empty)" : answer) { ToolCallId = call.Id });
         }
     }

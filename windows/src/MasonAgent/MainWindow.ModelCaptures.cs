@@ -32,7 +32,7 @@ public sealed partial class MainWindow
 
         void Scene(ServedModel[] loaded, Guid? used)
         {
-            openPreview = null; discoverAlone = false; discoverArriving = null; discoverOpening.Clear(); discoverFailed.Clear(); discoverMissing.Clear(); discoverSearch = null; discoverSearchProblem = ""; hubCard = null;
+            openPreview = null; newerPreview = null; discoverAlone = false; discoverArriving = null; discoverOpening.Clear(); discoverFailed.Clear(); discoverMissing.Clear(); discoverSearch = null; discoverSearchProblem = ""; hubCard = null;
             modelScan?.Cancel(); loadedPreview = loaded; libraryFiles = [.. files, reader]; setupDrafts.Clear(); cardPath = null; modelNote = null; filesFolder = null; filesFilter = ""; engineNote = "";
             downloadsPreview = null; engineWork = null; enginePart = null; serversFound = []; spacePreview = ((long)(27.5 * GiB), "C:"); llamaChecked = DateTimeOffset.Now; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null;
             librarySettings = librarySettings with { Locations = [new("models", added, true)], IncludeCommon = true, LlamaServer = StandInServer() };
@@ -196,6 +196,20 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-files-waiting", () => { Show([], null, ModelsView.Files); downloadsPreview = [Waiting()]; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-files-stopped", () => { Show([], null, ModelsView.Files); downloadsPreview = [Glimmer(9.6, "Needs attention") with { Detail = DownloadRetry.Stopped(new UnauthorizedAccessException()) }]; ModelsChanged?.Invoke(); }));
         extraCaptures.Add(("models-files", () => Show([], null, ModelsView.Files)));
+        // A newer version of a model that is here (docs/design/model-pages.md §7): offered, on its way, and waiting for the model to be unloaded.
+        void Newest2(ModelsView view, string state = "", string detail = "")
+        {
+            var home = Guid.NewGuid(); var here = coder with { Path = Path.Combine(folder, "mason-" + home.ToString("N"), Path.GetFileName(coder.Path)), Source = "maker/Qwen3-Coder-30B-GGUF" }; var build = new HubVariant("Qwen3-Coder-30B-Q4_K_M.gguf", "GGUF", [new("Qwen3-Coder-30B-Q4_K_M.gguf", (long)(18.3 * GiB), "", true)], "");
+            var need = needs.First(n => n.Model == coder); needs = [.. needs, (here, need.At16, need.Per16)]; var live = Served(here, 16384); Show([live], live, view); libraryFiles = [.. libraryFiles.Where(f => f != coder), here]; declarations[here.Path] = declarations[coder.Path];
+            newerPreview = m => state.Length == 0 && (m == here || m == ink) ? new("maker/Qwen3-Coder-30B-GGUF", build, (long)(6.8 * GiB), new ModelDownload { Id = home }) : null;
+            if (state.Length > 0) downloadsPreview = [new() { Repository = "maker/Qwen3-Coder-30B-GGUF", Variant = build.Name, Format = "GGUF", StorageRoot = folder, Home = home, Files = [new("a", (long)(6.8 * GiB), "", true)], State = state, Detail = detail, Received = (long)((detail.Length > 0 ? 6.8 : 3.1) * GiB), BytesPerSecond = 58e6, LastByteAt = DateTimeOffset.UtcNow }];
+            ModelsChanged?.Invoke();
+        }
+        extraCaptures.Add(("models-newer", () => Newest2(ModelsView.Card)));
+        extraCaptures.Add(("models-newer-coming", () => Newest2(ModelsView.Card, "Downloading")));
+        extraCaptures.Add(("models-newer-waiting", () => Newest2(ModelsView.Card, "Paused", ModelDownload.WaitsDetail)));
+        extraCaptures.Add(("models-files-newer", () => Newest2(ModelsView.Files)));
+        extraCaptures.Add(("models-files-newer-waiting", () => Newest2(ModelsView.Files, "Paused", ModelDownload.WaitsDetail)));
         extraCaptures.Add(("models-files-downloading", () =>
         {
             Show([], null, ModelsView.Files);

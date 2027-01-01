@@ -451,6 +451,7 @@ public sealed partial class MainWindow
         pick.Click += (_, _) => OpenPicker(pick); Accessible(pick, "Choose a model. " + name);
 
         var left = Down(6, told, pick, m.Format == "GGUF" ? BuildButton(m) : Txt(m.Format + " · " + ModelsPage.Size(m.OnDisk), 12, Ink.Muted, mono: true));
+        if (NewerLine(m) is { } newer) { newer.Margin = new Thickness(0, 3, 0, 0); left.Children.Add(newer); }
         var can = Across(16); can.Margin = new Thickness(0, 5, 0, 0);
         if (m.Launchable && Described(m) is { } about)
         {

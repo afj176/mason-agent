@@ -67,7 +67,7 @@ there is no one first.
   Until the list was read it is "2 builds are on this computer", and nothing for one. It takes the place of the line with the quant and the size.
 - It opens the same list with every build, and at the foot "Picking one doesn't stop the model that is running." (with none running
   "Picking one doesn't load it yet.") and **See it in Discover**.
-- Mason asks Hugging Face for the list when the button is pressed, never before. The repository is the one the file came
+- Mason asks Hugging Face for this list when the button is pressed. What it asks once a day is in section 7. The repository is the one the file came
   from; a file without one is looked for in the day's list, the search and the opened models by its name. Without a
   repository the list has the builds that are here, and the link is **Find it in Discover**.
 - **Picking a build that is here** puts it on the card. When another build of the same model is in use:
@@ -230,3 +230,55 @@ Builds
   searched today's list and all of Hugging Face." No answer: "Hugging Face didn't answer. There may be more than today's list has." / "/discover qwen3 tries again".
 - The full-screen browser has the same groups, rows, columns and words. It reads the memory again every four seconds, and `r` tries again. `/models builds
   [NUMBER]` lists the builds of the model in use, or of that one, and `/models` says "With nothing else open: 256K context" under the memory line when it differs.
+
+## 7. A newer version of a model that is here
+
+Makers replace their files: the same repository, the same file name, other contents. Unsloth's Dynamic 3.5 did that to half of the
+builds of a model, and in each of them only one of two parts changed. Mason tells, and gets only what changed.
+
+**Asking**
+
+- Once a day for each repository, while Models is open, four at a time. The request names the repository and nothing else: it goes without
+  the user's Hugging Face key. Only an answer that really came from Hugging Face counts, with every file in it: never a list Mason kept, and
+  never the builds as Discover shows them, which leave out files too small to be the model.
+- Not at all when **Check for updates** is off, and then nothing is shown either.
+- No answer is silent, and tried again after an hour. A repository that is gone or closed has no newer version.
+- What was read is kept in `model-updates.json` in the data folder, which the app and the terminal share:
+  `{"Version": 1, "Repositories": {"owner/name": {"Checked": …, "Files": [{"Path", "Size", "Hash", "Lfs"}]}}}`.
+
+**What counts as newer**
+
+- The very build that is here has a part with another size or hash now, or a file that was downloaded with it has changed. The same build that is split
+  another way counts. Another build, or a file that was added beside it, doesn't.
+- A file in the Hugging Face cache: its size differs, or the hash its name there stands for.
+- A model whose file can't be traced to a repository never has one. Neither has a model whose newer version is here already.
+
+**Words**
+
+| Where | Words |
+| --- | --- |
+| The card, a model's page, Files (under the name) | **Newer version available**, and **Update, 9.7 GB**: what has to be downloaded |
+| The same for a file of another program | **Get it, 20.6 GB**. The file that is here stays, the newer one is a model of its own. |
+| What the button does | "Only what changed is downloaded. It takes the place of the one you have." |
+| On its way | "Newer version: 3.1 of 9.7 GB · 2 min left" |
+| It stopped | "The newer version stopped downloading", with **See why** |
+| Windows, while the model is loaded | "Newer version downloaded. Mason puts it in place when you unload the model." |
+| macOS and Linux, after updating a model that is loaded | "The newer version is used the next time you load this model." |
+
+**Updating**
+
+1. The repository is read once more, so an answer from this morning can't start the wrong download.
+2. Only changed files are fetched, beside the ones that are here. Unchanged ones are checked against their hash; a damaged one is fetched too. The
+   progress counts only what is fetched.
+3. When everything is there and checked, the new files take the old ones' place together. Until then the model that is here stays whole and can be used.
+   When Mason was stopped halfway, macOS and Linux finish the change the next time, and Windows puts the old one back and can take it up again. A model never
+   has parts of both.
+4. The path stays, so settings, the context size and the connection stay too. Files the user put in the folder stay.
+
+- **Cancel** leaves the model that is here as it was. Deleting the model cancels its update.
+- Windows can't replace a file that is open, so the update waits until the model is unloaded. macOS and Linux replace it at once, and
+  a model that is loaded keeps running from the old file until it is loaded again.
+
+**Terminal**: `/models` and `/models library` have a line "Newer version available  /models update 3 gets it, 9.7 GB". `/models update
+[NUMBER|NAME]` gets it, after asking. Without a name it takes the model in use, or the only one that has a newer version, and lists them when there are several. It says "Your models are up to date."
+only when Hugging Face said so within the day, and otherwise why it doesn't know.

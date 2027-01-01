@@ -271,7 +271,7 @@ struct GeneralPane: View {
                 Button("Show in Finder") { NSWorkspace.shared.open(DataHome.url) }
             }
             Section("Privacy") {
-                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, once a day for the latest Mason and llama.cpp releases while Check for updates is on, and to download an update when you choose Update or turn on Install updates automatically. Web search sends your search words to the provider you choose in Settings (DuckDuckGo unless you change it).")
+                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you open Discover, search for or download a model, or install llama.cpp; once a day, while Check for updates is on, for the latest Mason and llama.cpp releases and, while Models is open, for newer versions of your downloaded models; and to download an update when you choose Update or turn on Install updates automatically. Web search sends your search words to the provider you choose in Settings (DuckDuckGo unless you change it).")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

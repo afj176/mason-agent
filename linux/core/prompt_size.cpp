@@ -12,7 +12,7 @@ long long tokens(const std::vector<ChatMessage>& messages, size_t from, size_t t
     long long sum = 0;
     for (size_t index = from; index < to; index++) {
         const ChatMessage& message = messages[index];
-        long long letters = static_cast<long long>(message.content.size());
+        long long letters = static_cast<long long>(message.content.size() + message.reasoning.size());
         for (const ToolCall& call : message.tool_calls) letters += static_cast<long long>(call.name.size() + call.arguments.size());
         sum += (dense ? letters * 2 / 5 : letters / 4) + static_cast<long long>(message.images.size()) * 1000;
     }

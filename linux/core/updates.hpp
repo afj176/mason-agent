@@ -14,7 +14,7 @@ namespace mason::updates {
 constexpr const char* kSource = "https://api.github.com/repos/afj176/mason-agent/releases/latest";
 constexpr const char* kUserAgent = "MasonAgent-UpdateCheck";
 constexpr std::time_t kInterval = 24 * 60 * 60;
-constexpr const char* kNote = "Once a day, Mason asks GitHub for the latest release. Nothing about you or your projects is sent. Updates are downloaded only from Mason's GitHub releases and checked before they install.";
+constexpr const char* kNote = "Once a day, Mason asks GitHub for the latest release and, while Models is open, Hugging Face for newer versions of your downloaded models. Nothing about you or your projects is sent. App updates are downloaded only from Mason's GitHub releases and checked before they install.";
 /// The largest download accepted.
 constexpr int64_t kMaxBytes = 512LL * 1024 * 1024;
 

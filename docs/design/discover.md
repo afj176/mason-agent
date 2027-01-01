@@ -14,7 +14,8 @@ what fits, and [model-pages.md](model-pages.md) how a build is chosen, slow line
 - The title bar's model list ends with **Discover models** on the left and **Open Models** on the right.
 - With no models on the computer, **Find a model** opens Discover.
 - The dropdown on the card still filters and searches. **See all in Discover** opens the same words there.
-- Mason asks Hugging Face only when Discover or a search is opened, never at start. The title bar only shows what was
+- Mason asks Hugging Face when Discover or a search is opened, and once a day on the Models page for newer versions of the models that
+  are here ([model-pages.md](model-pages.md), section 7), never at start. The title bar only shows what was
   read before.
 
 ## 2. One card per model

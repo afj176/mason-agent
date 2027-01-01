@@ -86,6 +86,10 @@ private:
     // ---- the builds of the model on the card (docs/design/model-pages.md §1) ----
     /// "Build  Q4_K_M  17.2 GB" and how many of its builds are here; what a Transformers model is has `kind_`.
     Gtk::Box build_row_{Gtk::Orientation::HORIZONTAL, 14};
+    /// A newer version of the model on the card (newer_version.hpp).
+    Gtk::Box newer_{Gtk::Orientation::HORIZONTAL, 0};
+    std::string newer_shown_;
+    void refresh_newer(const LocalModel* model);
     Gtk::MenuButton build_button_;
     Gtk::Label build_name_, build_size_, builds_here_;
     Gtk::Popover builds_;

@@ -3,6 +3,7 @@
 #include "discover_page.hpp"
 #include "discover_parts.hpp"
 #include "least_used.hpp"
+#include "newer_version.hpp"
 #include "rx.hpp"
 
 namespace mason::app {
@@ -325,6 +326,9 @@ Gtk::Widget* DiscoverPage::fit_card(const discover::Model& model, const discover
         return card;
     }
     card->append(*fit_words(model, fit, true));
+    if (const LocalModel* file = fit.here.empty() ? nullptr : state_.file_here(model, fit)) {
+        if (Gtk::Widget* newer = newer_line(controller_, *file, [this] { links_.show("files"); })) card->append(*newer);
+    }
     if (Gtk::Widget* get = get_part(model, fit, true)) card->append(*get);
     if (const discover::Fit best = state_.best_fit(model); best.build && fit.build && best.build->file != fit.build->file) {
         card->append(*strong_link("Back to the best fit", [this, id = model.id] {

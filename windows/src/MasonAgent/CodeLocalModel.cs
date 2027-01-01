@@ -37,7 +37,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
         var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(server,reasoning),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
-        var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages):CodeJsonProtocol.Project(messages);
+        var request=digest?messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray():Native(server)?CodeNativeProtocol.Project(messages,server.KeepsThinking):CodeJsonProtocol.Project(messages,server.KeepsThinking);
         var count = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable."), request);
         return new(count.Prompt, count.Context, count.Available, profile.Model);
     }
@@ -135,7 +135,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             options.ResponseSchema = CodeSchema.Response(firstBuildAction || RequiresCompletionRecoveryAction(messages),
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), compactNewFile: repairing);
         }
-        var request = CodeJsonProtocol.Project(messages);
+        var request = CodeJsonProtocol.Project(messages, server.KeepsThinking);
         var measured = Known(await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable."), request);
         // A per-action output cap bounds structured tool arguments; it is explicit rather than an automatic history truncation.
         int output = Math.Min(8192, measured.Available);
@@ -148,6 +148,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         progress?.Invoke("Waiting for local model · first response data");
         // The live turn (live-runs.md): the message shows as it streams, the tool row as soon as its name is complete.
         var sink = CodeLive.Sink.Value; var live = sink == null ? null : new CodeActionStream(sink);
+        var thinking = new StringBuilder(); string? Thought() => thinking.Length == 0 ? null : thinking.ToString();
         var result = await Reply(() => client.StreamChat(profile, key, request, output, chunk =>
         {
             buffer.Append(chunk);
@@ -175,21 +176,21 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 }
             }
             catch (JsonException) { /* Incomplete JSON is expected while streaming; final parse remains strict. */ }
-        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server));
-        if (result == null) return CodeAction.Empty;
+        }, cancellation, part => { thinking.Append(part); sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server));
+        if (result == null) return CodeAction.Empty with { ReasoningContent = Thought() };
         InferenceCompleted?.Invoke(result);
-        if (string.IsNullOrWhiteSpace(buffer.ToString())) return CodeAction.Empty;
+        if (string.IsNullOrWhiteSpace(buffer.ToString())) return CodeAction.Empty with { ReasoningContent = Thought() };
         try
         {
             // docs/design/review-fixes.md §6: the calls that were complete run; the one the reply stopped inside of does not.
-            if (CodeWrittenJson.Calls(buffer.ToString(), result.FinishReason == "length") is { } begun) return begun with { PerformanceSummary = result.PerformanceSummary };
+            if (CodeWrittenJson.Calls(buffer.ToString(), result.FinishReason == "length") is { } begun) return begun with { ReasoningContent = Thought(), PerformanceSummary = result.PerformanceSummary };
             var completion = ChatCompletionFeedback.From(result, plan);
             if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
                 ? $"The model exhausted its {output:N0}-token action budget. Split the work into smaller complete tool calls."
                 : completion.Detail, buffer.ToString());
-            return CodeProtocol.Parse(buffer.ToString()) with { PerformanceSummary = result.PerformanceSummary };
+            return CodeProtocol.Parse(buffer.ToString()) with { ReasoningContent = Thought(), PerformanceSummary = result.PerformanceSummary };
         }
-        catch (InvalidDataException nothing) when (nothing.Message == CodeProtocol.NothingSaid) { return CodeAction.Empty; }
+        catch (InvalidDataException nothing) when (nothing.Message == CodeProtocol.NothingSaid) { return CodeAction.Empty with { ReasoningContent = Thought() }; }
         catch (Exception error) when (error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         { throw new CodeResponseException("Invalid action JSON: " + error.Message, buffer.ToString()); }
     }
@@ -205,7 +206,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     bool Native(ChatServerInfo server)=>server.NativeTools&&!ToolsRejected.ContainsKey(RejectionKey);
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
-        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(server,reasoning),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
+        var request=CodeNativeProtocol.Project(messages,server.KeepsThinking);var options=CodeNativeProtocol.Options(server,StepReasoning(server,reasoning),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=Known(await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable."),request);
         // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).
@@ -287,7 +288,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
 public static class CodeJsonProtocol
 {
     const string Receipt = "{\"tool_result\":";
-    public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
+    /// <param name="thinking">The model's template keeps earlier thinking, so it goes back with each reply (agent-loop.md §16).</param>
+    public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages, bool thinking = false)
     {
         var result = new List<AiMessage>();
         int open = -1; bool results = false;
@@ -307,7 +309,7 @@ public static class CodeJsonProtocol
                     continue;
                 }
                 var reply = new System.Text.Json.Nodes.JsonObject { ["version"] = 2, ["message"] = action.Message, ["tools"] = call == null ? new System.Text.Json.Nodes.JsonArray() : new System.Text.Json.Nodes.JsonArray(call) };
-                result.Add(new("assistant", reply.ToJsonString(CodeProtocol.ModelJson)));
+                result.Add(new("assistant", reply.ToJsonString(CodeProtocol.ModelJson)) { ReasoningContent = thinking ? message.ReasoningContent : null });
                 open = call == null ? -1 : result.Count - 1; results = false;
                 continue;
             }
@@ -333,7 +335,9 @@ public static class CodeNativeProtocol
         :new() { Purpose="mason:step",Reasoning=reasoning,JsonOutput=server.Llama,TimeoutMinutes=15 };
     /// <summary>The result of a call whose real result was never saved.</summary>
     public const string NoResult="No result was saved for this call. Do not assume it ran.";
-    public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
+    /// <param name="thinking">The model's template keeps earlier thinking, so it goes back with each reply (agent-loop.md §16).
+    /// For every other model it stays in the session, for display.</param>
+    public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages,bool thinking=false)
     {
         var result=new List<AiMessage>();string? pending=null;int sequence=0;
         for(int i=0;i<messages.Count;i++)
@@ -346,8 +350,8 @@ public static class CodeNativeProtocol
             }
             if(message.Role=="assistant")
             {
-                var action=CodeProtocol.Parse(message.Content);
-                if(action.Tool==null){result.Add(new("assistant",action.Message));continue;}
+                var action=CodeProtocol.Parse(message.Content);var thought=thinking?message.ReasoningContent:null;
+                if(action.Tool==null){result.Add(new("assistant",action.Message){ReasoningContent=thought});continue;}
                 var id="call_"+(++sequence).ToString("D6");
                 var call=new AiToolCall(id,action.Tool,action.Arguments.GetRawText());
                 // A later call from the same response joins its assistant message, as the model sent it; its result
@@ -360,8 +364,7 @@ public static class CodeNativeProtocol
                     result[open]=result[open] with { ToolCalls=calls.Append(call).ToArray() };
                     result.AddRange(tools);
                 }
-                // agent-loop.md §16: the reasoning stays in the session for display; only the text and calls go back.
-                else result.Add(new("assistant",action.Message) { ToolCalls=new AiToolCall[] { call } });
+                else result.Add(new("assistant",action.Message) { ToolCalls=new AiToolCall[] { call },ReasoningContent=thought });
                 var next=i+1<messages.Count&&messages[i+1].Role=="user"?messages[i+1].Content:null;
                 if(next!=null&&next.StartsWith("{\"tool_result\":",StringComparison.Ordinal))pending=id;
                 // A question saved by an earlier version: the note after it is its result.

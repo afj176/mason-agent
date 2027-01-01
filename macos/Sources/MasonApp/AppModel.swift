@@ -269,6 +269,7 @@ final class AppModel: ObservableObject {
     init() {
         // Before anything is added: the projects Mason knows now are the ones trusted without asking.
         Trust.firstStart()
+        learnFromDiscover()
         do {
             // The index opens the window at once with the newest session; the rest are read off the main actor
             // (harness-speed.md §9). Sessions changed meanwhile win over what the background read returns.
@@ -1468,6 +1469,7 @@ final class AppModel: ObservableObject {
     /// Moves a model's files to the Trash (never a permanent delete) and scans again. A loaded model is left alone.
     func trash(_ item: LocalModel) {
         guard loaded.file(item.path) == nil, modelBusy == nil else { return }
+        endUpdate(of: item)
         do {
             for url in item.trashItems { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
             notice = "Moved \(item.name) to the Trash."

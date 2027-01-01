@@ -2,6 +2,7 @@
 // on; every message stays in the conversation the user sees.
 #pragma once
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -71,6 +72,8 @@ private:
     bool stands(const std::vector<size_t>& starts) const;
     const ChatSummary* remembered() const;
     long long estimate(size_t from, const ChatSummary* summary) const;
+    std::map<size_t, const std::string*> thoughts(size_t from) const;
+    void drop_thinking(size_t current);
     int size(size_t from, const ChatSummary* summary) const;
     int answer_room() const;
     bool fits(long long tokens) const;
@@ -86,6 +89,8 @@ private:
     CancelToken cancel_;
     /// The model's context in tokens; 0 when nobody said.
     int window_ = 0;
+    /// Whether the model's template keeps what it thought in earlier answers. Nothing of it is sent otherwise.
+    bool keeps_ = false;
     /// About what the tool definitions take.
     long long tools_ = 0;
     /// The first message sent after the instructions, and whether the summary goes before it.

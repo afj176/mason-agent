@@ -43,6 +43,7 @@ json conversation_json(const ChatConversation& conversation) {
     if (conversation.prompt_estimate > 0) result["promptEstimate"] = conversation.prompt_estimate;
     if (conversation.summary) result["summary"] = {{"covered", conversation.summary->covered}, {"text", conversation.summary->text}, {"words", conversation.summary->words}};
     if (!conversation.notice.empty()) result["notice"] = conversation.notice;
+    if (conversation.thinking_from > 0) result["thinkingFrom"] = conversation.thinking_from;
     if (!conversation.archived.empty()) result["archived"] = archived;
     if (conversation.compactions > 0) result["compactions"] = conversation.compactions;
     if (!conversation.automatic_compaction) result["automaticCompaction"] = false;
@@ -114,6 +115,7 @@ ChatConversation conversation_from_json(const json& value) {
         conversation.summary = ChatSummary{summary->value("covered", size_t{0}), summary->value("text", ""), summary->value("words", std::vector<std::string>{})};
     }
     conversation.notice = value.value("notice", "");
+    conversation.thinking_from = value.value("thinkingFrom", size_t{0});
     conversation.compactions = value.value("compactions", 0);
     conversation.automatic_compaction = value.value("automaticCompaction", true);
     conversation.reasoning = thinking::level_of(value.value("reasoning", ""));

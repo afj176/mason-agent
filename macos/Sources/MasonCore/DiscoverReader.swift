@@ -155,6 +155,9 @@ public final class DiscoverReader: @unchecked Sendable {
     private let engine: () -> String?
     /// How long Mason waits before it asks once more for something that got no answer.
     var again: TimeInterval = 1
+    /// Gets the files of a repository when they come from Hugging Face, and not when they were kept from before. Set before the
+    /// first reading.
+    public var filesArrived: (@Sendable (HubRepository) -> Void)?
     private let few = DiscoverTurns(6)
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
@@ -340,7 +343,7 @@ public final class DiscoverReader: @unchecked Sendable {
         // One model whose files can't be read, or not in time, leaves the others as they are.
         var build: HubRepository?
         if let from {
-            do { build = try await Hub.inspect(from) { try await self.api($0, files) } }
+            do { build = try await Hub.inspect(from, arrived: filesArrived) { try await self.api($0, files) } }
             catch is CancellationError { throw CancellationError() }
             catch {}
         }
@@ -605,7 +608,7 @@ public final class DiscoverReader: @unchecked Sendable {
     /// The files of one repository of builds.
     public func build(_ id: String) async throws -> HubRepository { try await files(id, Budget(4)) }
     private func files(_ id: String, _ budget: Budget) async throws -> HubRepository {
-        var build = try await Hub.inspect(id) { try await self.api($0, budget) }
+        var build = try await Hub.inspect(id, arrived: filesArrived) { try await self.api($0, budget) }
         if ModelPicks.projector(build.builds) != nil { build.task = "image-text-to-text" }
         return build
     }

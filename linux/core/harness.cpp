@@ -646,7 +646,7 @@ std::string tokens_text(long long tokens) {
 
 /// What a message weighs in a prompt, at about four bytes a token; a picture counts as a thousand tokens.
 static size_t bytes_of(const ChatMessage& message) {
-    size_t size = message.content.size() + 16 + message.images.size() * 4000;
+    size_t size = message.content.size() + message.reasoning.size() + 16 + message.images.size() * 4000;
     for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
     return size;
 }
@@ -669,7 +669,7 @@ std::string line(int before, int after) {
 int estimate_tokens(const std::vector<ChatMessage>& messages) {
     size_t characters = 0;
     for (const ChatMessage& message : messages) {
-        characters += utf8_length(message.content) + 4;
+        characters += utf8_length(message.content) + utf8_length(message.reasoning) + 4;
         for (const ToolCall& call : message.tool_calls) characters += call.name.size() + call.arguments.size() + 8;
     }
     return static_cast<int>(std::min<size_t>(characters / 4 + 1, 1u << 30));
@@ -865,6 +865,29 @@ bool own_words(const std::string& tool) { return tool.find("plan") != std::strin
 constexpr size_t kLeastResult = 400;
 }  // namespace
 
+bool drop_old_thinking(std::vector<ChatMessage>& messages, const std::function<bool(const std::vector<ChatMessage>&)>& enough) {
+    std::vector<size_t> thoughts;
+    for (size_t index = 0; index < messages.size(); index++) {
+        if (!messages[index].reasoning.empty()) thoughts.push_back(index);
+    }
+    if (thoughts.size() < 2) return false;
+    const auto without = [&](size_t count) {
+        std::vector<ChatMessage> lighter = messages;
+        for (size_t place = 0; place < count; place++) lighter[thoughts[place]].reasoning.clear();
+        return lighter;
+    };
+    // The fewest of the oldest: with `least` of them gone the prompt is still too long, with `most` gone it is not.
+    size_t least = 0, most = thoughts.size() - 1;
+    if (enough(without(most))) {
+        while (most - least > 1) {
+            const size_t middle = (least + most) / 2;
+            (enough(without(middle)) ? most : least) = middle;
+        }
+    }
+    messages = without(most);
+    return true;
+}
+
 size_t clear_old_results(std::vector<ChatMessage>& messages, size_t kept) {
     std::map<std::string, const ToolCall*> calls;
     for (const ChatMessage& message : messages) {
@@ -911,6 +934,12 @@ bool make_room(Session& session, const prompt_size::Measure& measure, int window
     std::vector<ChatMessage>& messages = session.messages;
     const auto crowded = [&] { return !has_room(measure.usual(messages), window); };
     bool cleared = false;
+    // The newest thinking goes before anything the model has to read: it can be longer than a small context.
+    for (ChatMessage& message : messages) {
+        if (message.reasoning.empty() || !crowded()) continue;
+        message.reasoning.clear();
+        cleared = true;
+    }
     // A request that fitted no prompt can stand between such results and the next request. It would stop every later one.
     for (size_t index = messages.size() - unanswered(session); index < request_at(session) && crowded(); index++) {
         const std::string shorter = ends_of(messages[index].content);

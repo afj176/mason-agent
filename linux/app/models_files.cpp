@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "models_parts.hpp"
+#include "newer_version.hpp"
 
 namespace mason::app {
 
@@ -155,13 +156,7 @@ GtkWindow* window_of(Gtk::Widget& widget) {
 
 }  // namespace
 
-std::string bytes_of(int64_t done, int64_t total) {
-    // Both in the unit of the whole: "205 of 819 MB".
-    const std::string whole = models_view::gb_text(static_cast<double>(total));
-    if (!ends_with(whole, "MB")) return models_view::gb_number(static_cast<double>(done)) + " of " + whole;
-    const std::string part = models_view::gb_text(static_cast<double>(done));
-    return part.substr(0, part.find(' ')) + " of " + whole;
-}
+std::string bytes_of(int64_t done, int64_t total) { return models_view::part_text(static_cast<double>(done), static_cast<double>(total)); }
 
 std::string progress_text(const DownloadState& state, bool speed) {
     std::string text = bytes_of(state.done, state.total);
@@ -270,7 +265,7 @@ void ModelsPage::refresh_files() {
         print += "|" + model.path + std::to_string(model.on_disk());
         if (model.startable()) {
             const ModelRow row = row_for(c, model, room);
-            print += row.status + row.fit;
+            print += row.status + row.fit + newer_print(c, model);
         }
     }
     std::error_code failure;
@@ -430,6 +425,10 @@ Gtk::Widget* ModelsPage::file_row(const LocalModel& model, const model_card::Roo
     // Why a file can't run is said under its name, in full.
     if (!runs) {
         name->append(*wrapped(model.verdict() + (ends_with(model.verdict(), ".") ? "" : "."), {"mp-small-text", "mp-tight"}));
+        name->set_margin_top(7);
+        name->set_margin_bottom(7);
+    } else if (Gtk::Widget* newer = newer_small(c, model)) {
+        name->append(*newer);
         name->set_margin_top(7);
         name->set_margin_bottom(7);
     }

@@ -99,7 +99,7 @@ private:
 }  // namespace
 
 ChatContext::ChatContext(ChatConversation& chat, ChatModel& model, const std::vector<ToolSpec>& tools, std::function<void(const AgentEvent&)> event, CancelToken cancel)
-    : chat_(chat), model_(model), event_(std::move(event)), cancel_(std::move(cancel)), window_(model.context_window()), tools_(prompt_size::tool_tokens(tools)) {}
+    : chat_(chat), model_(model), event_(std::move(event)), cancel_(std::move(cancel)), window_(model.context_window()), keeps_(model.keeps_thinking()), tools_(prompt_size::tool_tokens(tools)) {}
 
 // ---- what is sent ----------------------------------------------------------------------------------------------
 
@@ -124,13 +124,28 @@ void ChatContext::send_from(size_t from, bool remembers) {
     remembers_ = remembers;
 }
 
+/// What the model thought for the answers from `from` on that still goes to it, by the place of the answer. It is kept with
+/// the steps of the conversation.
+std::map<size_t, const std::string*> ChatContext::thoughts(size_t from) const {
+    std::map<size_t, const std::string*> found;
+    if (!keeps_) return found;
+    for (const Activity& step : chat_.steps) {
+        if (step.tool != "thinking" || !starts_with(step.id, "thinking:")) continue;
+        const size_t place = static_cast<size_t>(std::max(0, std::atoi(step.id.c_str() + 9)));
+        if (place >= std::max(from, chat_.thinking_from) && place < chat_.messages.size() && chat_.messages[place].role == "assistant") found[place] = &step.result;
+    }
+    return found;
+}
+
 std::vector<ChatMessage> ChatContext::request() const {
     std::vector<ChatMessage> sent = {chat_.messages.front()};
+    const auto thought = thoughts(from_);
     for (size_t index = from_; index < chat_.messages.size(); index++) {
         const ChatMessage& message = chat_.messages[index];
         // Two that `join` kept apart go as one, so turns keep alternating.
         if (message.role == "user" && sent.back().role == "user") sent.back() = both(std::move(sent.back()), message);
         else sent.push_back(message);
+        if (const auto found = thought.find(index); found != thought.end()) sent.back().reasoning = *found->second;
     }
     if (const ChatSummary* summary = remembered(); summary && sent.size() > 1) sent[1].content = remembering(*summary, sent[1].content);
     return sent;
@@ -141,7 +156,9 @@ std::vector<ChatMessage> ChatContext::request() const {
 long long ChatContext::estimate(size_t from, const ChatSummary* summary) const {
     const size_t end = chat_.messages.size();
     const long long memory = summary ? static_cast<long long>(remembering(*summary, "").size()) / 4 : 0;
-    return prompt_size::tokens(chat_.messages, 0, 1) + memory + prompt_size::tokens(chat_.messages, from, end) + tools_ + 4 * static_cast<long long>(end - from + 1);
+    long long thinking = 0;
+    for (const auto& [place, thought] : thoughts(from)) thinking += static_cast<long long>(thought->size()) / 4;
+    return prompt_size::tokens(chat_.messages, 0, 1) + memory + thinking + prompt_size::tokens(chat_.messages, from, end) + tools_ + 4 * static_cast<long long>(end - from + 1);
 }
 
 int ChatContext::size(size_t from, const ChatSummary* summary) const { return static_cast<int>(std::min(1e9, std::round(static_cast<double>(estimate(from, summary)) * scale_))); }
@@ -195,6 +212,7 @@ std::string ChatContext::plan() {
     // With shortening off the whole conversation is sent, also what an earlier summary stands for.
     const bool active = chat_.automatic_compaction && stands(starts);
     send_from(active ? chat_.summary->covered : 1, active);
+    drop_thinking(current);
     if (!chat_.automatic_compaction) {
         // A full context then stops the chat, with everything kept.
         if (compaction::full(measured(), window_)) throw Error(compaction::kChatFullMessage);
@@ -242,6 +260,17 @@ std::string ChatContext::plan() {
     send_from(start(keep), true);
     note(compaction::line(whole, size(from_, remembered())));
     return told(*chat_.summary, from_);
+}
+
+/// What the model thought gives way before anything that was said: the oldest first, and all of it when that is not enough.
+void ChatContext::drop_thinking(size_t current) {
+    chat_.thinking_from = std::min(chat_.thinking_from, current);
+    if (!keeps_ || window_ <= 0 || under(measured(), kPercent)) return;
+    for (const auto& [place, thought] : thoughts(from_)) {
+        if (place >= current) return;
+        chat_.thinking_from = place + 1;
+        if (under(size(from_, remembered()), static_cast<int>(compaction::kClearedEnough * 100))) return;
+    }
 }
 
 /// The server found the prompt longer than Mason did, with the summary just written for this message. It is not asked for
@@ -307,7 +336,11 @@ std::string ChatContext::refused(const prompt_size::Refusal& refusal) {
         send_alone();
         return "";
     }
-    if (!chat_.automatic_compaction) return compaction::kChatFullMessage;
+    const size_t current = exchanges().back();
+    const auto thought = thoughts(from_);
+    const bool gives_way = !thought.empty() && thought.begin()->first < current;
+    if (gives_way) chat_.thinking_from = current;
+    if (!chat_.automatic_compaction && !gives_way) return compaction::kChatFullMessage;
     if (++refusals_ == 1) prepare();
     else send_alone();
     return "";

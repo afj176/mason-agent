@@ -111,7 +111,8 @@ public static class ChatCompactor
     /// <summary>How long the answer to this prompt may be: what the user chose, or what is left when that is less.</summary>
     static int? Limit(int? chosen, ChatTokenBudget? count) => chosen is int most && count != null ? Math.Min(most, Math.Max(Room(chosen, count.Context), count.Available)) : chosen;
     /// <summary>False for text longer than any context, which is not worth counting.</summary>
-    public static bool Countable(IReadOnlyList<AiMessage> messages) => messages.Sum(m => (long)m.Content.Length) <= LocalAiClient.ChatTextLimit;
+    public static bool Countable(IReadOnlyList<AiMessage> messages) => messages.Sum(Letters) <= LocalAiClient.ChatTextLimit;
+    static long Letters(AiMessage message) => message.Content.Length + (long)(message.ReasoningContent?.Length ?? 0);
     /// <summary>How each note about messages the model did not get ends.</summary>
     internal const string Stay = "They stay in the conversation.";
     const string DidNotFit = "The earlier messages did not fit beside this one, so it was sent without them. " + Stay;
@@ -120,8 +121,9 @@ public static class ChatCompactor
     static string TooLong(ChatConversation conversation) => "This message does not fit the model's context, even without the earlier ones. Shorten it or its attachments, " +
         (conversation.MaxTokens == null ? "" : "choose Automatic output, ") + "or load a larger context. Nothing was removed.";
 
+    static bool Thinks(IEnumerable<AiMessage> messages) => messages.Any(m => m.ReasoningContent != null);
     /// <summary>What a request takes on a server that counts nothing: about four bytes a token.</summary>
-    static ChatTokenBudget Estimate(IReadOnlyList<AiMessage> request) => new((int)(request.Sum(m => (long)Encoding.UTF8.GetByteCount(m.Content)) / 4), 0, 1);
+    static ChatTokenBudget Estimate(IReadOnlyList<AiMessage> request) => new((int)(request.Sum(m => (long)Encoding.UTF8.GetByteCount(m.Content) + Encoding.UTF8.GetByteCount(m.ReasoningContent ?? "")) / 4), 0, 1);
     /// <summary>A prompt that turned out longer than the context: what the server said when it was the server that found it, the
     /// request without what the tools added since, whether a summary was asked for already, how often the server refused, and
     /// what it said of its sizes until now.</summary>
@@ -168,15 +170,16 @@ public static class ChatCompactor
         bool Fits(ChatTokenBudget count) => ChatCompactor.Fits(count, conversation.MaxTokens);
         bool Under(ChatTokenBudget count, int percent, int more = 0) => ChatCompactor.Under(count, conversation.MaxTokens, percent, more);
 
-        var messages = ChatRequests.BuildRaw(conversation, input, before);
+        int thinking = window == null && !exact ? int.MaxValue : Math.Min(before, ChatRequests.ThinkingFrom(conversation, server));
+        var messages = ChatRequests.BuildRaw(conversation, input, before, thinking: thinking);
         var pairs = ChatCompactionHistory.Pairs(conversation, before);
-        AiMessage[] Newest(int count, ChatCompactionSnapshot? memory) => ChatRequests.BuildRaw(conversation, input, before, memory, count == 0 ? before : pairs[^count].EndIndex - 1);
+        AiMessage[] Newest(int count, ChatCompactionSnapshot? memory) => ChatRequests.BuildRaw(conversation, input, before, memory, count == 0 ? before : pairs[^count].EndIndex - 1, thinking);
         bool shortens = conversation.AutomaticCompaction && pairs.Count > 0;
         var alone = Newest(0, null);
         if (refused != null)
         {
             if (refused.Request.SequenceEqual(alone)) throw new ArgumentException(TooLong(conversation));
-            if (!shortens) throw new ArgumentException(Off);
+            if (!shortens && !Thinks(refused.Request)) throw new ArgumentException(Off);
             if (refused.Said is { } said)
             {
                 int sent = (await Measure(Offered(refused.Request), options)).Prompt;
@@ -186,7 +189,26 @@ public static class ChatCompactor
             }
         }
         else if (window == null && !exact) return Unmeasured();
-        var measured = shortens && !Countable(messages) ? null : await Count(messages);
+        // What the model thought gives way before anything that was said: the oldest first, and all of it when that is not enough.
+        ChatTokenBudget? measured = null;
+        if (Thinks(messages))
+        {
+            measured = refused == null && Countable(messages) ? await Count(messages) : null;
+            if (measured != null && !Under(measured, TriggerPercent))
+            {
+                double over = (measured.Prompt - measured.Context * (long)CodeContext.ClearedStopPercent / 100.0) * messages.Sum(Letters) / Math.Max(1, measured.Prompt);
+                foreach (var pair in pairs)
+                {
+                    if (over <= 0) break;
+                    if (pair.EndIndex < thinking || !messages.Any(m => m.ReasoningContent == pair.Assistant.Reasoning)) continue;
+                    over -= pair.Assistant.Reasoning.Length; thinking = pair.EndIndex + 1;
+                }
+                measured = await Count(messages = ChatRequests.BuildRaw(conversation, input, before, thinking: thinking));
+            }
+            if (measured == null || !Under(measured, TriggerPercent)) { thinking = before; messages = ChatRequests.BuildRaw(conversation, input, before); measured = null; }
+            conversation.ThinkingFrom = thinking;
+        }
+        measured ??= shortens && !Countable(messages) ? null : await Count(messages);
         if (exact && !shortens && !Fits(measured!)) throw new ArgumentException(pairs.Count == 0 ? TooLong(conversation) : Off);
         if (!shortens || measured != null && Under(measured, TriggerPercent)) return Ready(messages, measured);
 

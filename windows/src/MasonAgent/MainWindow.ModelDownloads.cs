@@ -44,7 +44,7 @@ public sealed partial class MainWindow
             if (!Path.IsPathFullyQualified(downloadSettings.Folder)) throw new InvalidDataException("the download folder in your settings isn't a full path.");
             hubToken = Store.Unprotect(downloadSettings.ProtectedToken);
             modelHub = new(() => hubToken);
-            modelDownloads = new(Store.Root, modelHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path));
+            modelDownloads = new(Store.Root, modelHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path)) { InUse = folder => modelServing.Running.ToArray().Any(s => s.Owner.IsRunning && Under(s.Model.Path, folder)) || modelServing.Starting is { } starting && Under(starting.Model.Path, folder) };
         }
         catch (Exception error)
         {

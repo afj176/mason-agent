@@ -18,7 +18,7 @@ public enum Compaction {
 
     /// The characters of a conversation, for estimating how much a compaction saved.
     public static func textSize(_ messages: [ChatMessage]) -> Int {
-        messages.reduce(0) { $0 + $1.content.count + ($1.toolCalls ?? []).reduce(0) { $0 + $1.arguments.count } }
+        messages.reduce(0) { $0 + $1.content.count + ($1.reasoning?.count ?? 0) + ($1.toolCalls ?? []).reduce(0) { $0 + $1.arguments.count } }
     }
 
     public static func needed(_ session: Session, window: Int?) -> Bool { needed(promptTokens: PromptSize.next(session), window: window) }
@@ -289,6 +289,8 @@ public enum Compaction {
     public static let clearEnough = 0.6
     /// The thread's line when clearing alone made room.
     public static let clearedLine = "Cleared old tool results to make room"
+    /// The same when only old thinking gave way.
+    public static let thinkingLine = "Cleared old thinking to make room"
     /// Edits and writes keep their one-line result.
     static let changeTools: Set<String> = ["edit_file", "write_file", "apply_edits", "apply_patch", "multi_edit", "replace_in_file"]
     /// The plan is never cleared.
@@ -340,25 +342,52 @@ public enum Compaction {
         return cleared
     }
 
-    /// Makes room when the context is nearly full, as Codex and Claude Code do: old tool results are cleared first; when
+    /// Takes the thinking out of the oldest replies, as little of it as is `enough`, and never out of the newest one that has
+    /// some (docs/design/agent-loop.md §16). When even that is not enough, all of it but the newest is gone. Returns whether
+    /// anything changed.
+    static func dropOldThinking(_ session: inout Session, enough: ([ChatMessage]) -> Bool) -> Bool {
+        let thoughts = session.messages.indices.filter { session.messages[$0].reasoning?.isEmpty == false }
+        guard thoughts.count > 1 else { return false }
+        let messages = session.messages
+        func without(_ count: Int) -> [ChatMessage] {
+            var lighter = messages
+            for index in thoughts.prefix(count) { lighter[index].reasoning = nil }
+            return lighter
+        }
+        // The fewest of the oldest: with `least` of them gone the prompt is still too long, with `most` gone it is not.
+        var least = 0, most = thoughts.count - 1
+        if enough(without(most)) {
+            while most - least > 1 {
+                let middle = (least + most) / 2
+                if enough(without(middle)) { most = middle } else { least = middle }
+            }
+        }
+        session.messages = without(most)
+        return true
+    }
+
+    /// Makes room when the context is nearly full. Old thinking that is sent back goes first; when that brings the prompt under
+    /// 60% of the context, this returns "thinking". Then, as Codex and Claude Code do, old tool results are cleared; when
     /// that brings the prompt under 60% of the context, no summary is asked for and this returns "cleared". Otherwise the
     /// usual compaction runs (summary plus the kept recent turns) and this returns what it did. `begin` hears that a summary
     /// is being written, and `tell` why nothing was shortened, when it was not.
     public static func makeRoom(_ session: inout Session, model: ChatModel, keep: Int, window: Int?, tools: [ToolSpec] = [], begin: () -> Void = {},
                                 tell: (String) -> Void = { _ in }) async throws -> String {
         let whole = session.messages, measure = PromptSize.Measure(session, tools: tools)
-        let some = clearOldToolResults(&session, keep: kept(session)) > 0
-        if some, let window, window > 0 {
-            let after = measure.next(session.messages)
-            if Double(after) < Double(window) * clearEnough {
-                // The estimate stands in until the model counts the next prompt.
-                session.promptTokens = after; session.countedMessages = session.messages.count
-                return "cleared"
-            }
+        func light(_ messages: [ChatMessage]) -> Bool {
+            guard let window, window > 0 else { return false }
+            return Double(measure.next(messages)) < Double(window) * clearEnough
         }
+        // The estimate stands in until the model counts the next prompt.
+        func estimated(_ session: inout Session) { session.promptTokens = measure.next(session.messages); session.countedMessages = session.messages.count }
+        let quieter = await model.keepsThinking() && dropOldThinking(&session, enough: light)
+        if quieter, light(session.messages) { estimated(&session); return "thinking" }
+        let some = clearOldToolResults(&session, keep: kept(session)) > 0
+        if some, light(session.messages) { estimated(&session); return "cleared" }
         let done = try await compactOrTrim(&session, model: model, keep: keep, window: window, tools: tools, begin: begin, tell: tell)
         if done == "kept" { session.messages = whole; return done }
         let more = clearUntilThereIsRoom(&session, measure: measure, window: window)
+        if done.isEmpty, quieter, !some, !more { estimated(&session); return "thinking" }
         return done.isEmpty && (some || more) ? "cleared" : done
     }
 
@@ -376,6 +405,11 @@ public enum Compaction {
         guard let window, window > 0 else { return false }
         func crowded(_ session: Session) -> Bool { !hasRoom(promptTokens: measure.usual(session.messages), window: window) }
         var keep = kept(session), cleared = false
+        // The newest thinking goes before anything the model has to read: it can be longer than a small context.
+        for index in session.messages.indices where session.messages[index].reasoning != nil && crowded(session) {
+            session.messages[index].reasoning = nil
+            cleared = true
+        }
         // A request that fitted no prompt can stand between such results and the next request. It would stop every later one.
         let request = requestPlace(session)
         for index in session.messages.indices where index < request && index > unanswered(session) {

@@ -225,9 +225,13 @@ public enum ModelLibrary {
     public static func scan(_ folders: [(name: String, url: URL)] = commonFolders(), limit: Int = 20_000) -> [LocalModel] {
         var found: [String: LocalModel] = [:]
         for (name, root) in folders where FileManager.default.fileExists(atPath: root.path) {
+            // A newer version that was taking its model's place when Mason was closed does so before the files are read.
+            ModelSwap.finish(in: root)
             for model in ollama(root, source: name) { found[URL(fileURLWithPath: model.path).resolvingSymlinksInPath().path] = model }
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsPackageDescendants]) else { continue }
             for case let file as URL in walker where found.count < limit {
+                // A newer version on its way is no model yet.
+                if file.lastPathComponent == ModelSwap.folder { walker.skipDescendants(); continue }
                 if file.pathExtension.lowercased() == "gguf" {
                     // Parts 2…n of a split model belong to part 1, which is listed with the size of all its parts.
                     if file.lastPathComponent.range(of: #"-(?!00001)\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) != nil { continue }

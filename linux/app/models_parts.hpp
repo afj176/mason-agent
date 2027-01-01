@@ -50,6 +50,14 @@ inline Gtk::Box* box(Gtk::Orientation orientation, int spacing, std::initializer
 inline Gtk::Box* row(int spacing = 8, std::initializer_list<const char*> classes = {}) { return box(Gtk::Orientation::HORIZONTAL, spacing, classes); }
 inline Gtk::Box* column(int spacing = 8, std::initializer_list<const char*> classes = {}) { return box(Gtk::Orientation::VERTICAL, spacing, classes); }
 
+/// A dot in the accent colour, before news.
+inline Gtk::Widget* accent_dot() {
+    auto* dot = Gtk::make_managed<Gtk::Box>();
+    for (const char* css : {"mp-dot", "dp-news-dot"}) dot->add_css_class(css);
+    dot->set_valign(Gtk::Align::CENTER);
+    return dot;
+}
+
 /// A card with a hairline and a 12 px radius.
 inline Gtk::Box* card(int spacing = 0) { return column(spacing, {"mp-card"}); }
 

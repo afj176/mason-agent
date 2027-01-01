@@ -286,10 +286,14 @@ public static class CodeContext
     }
     static string ToolOf(CodeMessage result) => JsonNode.Parse(result.Content)?["tool_result"]?.GetValue<string>() ?? "tool";
     /// <summary>The session's messages from <paramref name="from"/>, with results before <see cref="CodeSession.ClearedResultsBefore"/>
-    /// cleared and <see cref="CodeSession.CutResult"/> cut.</summary>
+    /// cleared, <see cref="CodeSession.CutResult"/> cut and thinking before <see cref="CodeSession.DroppedThinkingBefore"/> left out.</summary>
     static IEnumerable<CodeMessage> Sent(CodeSession session, int from) =>
         session.Messages.Skip(from).Select((m, i) => from + i < session.ClearedResultsBefore ? Cleared(session.Messages, from + i)
-            : session.CutResult is { } cut && ReferenceEquals(cut.Message, m) ? Cut(m, cut.Characters) : m);
+            : session.CutResult is { } cut && ReferenceEquals(cut.Message, m) ? Cut(m, cut.Characters) : m)
+        .Select((m, i) => from + i < session.DroppedThinkingBefore && m.ReasoningContent != null ? m with { ReasoningContent = null } : m);
+    /// <summary>Where the thinking that may still go back stands, the oldest first.</summary>
+    static int[] Thoughts(CodeSession session, int from) =>
+        Enumerable.Range(0, session.Messages.Count).Where(i => i >= Math.Max(from, session.DroppedThinkingBefore) && session.Messages[i].ReasoningContent != null).ToArray();
 
     public static CodeMessage[] Project(CodeSession session, CodeMessage system, CodeCheckpoint? checkpoint)
     {
@@ -356,15 +360,15 @@ public static class CodeContext
     /// <summary>The newest result is never cut to less than this many characters.</summary>
     const int LeastResult = 400;
     /// <summary>The conversation as it is sent beside this summary (null: none), with as little left out as it takes until it is
-    /// <paramref name="enough"/>. In this order: what stands beside the summary down to a quarter of the context, all results but
-    /// the newest that fit, the middle of the newest one, then the rest beside the summary. Null, with nothing changed, when all
-    /// of it is not enough.</summary>
+    /// <paramref name="enough"/>. In this order: the thinking, what stands beside the summary down to a quarter of the context, all
+    /// results but the newest that fit, the middle of the newest one, then the rest beside the summary. Null, with nothing changed,
+    /// when all of it is not enough.</summary>
     static async Task<(CodeMessage[] Messages, CodeContextUsage Usage)?> Fitted(CodeSession session, CodeMessage system, CodeCheckpoint? checkpoint,
         ICodeContextModel context, Func<CodeContextUsage, bool> enough, CancellationToken ct)
     {
-        var (cleared, cut, ledger, found) = (session.ClearedResultsBefore, session.CutResult, checkpoint?.LedgerLimit, false);
+        var (cleared, cut, ledger, dropped, found) = (session.ClearedResultsBefore, session.CutResult, checkpoint?.LedgerLimit, session.DroppedThinkingBefore, false);
         try { var fitted = await Search(); found = fitted != null; return fitted; }
-        finally { if (!found) { session.ClearedResultsBefore = cleared; session.CutResult = cut; if (checkpoint != null) checkpoint.LedgerLimit = ledger; } }
+        finally { if (!found) { session.ClearedResultsBefore = cleared; session.CutResult = cut; session.DroppedThinkingBefore = dropped; if (checkpoint != null) checkpoint.LedgerLimit = ledger; } }
 
         async Task<(CodeMessage[] Messages, CodeContextUsage Usage)?> Try()
         {
@@ -374,6 +378,13 @@ public static class CodeContext
         async Task<(CodeMessage[] Messages, CodeContextUsage Usage)?> Search()
         {
             if (await Try() is { } whole) return whole;
+            // All thinking but the newest reply's, then that too: one thought can be longer than a small context.
+            if (Thoughts(session, checkpoint?.ThroughMessages ?? 0) is { Length: > 0 } thoughts)
+                foreach (int before in new[] { thoughts[^1], thoughts[^1] + 1 })
+                {
+                    session.DroppedThinkingBefore = before;
+                    if (await Try() is { } lighter) return lighter;
+                }
             int window = session.ContextTokens ?? 0;
             if (checkpoint is { LedgerLimit: null }) { checkpoint.LedgerLimit = window; if (await Try() is { } brief) return brief; }
             int from = Math.Max(checkpoint?.ThroughMessages ?? 0, cleared);
@@ -443,28 +454,48 @@ public static class CodeContext
         // What the model has not answered yet stays as it is. /compact can shorten that too when nothing stands before it.
         int consumed = active?.ThroughMessages ?? 0, waiting = Math.Max(consumed, Unanswered(session.Messages));
         if (force && waiting == consumed) waiting = session.Messages.Count;
-        var (clearedBefore, cutBefore) = (session.ClearedResultsBefore, session.CutResult);
+        var (clearedBefore, cutBefore, droppedBefore) = (session.ClearedResultsBefore, session.CutResult, session.DroppedThinkingBefore);
         // The conversation goes on without a summary. The thread says in one line that results were cleared.
         CodeMessage[] Without((CodeMessage[] Messages, CodeContextUsage Usage) fitted)
         {
             var (sent, usage) = fitted;
             int count = Enumerable.Range(clearedBefore, session.ClearedResultsBefore - clearedBefore).Count(i => !ReferenceEquals(Cleared(session.Messages, i), session.Messages[i])) + (session.CutResult == cutBefore ? 0 : 1);
             session.PromptTokens = usage.Prompt; session.ContextTokens = usage.Context; session.SummaryAgainAt = usage.Prompt + usage.Context / 20;
-            if (count == 0) return sent;
+            if (count == 0 && session.DroppedThinkingBefore == droppedBefore) return sent;
             session.Activities.Add(new()
             {
-                Tool = CodeCompactionLine.ClearedTool, State = "Completed",
-                Arguments = JsonSerializer.Serialize(new { source_messages = session.Messages.Count, cleared_before = session.ClearedResultsBefore }),
+                Tool = count == 0 ? CodeCompactionLine.ThinkingTool : CodeCompactionLine.ClearedTool, State = "Completed",
+                Arguments = JsonSerializer.Serialize(new { source_messages = session.Messages.Count, cleared_before = session.ClearedResultsBefore, thinking_before = session.DroppedThinkingBefore }),
                 Result = JsonSerializer.Serialize(new { BeforeTokens = before.Prompt, AfterTokens = usage.Prompt, ContextTokens = usage.Context, Cleared = count, originals_retained = true })
             });
             try { save(); }
-            catch { session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore; session.Activities.RemoveAt(session.Activities.Count - 1); throw; }
+            catch { session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore; session.DroppedThinkingBefore = droppedBefore; session.Activities.RemoveAt(session.Activities.Count - 1); throw; }
             return sent;
         }
         string TooLong() => "The current request, references or repository instructions leave insufficient action space. " +
             Budget(before) + " " +
             "Shorten references or load a larger context. Nothing was summarized or removed.";
-        // run-fixes.md §3: first clear old tool results (Claude Code does this before it summarizes). When that brings the
+        // agent-loop.md §16: old thinking gives way first, and as little of it as brings the prompt under 60% of the window.
+        // A model that is not sent its thinking counts the same without it, and nothing changes.
+        if (!force && Thoughts(session, active?.ThroughMessages ?? 0) is { Length: > 1 } thoughts)
+        {
+            async Task<CodeContextUsage> From(int first) { session.DroppedThinkingBefore = thoughts[first]; return await context.Measure(Project(session, system, active), false, ct); }
+            static bool Enough(CodeContextUsage usage) => Fits(usage) && (long)usage.Prompt * 100 < (long)usage.Context * ClearedStopPercent;
+            int most = 0, first = thoughts.Length - 1; // with the thinking from `most` on it is too long, from `first` on it fits
+            var usage = await From(first);
+            if (usage.Prompt >= before.Prompt) session.DroppedThinkingBefore = droppedBefore;
+            else if (Enough(usage))
+            {
+                while (first - most > 1)
+                {
+                    int middle = (most + first) / 2; var more = await From(middle);
+                    if (Enough(more)) (usage, first) = (more, middle); else most = middle;
+                }
+                session.DroppedThinkingBefore = thoughts[first];
+                return Without((Project(session, system, active), usage));
+            }
+        }
+        // run-fixes.md §3: then clear old tool results (Claude Code does this before it summarizes). When that brings the
         // prompt under 60% of the window, there is no summary call and the thread says so in one line.
         if (!force && Math.Min(ClearBoundary(session.Messages), waiting) is var boundary && boundary > session.ClearedResultsBefore)
         {
@@ -567,7 +598,7 @@ public static class CodeContext
                         if (!force && HasRoom(before) && error is IOException or HttpRequestException or TimeoutException)
                         {
                             session.SummaryAgainAt = before.Prompt + before.Context / 20;
-                            session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore;
+                            session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore; session.DroppedThinkingBefore = droppedBefore;
                             activity.State = "Skipped"; activity.Result = error.Message + " Nothing was shortened; the run goes on with the whole conversation."; save();
                             return messages;
                         }
@@ -621,7 +652,7 @@ public static class CodeContext
         }
         catch (Exception error)
         {
-            session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore;
+            session.ClearedResultsBefore = clearedBefore; session.CutResult = cutBefore; session.DroppedThinkingBefore = droppedBefore;
             activity.State = error is OperationCanceledException ? "Interrupted" : "Failed";
             activity.Result = error.Message + " Original messages and prior checkpoints were retained; no tool was replayed."; save(); throw;
         }

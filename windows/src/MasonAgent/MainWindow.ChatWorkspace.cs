@@ -171,7 +171,7 @@ public sealed partial class MainWindow
             {
                 var input = ChatRequests.UserContent(Typed(message), selected.BoxAttachments);
                 int? before = selected.Edit is { } edit ? selected.Turns.FindIndex(t => t.Id == edit.Turn) : null;
-                var request = ChatRequests.BuildRaw(selected, input, before);
+                var request = ChatRequests.BuildRaw(selected, input, before, thinking: ChatRequests.ThinkingFrom(selected, info));
                 if (!ChatCompactor.Countable(request)) { contextMeter.Value = 100; contextUsage.Text = "History needs compaction before sending · exact full-history count unavailable"; return; }
                 using var client = new LocalAiClient();
                 var measured = await client.MeasureChat(profile, KeyOf(profile), request, selected.Generation, info, cancellation.Token, allowEmptyDraft: true);

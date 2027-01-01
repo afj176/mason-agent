@@ -50,11 +50,15 @@ public protocol ChatModel {
     /// The markers the model's chat template writes around a tool call, for reading calls written as text
     /// (harness-parity §3). Empty when the server does not say.
     func toolCallMarkers() async -> [CallMarkers]
+    /// Whether the model's chat template keeps what it thought in earlier replies (docs/design/agent-loop.md §16). Then the
+    /// thinking goes back with each reply; without it such a template writes that the model did not think.
+    func keepsThinking() async -> Bool
 }
 
 extension ChatModel {
     public func contextWindow() async -> Int? { nil }
     public func toolCallMarkers() async -> [CallMarkers] { [] }
+    public func keepsThinking() async -> Bool { false }
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
         try await complete(messages: messages, tools: tools, onText: { onDelta(.text($0)) })
     }
@@ -417,7 +421,9 @@ public final class OpenAIClient: ChatModel {
                 let calls = (message.toolCalls ?? []).map { call -> [String: Any] in
                     ["name": call.name, "arguments": (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) ?? [String: Any]()]
                 }
-                converted.append(ChatMessage(role: "assistant", content: json(["version": 2, "message": message.content, "tools": calls] as [String: Any])))
+                var reply = ChatMessage(role: "assistant", content: json(["version": 2, "message": message.content, "tools": calls] as [String: Any]))
+                reply.reasoning = message.reasoning
+                converted.append(reply)
             case "tool":
                 converted.append(ChatMessage(role: "user", content: "Result of your call:\n" + message.content))
             default:
@@ -439,16 +445,20 @@ public final class OpenAIClient: ChatModel {
     /// The context size each server reported, and when: asked once a minute, not before every step and message
     /// (docs/design/live-runs.md, "Fewer round trips before generation").
     private static let windows = NSLock()
-    private static var knownWindows: [String: (size: Int?, at: Date)] = [:]
+    private static var knownWindows: [String: (size: Int?, keepsThinking: Bool, at: Date)] = [:]
     static var windowLife: TimeInterval = 60
 
-    public func contextWindow() async -> Int? {
+    public func contextWindow() async -> Int? { await properties().size }
+    /// What llama.cpp says of the template (chat_template_caps.supports_preserve_reasoning), asked with the context's size.
+    public func keepsThinking() async -> Bool { await properties().keepsThinking }
+
+    private func properties() async -> (size: Int?, keepsThinking: Bool) {
         let key = base.absoluteString + " " + endpoint.model
-        let known: (size: Int?, at: Date)? = OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] }
-        if let known, Date().timeIntervalSince(known.at) < OpenAIClient.windowLife { return known.size }
-        let size = await askContextWindow()
-        OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] = (size, Date()) }
-        return size
+        let known = OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] }
+        if let known, Date().timeIntervalSince(known.at) < OpenAIClient.windowLife { return (known.size, known.keepsThinking) }
+        let asked = await askProperties()
+        OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] = (asked.size, asked.keepsThinking, Date()) }
+        return asked
     }
 
     private static var knownMarkers: [String: [CallMarkers]] = [:]
@@ -471,13 +481,15 @@ public final class OpenAIClient: ChatModel {
         await ModelWeb.answer(endpoint, path, body: body).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
-    private func askContextWindow() async -> Int? {
-        guard let object = await ask("props") else { return nil }
+    private func askProperties() async -> (size: Int?, keepsThinking: Bool) {
+        guard let object = await ask("props") else { return (nil, false) }
         let settings = object["default_generation_settings"] as? [String: Any]
         let size = (settings?["n_ctx"] as? Int) ?? (object["n_ctx"] as? Int)
-        return size.flatMap { $0 > 0 ? $0 : nil }
+        let keeps = (object["chat_template_caps"] as? [String: Any])?["supports_preserve_reasoning"] as? Bool
+        return (size.flatMap { $0 > 0 ? $0 : nil }, keeps ?? false)
     }
 
+    /// A message as the server takes it. Its thinking goes along only when the caller left it in (`sendable`).
     static func wire(_ message: ChatMessage) -> [String: Any] {
         var object: [String: Any] = ["role": message.role, "content": message.content]
         if let images = message.images, !images.isEmpty {
@@ -488,6 +500,7 @@ public final class OpenAIClient: ChatModel {
             object["tool_calls"] = calls.map { ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.arguments]] as [String: Any] }
         }
         if let id = message.toolCallId { object["tool_call_id"] = id }
+        if let thought = message.reasoning, !thought.isEmpty { object["reasoning_content"] = thought }
         return object
     }
 
@@ -530,7 +543,14 @@ public final class OpenAIClient: ChatModel {
         try await stream(messages: messages, tools: tools, onDelta: { if case .text(let text) = $0 { onText(text) } })
     }
 
+    /// The messages with their thinking only when the model's template keeps it. Only conversations that hold some ask.
+    private func sendable(_ messages: [ChatMessage]) async -> [ChatMessage] {
+        guard messages.contains(where: { $0.reasoning != nil }), await !keepsThinking() else { return messages }
+        return messages.map { var message = $0; message.reasoning = nil; return message }
+    }
+
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
+        let messages = await sendable(messages)
         var request = toolsRejected && !tools.isEmpty ? try chatRequest(messages: OpenAIClient.jsonToolMessages(messages, tools: tools), tools: [])
                                                       : try chatRequest(messages: messages, tools: tools)
         // A server still loading its model answers 503; that is retried for up to two minutes instead of failing.

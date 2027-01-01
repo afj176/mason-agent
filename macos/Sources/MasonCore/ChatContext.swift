@@ -57,9 +57,12 @@ struct ChatContext {
     private var joined: (older: ChatMessage, newer: ChatMessage)?
     /// About what the tool definitions take. Zero once a server turned them down.
     var tools: Int
+    /// Whether the model's template keeps what it thought in earlier answers. Nothing of it is sent otherwise.
+    private let keepsThinking: Bool
 
-    init(tools: [ToolSpec], window: Int?) {
+    init(tools: [ToolSpec], window: Int?, keepsThinking: Bool = false) {
         self.window = window
+        self.keepsThinking = keepsThinking
         self.tools = PromptSize.toolTokens(tools)
     }
 
@@ -71,7 +74,10 @@ struct ChatContext {
 
     private func request(_ chat: ChatConversation, from: Int, summary: ChatSummary?) -> [ChatMessage] {
         var sent = [chat.messages[0]]
-        for message in chat.messages[from...] {
+        let thinking = keepsThinking ? chat.thinkingFrom ?? 0 : .max
+        for index in chat.messages.indices[from...] {
+            var message = chat.messages[index]
+            if index < thinking { message.reasoning = nil }
             // Two that `join` kept apart go as one, so turns keep alternating.
             if message.role == "user", let last = sent.last, last.role == "user" { sent[sent.count - 1] = ChatContext.both(last, message) }
             else { sent.append(message) }
@@ -159,6 +165,7 @@ struct ChatContext {
         var active = chat.compactsAutomatically ? chat.summary : nil
         if let covered = active?.covered, covered <= 1 || !starts.contains(covered) { active = nil }
         (from, remembers) = (active?.covered ?? 1, active != nil)
+        dropThinking(&chat, before: current)
         guard chat.compactsAutomatically else {
             // A full context then stops the chat, with everything kept.
             if Compaction.full(promptTokens: measured(chat), window: window) { throw MasonError(Compaction.chatFullMessage) }
@@ -208,6 +215,17 @@ struct ChatContext {
         (from, remembers) = (first, true)
         onEvent(.compacted(Compacted(at: 0, before: whole, after: size(chat, from: first, summary: made))))
         return ChatContext.told(made, first)
+    }
+
+    /// What the model thought gives way before anything that was said: the oldest first, and all of it when that is not enough.
+    private mutating func dropThinking(_ chat: inout ChatConversation, before current: Int) {
+        guard keepsThinking, window != nil else { return }
+        if let first = chat.thinkingFrom, first > current { chat.thinkingFrom = current }
+        if under(measured(chat), Int(Compaction.threshold * 100), chat) { return }
+        for index in (chat.thinkingFrom ?? 0)..<current where chat.messages[index].reasoning != nil {
+            chat.thinkingFrom = index + 1
+            if index >= from, under(size(chat, from: from, summary: remembers ? chat.summary : nil), Int(Compaction.clearEnough * 100), chat) { return }
+        }
     }
 
     /// What the user is told when the conversation goes on from `start` behind this summary.
@@ -282,7 +300,9 @@ struct ChatContext {
             sendAlone(&chat, onEvent: onEvent)
             return nil
         }
-        guard chat.compactsAutomatically else { return Compaction.chatFullMessage }
+        let current = ChatContext.exchanges(chat).last ?? 1, thought = request(chat, from: from, summary: nil).dropLast(chat.messages.count - current).contains { $0.reasoning != nil }
+        if thought { chat.thinkingFrom = current }
+        guard chat.compactsAutomatically || thought else { return Compaction.chatFullMessage }
         refusals += 1
         chat.promptTokens = refusal.prompt ?? max(sent, holds); chat.promptEstimate = sent
         if refusals == 1 { try await prepare(&chat, model: model, onEvent: onEvent) } else { sendAlone(&chat, onEvent: onEvent) }

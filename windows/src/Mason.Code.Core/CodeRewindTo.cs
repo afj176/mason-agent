@@ -195,6 +195,7 @@ public static class CodeTurnRewind
             int messages = Math.Clamp(turn.MessageIndex!.Value, 0, session.Messages.Count);
             session.Messages.RemoveRange(messages, session.Messages.Count - messages);
             session.ClearedResultsBefore = Math.Min(session.ClearedResultsBefore, messages);
+            session.DroppedThinkingBefore = Math.Min(session.DroppedThinkingBefore, messages);
             int activities = Math.Clamp(turn.FirstActivity, 0, session.Activities.Count);
             var kept = session.Activities.Take(activities).Select(a => a.Id).ToHashSet();
             session.Activities.RemoveRange(activities, session.Activities.Count - activities);

@@ -100,6 +100,7 @@ public final class GpuTurns: ChatModel {
         self.base = base; self.home = home; self.priority = priority; self.onWait = onWait
     }
     public func contextWindow() async -> Int? { await base.contextWindow() }
+    public func keepsThinking() async -> Bool { await base.keepsThinking() }
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
         try await GpuLock.withTurn(home: home, priority: priority, onWait: onWait) { try await base.complete(messages: messages, tools: tools, onText: onText) }
     }

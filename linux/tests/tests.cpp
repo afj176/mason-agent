@@ -10569,6 +10569,7 @@ static void test_small_model_harness() {
 #include "sandbox_worktree_tests.inc"
 #include "sandbox_question_tests.inc"
 #include "model_reply_tests.inc"
+#include "kept_thinking_tests.inc"
 #include "tool_failure_tests.inc"
 #include "after_no_tests.inc"
 #include "web_page_text_tests.inc"
@@ -10585,6 +10586,7 @@ static void test_small_model_harness() {
 #include "cut_off_reply_tests.inc"
 #include "saved_rules_tests.inc"
 #include "download_break_tests.inc"
+#include "model_update_tests.inc"
 #include "damaged_file_tests.inc"
 #include "schedule_tests.inc"
 #include "computer_focus_tests.inc"
@@ -10656,7 +10658,7 @@ int main(int argc, char** argv) {
         {"long chats: twenty questions", test_chat_twenty_questions}, {"long chats: a question without an answer", test_chat_unanswered_question},
         {"long chats: long messages", test_chat_long_messages}, {"long chats: large, small and unknown contexts", test_chat_other_contexts},
         {"long chats: pages the model reads", test_chat_pages_fit}, {"long chats: the request for a summary", test_chat_summary_request},
-        {"long chats: what the user is told", test_chat_context_note}, {"long chats: the user's own words", test_chat_own_words},
+        {"long chats: what the user is told", test_chat_context_note}, {"long chats: the user's own words", test_chat_own_words}, {"long chats: what the model thought", test_chat_kept_thinking},
         {"long chats: the answer's room", test_chat_answer_room},
         {"long chats: saved by an earlier version", test_chat_of_an_earlier_version},
         {"visible text: a background run's question", test_background_question},
@@ -10708,7 +10710,7 @@ int main(int argc, char** argv) {
         {"design: state from files", test_design_state}, {"design: the aligned canvas", test_design_board}, {"design: look and match", test_design_look}, {"design: the watcher", test_design_watcher}, {"design: comments, text, knobs and variants", test_design_edits}, {"design: cards and skills", test_design_cards_and_skills}, {"design: rendering and export", test_design_render_and_export}, {"design: the agent and the CLI", test_design_agent_and_cli}, {"design: variants side by side", test_design_variants_side_by_side},
         {"design: questions of variants wait in line", test_design_variants_questions},
         {"run fixes: thoughts folded", test_run_fixes_thoughts}, {"run fixes: steer shown at once", test_run_fixes_steer}, {"run fixes: context and KV estimate", test_run_fixes_context},
-        {"run fixes: clearing old tool results", test_run_fixes_clearing}, {"run fixes: projector one folder up", test_run_fixes_projector}, {"run fixes: view_design", test_run_fixes_view_design},
+        {"run fixes: clearing old tool results", test_run_fixes_clearing}, {"kept thinking", test_kept_thinking}, {"model updates", test_model_updates}, {"run fixes: projector one folder up", test_run_fixes_projector}, {"run fixes: view_design", test_run_fixes_view_design},
         {"run fixes: starting a design", test_run_fixes_start_design},
         {"design live: side by side", test_design_live_side_by_side}, {"design live: checked frames", test_design_live_check}, {"design live: compare", test_design_live_compare},
         {"design live: select and adjust", test_design_live_select}, {"design live: system from code", test_design_live_system}, {"design live: versions", test_design_live_versions},

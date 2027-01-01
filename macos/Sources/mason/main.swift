@@ -86,6 +86,10 @@ final class CLI: ModelSelection {
     var fileMatches: [String] = []
     /// What /discover read and listed (DiscoverCLI.swift).
     lazy var discover = DiscoverShelf(home: home)
+    /// Newer versions of the models that are here (ModelUpdatesCLI.swift).
+    lazy var updates = ModelUpdates(home: home)
+    /// The ones that were known when the models were listed last.
+    var newest: [String: ModelUpdate] = [:]
     /// The download /discover get started; it goes on while you work.
     var getting: BackgroundDownload?
 
@@ -1427,6 +1431,7 @@ final class CLI: ModelSelection {
             ("/discover get N [BUILD]", "Download its best fit, or the build you name"),
             ("/models search TEXT", "Search Hugging Face for repositories"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
+            ("/models update [NUMBER]", "Get the newer version of a model; only what changed is downloaded"),
             ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
             ("/models resume [NAME]", "Continue a paused download from where it stopped"),
             ("/models cancel [NAME]", "Delete a paused download"),
@@ -1749,6 +1754,7 @@ final class CLI: ModelSelection {
         }
         switch verb {
         case "":
+            await lookForNewer(try await busy("Looking for models on this computer") { _ in ModelLibrary.look() })
             try await modelsSummary()
             try await modelsLibrary(images: false, page: 1)
             modelsFoot()
@@ -1793,12 +1799,13 @@ final class CLI: ModelSelection {
             Term.line(Term.paint(Term.green, "  ✓ ") + said)
         case "search": try await search(argument)
         case "download": try await download(argument)
+        case "update": try await modelsUpdate(argument)
         case "pause": modelsPaused(argument)
         case "resume": try await modelsResume(argument)
         case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, builds, picks, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, builds, picks, connections, list, all, info, start, stop, search, download, update, pause, resume, cancel, setup or runtime."))
         }
     }
 
@@ -2401,6 +2408,9 @@ final class CLI: ModelSelection {
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. If the download is refused, accept them at https://huggingface.co/\(repository.id) and download the file there.")) }
         if !build.isProjector, let projector = repository.projectorForDownload {
             Term.line(Term.paint(Term.dim, "  With its picture reader, \(projector.file) · \(ByteText.size(projector.bytes)), so it can look at pages and pictures"))
+        }
+        if let newer = ModelSwap.replacing(build, reader: nil, of: repository) {
+            Term.line("  " + Term.paint(Term.bold, ModelUpdate.title) + Term.paint(Term.dim, "  " + ModelsWords.gb(newer.fetch) + " to download. " + newer.hint))
         }
         guard confirm("Download it?") else { return false }
         // Esc pauses: the bytes stay for /models resume, also after mason restarts.

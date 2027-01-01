@@ -13,7 +13,7 @@ enum PromptSize {
     static func tokens<S: Sequence>(_ messages: S, dense: Bool = false) -> Int where S.Element == ChatMessage {
         var sum = 0
         for message in messages {
-            var letters = message.content.utf8.count
+            var letters = message.content.utf8.count + (message.reasoning?.utf8.count ?? 0)
             for call in message.toolCalls ?? [] { letters += call.name.utf8.count + call.arguments.utf8.count }
             sum += dense ? letters * 2 / 5 : letters / perToken
             if let images = message.images { sum += images.count * picture }

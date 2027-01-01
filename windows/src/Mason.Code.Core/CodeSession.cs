@@ -319,6 +319,10 @@ public sealed class CodeSession : IJsonOnDeserialized
     /// when they are long; the journal keeps them whole. Only moves forward.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int ClearedResultsBefore { get; set; }
+    /// <summary>agent-loop.md §16: the thinking of messages before this index is not sent back any more, to make room; the
+    /// journal keeps it. Only moves forward.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int DroppedThinkingBefore { get; set; }
     public int? PromptTokens { get; set; }
     public int? ContextTokens { get; set; }
     public List<CodeActivity> Activities { get; set; } = [];
@@ -370,7 +374,7 @@ public sealed class CodeSession : IJsonOnDeserialized
     {
         Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; Verification = from.Verification; RepeatStop = from.RepeatStop; Updated = from.Updated;
         Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
-        Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
+        Checkpoints = from.Checkpoints; ClearedResultsBefore = from.ClearedResultsBefore; DroppedThinkingBefore = from.DroppedThinkingBefore; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
         PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps; SeenFiles = from.SeenFiles;
         Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
     }

@@ -46,10 +46,11 @@ public struct ChatMessage: Codable, Equatable {
     public var toolCallId: String?
     /// Pictures that go with a chat message, each as a data: address. The model receives them beside the text.
     public var images: [String]? = nil
-    /// The model's thinking before this reply, kept for the conversation to show (Chat). Never sent to the model.
+    /// The model's thinking before this reply. Chat shows it from here. It goes back to the model when the model's template
+    /// keeps it (docs/design/agent-loop.md §16).
     public var reasoning: String? = nil
-    public init(role: String, content: String, toolCalls: [ToolCall]? = nil, toolCallId: String? = nil) {
-        self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallId = toolCallId
+    public init(role: String, content: String, toolCalls: [ToolCall]? = nil, toolCallId: String? = nil, reasoning: String? = nil) {
+        self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallId = toolCallId; self.reasoning = reasoning
     }
 }
 
@@ -342,9 +343,13 @@ public struct Compacted: Codable, Equatable, Identifiable {
     public var after: Int?
     /// True when clearing old tool results made enough room, so no summary was written (run-fixes.md §3).
     public var cleared: Bool?
+    /// True when old thinking alone made enough room (agent-loop.md §16).
+    public var thinking: Bool? = nil
     /// What a chat says about how a message was sent, in place of the sizes (ChatContext).
     public var said: String?
-    public init(at: Int, before: Int?, after: Int?, cleared: Bool = false) { self.at = at; self.before = before; self.after = after; self.cleared = cleared ? true : nil }
+    public init(at: Int, before: Int?, after: Int?, cleared: Bool = false, thinking: Bool = false) {
+        self.at = at; self.before = before; self.after = after; self.cleared = cleared ? true : nil; self.thinking = thinking ? true : nil
+    }
     init(said: String) { at = 0; self.said = said }
 
     public static let label = "Context compacted"
@@ -352,6 +357,7 @@ public struct Compacted: Codable, Equatable, Identifiable {
     /// to make room" when no summary was needed.
     public var line: String {
         if let said { return said }
+        if thinking == true { return Compaction.thinkingLine }
         if cleared == true { return Compaction.clearedLine }
         // What the last steps added is not in the count before, so a summary can come out larger than it.
         guard let before, let after, after > 0, before > after else { return Compacted.label }

@@ -54,6 +54,9 @@ struct ChatConversation {
     int prompt_estimate = 0;            ///< What Mason took that prompt for, which tells how to read the next estimate.
     std::optional<ChatSummary> summary; ///< What the model reads in place of the older messages.
     std::string notice;                 ///< What the user is told about how the last message was sent.
+    /// The first message whose thinking still goes to the model (docs/design/agent-loop.md §16). The thinking before it gave
+    /// way to make room; it stays in the conversation.
+    size_t thinking_from = 0;
     std::vector<ChatMessage> archived;  ///< Messages an earlier version set aside, where their place is not known.
     int compactions = 0;
     /// Which tools this conversation offers: the web and skills by default, MCP servers only when switched on.

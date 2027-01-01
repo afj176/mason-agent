@@ -34,6 +34,7 @@ extension CLI {
             Term.line(Term.paint(Term.dim, "  " + ([view.headline] + told.map(\.text)).joined(separator: " · ")))
             if let note = card.barNote { Term.line(Term.paint(Term.dim, "  " + note)) }
             if !view.alone.isEmpty { Term.line(Term.paint(Term.dim, "  " + DiscoverWords.withAlone + ": " + view.alone)) }
+            if let newer = newerLine(file, ModelSwap.list()) { Term.line("  " + newer) }
         } else {
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, endpointName) + Term.paint(Term.dim, "  Connected · " + hostAndPort(endpoint.url)))
         }
@@ -115,6 +116,8 @@ extension CLI {
                 return (model, AbilityMarks.images(model, declared: ModelAbilities.fromFile(model, home: home)), fit)
             }
         }
+        await lookForNewer(found.map(\.model))
+        let waiting = ModelSwap.list()
         Term.line()
         let folders = LibraryFolder.list(found.map(\.model), places: .load(home: home))
         Term.line("  " + Term.paint(Term.bold, "Files") + Term.paint(Term.dim, " · " + LibraryFolder.summary(folders)))
@@ -140,6 +143,7 @@ extension CLI {
             Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(speed, 14)) + ModelsWords.gb(model.onDisk) + Term.paint(Term.green, state))
             if let why = model.cannotRun { Term.line(Term.paint(Term.dim, "        " + why)) }
             else if !model.transformers, let why = RuntimeGate.check(model, runtime: runtime).text { Term.line(Term.paint(Term.yellow, "        " + why)) }
+            if let line = newerLine(model, waiting) { Term.line("        " + line) }
         }
         Term.line(Term.paint(Term.dim, "  /models start NUMBER loads one · add --alongside to keep the one in use · /models info NUMBER says more"))
     }
