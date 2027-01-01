@@ -147,6 +147,9 @@ public sealed partial class MainWindow
         var words = Across(8, Txt(name, 13, strong: true), Txt(ModelLadder.QuantLabel(m) ?? m.Format, 12, Ink.Muted, mono: true));
         if (live != null) words.Children.Add(Txt(used ? "In use" : "Loaded", 12, used ? Ink.Good : Ink.Muted));
         ToolTipService.SetToolTip(words, m.Path);
+        // A newer version stands under the name; while it is on its way the download above says how far it is.
+        FrameworkElement named = words; var newer = NewerOf(m);
+        if (newer != null && ModelUpdates.Coming(m, Queue()) == null) { var get = Link(newer.Button, () => GetNewer(m), 12); Accessible(get, newer.Button + ". " + name + " " + BuildNameOf(m)); ToolTipService.SetToolTip(get, newer.Hint); named = Down(0, words, Across(6, Txt(ModelUpdate.Title, 12, Ink.Muted), get)); }
 
         var more = new Button { Content = Sign("", 12, Ink.Muted), Style = Token("SubtleButtonStyle"), Padding = new Thickness(8, 5, 8, 5), HorizontalAlignment = HorizontalAlignment.Right }; Accessible(more, "More for " + name + " " + ModelLadder.QuantLabel(m));
         var menu = new MenuFlyout(); menu.Opening += (_, _) => openMenus++; menu.Closed += (_, _) => { openMenus--; ShowModels(); };
@@ -161,13 +164,13 @@ public sealed partial class MainWindow
         if (cant != null)
         {
             var why = Txt(cant, 12, Ink.Warn); ToolTipService.SetToolTip(why, cant);
-            cells = Columns(widths, 12, words, why); Grid.SetColumnSpan(why, 3);
+            cells = Columns(widths, 12, named, why); Grid.SetColumnSpan(why, 3);
             Grid.SetColumn(size, 4); size.VerticalAlignment = VerticalAlignment.Center; cells.Children.Add(size);
         }
         else
         {
             var (fit, good) = FitOf(m);
-            cells = Columns(widths, 12, words, Txt(about == null ? "" : ModelsCard.ImagesCell(ReadsImages(m)), 13, Ink.Muted),
+            cells = Columns(widths, 12, named, Txt(about == null ? "" : ModelsCard.ImagesCell(ReadsImages(m)), 13, Ink.Muted),
                 Across(8, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn, 7), Txt(fit, 13, Ink.Muted)),
                 Txt(ModelRecords.SpeedCell(RecordOf(m)), 13, Ink.Muted), size);
         }

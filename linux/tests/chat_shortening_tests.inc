@@ -40,6 +40,7 @@ struct SmallModel : ChatModel {
     bool tells = true;    ///< How many tokens a prompt took.
     bool begins = false;  ///< Its reply, before it turns a prompt down.
     int output = 1;       ///< The most tokens an answer may take.
+    bool keeps = false;   ///< Its template keeps what it thought in earlier answers.
     std::vector<std::vector<ChatMessage>> seen;
     std::vector<int> counts;
     std::vector<size_t> summaries;  ///< Which of the requests were for a summary.
@@ -58,12 +59,14 @@ struct SmallModel : ChatModel {
     explicit SmallModel(int tokens) : size(tokens) {}
     std::string name() const override { return "small"; }
     int context_window() override { return says ? size : 0; }
+    bool keeps_thinking() override { return keeps; }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken&) override {
         const std::string all = all_of(messages);
         size_t letters = all.size() + 7 * static_cast<size_t>(std::count(all.begin(), all.end(), '#'));
         for (const ToolSpec& tool : tools) letters += tool.name.size() + tool.description.size() + tool.parameters.dump().size();
         for (const ChatMessage& message : messages) {
             for (const ToolCall& call : message.tool_calls) letters += call.name.size() + call.arguments.size();
+            if (keeps) letters += message.reasoning.size();
         }
         const int prompt = static_cast<int>(letters * 10 / 37);
         const bool summary = request_purpose() == "digest";
@@ -609,4 +612,74 @@ void test_chat_of_an_earlier_version() {
     // Messages set aside without a summary are left alone: their place is not known.
     const ChatConversation aside = opened("aside", json::array({message("system", "Rules."), message("user", "Q1"), message("assistant", "A1")}), json::array({message("user", "Too long.")}), json::array(), 0);
     CHECK(shown(aside) == "Q1|A1" && aside.archived.size() == 1);
+}
+
+/// What the model thought goes back with its earlier answers when its template keeps it, and gives way before anything that
+/// was said (docs/design/agent-loop.md §16).
+void test_chat_kept_thinking() {
+    Sandbox box;
+    ChatStore store(box.home);
+    const auto thoughts = [](const std::vector<ChatMessage>& messages) {
+        std::vector<std::string> found;
+        for (const ChatMessage& message : messages) {
+            if (!message.reasoning.empty()) found.push_back(message.reasoning);
+        }
+        return found;
+    };
+    const auto think = [](ChatConversation& chat, int words) {
+        for (size_t index = 2; index < chat.messages.size(); index += 2) {
+            Activity thought;
+            thought.id = "thinking:" + std::to_string(index);
+            thought.tool = "thinking";
+            thought.state = "completed";
+            thought.result = "Thought " + std::to_string(index / 2) + ". " + prose(static_cast<int>(index), words);
+            chat.steps.push_back(thought);
+        }
+    };
+    for (const bool keeps : {true, false}) {
+        ChatConversation chat = store.create();
+        SmallModel model(8192);
+        model.keeps = keeps;
+        model.answer = [](size_t number) {
+            ModelReply reply = say("Answer " + std::to_string(number) + ".");
+            reply.reasoning = "Thought " + std::to_string(number) + ".";
+            return reply;
+        };
+        ask(chat, "One.", model, store, chat_tools(box));
+        ask(chat, "Two.", model, store, chat_tools(box));
+        CHECK(thoughts(model.seen[1]) == (keeps ? std::vector<std::string>{"Thought 1."} : std::vector<std::string>{}));
+        CHECK(std::count_if(chat.steps.begin(), chat.steps.end(), [](const Activity& step) { return step.tool == "thinking"; }) == 2);
+    }
+
+    // Ten answers with thoughts of about 600 tokens: some of them are enough.
+    ChatConversation chat = grown(store, 10, 60);
+    think(chat, 400);
+    SmallModel model(8192);
+    model.keeps = true;
+    const std::vector<std::string> told = ask(chat, "And now?", model, store, chat_tools(box));
+    const std::vector<std::string> kept = thoughts(model.seen[0]);
+    CHECK(right(told.empty() && model.summaries.empty() && !kept.empty() && kept.size() < 10 && starts_with(kept.back(), "Thought 10."), std::to_string(kept.size()) + " of 10"));
+    CHECK(model.seen[0].size() == 22 && model.counts[0] * 100 < model.size * 62);
+    // The next question starts from the same place, so the server knows the prompt's beginning.
+    const size_t from = chat.thinking_from;
+    ask(chat, "And then?", model, store, chat_tools(box));
+    const ChatStore again(box.home);
+    const auto& saved = again.conversations();
+    const auto same = std::find_if(saved.begin(), saved.end(), [&](const ChatConversation& item) { return item.id == chat.id; });
+    CHECK(from > 0 && chat.thinking_from == from && same != saved.end() && same->thinking_from == from);
+
+    // Where the messages alone fill the context all of it goes, and then the older messages are summarized.
+    ChatConversation full = grown(store, 10, 500);
+    think(full, 1);
+    ask(full, "And now?", model, store, chat_tools(box));
+    CHECK(model.summaries.size() == 1 && thoughts(model.seen.back()).empty() && full.steps.size() == 10);
+
+    // A full chat that may not be shortened gives up its thinking.
+    ChatConversation fixed = grown(store, 4, 60);
+    fixed.automatic_compaction = false;
+    think(fixed, 2000);
+    SmallModel other(8192);
+    other.keeps = true;
+    ask(fixed, "And now?", other, store, chat_tools(box));
+    CHECK(other.seen[0].size() == 10 && other.summaries.empty());
 }

@@ -72,6 +72,8 @@ if(args.Length==2 && args[0]=="--design-checks"){int count=0;await DesignChecks.
 if(args.Length==2 && args[0]=="--design-live-checks"){int count=0,failed=0;await DesignLiveChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else{failed++;Environment.ExitCode=1;}});Console.WriteLine(count+" design live checks passed"+(failed>0?", "+failed+" failed.":"."));return;}
 if(args.Length==2 && args[0]=="--web-view-checks"){int count=0;await WebViewChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" web view checks passed.");return;}
 if(args.Length==2 && args[0]=="--run-fixes-checks"){int count=0;await RunFixesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" run fixes checks passed.");return;}
+if(args.Length==2 && args[0]=="--kept-thinking-checks"){int count=0;await KeptThinkingChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" kept thinking checks passed.");return;}
+if(args.Length==2 && args[0]=="--model-update-checks"){int count=0;await ModelUpdateChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" model update checks passed.");return;}
 if(args.Length==2 && args[0]=="--cut-off-reply-checks"){int count=0;await CutOffReplyChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" cut-off reply checks passed.");return;}
 if(args.Length==2 && args[0]=="--text-call-checks"){int count=0;await TextCallChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" text call checks passed.");return;}
 if(args.Length==2 && args[0]=="--parameter-end-checks"){int count=0;await ParameterEndChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(passed)count++;else Environment.ExitCode=1;});Console.WriteLine(count+" parameter end checks passed.");return;}
@@ -445,6 +447,8 @@ try
     await SavedRulesChecks.Run(root,Check);
     await DesignChecks.Run(root,Check);
     await RunFixesChecks.Run(root,Check);
+    await KeptThinkingChecks.Run(root,Check);
+    await ModelUpdateChecks.Run(root,Check);
     TaskbarChecks.Run(Check);
     RichBlockChecks.Run(Check);
     ChatHistoryChecks.Run(Path.Combine(root, "chat-history"), Check);

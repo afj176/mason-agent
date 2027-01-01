@@ -21,7 +21,8 @@ final class DiscoverShelf {
     var opened: [String: DiscoverModel] = [:]
 
     init(home: URL) {
-        let reader = DiscoverReader(home: home)
+        let reader = DiscoverReader(home: home), updates = ModelUpdates(home: home)
+        reader.filesArrived = { updates.learnAgain($0) }
         self.home = home; self.reader = reader
         lines = DiscoverLines { reader.makerName($0) }
         guard Term.styled else { return }
@@ -40,20 +41,23 @@ final class BackgroundDownload: @unchecked Sendable {
     private var ended: End?
     private let meter: DownloadMeter
     private var task: Task<Void, Never>?
-    private let total: Int64
+    /// It takes the place of an earlier version that is here.
+    let coming: ComingUpdate?
 
     init(_ name: String, _ build: HubBuild, from repository: HubRepository, done: @escaping (End) -> Void = { _ in }) {
         self.name = name; self.build = build; self.repository = repository
         // The picture reader comes along, as with every download.
         let files = [repository.projectorForDownload, build].compactMap { $0 }
-        total = files.reduce(0) { $0 + $1.bytes }
+        let begun = Result { try ModelSwap.replacing(build, reader: repository.projectorForDownload, of: repository).map { try ModelSwap.begin($0, of: repository) } }
+        coming = (try? begun.get()) ?? nil
         // What was here already doesn't count toward the speed.
-        meter = DownloadMeter(received: files.reduce(0) { $0 + PartialDownloads.received($1, repository: repository.id) })
+        meter = DownloadMeter(received: coming?.received ?? files.reduce(0) { $0 + PartialDownloads.received($1, repository: repository.id) }, total: coming?.total ?? files.reduce(0) { $0 + $1.bytes })
         task = Task { [self] in
             var end: End
             do {
                 var before: Int64 = 0, file: URL?
-                for one in files {
+                if let coming = try begun.get() { file = try await ModelSwap.run(coming, note: { self.meter.say($0) }) { self.meter.moved(to: $0, of: $1) } }
+                for one in coming == nil ? files : [] {
                     let offset = before
                     file = try await Hub.download(one, from: repository, note: { self.meter.say($0) }) { done, _ in self.meter.moved(to: offset + done) }
                     before += one.bytes
@@ -68,7 +72,7 @@ final class BackgroundDownload: @unchecked Sendable {
     private func finish(_ end: End) { lock.lock(); ended = end; lock.unlock() }
     var end: End? { lock.lock(); defer { lock.unlock() }; return ended }
     var isRunning: Bool { end == nil }
-    var progress: DiscoverDownload { DiscoverDownload(name: name, received: meter.received, total: total, bytesPerSecond: meter.bytesPerSecond, note: meter.note) }
+    var progress: DiscoverDownload { DiscoverDownload(name: name, received: meter.received, total: meter.total, bytesPerSecond: meter.bytesPerSecond, note: meter.note) }
     func matches(_ text: String) -> Bool { name.localizedCaseInsensitiveContains(text) || build.file.localizedCaseInsensitiveContains(text) || repository.id.localizedCaseInsensitiveContains(text) }
     /// Stops it and waits until its bytes are kept.
     func stop() async { task?.cancel(); await task?.value }
@@ -286,7 +290,8 @@ extension CLI {
         if let refused = lines.refused(m, chosen) { Term.line("  " + (refused.good ? refused.text : Term.paint(Term.yellow, refused.text))); return refused.good }
         guard let repository = m.build, let build = chosen ?? lines.fit(m).build else { return false }
         if let going = getting, going.isRunning { throw MasonError(CLI.oneAtATime(going.name)) }
-        let said = "  " + Term.paint(Term.bold, "Getting \(name), \(ModelsWords.gb(m.bytes(build))).")
+        let newer = ModelSwap.replacing(build, reader: repository.projectorForDownload, of: repository)
+        let said = "  " + Term.paint(Term.bold, newer.map { "Getting the newer version of \(name), \(ModelsWords.gb($0.fetch))." } ?? "Getting \(name), \(ModelsWords.gb(m.bytes(build))).")
         guard waits else {
             Term.line(said + Term.paint(Term.dim, " Keep working, Mason says when it’s ready."))
             Term.line(Term.paint(Term.dim, "  /models shows how far it is, /models pause pauses it."))

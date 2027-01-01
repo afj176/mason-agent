@@ -47,6 +47,9 @@ public struct ChatConversation: Codable, Identifiable, Equatable {
     public var summary: ChatSummary?
     /// What the user is told about how the last message was sent, when it was not sent with everything before it.
     public var notice: String?
+    /// The first message whose thinking still goes to the model (docs/design/agent-loop.md §16). The thinking before it gave
+    /// way to make room; it stays in the conversation.
+    public var thinkingFrom: Int?
     /// Messages an earlier version of Mason replaced with a summary, oldest first.
     public var archived: [ChatMessage]?
     public var compactions: Int?
@@ -490,7 +493,7 @@ public enum Chat {
         try store.save(conversation)
 
         // A long conversation is shortened for the model and goes on (docs/design/review-fixes.md §25).
-        var context = ChatContext(tools: offered, window: await model.contextWindow())
+        var context = ChatContext(tools: offered, window: await model.contextWindow(), keepsThinking: await model.keepsThinking())
         if context.join(&conversation) { try store.save(conversation) }
         do { try await context.prepare(&conversation, model: model, onEvent: onEvent) }
         catch {

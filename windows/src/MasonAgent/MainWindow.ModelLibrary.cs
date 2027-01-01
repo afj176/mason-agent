@@ -247,13 +247,9 @@ public sealed partial class MainWindow
         catch (OperationCanceledException) { }
         catch (Exception e) { scanProblem = "Some folders couldn't be checked."; scanDetails = e.Message; }
         finally { modelScan = null; ModelsChanged?.Invoke(); }
+        if (modelsPage?.Visibility == Visibility.Visible) _ = LookForNewer();
     }
-    static LocalModel DownloadIdentity(LocalModel model, DownloadedFolder[] downloads)
-    {
-        var job = ModelDownloadFolders.Owner(downloads, model.Path);
-        // One clean name from the file ("gemma-4-26B-A4B-it · UD-Q4_K_M"); the repository id is the source.
-        return job == null ? model : model with { Name = job.Format == "GGUF" || model.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ? ModelNames.FromFile(Path.GetFileName(model.Path)) : job.Repository.Split('/').Last(), Source = job.Repository };
-    }
+    static LocalModel DownloadIdentity(LocalModel model, DownloadedFolder[] downloads) => ModelUpdates.Named(model, downloads);
     /// <summary>Adds a finished download to the list at once, without a full check of every folder.</summary>
     async Task RegisterDownload(ModelDownload job)
     {
@@ -270,7 +266,9 @@ public sealed partial class MainWindow
             registeredDownloads[job.Id] = models;
             foreach (var (path, profile) in profiles) memoryProfiles[path] = profile;
             libraryFiles = models.Concat(libraryFiles).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-            DescribeAll(); KeepModelList(); ModelsChanged?.Invoke();
+            // A newer version in the same place is read anew.
+            if (job.Home != null) { ForgetDeclarations(); discoverFits.Clear(); } else DescribeAll();
+            KeepModelList(); ModelsChanged?.Invoke();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { status.Text = "The download finished but couldn't be listed: " + e.Message; }
         finally { registeringDownloads.Remove(job.Id); }
@@ -537,13 +535,13 @@ public sealed partial class MainWindow
         readings.Tick += async (_, _) => await WindowWork.Run(RefreshGpu);
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) =>
         {
-            if (page.Visibility == Visibility.Visible) { readings.Start(); _ = RefreshGpu(); } else readings.Stop();
+            if (page.Visibility == Visibility.Visible) { readings.Start(); _ = RefreshGpu(); _ = LookForNewer(); } else readings.Stop();
         });
         // Downloads move the pages, and a finished one joins the files wherever the user is.
         var downloads = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; string moved = "";
         downloads.Tick += (_, _) => WindowWork.Run(() =>
         {
-            var jobs = Queue();
+            var jobs = Queue(); if (jobs.Any(j => j.Waits)) modelDownloads?.Unloaded();
             if (downloadsPreview == null) foreach (var j in jobs) if (j.State == "Ready in library") _ = RegisterDownload(j);
             var now = string.Join(",", jobs.Where(j => !j.Terminal).Select(j => j.State + j.Received + j.Notice)) + "|" + jobs.Count(j => j.Terminal);
             if (now != moved) { moved = now; ModelsChanged?.Invoke(); }

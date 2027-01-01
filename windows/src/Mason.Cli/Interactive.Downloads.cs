@@ -21,7 +21,7 @@ internal sealed partial class Interactive
         {
             Directory.CreateDirectory(Downloads().Folder);
             downloadHub = Hub();
-            downloadQueue = new ModelDownloads(host, downloadHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path));
+            downloadQueue = new ModelDownloads(host, downloadHub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path)) { InUse = folder => Loaded.Any(s => s.Model.Path.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) };
             if (downloadQueue.Lost is { } lost && !quiet) Term.Line(Term.Paint(Term.Yellow, "  " + lost));
             return downloadQueue;
         }
@@ -55,7 +55,7 @@ internal sealed partial class Interactive
     }
 
     static string DownloadName(ModelDownload j) => (j.Name + " " + QuickSetup.Quant(j.Variant)).Trim();
-    static string DownloadProgress(ModelDownload j) => j is { State: "Downloading", Notice.Length: > 0 } ? j.Notice : ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
+    static string DownloadProgress(ModelDownload j) => j.Waits ? j.Detail : j is { State: "Downloading", Notice.Length: > 0 } ? j.Notice : ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond);
 
     /// <summary>The DOWNLOADS lines under /models: every download not yet finished, paused ones included.</summary>
     void DownloadsSection()
@@ -159,6 +159,9 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Green, "  ✓ Downloaded and verified") + Term.Paint(Term.Dim, "  " + job.Folder));
                 await Task.CompletedTask;
                 return true;
+            case "Paused" when job.Waits:
+                Term.Line(Term.Paint(Term.Green, "  ✓ ") + job.Detail + Term.Paint(Term.Dim, "  /models stop unloads it."));
+                return false;
             case "Paused":
                 Term.Line(Term.Paint(Term.Yellow, $"  Paused at {job.Percent:0}% · {DownloadProgress(job)}") + Term.Paint(Term.Dim, $"  /models resume {job.Name} continues it, now or after mason restarts."));
                 return false;

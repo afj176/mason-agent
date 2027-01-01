@@ -167,7 +167,9 @@ public sealed partial class MainWindow
             var words = Down(8, Columns("* auto", 12, Txt((stopped ? "Stopped: " : "") + Discover.BuildName(v), 13, strong: true), Txt(ModelPanels.Progress(job), 12, stopped ? Ink.Warn : Ink.Muted)), Meter(job.Percent / 100, stopped ? Ink.Warn : Ink.Accent, 6));
             if (ModelPanels.Says(job) is { Length: > 0 } says) words.Children.Add(Wrapped(says, 12, stopped ? Ink.Warn : Ink.Muted)); words.Children.Add(acts); return new Border { Tag = job.Id, Child = words };
         }
-        return GetOrUse(m, fit, true, height, true) is { } get ? Wide(get) : null;
+        if (GetOrUse(m, fit, true, height, true) is not { } get) return null;
+        // The build that is here can have a newer version.
+        return fit is { Here.Length: > 0, Variant: { } own } && OnThisPc(own, ListedFiles()) is { } file && NewerLine(file) is { } newer ? Down(12, newer, Wide(get)) : Wide(get);
     }
 
     // ---- the model's page --------------------------------------------------------------------------------------------------------

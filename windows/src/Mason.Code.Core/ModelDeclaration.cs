@@ -462,6 +462,8 @@ public static class ModelDownloadFolders
                 if (Text("State") != "Ready in library" || !Guid.TryParse(Text("Id"), out var id)) continue;
                 var root = Text("StorageRoot"); if (root.Length == 0 || !Path.IsPathFullyQualified(root)) continue;
                 var tags = job.TryGetProperty("Tags", out var t) && t.ValueKind == JsonValueKind.Array ? t.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
+                // A newer version has the folder of the one it took the place of.
+                if (Guid.TryParse(Text("Home"), out var home)) id = home;
                 found.Add(new(Text("Repository"), FolderFor(root, id), Text("Format"), Text("PipelineTag"), tags));
             }
             return found.ToArray();

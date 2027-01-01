@@ -72,7 +72,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Notes.** Keep short facts about a project in Notes. Mason reads them with every request, and can suggest new ones.
 - **One model, or several.** Chat and code use the model in the title bar. Load another alongside it when both fit, and switch instantly.
 - **Schedules and notifications.** Run a request every hour, day or week. You get a system notification when a session finishes or needs you.
-- **Updates.** Mason checks GitHub once a day, tells you when a new version is out and installs it for you. A Windows copy from the ZIP shows you what to copy instead. Mason does the same for llama.cpp. You can switch the check off in Settings.
+- **Updates.** Mason checks GitHub once a day, tells you when a new version is out and installs it for you. A Windows copy from the ZIP shows you what to copy instead. Mason does the same for llama.cpp. On the Models page it also shows when a model you downloaded has a newer version, and downloads only the files that changed. You can switch the checks off in Settings.
 
 ## Install
 
@@ -162,7 +162,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The model in use; `builds`, `picks`, `library`, `start`, `search`, `download` and `setup` do the rest |
+| `/models` | The model in use; `builds`, `picks`, `library`, `start`, `search`, `download`, `update` and `setup` do the rest |
 | `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1`, or `1 builds` to choose a build |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session |
 | `/update` | Check for a newer Mason; `/update install` installs it |
@@ -185,7 +185,7 @@ Each platform is its own native project: WinUI 3 and C# in [`windows/`](windows)
 
 ## Privacy
 
-Everything stays on your computer. Projects, sessions, chats and settings are kept in your user profile, and models are reached only on this computer. If you add a model server in your own network, your messages and the code its model reads go there. Mason Agent connects to the internet only to check GitHub once a day for a newer Mason and a newer llama.cpp (you can switch this off), to read model picks from Hugging Face on the Models page, and to do what you ask for: search or download models, install an update, or reach a destination you allow. When the model searches the web, your search words go to the search provider you chose.
+Everything stays on your computer. Projects, sessions, chats and settings are kept in your user profile, and models are reached only on this computer. If you add a model server in your own network, your messages and the code its model reads go there. Mason Agent connects to the internet only to check GitHub once a day for a newer Mason and a newer llama.cpp (you can switch this off), to read model picks from Hugging Face on the Models page and look there once a day for newer versions of the models you downloaded (the same switch), and to do what you ask for: search or download models, install an update, or reach a destination you allow. When the model searches the web, your search words go to the search provider you chose.
 
 There is no account and no telemetry.
 

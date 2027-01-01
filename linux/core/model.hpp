@@ -129,7 +129,7 @@ struct ModelReply {
     std::string finish_reason;
     /// Generation speed the server reported for this reply, or 0 when it did not.
     double tokens_per_second = 0;
-    /// What the model thought before answering (reasoning_content, or <think>…</think> taken out of the text). Not sent back.
+    /// What the model thought before answering (reasoning_content, or <think>…</think> taken out of the text).
     std::string reasoning;
 };
 
@@ -165,6 +165,9 @@ public:
     virtual int context_window() { return 0; }
     /// The markers the model's chat template writes around a tool call (§3), or none when the server does not say.
     virtual std::vector<std::pair<std::string, std::string>> template_markers() { return {}; }
+    /// Whether the model's chat template keeps what it thought in earlier replies (docs/design/agent-loop.md §16). Then the
+    /// thinking goes back with each reply; without it such a template writes that the model did not think.
+    virtual bool keeps_thinking() { return false; }
     /// A client of its own on the same model and server, for work that runs at the same time (variant helpers), or
     /// nothing when this model cannot make one; that work then runs one after another.
     virtual std::unique_ptr<ChatModel> clone() const { return nullptr; }
@@ -263,6 +266,8 @@ public:
     int context_window() override;
     /// From the chat template llama.cpp reports at /props (chat_template), asked once per client.
     std::vector<std::pair<std::string, std::string>> template_markers() override;
+    /// What llama.cpp says at /props (chat_template_caps.supports_preserve_reasoning), asked with the context's size.
+    bool keeps_thinking() override;
     std::unique_ptr<ChatModel> clone() const override { return std::make_unique<OpenAIClient>(*this); }
     /// The model's chat template from wherever the server or the model file says it: llama.cpp's /props, Ollama's
     /// /api/show, or the GGUF's tokenizer.chat_template. Empty when nothing says.
@@ -275,6 +280,7 @@ private:
     json extra_body_ = json::object(), thinking_ = json::object();
     bool thinking_for_planning_ = false;
     std::optional<int> window_;
+    bool keeps_thinking_ = false;
     /// Set once the server rejected tools[]: tools then go as text (docs/design/agent-loop.md §4).
     bool tools_rejected_ = false;
     std::optional<std::vector<std::pair<std::string, std::string>>> markers_;

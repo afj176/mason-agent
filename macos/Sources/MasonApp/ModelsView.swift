@@ -20,6 +20,13 @@ struct ModelsRoot: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Brand.background)
             .task { await model.refreshModels(); model.refreshPausedDownloads() }
+            // Newer versions: asked for when the files were looked at, and again while Models stays open for long.
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+                    if !Task.isCancelled { model.lookForNewer() }
+                }
+            }
             .task { await model.followMemory() }
             .task { await readGraphics() }
             .task { await model.readPython() }

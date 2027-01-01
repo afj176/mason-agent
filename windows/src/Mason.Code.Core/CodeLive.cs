@@ -352,7 +352,7 @@ public sealed class CodeThinkSplitter
 /// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>
 public static class CodeLiveLabels
 {
-    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool or CodeCommitStart.Tool)
+    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or CodeCompactionLine.ClearedTool or CodeCompactionLine.ThinkingTool or CodeTrust.LeftOutTool or CodeApprovalRules.UnreadTool or CodeCommitStart.Tool)
         && !tool.StartsWith("workflow_", StringComparison.Ordinal);
     static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
     /// <summary>design-live.md §0: the design frame a write tool writes, or null.</summary>
@@ -399,6 +399,7 @@ public static class CodeLiveLabels
             "independent_source_review" => "Reading the changes",
             "context_compaction" => "Compacting the conversation",
             CodeCompactionLine.ClearedTool => CodeCompactionLine.Cleared,
+            CodeCompactionLine.ThinkingTool => CodeCompactionLine.ThinkingCleared,
             CodeTrust.LeftOutTool => CodeTrust.LeftOut,
             CodeCommitStart.Tool => "Committing the run",
             "delegate_task" => "Handing part of the work to a helper",

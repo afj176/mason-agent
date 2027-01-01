@@ -87,9 +87,30 @@ The note that offers to run a command outside the sandbox is added only when the
 
 The tool list is the start of every prompt, so it stays byte-for-byte the same for the whole run. A tool's schema never depends on the project's current state, such as whether a subfolder exists. Changing it would make the model's server reread the whole prompt.
 
-## 16. Reasoning is not sent back
+## 16. Reasoning is sent back only to a model that keeps it
 
-The model's reasoning is shown to the user and kept in the session, but it is not sent back to the model on later steps. Only the text and tool calls go back. A model that thinks for 20,000 tokens would otherwise fill the context in a few steps and force compaction after every turn.
+The model's reasoning is always shown to the user. Whether it goes back to the model on later steps is the model's own choice:
+
+- **The server says so.** Mason reads `chat_template_caps.supports_preserve_reasoning` from llama.cpp's `/props`. When it is true, each earlier reply goes back with its reasoning in `reasoning_content`. Otherwise, or when the server doesn't say, only the text and the tool calls go back. There is no list of models.
+- **Why it matters.** Such a template writes an empty thought where the reasoning is missing. The model sees that it never thought before, and may stop thinking too.
+- **Reasoning is the first to go.** A model that thinks for 20,000 tokens would fill the context in a few steps. At 75% of the context the oldest reasoning is left out, one reply after another, until the conversation is under 60%. Only then do old tool results go, and then the summary (section 17). One thought that is longer than the context goes too.
+- **It goes once.** What was left out stays out, so the start of the prompt stays the same from step to step and the server doesn't read it again. The thread says "Cleared old thinking to make room".
+- **Where it is kept.** Windows keeps every thought in the session and remembers from where on it is sent. macOS and Linux keep it with the messages only for a model that gets it back, and take it out there when it goes. The thread shows it either way. A summary, a shared copy and a rewind follow the same rule.
+- **Chat does the same.** Nothing is said there when old reasoning goes. When a server refuses a conversation as too long, all of its reasoning goes first, also with shortening switched off.
+
+With Thinking on **Auto**, Build requests run without thinking, so there is nothing to send back. It matters in Plan, in Chat, and with Thinking on Low, Medium or High.
+
+Measured on 31 December 2026 with Qwen4-35B-A3B UD-IQ1_S at 32K context, Thinking on High: four small coding tasks of three requests each, six times with the reasoning sent back and six times without, in mixed order.
+
+| | Sent back | Left out |
+| --- | --- | --- |
+| Checks passed, all runs together | 213 of 270 (79%) | 139 of 270 (51%) |
+| Runs that passed every check | 5 of 24 | 5 of 24 |
+| Later steps without any thinking | 3 of 287 (1%) | 27 of 258 (10%) |
+| Tokens written in a run | 33,800 | 18,100 |
+| Time for a run, four at once | 11 min | 6 min |
+
+Run by run the share of checks passed is 26 points higher (95% range 15 to 37). So the model does more of the work and takes longer for it. The easiest task showed no difference. This is one model in one build; others weren't measured.
 
 ## 17. When compaction fails
 

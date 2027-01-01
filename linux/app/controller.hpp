@@ -28,6 +28,7 @@
 #include "keep.hpp"
 #include "access.hpp"
 #include "downloads.hpp"
+#include "model_updates.hpp"
 #include "hub_header.hpp"
 #include "generation.hpp"
 #include "live.hpp"
@@ -555,6 +556,16 @@ public:
     std::optional<DownloadState> download;
     /// Downloads that stopped before they finished (Pause, or Mason quit), oldest first.
     std::vector<UnfinishedDownload> paused_downloads;
+    /// Newer versions of the models that are here (docs/design/model-pages.md §7), from the list `mason` shares.
+    std::optional<ModelUpdate> newer_of(const LocalModel& model);
+    /// The download that brings the newer version of a model, while it isn't finished.
+    std::optional<UnfinishedDownload> newer_coming(const LocalModel& model);
+    /// Asks Hugging Face while Models is open, for each repository once a day.
+    void look_for_newer();
+    /// Reads the repository once more, so an answer from this morning can't start the wrong download, and gets what changed.
+    void get_newer(const LocalModel& model);
+    /// The model whose repository is being read for that.
+    std::string getting_newer;
     /// Reads the paused downloads again (another window or `mason` may have changed them).
     void refresh_downloads();
     /// Pause keeps the partial file; Resume continues from it; Cancel deletes it.
@@ -697,7 +708,13 @@ private:
         std::string label;
         bool busy() const { return !label.empty(); }
     };
-    Task engine_task_, load_task_, adopt_task_, hub_task_, header_task_, download_task_;
+    Task engine_task_, load_task_, adopt_task_, hub_task_, header_task_, download_task_, newer_task_, get_newer_task_;
+    ModelUpdates model_updates_;
+    /// The download that runs now.
+    std::optional<UnfinishedDownload> download_job_;
+    /// When it last looked for newer versions, and in which scan's models.
+    std::chrono::steady_clock::time_point newer_looked_{};
+    std::time_t newer_scan_ = 0;
     /// A model's memory needs as they were read, without any settings.
     MemoryProfile raw_profile(const LocalModel& model) const;
     void read_open_header();

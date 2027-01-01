@@ -148,6 +148,7 @@ struct DiscoverModelPage: View {
             } else {
                 DiscoverFitView(block: model.fitBlock(m), memory: page.memory, alone: model.discoverAlone, whole: true)
                 DiscoverGetPart(page: page, m: m, fit: fit)
+                if !fit.here.isEmpty, let file = fit.build.flatMap({ model.localFile(for: $0) }) { NewerLine(page: page, item: file) }
                 if let best = model.discoverHit(m, best: true).fit.build, best.file != fit.build?.file {
                     Button(DiscoverWords.backToBest) { state.picked[m.id] = best.file }
                         .buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold)

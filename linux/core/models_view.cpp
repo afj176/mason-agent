@@ -32,6 +32,13 @@ std::string gb_text(double bytes) {
 
 std::string gb_number(double bytes) { return one_decimal(std::max(0.0, bytes) / kGiB); }
 
+std::string part_text(double done, double total) {
+    const std::string whole = gb_text(total);
+    if (!ends_with(whole, "MB")) return gb_number(done) + " of " + whole;
+    const std::string part = gb_text(done);
+    return part.substr(0, part.find(' ')) + " of " + whole;
+}
+
 std::string tokens_text(int tokens) { return group_digits(tokens) + " tokens"; }
 
 std::string k_text(int tokens) {

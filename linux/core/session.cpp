@@ -109,6 +109,7 @@ json message_json(const ChatMessage& message) {
     }
     if (!message.tool_call_id.empty()) item["toolCallId"] = message.tool_call_id;
     if (!message.images.empty()) item["images"] = message.images;
+    if (!message.reasoning.empty()) item["reasoning"] = message.reasoning;
     return item;
 }
 
@@ -118,6 +119,7 @@ ChatMessage message_from_json(const json& item) {
     for (const json& image : item.value("images", json::array())) {
         if (image.is_string()) message.images.push_back(image.get<std::string>());
     }
+    message.reasoning = item.value("reasoning", "");
     return message;
 }
 

@@ -27,7 +27,7 @@ public sealed class CodeSanitizedCopy
     {
         Id = from.Id, Title = Text(from.Title), Workspace = Workspace, State = from.State, Detail = Text(from.Detail), Updated = from.Updated,
         Mode = from.Mode, Permission = from.Permission, Network = from.Network, Shell = from.Shell, Reasoning = from.Reasoning, Agent = from.Agent,
-        ChangesMode = from.ChangesMode, AutomaticCompaction = from.AutomaticCompaction, ClearedResultsBefore = from.ClearedResultsBefore,
+        ChangesMode = from.ChangesMode, AutomaticCompaction = from.AutomaticCompaction, ClearedResultsBefore = from.ClearedResultsBefore, DroppedThinkingBefore = from.DroppedThinkingBefore,
         PromptTokens = from.PromptTokens, ContextTokens = from.ContextTokens, Ending = from.Ending, Draft = Text(from.Draft),
         RepeatStop = from.RepeatStop is { } stop ? stop with { Subject = Text(stop.Subject) } : null,
         Verification = from.Verification is { } said ? Text(said) : null,

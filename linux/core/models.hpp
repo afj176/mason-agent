@@ -457,6 +457,10 @@ bool widely_used_publisher(const std::string& id);
 struct HubBusy : Error {
     using Error::Error;
 };
+/// Hugging Face has no such repository, or doesn't show it to everyone.
+struct HubMissing : Error {
+    using Error::Error;
+};
 /// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
 json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict. "task:<task>"
@@ -464,6 +468,8 @@ json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
 /// The repository's GGUF builds (single files and split models) with sizes and hashes, pinned to its current commit.
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nullptr);
+/// Only its files, in one request: all it takes to know whether something changed.
+HubRepository hub_files(const std::string& id, const CancelToken& cancel = nullptr);
 /// The same from what Hugging Face said about it: its page with every file (`?blobs=true`), and its entry with the gguf
 /// block. It throws when the page names no commit.
 HubRepository hub_repository(const std::string& id, const json& info, const json& entry);

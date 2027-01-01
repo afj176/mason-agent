@@ -13,6 +13,8 @@ namespace mason::models_view {
 
 /// "19.8 GB", "908 MB", "35 MB": GiB with one decimal from 1 GiB up, whole MiB below.
 std::string gb_text(double bytes);
+/// Both in the unit of the whole: "3.1 of 9.7 GB", "205 of 819 MB".
+std::string part_text(double done, double total);
 /// "19.8": the number only, in GiB.
 std::string gb_number(double bytes);
 /// "16,384 tokens".

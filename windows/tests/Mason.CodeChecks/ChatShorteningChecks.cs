@@ -31,15 +31,15 @@ static class ChatShorteningChecks
         ChatPreparedRequest Take(ChatPreparedRequest next) { prepared = next; chat.CompactionStatus = next.Notice; if (next.Summary is { } summary) chat.Compactions.Add(summary); return next; }
         Take(await ChatCompactor.Prepare(client, Profile, "", chat, text, before ?? chat.Turns.Count, options, info, root, _ => { }, default));
         if (before is int at) chat.Turns.RemoveRange(at, chat.Turns.Count - at);
-        var words = new StringBuilder();
+        var words = new StringBuilder(); var thought = new StringBuilder();
         await ChatTools.Run(client, Profile, "", prepared.Messages, prepared.Plan.Output, chat.MaxTokens, options, info, chat.Tools,
             new(root, (_, _) => Task.FromResult(page.Length > 0 ? ChatApprovalAnswer.Once : ChatApprovalAnswer.No))
             {
                 Resolve = (_, _) => Task.FromResult<IPAddress[]>([IPAddress.Parse("93.184.216.34")]),
                 Send = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page, Encoding.UTF8, "text/plain") })
             },
-            _ => { }, piece => words.Append(piece), null, () => { }, default, shorter: async (refusal, added) => Take(await prepared.Shorter!(refusal, added, default)));
-        chat.Turns.Add(new() { Text = text, RequestText = text }); chat.Turns.Add(new() { Role = "assistant", Text = words.ToString() });
+            _ => { }, piece => words.Append(piece), piece => thought.Append(piece), () => { }, default, shorter: async (refusal, added) => Take(await prepared.Shorter!(refusal, added, default)));
+        chat.Turns.Add(new() { Text = text, RequestText = text }); chat.Turns.Add(new() { Role = "assistant", Text = words.ToString(), Reasoning = thought.ToString() });
         return (words.ToString(), chat.CompactionStatus);
     }
     /// <summary>What a message fails with; empty when it is answered.</summary>
@@ -65,6 +65,33 @@ static class ChatShorteningChecks
     public static async Task Run(string root, Action<bool, string> check)
     {
         Directory.CreateDirectory(root);
+        // ── what the model thought (docs/design/agent-loop.md §16) ──────────────────────────────
+        static string[] Thoughts(JsonElement chat) => [.. chat.GetProperty("messages").EnumerateArray().Where(m => m.TryGetProperty("reasoning_content", out _)).Select(m => m.GetProperty("reasoning_content").GetString()!)];
+        static ChatConversation Thought(ChatConversation chat, int words) { int n = 0; foreach (var turn in chat.Turns.Where(t => t.Role == "assistant")) turn.Reasoning = $"Thought {++n}. " + Prose(n, words); return chat; }
+        foreach (bool keeps in new[] { true, false })
+        {
+            var host = new ScriptedModelServer((_, n) => Stream(Event(new { reasoning_content = $"Thought {n}." }) + Event(new { content = $"Answer {n}." }, "stop") + "data: [DONE]\n\n")) { Context = 8192, KeepsThinking = keeps };
+            var talk = Chat(); await Ask(host, talk, "One.", root); await Ask(host, talk, "Two.", root);
+            check(Thoughts(host.Chats[1]).SequenceEqual(keeps ? ["Thought 0."] : []) && talk.Turns[1].Reasoning == "Thought 0.", $"earlier thinking {(keeps ? "goes back when the template keeps it" : "stays in the conversation when it does not")}");
+        }
+        {
+            // Ten answers with thoughts of about 600 tokens: some of them are enough.
+            var host = new ScriptedModelServer((c, n) => Asks(c, Notes) ? Words("Exact facts: none.") : Words("Answer.")) { Context = 8192, KeepsThinking = true };
+            var talk = Thought(Grown(10, 60), 400); var (_, said) = await Ask(host, talk, "And now?", root); var kept = Thoughts(host.Chats[0]);
+            check(host.Chats.Count == 1 && said.Length == 0 && kept.Length is > 0 and < 10 && kept[^1].StartsWith("Thought 10.") && Prompt(host.Chats[0]) * 100 < 8192 * 62 && host.Chats[0].GetProperty("messages").GetArrayLength() == 22,
+                $"at three quarters the oldest thinking gives way and every message still goes: {kept.Length} of 10, {Prompt(host.Chats[0])} tokens");
+            int from = talk.ThinkingFrom; await Ask(host, talk, "And then?", root);
+            check(from > 0 && talk.ThinkingFrom == from && talk.Turns.Count(t => t.Reasoning.Length > 0) == 10, "the next question starts from the same place, and the conversation keeps every thought");
+            // Where the messages alone fill the context all of it goes, and then the older messages are summarized.
+            var full = Thought(Grown(10, 500), 1); int sent = host.Chats.Count; await Ask(host, full, "And now?", root);
+            check(host.Chats.Count == sent + 2 && Asks(host.Chats[sent], Notes) && Thoughts(host.Chats[^1]).Length == 0, "when that is not enough all of it goes, and the older messages are summarized");
+            var fixedChat = Thought(Grown(4, 60), 2000); fixedChat.AutomaticCompaction = false; sent = host.Chats.Count; await Ask(host, fixedChat, "And now?", root);
+            check(host.Chats.Count == sent + 1 && host.Chats[^1].GetProperty("messages").GetArrayLength() == 10, "a full chat that may not be shortened gives up its thinking");
+            // The server finds the prompt longer than Mason does.
+            bool refusedOnce = false; var strict = new ScriptedModelServer((c, n) => { if (refusedOnce) return Words("Answer."); refusedOnce = true; return Sizes(9000, 8192); }) { Context = 8192, KeepsThinking = true };
+            var tight = Thought(Grown(4, 60), 300); var (answered, _) = await Ask(strict, tight, "And now?", root);
+            check(answered == "Answer." && strict.Chats.Count == 2 && Thoughts(strict.Chats[1]).Length == 0 && strict.Chats[1].GetProperty("messages").GetArrayLength() == 10, "a prompt the server turns down goes again without the thinking");
+        }
         // ── twenty questions in a small context ───────────────────────────────────────────────────────
         // A model that does its work: its notes hold every part number that stands in what it was given.
         HttpResponseMessage Good(JsonElement chat, int _) => Asks(chat, Notes)

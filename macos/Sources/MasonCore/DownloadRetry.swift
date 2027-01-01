@@ -149,16 +149,18 @@ final class DownloadNote: @unchecked Sendable {
 /// there is now: a wait starts the measure again.
 public final class DownloadMeter: @unchecked Sendable {
     private let lock = NSLock()
-    private var bytes: Int64, from: Int64, since = Date(), said: String?
+    private var bytes: Int64, from: Int64, since = Date(), said: String?, all: Int64
 
     /// `received`: what was here already, which doesn't count toward the speed.
-    public init(received: Int64) { bytes = received; from = received }
+    public init(received: Int64, total: Int64 = 0) { bytes = received; from = received; all = total }
 
-    public func moved(to all: Int64) {
+    /// `total` is given where it can grow: an update finds that a file which was to stay is damaged.
+    public func moved(to now: Int64, of total: Int64? = nil) {
         lock.lock(); defer { lock.unlock() }
-        if all < bytes { from = all; since = Date() }
-        bytes = all
+        if now < bytes { from = now; since = Date() }
+        bytes = now; all = total ?? all
     }
+    public var total: Int64 { lock.lock(); defer { lock.unlock() }; return all }
     /// Nil when bytes arrive again.
     public func say(_ note: String?) {
         lock.lock(); defer { lock.unlock() }

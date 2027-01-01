@@ -35,7 +35,7 @@ public static class ModelPanels
     public static ModelDownload? First(IEnumerable<ModelDownload> queue) =>
         queue.Where(j => !j.Terminal).OrderBy(j => Stopped(j) ? 0 : j.Active ? 1 : j.State == "Queued" ? 2 : 3).FirstOrDefault();
     /// <summary>The sentence under a download's bar: why it stopped, or why nothing arrives right now. Empty while all is well.</summary>
-    public static string Says(ModelDownload job) => Stopped(job) ? job.Detail : job.State == "Downloading" ? job.Notice : "";
+    public static string Says(ModelDownload job) => Stopped(job) || job.Waits ? job.Detail : job.State == "Downloading" ? job.Notice : "";
     /// <summary>"9.6 of 18.4 GB · 3 min left": the panel leaves the speed to the Files tab.</summary>
     public static string Progress(ModelDownload job) => string.Join(" · ", ModelsPage.DownloadLine(job.Received, job.Total, job.State, job.BytesPerSecond).Split(" · ").Where(part => !part.EndsWith("/s", StringComparison.Ordinal)));
 

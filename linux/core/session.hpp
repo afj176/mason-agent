@@ -37,6 +37,9 @@ struct ChatMessage {
     std::string tool_call_id;
     /// Pictures that go with a chat message, each as a data: address. The model receives them beside the text.
     std::vector<std::string> images = {};
+    /// What the model thought before this reply. Kept, and sent back with it, when the model's template keeps it
+    /// (docs/design/agent-loop.md §16).
+    std::string reasoning = {};
 };
 
 struct Activity {

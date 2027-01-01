@@ -203,6 +203,7 @@ private:
         made.content = from.role == "system" ? kInstructionsLeftOut
                        : clean(from.role == "assistant" ? without_call(from.content) : from.role == "user" ? without_references(from.content) : from.content);
         if (!from.images.empty()) made.content += std::string("\n") + kPictureLeftOut;
+        made.reasoning = clean(without_call(from.reasoning));
         for (const ToolCall& call : from.tool_calls) made.tool_calls.push_back({call.id, call.name, arguments(call.name, call.arguments)});
         return made;
     }

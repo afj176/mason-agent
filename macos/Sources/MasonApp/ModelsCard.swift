@@ -186,6 +186,7 @@ struct CardHead: View {
                 name
                 if item.transformers { Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted) }
                 else { CardBuildPart(page: page, state: state, builds: model.cardBuilds(item)) }
+                NewerLine(page: page, item: item, above: 3)
                 abilities.padding(.top, 2)
                 runtimeNeed
             }

@@ -35,6 +35,8 @@ final class ChatShorteningTests: XCTestCase {
         var begins = false
         /// The most tokens an answer may take.
         var output = 1
+        /// Whether its template keeps what it thought in earlier answers.
+        var keeps = false
         private(set) var seen: [[ChatMessage]] = [], counts: [Int] = [], summaries: [Int] = [], turnedDown = 0
         /// Its notes hold every part number and name that stands in what it was given.
         var notes: (String) throws -> ModelReply = { text in
@@ -44,10 +46,12 @@ final class ChatShorteningTests: XCTestCase {
         var answer: (Int) -> ModelReply = { ModelReply(text: "Answer. " + ChatShorteningTests.prose($0, 320)) }
         init(_ size: Int) { self.size = size }
         func contextWindow() async -> Int? { says ? size : nil }
+        func keepsThinking() async -> Bool { keeps }
         static func all(_ messages: [ChatMessage]) -> String { messages.map(\.content).joined(separator: "\n") }
         func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
             let all = SmallModel.all(messages)
             var letters = all.utf8.count + ContextWindowTests.letters(tools)
+            if keeps { for message in messages { letters += message.reasoning?.utf8.count ?? 0 } }
             letters += all.utf8.filter { $0 == UInt8(ascii: "#") }.count * 7
             for call in messages.flatMap({ $0.toolCalls ?? [] }) { letters += call.name.utf8.count + call.arguments.utf8.count }
             let prompt = letters * 10 / 37, notes = ModelPurpose.current == "digest"
@@ -101,6 +105,62 @@ final class ChatShorteningTests: XCTestCase {
         return (told, most, nil)
     }
     private func parts(_ numbers: ClosedRange<Int>, in text: String) -> [Int] { numbers.filter { !text.contains("Part \($0)") } }
+
+    // MARK: what the model thought (docs/design/agent-loop.md §16)
+
+    private static func thoughts(_ messages: [ChatMessage]) -> [String] { messages.compactMap(\.reasoning) }
+
+    func testThinkingGoesBackOnlyWhenTheTemplateKeepsIt() async throws {
+        for keeps in [true, false] {
+            var chat = try store.create()
+            let model = SmallModel(8_192)
+            model.keeps = keeps
+            model.answer = { number in var reply = ModelReply(text: "Answer \(number)."); reply.reasoning = "Thought \(number)."; return reply }
+            _ = try await ask(&chat, "One.", model)
+            _ = try await ask(&chat, "Two.", model)
+            XCTAssertEqual(Self.thoughts(model.seen[1]), keeps ? ["Thought 1."] : [])
+            XCTAssertEqual(Self.thoughts(chat.messages), ["Thought 1.", "Thought 2."], "it stays in the conversation")
+        }
+    }
+
+    func testOldThinkingGivesWayBeforeAnythingThatWasSaid() async throws {
+        // Ten answers with thoughts of about 600 tokens: some of them are enough.
+        var chat = try grown(10, 60)
+        for index in chat.messages.indices where chat.messages[index].role == "assistant" { chat.messages[index].reasoning = "Thought \(index / 2). " + Self.prose(index, 400) }
+        let model = SmallModel(8_192)
+        model.keeps = true
+        let told = try await ask(&chat, "And now?", model)
+        let kept = Self.thoughts(model.seen[0]).count
+        XCTAssertTrue(told.isEmpty && model.summaries.isEmpty, "\(told)")
+        XCTAssertTrue((1..<10).contains(kept), "\(kept) of 10")
+        XCTAssertTrue(Self.thoughts(model.seen[0]).last?.hasPrefix("Thought 10.") == true, "the newest stay")
+        XCTAssertEqual(model.seen[0].count, 22, "every message still goes")
+        XCTAssertLessThan(model.counts[0] * 100, model.size * 62)
+        // The next question starts from the same place, so the server knows the prompt's beginning.
+        let from = chat.thinkingFrom
+        _ = try await ask(&chat, "And then?", model)
+        XCTAssertEqual(chat.thinkingFrom, from)
+        XCTAssertEqual(try ChatStore(home: home).conversations.first { $0.id == chat.id }?.thinkingFrom, from)
+
+        // Where the messages alone fill the context all of it goes, and then the older messages are summarized.
+        var long = try grown(10, 500)
+        for index in long.messages.indices where long.messages[index].role == "assistant" { long.messages[index].reasoning = "Thought." }
+        _ = try await ask(&long, "And now?", model)
+        XCTAssertEqual(model.summaries.count, 1)
+        XCTAssertEqual(Self.thoughts(model.seen.last ?? []), [])
+        XCTAssertEqual(Self.thoughts(long.messages).count, 10, "the conversation keeps it")
+    }
+
+    func testAFullChatThatMayNotBeShortenedGivesUpItsThinking() async throws {
+        var chat = try grown(4, 60)
+        chat.automaticCompaction = false
+        for index in chat.messages.indices where chat.messages[index].role == "assistant" { chat.messages[index].reasoning = Self.prose(index, 2_000) }
+        let model = SmallModel(8_192)
+        model.keeps = true
+        _ = try await ask(&chat, "And now?", model)
+        XCTAssertEqual(model.seen[0].count, 10)
+        XCTAssertTrue(model.summaries.isEmpty)
+    }
 
     // MARK: twenty questions in a small context
 

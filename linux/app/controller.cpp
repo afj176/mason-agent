@@ -110,7 +110,7 @@ Controller::~Controller() {
     update_wait_.disconnect();
     runtime_timer_.disconnect();
     if (run_cancel_) run_cancel_->store(true);
-    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_, &newer_task_, &get_newer_task_}) {
         if (task->cancel) task->cancel->store(true);
     }
     if (chat_cancel_) chat_cancel_->store(true);
@@ -120,7 +120,7 @@ Controller::~Controller() {
     if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
     if (plan_thread_.joinable()) plan_thread_.join();
-    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_}) {
+    for (Task* task : {&engine_task_, &load_task_, &adopt_task_, &hub_task_, &header_task_, &defaults_task_, &download_task_, &newer_task_, &get_newer_task_}) {
         if (task->thread.joinable()) task->thread.join();
     }
     discover_.reset();
@@ -3105,6 +3105,7 @@ void Controller::run_download(const UnfinishedDownload& job) {
     paused_downloads.erase(std::remove_if(paused_downloads.begin(), paused_downloads.end(), [&](const UnfinishedDownload& item) { return item.key() == job.key(); }), paused_downloads.end());
     const fs::path folder = home();
     download = first;
+    download_job_ = job;
     run_task(download_task_, "Downloading " + job.name, [this, job, alive, folder](const auto&, const CancelToken& cancel) -> std::function<void()> {
         // The speed is that of the connection there is now: it leaves out the bytes a resume found on disk, and a wait
         // starts the measure again.
@@ -3157,9 +3158,16 @@ void Controller::run_download(const UnfinishedDownload& job) {
                 refresh_downloads();
             };
         }
-        return [this, name = job.name] {
+        return [this, name = job.name, folder = job.folder] {
             download.reset();
-            notice.emit(name + " is downloaded and checked. Find it in Models.");
+            const auto& running = loaded_.all();
+            const bool loaded = !folder.empty() && std::any_of(running.begin(), running.end(), [&](const auto& server) { return fs::path(server->model.path).parent_path() == folder; });
+            notice.emit(folder.empty() ? name + " is downloaded and checked. Find it in Models." : name + " is updated." + (loaded ? std::string(" ") + ModelUpdate::kNextTime : ""));
+            if (!folder.empty()) {
+                // The same name is another file now, so what was measured of it is measured again.
+                if (!needs_cancel_) needs_key_.clear();
+                std::erase_if(files_measured_, [&](const std::string& key) { return key.find(folder.string()) != std::string::npos; });
+            }
             refresh_downloads();
             refresh_models();
         };
@@ -3213,6 +3221,56 @@ std::vector<model_panels::Job> Controller::download_jobs() const {
 }
 
 model_panels::Disk Controller::download_disk() const { return model_panels::disk(model_panels::free_bytes(), download_jobs(), model_panels::runnable_sizes(local_models, companions)); }
+
+// ---- newer versions of the models that are here ----------------------------------------------------------------------
+
+std::optional<ModelUpdate> Controller::newer_of(const LocalModel& model) { return model_updates_.of(model, local_models); }
+
+std::optional<UnfinishedDownload> Controller::newer_coming(const LocalModel& model) {
+    if (download && download_job_) {
+        if (const auto running = model_updates_.coming(model, {*download_job_})) return running;
+    }
+    return model_updates_.coming(model, paused_downloads);
+}
+
+void Controller::look_for_newer() {
+    const auto now = std::chrono::steady_clock::now();
+    if (newer_task_.busy() || scanning_ || local_models.empty() || (newer_scan_ == models_checked_at && now - newer_looked_ < std::chrono::minutes(10))) return;
+    newer_looked_ = now;
+    newer_scan_ = models_checked_at;
+    run_task(newer_task_, "Looking for newer versions of your models", [this, models = local_models](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        model_updates_.check(models, cancel);
+        return nullptr;
+    });
+}
+
+void Controller::get_newer(const LocalModel& model) {
+    if (get_newer_task_.busy()) return;
+    const std::optional<ModelUpdate> known = newer_of(model);
+    if (!known) return;
+    const std::string name = model_card::display_name(model);
+    if (download) {
+        notice.emit("One download at a time. " + name + " can be updated when " + download->name + " is done.");
+        return;
+    }
+    getting_newer = model.path;
+    run_task(get_newer_task_, "Asking Hugging Face", [this, model, id = known->repository](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        std::optional<HubRepository> now;
+        std::string problem;
+        try {
+            now = model_updates_.ask(id, cancel);
+        } catch (const HubMissing&) {
+            problem = id + " isn’t on Hugging Face any more.";
+        } catch (const std::exception&) {
+            problem = "Hugging Face didn’t answer. Try again in a few minutes.";
+        }
+        return [this, model, now, problem] {
+            getting_newer.clear();
+            if (!problem.empty()) notice.emit(problem);
+            else if (const auto newer = model_updates_.newer(model, *now, local_models); newer && !download) run_download(newer->download(*now));
+        };
+    });
+}
 
 // ---- trying a model ------------------------------------------------------------------------------------------------
 

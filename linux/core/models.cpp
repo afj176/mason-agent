@@ -1764,8 +1764,8 @@ std::string checked_repository(const std::string& id) {
 
 json hub_get(const std::string& path, const CancelToken& cancel) {
     const HttpResponse response = http_get("https://huggingface.co/api/" + path, {}, 45, cancel);
-    if (response.status == 401 || response.status == 403) throw Error("Hugging Face refused access (HTTP " + std::to_string(response.status) + ").");
-    if (response.status == 404) throw Error("Hugging Face has no such repository.");
+    if (response.status == 401 || response.status == 403) throw HubMissing("Hugging Face refused access (HTTP " + std::to_string(response.status) + ").");
+    if (response.status == 404) throw HubMissing("Hugging Face has no such repository.");
     if (response.status == 429) throw HubBusy("Hugging Face asked Mason to wait a few minutes.");
     if (response.status != 200) throw Error("Hugging Face returned HTTP " + std::to_string(response.status) + ".");
     return outside_json(response.body);
@@ -1898,6 +1898,8 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
     }
     return hub_repository(id, info, entry);
 }
+
+HubRepository hub_files(const std::string& id, const CancelToken& cancel) { return hub_repository(id, hub_get("models/" + checked_repository(id) + "?blobs=true", cancel), nullptr); }
 
 HubRepository hub_repository(const std::string& id, const json& info, const json& entry) {
     HubRepository repository;

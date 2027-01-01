@@ -49,6 +49,7 @@ public:
         : inner_(inner), home_(std::move(home)), background_(background), on_wait_(std::move(on_wait)) {}
     std::string name() const override { return inner_.name(); }
     int context_window() override { return inner_.context_window(); }
+    bool keeps_thinking() override { return inner_.keeps_thinking(); }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override {
         const Turn turn(home_, background_, cancel, on_wait_);
         return inner_.complete(messages, tools, on_text, cancel);

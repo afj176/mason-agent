@@ -560,7 +560,7 @@ internal sealed partial class Interactive : IDisposable
     static void Show(CodeSession owner, CodeActivity activity)
     {
         if (SayAboutRun(activity)) return;
-        if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
+        if (activity.Tool is "context_compaction" or CodeCompactionLine.ClearedTool or CodeCompactionLine.ThinkingTool) { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
@@ -960,6 +960,7 @@ internal sealed partial class Interactive : IDisposable
             ("/models stop [NAME]", "Unload the model in use, or the named one"),
             ("/models library [--images] [--page N]", "Six files at a time, or only those that read images"),
             ("/models builds [NUMBER]", "The other builds of the model in use, or of a file, and what fits"),
+            ("/models update [NUMBER]", "Get the newer version of a model; only what changed is downloaded"),
             ("/models folders", "List folders and whether the usual places are scanned"),
             ("/models folders add|remove PATH", "Start or stop looking in a folder"),
             ("/models folders common on|off", "Look in the usual places or not"),

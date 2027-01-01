@@ -329,6 +329,9 @@ public struct HubRepository: Equatable, Codable {
     }
 }
 
+/// A repository that isn't on Hugging Face any more, or that only people with access can read.
+public struct HubGone: Error {}
+
 public enum Hub {
     static let site = URL(string: "https://huggingface.co")!
     /// The hosts a file may come from, redirects included.
@@ -417,8 +420,22 @@ public enum Hub {
     /// The repository's GGUF files with sizes and hashes, pinned to its current commit.
     public static func inspect(_ id: String) async throws -> HubRepository { try await inspect(id, get: { try await get($0) }) }
 
-    /// `get` is how Hugging Face is asked: Discover counts its requests and stops when it is told to slow down.
-    static func inspect(_ id: String, get: (String) async throws -> Any) async throws -> HubRepository {
+    /// What a repository has now, without the user's key: the daily question about newer versions (ModelUpdates), and the same
+    /// question again before an update. Only the list of its files is asked for. One that is gone or closed throws HubGone.
+    public static func files(_ id: String) async throws -> HubRepository {
+        try await inspect(id, every: true) { path in
+            guard path.hasSuffix("?blobs=true"), let url = URL(string: site.absoluteString + "/api/" + path) else { throw MasonError("Only the files are asked for.") }
+            let answer = try await HubWeb.shared.read(url, most: DiscoverReader.jsonMost)
+            if [401, 403, 404, 410].contains(answer.status) { throw HubGone() }
+            guard answer.status == 200 else { throw MasonError("Hugging Face returned HTTP \(answer.status).") }
+            return try JSONSerialization.jsonObject(with: answer.data)
+        }
+    }
+
+    /// `get` is how Hugging Face is asked: Discover counts its requests and stops when it is told to slow down. `every` keeps the
+    /// files that are too small for what the repository says of itself: where it holds several models, one of them may be here.
+    /// `arrived` gets all of them either way.
+    static func inspect(_ id: String, every: Bool = false, arrived: ((HubRepository) -> Void)? = nil, get: (String) async throws -> Any) async throws -> HubRepository {
         guard let info = try await get("models/\(try checked(id))?blobs=true") as? [String: Any], let revision = info["sha"] as? String,
               revision.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else { throw MasonError("Hugging Face did not return a pinned commit for \(id).") }
         let builds = builds(siblings: info["siblings"] as? [[String: Any]] ?? [])
@@ -431,9 +448,10 @@ public enum Hub {
         if merged["pipeline_tag"] == nil { merged["pipeline_tag"] = info["pipeline_tag"] }
         if merged["tags"] == nil { merged["tags"] = info["tags"] }
         let declared = ModelAbilities.parseHub(merged)
-        let usable = builds.filter { $0.plausibleWeights(parameters: declared.parameters) }
-        return HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: usable,
-                             task: info["pipeline_tag"] as? String ?? "", tags: info["tags"] as? [String] ?? [], declared: declared)
+        let whole = HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: builds,
+                                  task: info["pipeline_tag"] as? String ?? "", tags: info["tags"] as? [String] ?? [], declared: declared)
+        arrived?(whole)
+        return every ? whole : whole.with(builds: builds.filter { $0.plausibleWeights(parameters: declared.parameters) })
     }
 
     /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
@@ -466,13 +484,16 @@ public enum Hub {
         return first!
     }
 
-    static func downloadFile(_ build: HubBuild, of whole: HubBuild?, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL,
+    /// `recorded` is false for a file that waits beside the one it replaces (ModelSwap): it isn't a download in the library yet.
+    static func downloadFile(_ build: HubBuild, of whole: HubBuild?, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL, recorded: Bool = true,
                              sleep: @escaping (UInt64) async throws -> Void, note: @escaping (String?) -> Void, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
         let target = PartialDownloads.target(build.file, repository: repository.id, folder: folder)
         try DownloadRetry.onDisk { try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true) }
-        if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes {
+        let known = recorded ? DownloadRecords.load().last { $0.path == target.path }?.sha256 : nil
+        // A file of the same size is the same file, unless Mason knows that it came with another hash.
+        if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes, known == nil || known == build.sha256.lowercased() {
             PartialDownloads.discard(target)
-            DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
+            if recorded { DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags, sha256: known)) }
             return target
         }
         let partial = PartialDownloads.partial(target)
@@ -536,8 +557,8 @@ public enum Hub {
         try? FileManager.default.removeItem(at: target)
         try DownloadRetry.onDisk { try FileManager.default.moveItem(at: partial, to: target) }
         try? FileManager.default.removeItem(at: PartialDownloads.state(target))
-        // What the card says the model is for, kept for the model's detail and readiness.
-        DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
+        // What the card says the model is for, kept for the model's detail and readiness; the hash, for newer versions.
+        if recorded { DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags, sha256: build.sha256.lowercased())) }
         return target
     }
 

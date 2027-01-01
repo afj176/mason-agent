@@ -159,9 +159,10 @@ The app tells people when a newer Mason release is out. It never downloads or in
 - **When:** at app start and while the app stays open, at most once every 24 hours. Cache the last check time, the latest version and its URL in the
   Mason data folder (`update-check.json`). The check is in the background and never blocks startup, and failures are
   silent.
-- **Setting:** Settings › General gets a switch **Check for updates** (on by default) with the note `Once a day, Mason
-  asks GitHub for the latest release number. Nothing about you or your projects is sent.` When it is off, no request is
-  made.
+- **Setting:** Settings › General gets a switch **Check for updates** (on by default) with a note that
+  starts `Once a day, Mason asks GitHub for the latest release and, while Models is open, Hugging Face for newer versions of your
+  downloaded models.` and says that nothing about you or your projects is sent. When it is off, neither request is made
+  ([model-pages.md](model-pages.md), section 7).
 - **App notice:** a dismissible notice. Windows uses an InfoBar under the title bar, macOS a banner strip at the top of
   the window, and Linux an AdwBanner. The text is `Mason <x.y.z> is available.` with a `What's new` button (opens
   `html_url`) and a close button. Dismissing hides it for that version only.

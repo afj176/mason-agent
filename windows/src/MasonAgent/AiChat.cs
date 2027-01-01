@@ -209,6 +209,9 @@ public sealed record ChatServerInfo(bool Llama, bool IdentityVerified, int? Cont
     /// sends OpenAI tools and reads tool_calls. Decided from the declaration only, never from a model or template name.</summary>
     public bool NativeTools { get; init; }
     public bool Vision {get;init;}
+    /// <summary>The model's chat template writes the thinking of earlier replies into the prompt (/props
+    /// chat_template_caps.supports_preserve_reasoning), so a coding session sends it back (agent-loop.md §16).</summary>
+    public bool KeepsThinking { get; init; }
     /// <summary>The sampling a request starts from when it sends none (/props); null when the server doesn't say.</summary>
     public CodeSampling? Sampling { get; init; }
     /// <summary>The markers the model's chat template writes around a tool call, read from the template itself (harness-parity §3).</summary>
@@ -341,6 +344,7 @@ public sealed partial class LocalAiClient
         { Vision=root.TryGetProperty("modalities",out var modalities) && modalities.ValueKind==JsonValueKind.Object && modalities.TryGetProperty("vision",out var vision) && vision.ValueKind==JsonValueKind.True,
           // agent-loop.md §4: tools[] for every OpenAI-compatible server, unless it declares it has no tool calls.
           NativeTools=!(root.TryGetProperty("chat_template_caps",out var caps)&&caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_tool_calls",out var toolCalls)&&toolCalls.ValueKind==JsonValueKind.False),
+          KeepsThinking=caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_preserve_reasoning",out var keeps)&&keeps.ValueKind==JsonValueKind.True,
           CallMarkers=ToolCallRecovery.Markers(TemplateOf(root)), Sampling=CodeSampling.FromProps(root) };
     }
     /// <summary>The chat template from llama.cpp's /props, else the GGUF's tokenizer.chat_template at its model_path.</summary>

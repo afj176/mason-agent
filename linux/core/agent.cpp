@@ -1788,9 +1788,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 // What the model has not answered yet stays: a result it never saw would only be asked for again.
                 const size_t waiting = compaction::unanswered(session);
                 const std::vector<ChatMessage> uncleared = session.messages;
-                const bool cleared = compaction::clear_old_results(session.messages, std::max(compaction::kKeptResults, waiting)) > 0;
+                const auto light = [&](const std::vector<ChatMessage>& messages) { return measure(messages) < window_ * compaction::kClearedEnough; };
+                // agent-loop.md §16: old thinking gives way before old results do.
+                const bool quieter = model_.keeps_thinking() && compaction::drop_old_thinking(session.messages, light);
+                const bool only_thinking = quieter && light(session.messages);
+                const bool cleared = !only_thinking && compaction::clear_old_results(session.messages, std::max(compaction::kKeptResults, waiting)) > 0;
                 bool shortened = false, left_whole = false;
-                const bool enough = cleared && measure(session.messages) < window_ * compaction::kClearedEnough;
+                const bool enough = only_thinking || (cleared && light(session.messages));
                 const size_t keep = std::max(waiting, compaction::beside_summary(session.messages, 6, window_));
                 if (!enough && compaction::worth_a_summary(session.messages, compaction::cut(session.messages, keep), window_)) {  // else nothing is old enough yet
                     emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
@@ -1835,13 +1839,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     else if (!left_whole) session.prompt_tokens = 0;
                 }
                 const bool more = !enough && !left_whole && compaction::make_room(session, measure, window_);
-                just_shortened = !left_whole && (shortened || cleared || more);
+                just_shortened = !left_whole && (shortened || quieter || cleared || more);
                 if (shortened) {
                     if (more) store_.save(session);
                 } else if (just_shortened) {
-                    end_check(&session, begin_check("Compacting the conversation"), compaction::kClearedLine, kNoteState);
+                    end_check(&session, begin_check("Compacting the conversation"), cleared || more ? compaction::kClearedLine : compaction::kThinkingLine, kNoteState);
                     session.prompt_tokens = measure(session.messages);
-                    session.turns.back().cleared++;
+                    if (cleared || more) session.turns.back().cleared++;
                     store_.save(session);
                     unchanged_reads.clear();
                 } else if (too_long) {
@@ -1906,11 +1910,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
             if (reply.tokens_per_second > 0) session.tokens_per_second = session.turns.back().tokens_per_second = reply.tokens_per_second;
             report_progress(session);
+            const std::string thought = model_.keeps_thinking() ? reply.reasoning : std::string();
             if (!written.why.empty()) {
                 if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + written.why + "), three times in a row.");
                 unreadable_calls++;
                 empty_replies = 0;
-                session.messages.push_back({"assistant", reply.text, {}, ""});
+                session.messages.push_back({"assistant", reply.text, {}, "", {}, thought});
                 session.messages.push_back({"user", written.cut ? WrittenJson::kCutCall : "Your tool call could not be read: " + written.why + ". Send it again through the tool-call channel, with the arguments as one JSON object.", {}, ""});
                 note(session, "format", "The model wrote a tool call that could not be read and was asked again.");
                 store_.save(session);
@@ -1924,13 +1929,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 silent = true;
                 break;
             } else {
-                session.messages.push_back({"assistant", "", {}, ""});
+                session.messages.push_back({"assistant", "", {}, "", {}, thought});
                 session.messages.push_back({"user", kEmptyReply, {}, ""});
                 note(session, "format", "The model sent an empty reply and was asked again.");
                 store_.save(session);
                 continue;
             }
-            session.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
+            session.messages.push_back({"assistant", reply.text, reply.tool_calls, "", {}, thought});
             if (reply.tool_calls.empty()) {
                 session.turns.back().answer = reply.text;
                 // agent-loop.md §17: a closing summary the output limit cut off keeps the work and the last complete

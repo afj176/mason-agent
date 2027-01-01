@@ -234,6 +234,12 @@ constexpr const char* kClearedLine = "Cleared old tool results to make room";
 std::string recent_requests(const Session& session);
 /// Whether a message holds what stands for the conversation before it.
 bool carries_summary(const std::string& content);
+/// The thread's line when only old thinking gave way.
+constexpr const char* kThinkingLine = "Cleared old thinking to make room";
+/// Takes the thinking out of the oldest replies, as little of it as is `enough`, and never out of the newest one that has
+/// some (docs/design/agent-loop.md §16). When even that is not enough, all of it but the newest is gone. Returns whether
+/// anything changed.
+bool drop_old_thinking(std::vector<ChatMessage>& messages, const std::function<bool(const std::vector<ChatMessage>&)>& enough);
 /// What a cleared result says: "[Cleared to save room: read_file design/home.html, 412 lines. Run it again if you need
 /// it.]", naming the tool and its main argument.
 std::string cleared_text(const std::string& tool, const std::string& subject, size_t lines);

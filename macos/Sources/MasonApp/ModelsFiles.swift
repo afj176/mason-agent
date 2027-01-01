@@ -249,6 +249,7 @@ struct FileRowView: View {
             VStack(alignment: .leading, spacing: 1) {
                 ModelRowName(row: row)
                 if let why = row.why { Text(why).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(2).help(why) }
+                if let item = model.file(row) { NewerLine(page: page, item: item, above: 3) }
             }
             .padding(.trailing, 10)
             .frame(width: widths.name, alignment: .leading)

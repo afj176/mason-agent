@@ -43,6 +43,7 @@
 #include "models.hpp"
 #include "model_card.hpp"
 #include "model_panels.hpp"
+#include "model_updates.hpp"
 #include "model_memory.hpp"
 #include "catalogue.hpp"
 #include "access.hpp"
@@ -585,6 +586,8 @@ public:
 
     /// `note` is what to say about the session it starts with: newer ones that are open elsewhere.
     void loop(bool resumed, const std::string& note) {
+        // A newer version whose files were changing places when Mason was stopped is finished before a model is started.
+        downloads::settle(store_.home());
         if (!endpoint) find_running_model();
         std::vector<std::string> lines = {
             paint(std::string(term::bold) + term::accent, "Mason Agent") + paint(term::dim, "  ·  " + workspace_.root()),
@@ -727,6 +730,7 @@ private:
     Session session_;
     /// The models this session loaded. All stop when mason ends.
     LoadedModels loaded_;
+    ModelUpdates newest_;
     std::vector<LocalModel> listed_;
     std::vector<HubModel> found_;
     std::vector<models_view::Pick> picks_;
@@ -2379,6 +2383,7 @@ private:
             {"/discover get N [BUILD]", "Download its best fit, or the build you name"},
             {"/models search TEXT", "Search Hugging Face for repositories"},
             {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
+            {"/models update [NUMBER|NAME]", "Get the newer version of a model on this computer; only what changed is downloaded"},
             {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
             {"/models resume [NAME]", "Continue a paused download from where it stopped"},
             {"/models cancel [NAME]", "Delete a paused download"},
@@ -2996,6 +3001,7 @@ private:
             stop_model(argument);
         } else if (verb == "search") search(argument);
         else if (verb == "download") download(argument);
+        else if (verb == "update") update_model(argument);
         else if (verb == "pause") pause_download(argument);
         else if (verb == "resume") resume_download(argument);
         else if (verb == "cancel") cancel_download(argument);
@@ -3017,7 +3023,7 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, builds, search, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, builds, search, start, stop, download, update, pause, resume, cancel, setup, runtime or connections."));
     }
 
     // ---- the Models page's views (docs/design/models-page.md), with the same words ----
@@ -3176,6 +3182,7 @@ private:
         const bool images = argument == "--images";
         if (!argument.empty() && !images) throw Error("Use /models library [--images] [--page NUMBER].");
         listed_ = look_for_models();
+        look_for_newer();
         memory_ = recent_memory(std::chrono::seconds(5));
         const model_card::Room now = room();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
@@ -3208,9 +3215,109 @@ private:
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 27)) +
                        paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.on_disk())), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
             if (!runs) term::line("      " + paint(term::yellow, term::clip(model.verdict() + ".", std::max(30, term::width() - 8))));
+            if (const std::string newer = newer_line(model); !newer.empty()) term::line("      " + newer);
         }
         if (rows.empty()) term::line(paint(term::dim, images ? "  No model on this computer says it reads images. /models search finds one." : "  No models on this computer yet. /models picks suggests one, /models folders add PATH looks in a folder."));
         else term::line(paint(term::dim, "  /models start NUMBER · /models info NUMBER"));
+    }
+
+    // ---- newer versions of the models that are here, from the same list as the app's (docs/design/model-pages.md §7) ----
+
+    /// Asks Hugging Face for what wasn't asked for today. It gives up after a few seconds: the list matters more.
+    void look_for_newer() {
+        try {
+            busy<bool>("Looking for newer versions of your models", [&](const auto&, const CancelToken& cancel) {
+                const CancelToken stop = make_cancel();
+                std::atomic<bool> done{false};
+                std::thread clock([&] {
+                    for (int tenths = 0; tenths < 80 && !done && !is_cancelled(cancel); tenths++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    stop->store(true);
+                });
+                const bool any = newest_.check(listed_, stop);
+                done = true;
+                clock.join();
+                return any;
+            });
+        } catch (const Cancelled&) {
+        }
+    }
+
+    /// "Newer version available  /models update 3 gets it, 10.4 GB", or how far it is. Empty when there is none.
+    std::string newer_line(const LocalModel& model) {
+        if (const auto job = newest_.coming(model, downloads::unfinished(store_.home()))) return paint(job->problem.empty() ? term::dim : term::yellow, coming_text(*job));
+        const std::optional<ModelUpdate> newer = newest_.of(model, listed_);
+        if (!newer) return "";
+        const auto at = std::find_if(listed_.begin(), listed_.end(), [&](const LocalModel& one) { return one.path == model.path; });
+        return paint(term::accent, ModelUpdate::kTitle) + "  " + paint(term::accent, "/models update" + (at == listed_.end() ? "" : " " + std::to_string(at - listed_.begin() + 1))) +
+               paint(term::dim, " gets it, " + models_view::gb_text(static_cast<double>(newer->fetch)));
+    }
+    static std::string coming_text(const UnfinishedDownload& job) {
+        return ModelUpdate::coming_text(job, models_view::part_text(static_cast<double>(job.done()), static_cast<double>(job.total())) + (job.running() ? "" : " · Paused"));
+    }
+    std::string shown_name(const LocalModel& model) {
+        const std::string quant = model_card::quant(model, &profile_of(model));
+        return model_card::display_name(model) + (quant.empty() ? "" : " " + quant);
+    }
+
+    /// `/models update [NUMBER|NAME]`: the newer version of a file, of the model in use, or of the only one that has one.
+    void update_model(const std::string& wanted) {
+        if (listed_.empty()) listed_ = look_for_models();
+        look_for_newer();
+        std::optional<LocalModel> file;
+        if (!wanted.empty()) {
+            const bool number = wanted.size() < 6 && wanted.find_first_not_of("0123456789") == std::string::npos;
+            const size_t at = number ? std::stoul(wanted) : 0;
+            if (at >= 1 && at <= listed_.size()) file = listed_[at - 1];
+            for (const LocalModel& model : listed_) {
+                if (!file && contains_ci(shown_name(model), wanted)) file = model;
+            }
+            if (!file) throw Error("No model on this computer matches \"" + wanted + "\". /models library lists them.");
+        } else {
+            std::vector<LocalModel> all;
+            for (const LocalModel& model : listed_) {
+                if (newest_.of(model, listed_)) all.push_back(model);
+            }
+            const auto own = model_in_use();
+            for (const LocalModel& model : all) {
+                if (own && own->path == model.path) file = model;
+            }
+            if (!file && all.size() == 1) file = all.front();
+            if (!file) {
+                term::line(all.empty() ? "  " + newest_.nothing(listed_) : "  " + paint(term::bold, ModelUpdate::kTitle));
+                for (const LocalModel& model : all) term::line("    " + table_cell(shown_name(model), 48) + newer_line(model));
+                return;
+            }
+        }
+        const std::string name = shown_name(*file);
+        if (const auto job = newest_.coming(*file, downloads::unfinished(store_.home()))) {
+            term::line("  " + coming_text(*job) + paint(term::dim, job->running() ? "" : "  /models resume " + job->name));
+            return;
+        }
+        const std::string repository = newest_.repository_of(*file);
+        if (repository.empty() || file->transformers) {
+            term::line("  " + name + paint(term::dim, repository.empty() ? " didn’t come from Hugging Face, so Mason doesn’t know of a newer one." : " is a folder of Transformers weights. Mason knows of newer versions of GGUF files only."));
+            return;
+        }
+        // An answer from this morning can't start the wrong download: the repository is read once more.
+        HubRepository now;
+        try {
+            now = busy<HubRepository>("Reading " + repository, [&](const auto&, const CancelToken& cancel) { return newest_.ask(repository, cancel); });
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const HubMissing&) {
+            term::line("  " + paint(term::yellow, repository + " isn’t on Hugging Face any more."));
+            return;
+        } catch (const std::exception& error) {
+            term::line("  " + paint(term::yellow, dynamic_cast<const HubBusy*>(&error) ? error.what() : "Hugging Face didn’t answer. Try again in a few minutes."));
+            return;
+        }
+        const std::optional<ModelUpdate> newer = newest_.newer(*file, now, listed_);
+        if (!newer) {
+            term::line("  " + name + " is up to date.");
+            return;
+        }
+        term::line("  " + paint(term::bold, ModelUpdate::kTitle) + "  " + name + paint(term::dim, "  " + models_view::gb_text(static_cast<double>(newer->fetch)) + " to download. " + newer->hint()));
+        if (confirm("Update it?")) run_download(newer->download(now));
     }
 
     /// The end of `/models`: where the files and the engine stand, in the words of the app's two panels.
@@ -4134,10 +4241,15 @@ private:
             if (!left || left->problem.empty()) throw;
             throw Error(std::string(error.what()) + " /models resume tries again.");
         }
-        term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
-        if (std::any_of(download.files.begin(), download.files.end(), [](const HubBuild& part) { return part.is_projector(); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));
+        term::line(paint(term::green, download.update() ? "  ✓ Updated and verified" : "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
+        if (std::any_of(download.files.begin(), download.files.end(), [&](const HubBuild& part) { return part.is_projector() && !download.kept.count(part.file); })) term::line(paint(term::green, "  ✓ Picture reader downloaded"));
         listed_.clear();
+        profiles_.erase(file.string());
         const LocalModel model{file.stem().string(), file.string(), download.files.front().bytes, "Mason downloads"};
+        if (download.update() && loaded_.find(model.path)) {
+            term::line(paint(term::dim, std::string("  ") + ModelUpdate::kNextTime));
+            return true;
+        }
         if (!offer || !model.startable() || !confirm("Start it now?")) return true;
         return start(model);
     }

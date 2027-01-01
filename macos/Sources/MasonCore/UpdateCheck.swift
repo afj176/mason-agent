@@ -12,7 +12,7 @@ public enum UpdateCheck {
     public static let userAgent = "MasonAgent-UpdateCheck"
     public static let interval: TimeInterval = 24 * 60 * 60
     public static let settingTitle = "Check for updates"
-    public static let settingNote = "Once a day, Mason asks GitHub for the latest release. It downloads an update only when you choose Update, or on its own when Install updates automatically is on. Nothing about you or your projects is sent."
+    public static let settingNote = "Once a day, Mason asks GitHub for the latest release and, while Models is open, Hugging Face for newer versions of your downloaded models. It downloads an app update only when you choose Update, or on its own when Install updates automatically is on. Nothing about you or your projects is sent."
     public static let autoInstallTitle = "Install updates automatically"
     public static let autoInstallNote = "Downloads a new release on its own and verifies it; Mason installs it when you restart or quit."
     /// Release downloads are accepted only from this path, followed by the tag and the file name.

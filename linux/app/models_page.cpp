@@ -7,6 +7,7 @@
 #include "discover_state.hpp"
 #include "least_used.hpp"
 #include "models_parts.hpp"
+#include "newer_version.hpp"
 
 namespace mason::app {
 
@@ -274,6 +275,7 @@ void ModelsPage::refresh() {
         refresh_panels();
     }
     if (const auto tabs = tabs_.find(page_); tabs != tabs_.end()) tabs->second->refresh();
+    soon([this, alive = alive_] { if (*alive && get_mapped()) controller_.look_for_newer(); });
 }
 
 void ModelsPage::measured(int width) {
@@ -592,6 +594,9 @@ void ModelsPage::build_builds(Gtk::Box& about) {
     build_row_.set_margin_top(1);
     build_row_.set_visible(false);
     about.append(build_row_);
+    newer_.set_margin_top(3);
+    newer_.set_visible(false);
+    about.append(newer_);
 
     auto* top = row(12);
     top->set_margin_start(12);
@@ -741,6 +746,16 @@ void ModelsPage::see_in_discover() {
     show_page("discover");
 }
 
+void ModelsPage::refresh_newer(const LocalModel* model) {
+    const std::string print = model ? newer_print(controller_, *model) : "";
+    newer_.set_visible(!print.empty());
+    if (const std::string shown = print.empty() ? "" : model->path + "|" + print; shown != newer_shown_) {
+        newer_shown_ = shown;
+        clear(newer_);
+        if (Gtk::Widget* line = print.empty() ? nullptr : newer_line(controller_, *model, [this] { show_page("files"); })) newer_.append(*line);
+    }
+}
+
 void ModelsPage::refresh_card() {
     Controller& c = controller_;
     // The card shows the model in use until another is picked, and follows it when it changes elsewhere.
@@ -776,6 +791,7 @@ void ModelsPage::refresh_card() {
     const LocalModel* model = selected();
 
     refresh_picker();
+    refresh_newer(model && !hub_model() ? model : nullptr);
     notice_now_.reset();
 
     auto set_buttons = [this](const std::string& print, std::vector<std::tuple<std::string, bool, std::function<void()>>> list) {

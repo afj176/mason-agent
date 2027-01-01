@@ -344,8 +344,10 @@ public struct DownloadRecord: Codable, Equatable {
     public var task: String
     public var tags: [String]
     public var completed: Date
-    public init(repository: String, file: String, path: String, task: String, tags: [String], completed: Date = Date()) {
-        self.repository = repository; self.file = file; self.path = path; self.task = task; self.tags = tags; self.completed = completed
+    /// What the file was checked against when it came. Records from before Mason kept it have none.
+    public var sha256: String?
+    public init(repository: String, file: String, path: String, task: String, tags: [String], completed: Date = Date(), sha256: String? = nil) {
+        self.repository = repository; self.file = file; self.path = path; self.task = task; self.tags = tags; self.completed = completed; self.sha256 = sha256
     }
 }
 
@@ -356,10 +358,14 @@ public enum DownloadRecords {
     }
     public static func load(home: URL = DataHome.url) -> [DownloadRecord] { (try? saved(home).read()) ?? [] }
 
-    public static func add(_ record: DownloadRecord, home: URL = DataHome.url) {
+    public static func add(_ record: DownloadRecord, home: URL = DataHome.url) { change(adding: [record], home: home) }
+
+    /// Writes down several files at once, and forgets those that are gone.
+    static func change(adding: [DownloadRecord], removing: [String] = [], home: URL = DataHome.url) {
         guard var all = try? saved(home).toChange() ?? [] else { return }
-        all.removeAll { $0.path == record.path }
-        all.append(record)
+        let replaced = Set(adding.map(\.path)).union(removing)
+        all.removeAll { replaced.contains($0.path) }
+        all += adding
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(all) { try? saved(home).write(data) }
     }

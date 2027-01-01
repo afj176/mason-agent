@@ -359,6 +359,8 @@ void test_discover_reader() {
     CHECK(reader.search(discover::parse("nothing"), &day, nullptr).empty());                 // No match is no error.
     CHECK(reader.model("u/Nova-30B-GGUF", nullptr) && reader.model("u/Nova-30B-GGUF", nullptr)->id == "acme/Nova-30B");
     CHECK(reader.build("u/Nova-30B-GGUF", nullptr).builds.size() == 2);
+    // What Discover has may be from earlier, so it never stands for an answer about newer versions.
+    CHECK(!fs::exists(home / "model-updates.json"));
     // Searches are kept: the same words again, also after a restart, ask nothing.
     const fs::path searches = home / discover::kSearchFile;
     const auto older = [&](int hours) {

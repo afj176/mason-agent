@@ -1172,6 +1172,8 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     // Every OpenAI-compatible server gets tools[] (docs/design/agent-loop.md §4). Only a server that rejected them is
     // sent the tools as text, with calls written as JSON and read back by written_calls.
     const bool native = tools.empty() || !tools_rejected_;
+    // Only conversations that hold thinking need to know.
+    const bool thoughts = std::any_of(messages.begin(), messages.end(), [](const ChatMessage& message) { return !message.reasoning.empty(); }) && keeps_thinking();
     json wire = json::array();
     for (const ChatMessage& message : messages) {
         if (!native) {
@@ -1187,6 +1189,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
                 content = json{{"version", 2}, {"message", protocol_message(content).value_or(content)}, {"tools", calls}}.dump();
             }
             wire.push_back({{"role", message.role == "tool" ? "user" : message.role}, {"content", message.role == "tool" ? "[Tool result]\n" + content : content}});
+            if (thoughts && !message.reasoning.empty()) wire.back()["reasoning_content"] = message.reasoning;
             continue;
         }
         json item = {{"role", message.role}, {"content", message.content}};
@@ -1202,6 +1205,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
             }
         }
         if (!message.tool_call_id.empty()) item["tool_call_id"] = message.tool_call_id;
+        if (thoughts && !message.reasoning.empty()) item["reasoning_content"] = message.reasoning;
         wire.push_back(std::move(item));
     }
     json body = {{"model", endpoint_.model}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"messages", wire}};
@@ -1338,6 +1342,10 @@ int OpenAIClient::context_window() {
         if (response.status != 200) return 0;
         const json object = outside_json(response.body);
         if (!object.is_object()) return 0;
+        if (object.contains("chat_template_caps") && object["chat_template_caps"].is_object()) {
+            const json& caps = object["chat_template_caps"];
+            keeps_thinking_ = caps.contains("supports_preserve_reasoning") && caps["supports_preserve_reasoning"] == true;
+        }
         if (object.contains("default_generation_settings") && object["default_generation_settings"].is_object()) {
             const json& settings = object["default_generation_settings"];
             if (settings.contains("n_ctx") && settings["n_ctx"].is_number_integer()) window_ = std::max(0, settings["n_ctx"].get<int>());
@@ -1346,6 +1354,11 @@ int OpenAIClient::context_window() {
     } catch (const std::exception&) {
     }
     return *window_;
+}
+
+bool OpenAIClient::keeps_thinking() {
+    context_window();
+    return keeps_thinking_;
 }
 
 bool port_listening(int port, int timeout_ms) {

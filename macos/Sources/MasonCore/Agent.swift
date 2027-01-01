@@ -834,6 +834,12 @@ public final class Agent {
         return true
     }
 
+    /// What goes back to the model beside a reply: its thinking, when the template of the model keeps it (agent-loop.md §16).
+    private func thought(_ reply: ModelReply) async -> String? {
+        guard !reply.reasoning.isEmpty, await model.keepsThinking() else { return nil }
+        return reply.reasoning
+    }
+
     /// Sends a session's thinking level with its requests (docs/design/models-page.md, "Thinking"). Each run gets its
     /// own client, so this never reaches another session's requests. The choice is made once per run: Auto plans with
     /// thinking and takes its steps without, when the model declares that it thinks; the other levels say the same
@@ -1231,7 +1237,7 @@ public final class Agent {
                         var after = Compacted.estimate(before: promptSize, textBefore: textBefore, textAfter: Compaction.textSize(session.messages))
                         // Without a count both sizes are what the whole prompt is taken for, and no better one may come.
                         if promptBefore == nil { after = PromptSize.next(session, tools: runOffered) }
-                        let mark = Compacted(at: session.activities.count, before: promptBefore ?? promptSize, after: after, cleared: done == "cleared")
+                        let mark = Compacted(at: session.activities.count, before: promptBefore ?? promptSize, after: after, cleared: done == "cleared", thinking: done == "thinking")
                         if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
                         measuring = mark.id
                         emit(.compacted(mark))
@@ -1323,7 +1329,7 @@ public final class Agent {
                         guard unreadableCalls <= Agent.unreadableRetries else {
                             throw MasonError("The model's tool call could not be read after \(Agent.unreadableRetries + 1) tries: " + problem)
                         }
-                        session.messages.append(ChatMessage(role: "assistant", content: reply.text))
+                        session.messages.append(ChatMessage(role: "assistant", content: reply.text, reasoning: await thought(reply)))
                         session.messages.append(ChatMessage(role: "user", content: problem))
                         persist(session)
                         continue
@@ -1354,7 +1360,7 @@ public final class Agent {
                 }
                 empties = 0
                 reply.readCalls()
-                session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
+                session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls, reasoning: await thought(reply)))
                 // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
                 if let held = heldAnswer {
                     heldAnswer = nil

@@ -11,6 +11,8 @@ public static class CodeCompactionLine
     public const string Label = "Context compacted";
     /// <summary>The activity and the line when clearing old tool results made enough room, with no summary call.</summary>
     public const string ClearedTool = "context_cleared", Cleared = "Cleared old tool results to make room";
+    /// <summary>The line when leaving out the oldest thinking was enough (agent-loop.md §16).</summary>
+    public const string ThinkingTool = "thinking_cleared", ThinkingCleared = "Cleared old thinking to make room";
     /// <summary>The line when no summary came and the run went on with the whole conversation.</summary>
     public const string NotShortened = "No summary came from the model, so nothing was shortened";
 
@@ -20,6 +22,7 @@ public static class CodeCompactionLine
         if (activity.Tool == CodeTrust.LeftOutTool) return CodeTrust.LeftOut;
         if (activity.Tool == CodeApprovalRules.UnreadTool) return activity.Result;
         if (activity.Tool == ClearedTool) return activity.State == "Completed" ? Cleared : null;
+        if (activity.Tool == ThinkingTool) return activity.State == "Completed" ? ThinkingCleared : null;
         if (activity.Tool == "context_compaction" && activity.State == "Skipped") return NotShortened;
         if (activity.Tool != "context_compaction" || activity.State != "Completed") return null;
         try

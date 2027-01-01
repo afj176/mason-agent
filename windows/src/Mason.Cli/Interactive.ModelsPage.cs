@@ -91,7 +91,7 @@ internal sealed partial class Interactive
     /// <summary>/models: the model in use, then the other loaded ones.</summary>
     async Task InUseSummary()
     {
-        var (rows, reading) = await FileRows();
+        NewerInPlace(); var (rows, reading) = await FileRows(); await LookForNewer();
         Term.Line();
         if (InUse is { } live && rows.FirstOrDefault(r => r.Model.Path.Equals(live.Model.Path, StringComparison.OrdinalIgnoreCase)) is { } row)
         {
@@ -111,6 +111,7 @@ internal sealed partial class Interactive
                 var others = Loaded.Where(s => s.Id != live.Id).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s, reading))).ToArray();
                 if (ModelsCard.Sentence(new(total, ModelsCard.AppsGiB(room), model, window, others), null, view.SystemGiB, shared ? chip : "") is { Length: > 0 } says) Term.Line(Term.Paint(Term.Dim, "  " + says));
             }
+            if (NewerLine(live.Model) is { } newer) Term.Line("  " + newer);
             // What it could hold, said only where that is another answer.
             if (OpenRoomFor(live.Model, reading) is { } open)
             {
@@ -155,7 +156,7 @@ internal sealed partial class Interactive
         if (family?.Build is { } repo && builds.Length > 0) Term.Line("    " + Dim(Discover.HowKnown(MakerName(family.BuildMaker), Reader().Known(family, mine ?? builds[0]), false)));
         if (table.Two && AppsNow is { Length: > 0 } apps) Term.Line("  " + Dim(apps));
         if (problem.Length > 0) { Term.Line(); Term.Line("  " + Term.Paint(Term.Yellow, "Mason couldn’t read the other builds. ") + Dim(problem)); if (!problem.Contains("any more")) Term.Line("  " + Term.Paint(Term.Accent, "/models builds" + (which.Length > 0 ? " " + which : "")) + Dim(" tries again")); }
-        var hints = new List<string>();
+        var hints = new List<string>(); if (NewerLine(file) is { } newer) hints.Add(newer);
         if (files.FirstOrDefault(f => f.Path != InUse?.Model.Path && Startable(f)) is { } other) hints.Add(Term.Paint(Term.Accent, $"/models start {Array.IndexOf(local, other) + 1}") + Dim((InUse != null ? " switches to " : " loads ") + Plain(BuildOf(other))));
         if (family?.Build is { Id.Length: > 0 } get && table.Rows.FirstOrDefault(r => r.Tag is BuildRow.BestFit or BuildRow.BestNow && FileOf(r.Variant) == null) is { } best) hints.Add(Term.Paint(Term.Accent, $"/discover get {get.Id} {Plain(Discover.BuildName(best.Variant)).ToLowerInvariant()}") + Dim(" gets the best fit"));
         else if (family?.Build is { Id.Length: > 0 } any && table.Rows.FirstOrDefault(r => FileOf(r.Variant) == null) is { } next) hints.Add(Term.Paint(Term.Accent, $"/discover get {any.Id} {Plain(Discover.BuildName(next.Variant)).ToLowerInvariant()}") + Dim(" gets another"));
@@ -192,7 +193,7 @@ internal sealed partial class Interactive
     /// <summary>/models library [--images]: every file, six at a time. One Mason can't run stays listed and says why.</summary>
     async Task LibraryTable(bool images, int page)
     {
-        var (rows, _) = await FileRows();
+        var (rows, _) = await FileRows(); await LookForNewer();
         filesListed = true;
         // An image reader belongs to the model beside it, so it is counted here and listed by /models all.
         var shown = rows.Where(r => r.Model.Role != AgentRole.Projector).ToArray();
@@ -210,6 +211,7 @@ internal sealed partial class Interactive
             var fit = ModelsCard.Short(r.Tiles, r.Record);
             Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelRecords.SpeedCell(r.Record), 15)) + ModelsPage.Size(r.Model.OnDisk));
             if (r.Cant != null) Term.Line("       " + Term.Paint(Term.Yellow, r.Cant));
+            if (NewerLine(r.Model) is { } newer) Term.Line("       " + newer);
         }
         Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one and stops the one in use · add --alongside to keep both · /help lists the rest"));
     }

@@ -250,6 +250,8 @@ public sealed partial class MainWindow
                 return true;
             case (Microsoft.UI.Xaml.Controls.Panel x, Microsoft.UI.Xaml.Controls.Panel y):
                 if (x.Children.Count != y.Children.Count) return false;
+                // Side by side is not one above the other.
+                if (x is StackPanel p && y is StackPanel q && (p.Orientation != q.Orientation || p.Spacing != q.Spacing)) return false;
                 if (x is Grid g && y is Grid h)
                 {
                     if (g.ColumnDefinitions.Count != h.ColumnDefinitions.Count) return false;

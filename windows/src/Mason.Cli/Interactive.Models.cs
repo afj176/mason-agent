@@ -135,6 +135,7 @@ internal sealed partial class Interactive
                 case "folders": ModelFolders(argument); break;
                 case "library": await LibraryTable(images, page); break;
                 case "builds": await BuildsCommand(argument); break;
+                case "update": await UpdateModel(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "setup" when argument.Length > 0: await StartNamed(argument, setup: true); break;
@@ -147,7 +148,7 @@ internal sealed partial class Interactive
                 case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, builds, library, folders, picks, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, builds, update, library, folders, picks, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
@@ -192,7 +193,9 @@ internal sealed partial class Interactive
     static ModelInventory LookAgain(ModelLocation[] roots, CancellationToken ct)
     {
         var last = ModelList.Read(Store.Root); var found = ModelDiscovery.Scan(roots, ct, last: last);
-        last.Save(Store.Root, found.Models, found.At); return found;
+        last.Save(Store.Root, found.Models, found.At);
+        // The same names and repositories as in the app.
+        var downloads = ModelDownloadFolders.Completed(Store.Root); return found with { Models = found.Models.Select(m => ModelUpdates.Named(m, downloads)).ToArray() };
     }
     IEnumerable<ModelLocation> ReadyDownloads()
     {
@@ -419,7 +422,7 @@ internal sealed partial class Interactive
         if (live == null) throw new ArgumentException(NameOf(profile!) + " is a server Mason didn't start. Name a loaded model: " + string.Join(", ", loaded.Select(s => ModelsPage.Name(s.Model))) + ".");
         try { serving!.Stop(live); } catch (InvalidOperationException) { }
         Term.Line(Term.Paint(Term.Dim, "  Stopped " + ModelsPage.Name(live.Model) + "."));
-        UseAnother(live);
+        UseAnother(live); NewerInPlace();
     }
     /// <summary>After a model stopped: when it was the one in use, another loaded one takes over, or none is in use.</summary>
     void UseAnother(ServedModel? stopped)

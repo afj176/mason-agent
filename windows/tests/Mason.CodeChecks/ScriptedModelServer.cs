@@ -13,6 +13,8 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
     /// <summary>Tokens every prompt of a run holds beside its messages and tools, as with long rules.</summary>
     public int Others { get; init; }
     public bool NativeTools { get; init; } = true;
+    /// <summary>The template writes earlier thinking into the prompt (chat_template_caps.supports_preserve_reasoning).</summary>
+    public bool KeepsThinking { get; init; }
     public string Template { get; init; } = "plain";
     /// <summary>False: a server that is not llama.cpp, so it says nothing about its context and counts nothing.</summary>
     public bool Props { get; init; } = true;
@@ -37,7 +39,7 @@ sealed class ScriptedModelServer(Func<JsonElement, int, HttpResponseMessage> rep
                 Chats.Add(body); Purposes.Add(request.Headers.TryGetValues("X-Mason-Purpose", out var purpose) ? purpose.First() : "");
                 return reply(body, Chats.Count - 1);
             case "/v1/models": answer = new { data = new[] { new { id = Model, meta = new { n_ctx = Named } } } }; break;
-            case "/props" when Props: answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools }, default_generation_settings = new { n_ctx = Context } }; break;
+            case "/props" when Props: answer = new { build_info = "scripted", chat_template = Template, chat_template_caps = new { supports_tool_calls = NativeTools, supports_preserve_reasoning = KeepsThinking }, default_generation_settings = new { n_ctx = Context } }; break;
             case "/apply-template": answer = new { prompt = Rendered(body) + (Others > 0 && body.TryGetProperty("tools", out _) ? new string(' ', Others * 4) : "") }; break;
             case "/tokenize": answer = new { tokens = new int[body.GetProperty("content").GetString()!.Length / 4] }; break;
             default: return new(HttpStatusCode.NotFound);
