@@ -107,6 +107,8 @@ public sealed partial class MainWindow
         link.Click += (_, _) => click();
         return Painted(link, (l, dark) => l.Foreground = InkBrush(Ink.Accent, dark));
     }
+    /// <summary>A link that stands on its own in a card.</summary>
+    HyperlinkButton StrongLink(string text, Action click) { var link = Link(text, click, 13); link.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; return link; }
     /// <summary>A dot of a status colour, 6 px.</summary>
     Microsoft.UI.Xaml.Shapes.Ellipse Spot(Ink ink, double size = 6) =>
         Painted(new Microsoft.UI.Xaml.Shapes.Ellipse { Width = size, Height = size, VerticalAlignment = VerticalAlignment.Center }, (e, dark) => e.Fill = InkBrush(ink, dark));
@@ -233,11 +235,12 @@ public sealed partial class MainWindow
     {
         if (old == null || next == null) return old == next;
         if (old.GetType() != next.GetType() || old is not FrameworkElement a || next is not FrameworkElement b || !Equals(a.Tag, b.Tag)) return false;
+        if (a.Margin != b.Margin || !a.Width.Equals(b.Width) || !a.Height.Equals(b.Height) || a.MinHeight != b.MinHeight || a.MaxWidth != b.MaxWidth || a.Opacity != b.Opacity || a.Visibility != b.Visibility || a.HorizontalAlignment != b.HorizontalAlignment || a.VerticalAlignment != b.VerticalAlignment) return false;
         static bool Same(Brush? x, Brush? y) => x is SolidColorBrush p && y is SolidColorBrush q ? p.Color == q.Color && p.Opacity == q.Opacity : x == y;
         switch (a, b)
         {
             case (TextBlock x, TextBlock y):
-                if (x.FontSize != y.FontSize || x.FontWeight.Weight != y.FontWeight.Weight || !Same(x.Foreground, y.Foreground)) return false;
+                if (x.FontSize != y.FontSize || x.FontWeight.Weight != y.FontWeight.Weight || !Same(x.Foreground, y.Foreground) || x.TextWrapping != y.TextWrapping || x.MaxLines != y.MaxLines) return false;
                 if (x.Text != y.Text) x.Text = y.Text;
                 if (!Equals(ToolTipService.GetToolTip(x), ToolTipService.GetToolTip(y))) ToolTipService.SetToolTip(x, ToolTipService.GetToolTip(y));
                 return true;
@@ -258,7 +261,7 @@ public sealed partial class MainWindow
             // A control is kept whole or swapped whole, with what it does.
             case (Control, Control):
                 return Seen(a) == Seen(b) && Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(a) == Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(b);
-            case (Microsoft.UI.Xaml.Shapes.Shape x, Microsoft.UI.Xaml.Shapes.Shape y): return Same(x.Fill, y.Fill);
+            case (Microsoft.UI.Xaml.Shapes.Shape x, Microsoft.UI.Xaml.Shapes.Shape y): return Same(x.Fill, y.Fill) && Same(x.Stroke, y.Stroke);
             case (FontIcon x, FontIcon y): return Same(x.Foreground, y.Foreground) && Seen(x) == Seen(y);
             default: return Seen(a) == Seen(b);
         }

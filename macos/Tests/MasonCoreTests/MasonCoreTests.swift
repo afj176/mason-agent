@@ -1611,6 +1611,15 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(models.map(\.name), ["Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8", "stub"])
         XCTAssertEqual(models.map(\.role), [.coding, .coding, .vision, .projector, .embeddings, .other], "a file too small to be a model is listed too")
         XCTAssertTrue(models.allSatisfy { !$0.verdict.isEmpty })
+
+        // What a model takes on the disk: its own file and the picture reader that goes with it, which two builds share.
+        XCTAssertEqual(models.map(\.onDisk), models.map { $0.bytes + ($0.role == .vision ? 1_100_000 : 0) })
+        let seer = root.appendingPathComponent("vision/Seer-Q8_0.gguf"), reader = root.appendingPathComponent("vision/mmproj-Seer-f16.gguf")
+        try FileManager.default.copyItem(at: seer, to: root.appendingPathComponent("vision/Seer-Q4_K_M.gguf"))
+        let both = ModelLibrary.scan([(name: "Test", url: root)]).filter { $0.role == .vision }
+        XCTAssertEqual(both.map(\.onDisk), [2_200_000, 2_200_000]); XCTAssertEqual(LocalModel.together(both), 3_300_000)
+        try FileManager.default.removeItem(at: reader)
+        XCTAssertEqual(ModelLibrary.scan([(name: "Test", url: root)]).first { $0.path.hasSuffix("Seer-Q8_0.gguf") }?.onDisk, 1_100_000, "without the reader it is the file alone")
     }
 
     func testMemoryBudgetAndQuantNames() {

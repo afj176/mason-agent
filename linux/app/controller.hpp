@@ -507,6 +507,11 @@ public:
     /// Works out exactly what a model needs at these sizes, in the background and in this order (model_needs).
     /// `memory_changed` follows each figure.
     void measure_needs(const LocalModel& model, const MemoryReading& where, bool cpu, std::vector<int> sizes);
+    /// Then the other models here, at a few sizes each, so a list says what the card would say. One at a time, after the model
+    /// on the card and never beside a load. Asked for whenever a page is drawn: each file is measured once.
+    void measure_files();
+    /// Goes up with every figure that arrives.
+    int figures = 0;
     sigc::signal<void()> memory_changed;
     /// Whether the engine in use knows an architecture; nothing while that can't be told.
     std::optional<bool> engine_loads(const std::string& architecture) const { return runtime_library_ ? llama::loads(*runtime_library_, architecture) : std::nullopt; }
@@ -532,11 +537,15 @@ public:
         models_view::Found found;
         LocalModel model;
         std::optional<hub::Header> header;
+        /// What the build needs, when Discover knows it: the engine's own figures.
+        std::optional<MemoryProfile> known = std::nullopt;
         bool failed = false;
         int turn = 0;  ///< which opening this is: the answer to an earlier one is not for it
     };
     std::optional<HubModelOpen> hub_open;
     void open_on_card(const models_view::Found& found);
+    /// Discover may know more of the opened build by now.
+    void know_open();
     /// The file of a build that is on this computer already, or null.
     const LocalModel* on_this_computer(const models_view::Found& found) const;
     /// Whether a build can be downloaded now, and what its button says: "Get · 17.6 GB", then how the download stands.
@@ -724,6 +733,7 @@ private:
     std::thread needs_thread_;
     CancelToken needs_cancel_;
     std::string needs_key_;
+    std::set<std::string> files_measured_;
     mutable std::map<std::string, DeclaredAbilities> declared_;
     mutable long long declared_stamp_ = -1;
     /// What the search box says now, and the memory a downloaded model could use.

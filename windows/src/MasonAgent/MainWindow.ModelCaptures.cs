@@ -32,6 +32,7 @@ public sealed partial class MainWindow
 
         void Scene(ServedModel[] loaded, Guid? used)
         {
+            openPreview = null; discoverAlone = false; discoverArriving = null; discoverOpening.Clear(); discoverFailed.Clear(); discoverMissing.Clear(); discoverSearch = null; discoverSearchProblem = ""; hubCard = null;
             modelScan?.Cancel(); loadedPreview = loaded; libraryFiles = [.. files, reader]; setupDrafts.Clear(); cardPath = null; modelNote = null; filesFolder = null; filesFilter = ""; engineNote = "";
             downloadsPreview = null; engineWork = null; enginePart = null; serversFound = []; spacePreview = ((long)(27.5 * GiB), "C:"); llamaChecked = DateTimeOffset.Now; hubPreview = null; ClearHubSearch(); loadingModel = null; modelLoad = null;
             librarySettings = librarySettings with { Locations = [new("models", added, true)], IncludeCommon = true, LlamaServer = StandInServer() };
@@ -92,9 +93,11 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-too-big-computer", () => Halo("Example-Huge-240B", "Q8_0", 243, 1, 3.1, 131072, "vulkan", 0, true)));
 
         // Discover shows the list in this data folder (discover-cache.json); without one it reads today's.
+        DiscoverDay? keptDay = null;
         void Find(string search = "", Func<DiscoverModel[], DiscoverSpot>? at = null)
         {
-            var live = Served(ink, 32768); Show([live], live, ModelsView.Discover); discoverBack.Clear(); discoverKeep = new(); discoverOrder = DiscoverOrder.BestMatch; SetSearchText(""); Enter(new(DiscoverStep.Home), 0);
+            if (keptDay != null) { discoverDay = keptDay; keptDay = null; discoverOpened.Clear(); }
+            var live = Served(ink, 32768); Show([live], live, ModelsView.Discover); discoverBack.Clear(); discoverKeep = new(); discoverOrder = DiscoverOrder.BestMatch; discoverFound = null; SetSearchText(""); Enter(new(DiscoverStep.Home), 0);
             if (search.Length > 0) { SetSearchText(search); StartSearch(false); discoverFound = KnownDay()?.Models; ModelsChanged?.Invoke(); }
             if (at != null && KnownDay() is { Models.Length: > 0 } day) GoTo(at([.. DayHits().Where(h => h.Fit is { Enough: true, Here.Length: 0 }).OrderByDescending(h => h.Model.Trending).Select(h => h.Model).Concat(day.Models)]));
         }
@@ -102,6 +105,41 @@ public sealed partial class MainWindow
         extraCaptures.Add(("models-discover-lower", () => { Find(); DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () => { await Task.Delay(400); modelsScroll?.ChangeView(null, 9999, null, true); }); }));
         extraCaptures.Add(("models-discover-search", () => Find("reads images, under 20 GB")));
         extraCaptures.Add(("models-discover-model", () => Find(at: m => new(DiscoverStep.Model, m[0].Id))));
+        // docs/design/model-pages.md: choosing a build on the card, slow lines, the search and "nothing else open".
+        void Builds(LocalModel on, bool other)
+        {
+            var live = Served(coder, 16384); Show([live], live); const string repo = "maker/Qwen3-Coder-30B-GGUF"; HubVariant V(string quant, double gib) => new($"Qwen3-Coder-30B-{quant}.gguf", "GGUF", [new($"Qwen3-Coder-30B-{quant}.gguf", (long)(gib * GiB), "", true)], "");
+            var small = File("Qwen3-Coder-30B", "IQ3_XXS", 12.3, true) with { Source = repo }; var used = coder with { Source = repo }; libraryFiles = [.. libraryFiles.Where(f => f != coder), used, small];
+            memoryProfiles[small.Path] = new ModelMemoryProfile(small.Bytes, 1.8 * GiB / 16384, 1.4 * GiB, 262144, "") { Blocks = 48 }; declarations[small.Path] = declarations[coder.Path];
+            discoverOpened["maker/Qwen3-Coder-30B"] = new() { Id = "maker/Qwen3-Coder-30B", Architecture = "qwen3moe", Parameters = 30_500_000_000, Context = 262144, Build = new(repo, "", "", false, [V("IQ1_S", 8.4), V("IQ1_M", 8.7), V("IQ2_XXS", 9.1), V("Q2_K_XL", 9.7), V("IQ3_XXS", 12.3), V("Q3_K_XL", 14.2), V("IQ4_XS", 16.3), V("Q4_K_M", 18), V("Q4_K_XL", 18.8), V("Q8_K_XL", 23.5)]) };
+            if (other) cardPath = small.Path; ModelsChanged?.Invoke();
+        }
+        extraCaptures.Add(("models-builds", () => { Builds(coder, false); Press("Choose a build"); }));
+        extraCaptures.Add(("models-build-switch", () => Builds(coder, true)));
+        extraCaptures.Add(("models-build-get", () => { Builds(coder, false); if (CardModel() is { } m && FamilyOf(m) is { } family) PickOnCard(m, family, family.Build!.Variants[6]); if (hubCard is { } hub) hubCard = hub with { Profile = new ModelMemoryProfile(16.1 * GiB, 1.8 * GiB / 16384, .9 * GiB, 262144, "") { Blocks = 48 } }; ModelsChanged?.Invoke(); }));
+        // Other apps hold 8.2 GB of graphics memory; the least they ever held is 0.8.
+        void Busy2()
+        {
+            double held = loadedPreview!.Sum(s => s.MemoryGiB ?? 0); var chip = gpuSample!.Adapters[0] with { UsedMiB = (8.2 + held) * 1024, FreeMiB = Math.Max(0, 24 - 8.2 - held) * 1024 };
+            gpuSample = gpuSample with { Adapters = [chip], SystemFreeGiB = 22.4 }; openPreview = new(new Dictionary<string, double> { [LeastUse.Key(chip)] = .8 * 1024 }, 10); fitsFor = null;
+        }
+        extraCaptures.Add(("models-room", () => { var s = Served(ocr, 32768); Show([s], s); Busy2(); ModelsChanged?.Invoke(); }));
+        void Room(bool alone, Func<DiscoverModel[], DiscoverSpot>? at = null) { Find(at: at); Show([], null, ModelsView.Discover); Busy2(); discoverAlone = alone; modelsSeen = ""; ModelsChanged?.Invoke(); }
+        extraCaptures.Add(("models-discover-room", () => { Room(false); DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () => { await Task.Delay(400); if (modelsTools.Content is Button open) OpenWhatFits(open); }); }));
+        extraCaptures.Add(("models-discover-room-on", () => Room(true)));
+        extraCaptures.Add(("models-discover-room-search", () => { Room(false); SetSearchText("qwen"); StartSearch(false); discoverFound = []; modelsSeen = ""; ModelsChanged?.Invoke(); }));
+        extraCaptures.Add(("models-discover-room-model", () => Room(false, m => new(DiscoverStep.Model, m.FirstOrDefault(x => OtherFit(x) != null)?.Id ?? m[0].Id))));
+        extraCaptures.Add(("models-discover-room-model-on", () => Room(true, m => new(DiscoverStep.Model, m[0].Id))));
+        void First(int there, int total) { Find(); var day = KnownDay(); discoverDay = null; discoverArriving = ([.. (day?.Models ?? []).Take(there)], total); keptDay = day; modelsSeen = ""; ModelsChanged?.Invoke(); }
+        extraCaptures.Add(("models-discover-arriving", () => First(3, 24)));
+        extraCaptures.Add(("models-discover-first", () => First(0, 0)));
+        void Unread(bool reading) { Find(at: m => new(DiscoverStep.Model, m[0].Id)); if (ModelOf(discoverAt.Id) is not { } m) return; discoverOpened[m.Id] = m with { Unread = true, Missed = true, Build = null }; var day = KnownDay()!; keptDay = day; discoverDay = day with { Models = [.. day.Models.Where(x => x.Id != m.Id)] }; if (reading) discoverOpening[m.Id] = DateTime.UtcNow.AddSeconds(-20); else discoverFailed.Add(m.Id); modelsSeen = ""; ModelsChanged?.Invoke(); }
+        extraCaptures.Add(("models-discover-loading", () => Unread(true)));
+        extraCaptures.Add(("models-discover-failed", () => Unread(false)));
+        void Asked(string words, bool asking, string problem, bool found = false) { Find(words); discoverFound = found ? [] : null; if (asking) discoverSearch = new(); discoverSearchProblem = problem; modelsSeen = ""; ModelsChanged?.Invoke(); }
+        extraCaptures.Add(("models-discover-searching", () => Asked("qwen", true, "")));
+        extraCaptures.Add(("models-discover-no-answer", () => Asked("qwen", false, "Hugging Face didn’t answer.")));
+        extraCaptures.Add(("models-discover-no-match", () => Asked("quasar 900b", false, "", true)));
         extraCaptures.Add(("models-discover-title", () => { Find(); OpenTitleList(); }));
 
         // A model running without the image reader beside it, with and without a newer llama.cpp that may read it.

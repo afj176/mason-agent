@@ -4,7 +4,7 @@ namespace Mason.Code;
 
 /// <summary>What a best fit is: a size that is enough for coding and sits wholly in graphics memory, the largest that sits
 /// there, or the coding floor with the overflow in system memory.</summary>
-public enum BestFitKind { Coding, Fits, Overflows }
+public enum BestFitKind { Coding, JustFits, Fits, Overflows }
 
 /// <summary>
 /// The rules for context sizes (docs/design/models-page.md, "Sizes, best fit and the coding floor"), one function each.
@@ -110,13 +110,16 @@ public static class ContextSizes
     // ---- best fit --------------------------------------------------------------------------------------------------
 
     /// <summary>The best fit: the largest size that is enough for coding and is known or estimated to sit wholly in
-    /// graphics memory. With none, the largest size that sits wholly in graphics memory. With none of those either, the
-    /// coding floor (or the most the model holds, when that is less), with the overflow in system memory. No ceiling.</summary>
-    public static (int Tokens, BestFitKind Kind) BestFit(IReadOnlyList<int> sizes, Func<int, bool> fits, Func<int, bool> enough, int floor)
+    /// graphics memory. With none, the smallest size that is enough for coding, when <paramref name="tight"/> says that it
+    /// just fits: less room to spare is better than too little context to work with. With none, the largest size that sits
+    /// wholly in graphics memory. With none of those either, the coding floor (or the most the model holds, when that is
+    /// less), with the overflow in system memory. No ceiling.</summary>
+    public static (int Tokens, BestFitKind Kind) BestFit(IReadOnlyList<int> sizes, Func<int, bool> fits, Func<int, bool> enough, int floor, Func<int, bool>? tight = null)
     {
         if (sizes.Count == 0) return (floor, BestFitKind.Overflows);
         var fitting = sizes.Where(fits).OrderByDescending(t => t).ToArray();
         if (fitting.Where(enough).Select(t => (int?)t).FirstOrDefault() is { } coding) return (coding, BestFitKind.Coding);
+        if (tight != null && sizes.Where(enough).Order().Select(t => (int?)t).FirstOrDefault() is { } least && tight(least)) return (least, BestFitKind.JustFits);
         if (fitting.Length > 0) return (fitting[0], BestFitKind.Fits);
         return (sizes.Where(t => t >= floor).DefaultIfEmpty(sizes.Max()).Min(), BestFitKind.Overflows);
     }

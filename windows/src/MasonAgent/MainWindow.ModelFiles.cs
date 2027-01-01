@@ -57,7 +57,7 @@ public sealed partial class MainWindow
         var side = Down(4);
         Button Folder(string name, LocalModel[] files, string? key)
         {
-            var row = RowButton(Columns("auto *", 12, Sign("", 14, Ink.Muted), Down(1, Txt(name, 13, strong: true), Txt(files.Length == 0 ? "No models" : ModelsPage.Count(files.Length, files.Sum(m => m.Bytes)), 12, Ink.Muted))), name, () => { filesFolder = key; ModelsChanged?.Invoke(); }, key == filesFolder, 53);
+            var row = RowButton(Columns("auto *", 12, Sign("", 14, Ink.Muted), Down(1, Txt(name, 13, strong: true), Txt(files.Length == 0 ? "No models" : ModelsPage.Count(files.Length, LocalModel.Together(files)), 12, Ink.Muted))), name, () => { filesFolder = key; ModelsChanged?.Invoke(); }, key == filesFolder, 53);
             ToolTipService.SetToolTip(row, name); return row;
         }
         side.Children.Add(Folder("All models", all, null));
@@ -72,7 +72,7 @@ public sealed partial class MainWindow
         var usual = new ToggleSwitch { IsOn = librarySettings.IncludeCommon, OnContent = "", OffContent = "", MinWidth = 0, Width = 44, Margin = new Thickness(0, -6, 0, -6), IsEnabled = libraryReadable }; Accessible(usual, "Also look in the usual places");
         usual.Toggled += async (_, _) => { try { await SaveFolders(librarySettings with { IncludeCommon = usual.IsOn }); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException) { await Notice("Model folders", e.Message); } };
         var places = Down(2, Txt("Also look in the usual places", 13, strong: true), Wrapped("Hugging Face, Ollama, llama.cpp, Unsloth, ComfyUI", 12));
-        if (librarySettings.IncludeCommon && lastScan != null) { var found = Txt(common.Length == 0 ? "Nothing found there yet." : ModelsPage.Count(common.Length, common.Sum(m => m.Bytes)) + " found there.", 12, Ink.Faint); found.Margin = new Thickness(0, 4, 0, 0); places.Children.Add(found); }
+        if (librarySettings.IncludeCommon && lastScan != null) { var found = Txt(common.Length == 0 ? "Nothing found there yet." : ModelsPage.Count(common.Length, LocalModel.Together(common)) + " found there.", 12, Ink.Faint); found.Margin = new Thickness(0, 4, 0, 0); places.Children.Add(found); }
         var look = Columns("* 44", 12, places, usual);
 
         var check = Across(10, Txt(modelScan != null ? "Checking your folders…" : ModelsPage.Checked(lastScan, DateTimeOffset.Now), 12, Ink.Faint), modelScan != null ? Link("Cancel", () => modelScan?.Cancel(), 13) : Link("Check again", () => _ = ScanModels(), 13));
@@ -155,7 +155,7 @@ public sealed partial class MainWindow
         Entry("Show in folder", () => ShowFolder(m.Path, select: true));
         Entry("Delete", () => _ = DeleteModel(m));
         more.Flyout = menu;
-        var size = Columns("* auto", 4, Txt(ModelsPage.Size(m.Bytes), 13, Ink.Muted), more);
+        var size = Columns("* auto", 4, Txt(ModelsPage.Size(m.OnDisk), 13, Ink.Muted), more);
 
         Grid cells;
         if (cant != null)
@@ -179,7 +179,7 @@ public sealed partial class MainWindow
     {
         if (dialogOpen) return;
         var body = Down(14); body.Width = 460; var about = Described(m); var record = RecordOf(m);
-        body.Children.Add(Txt((ModelLadder.QuantLabel(m) ?? m.Format) + " · " + ModelsPage.Size(m.Bytes), 12, Ink.Muted, mono: true));
+        body.Children.Add(Txt((ModelLadder.QuantLabel(m) ?? m.Format) + " · " + ModelsPage.Size(m.OnDisk), 12, Ink.Muted, mono: true));
         if (CantRun(m) is { } reason) body.Children.Add(Wrapped(reason, 13, Ink.Warn));
         if (ProfileOf(m)?.SqueezedTooFar == true) body.Children.Add(Wrapped(ModelsCard.SqueezedTooFar, 13, Ink.Warn));
         if (m.Launchable)

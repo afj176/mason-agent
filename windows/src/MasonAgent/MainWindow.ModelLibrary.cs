@@ -127,13 +127,35 @@ public sealed partial class MainWindow
         var room = RoomFor(m); bool cpu = ModelsCard.OnProcessor(ProfileOf(m), room); var device = room?.Adapters.FirstOrDefault()?.Device ?? "";
         if (!cpu && device.Length == 0) return;
         var asked = (m.Path, EngineDevices.Key(librarySettings.LlamaServer) + "|" + device, cpu);
-        if (measuring == asked) return;
+        if (measuring == asked) { MeasureFiles(); return; }
         StopMeasuring(); measuring = asked; var ct = measure = new();
         var sizes = shown.Prepend(chosen).Concat(all).Distinct().Select(t => ("f16", t)).ToList();
         if (!cpu) sizes.InsertRange(1, [("q8_0", chosen), ("q4_0", chosen)]);
-        _ = Task.Run(async () => { try { await ModelNeeds.Measure(Store.Root, m.Path, librarySettings.LlamaServer, device, cpu, sizes, ct.Token); } catch (OperationCanceledException) { } });
+        string server = librarySettings.LlamaServer; measureRuns = true;
+        _ = Task.Run(async () => { try { await ModelNeeds.Measure(Store.Root, m.Path, server, device, cpu, sizes, ct.Token); } catch (OperationCanceledException) { } })
+            .ContinueWith(_ => DispatcherQueue.Later(() => { if (measure != ct) return; measureRuns = false; MeasureFiles(); }));
     }
-    void StopMeasuring() { measure?.Cancel(); measure = null; measuring = null; }
+    bool measureRuns; readonly HashSet<string> filesMeasured = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Then the other models here, at a few sizes each, so a list says what the card would say. One at a time, after the model on the
+    /// card and never beside a load. Asked for whenever a page is drawn: each file is measured once.</summary>
+    void MeasureFiles()
+    {
+        if (measureRuns || loadedPreview != null || gpuSample is not { Error: null, Engine: not EngineGraphics.Unasked } || modelLoad != null || ModelNeeds.Tool(librarySettings.LlamaServer) == null) return;
+        string server = librarySettings.LlamaServer, engine = EngineDevices.Key(server) + "|"; var files = new List<(string Key, string Path, string Device, bool Cpu, int[] Sizes)>();
+        foreach (var m in ListedFiles())
+        {
+            // One whose header isn't read yet waits for the next time.
+            if (m.Format != "GGUF" || !m.Launchable || memoryProfiles.GetValueOrDefault(m.Path) is not { } profile || filesMeasured.Contains(engine + m.Path + "|" + m.Bytes)) continue;
+            var room = RoomFor(m); bool cpu = ModelsCard.OnProcessor(profile, room); var device = room?.Adapters.FirstOrDefault()?.Device ?? "";
+            if (cpu || device.Length > 0) files.Add((engine + m.Path + "|" + m.Bytes, m.Path, device, cpu, ModelNeeds.FewSizes(profile)));
+        }
+        if (files.Count == 0) return;
+        foreach (var file in files) filesMeasured.Add(file.Key);
+        var ct = measure = new(); measureRuns = true; int done = 0;
+        _ = Task.Run(async () => { try { foreach (var file in files) { await ModelNeeds.Measure(Store.Root, file.Path, server, file.Device, file.Cpu, file.Sizes.Select(t => ("f16", t)), ct.Token); done++; } } catch (OperationCanceledException) { } })
+            .ContinueWith(_ => DispatcherQueue.Later(() => { foreach (var file in files.Skip(done)) filesMeasured.Remove(file.Key); if (measure == ct) measureRuns = false; }));
+    }
+    void StopMeasuring() { measure?.Cancel(); measure = null; measuring = null; measureRuns = false; }
     (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)? Described(LocalModel m) => HubOf(m) is { } hub ? hub.About : declarations.TryGetValue(m.Path, out var about) ? about : null;
     ModelRecord? RecordOf(LocalModel m) => modelRecords.GetValueOrDefault(ModelAbilities.KeyFor(m));
     bool? ReadsImages(LocalModel m) => ReaderOff(m) ? false : ModelsCard.ReadsImages(Described(m)?.Merged, (HubOf(m)?.Profile ?? memoryProfiles.GetValueOrDefault(m.Path))?.ReaderSees == true);
@@ -289,9 +311,11 @@ public sealed partial class MainWindow
     async Task DeleteModel(LocalModel m)
     {
         if (LoadedModel(m) != null || modelServing.Starting?.Model.Path == m.Path) { await Notice("Delete model", "Unload " + ModelsPage.Name(m) + " first."); return; }
-        if (!await ConfirmRecycle(ModelsPage.Name(m), ModelsPage.Size(m.Bytes))) return;
+        // The image reader goes only when all of the download's folder does; other builds may use it.
+        var own = FilesToDelete(m); bool reader = m.ImageReaderBytes > 0 && own.Any(f => Under(m.ImageReader, f));
+        if (!await ConfirmRecycle(ModelsPage.Name(m), ModelsPage.Size(reader ? m.OnDisk : m.Bytes))) return;
         // In a Hugging Face cache the name is a link: the stored file behind it goes too, or nothing is freed.
-        var files = ModelDiscovery.WithStored(FilesToDelete(m));
+        var files = ModelDiscovery.WithStored(own);
         try
         {
             await Task.Run(() =>
@@ -466,11 +490,13 @@ public sealed partial class MainWindow
     /// <summary>The reading as it will be when this file loads, with the device it goes on: the models that stay and other
     /// apps keep theirs.</summary>
     GpuSample? RoomFor(LocalModel m) => ModelsCard.Room(m.Format == "GGUF" ? gpuSample : EngineDevices.ForTransformers(gpuSample), Loaded().Select(Held).ToArray(), Staying(m).Select(Held).ToArray(), ProfileOf(m));
+    /// <summary>The same with nothing else open; null when that would give back too little to speak of.</summary>
+    GpuSample? OpenRoomFor(LocalModel m) => OpenRoom(m.Format == "GGUF" ? gpuSample : EngineDevices.ForTransformers(gpuSample), Loaded().Select(Held).ToArray(), Staying(m).Select(Held).ToArray(), ProfileOf(m));
     /// <summary>The file's sizes (and any other size asked for), each as it would sit wholly on the graphics card.</summary>
-    ContextTile[] Tiles(LocalModel m, params int[] also)
+    ContextTile[] Tiles(LocalModel m, params int[] also) => TilesIn(m, RoomFor(m), also);
+    ContextTile[] TilesIn(LocalModel m, GpuSample? room, params int[] also)
     {
-        var whole = new LaunchPreset(0, true, new());
-        var room = RoomFor(m); var tuned = TunedProfile(m, whole, room); var history = HistoryOf(m, whole, room); var record = RecordOf(m);
+        var whole = new LaunchPreset(0, true, new()); var tuned = TunedProfile(m, whole, room); var history = HistoryOf(m, whole, room); var record = RecordOf(m);
         return ModelsCard.Tiles(ProfileOf(m), tuned, room, t => ModelsCard.Past(record, history, whole, t), m.Format == "GGUF", history, room?.SystemFreeGiB, also);
     }
     /// <summary>The best fit for this computer among the file's sizes.</summary>
@@ -491,7 +517,7 @@ public sealed partial class MainWindow
         if (gpuRead != null || loadedPreview != null) return;
         // Every program it asks has a limit of its own, so a slow engine still gives a reading: the computer's own.
         using var ct = new CancellationTokenSource(); gpuRead = ct;
-        try { await FollowRuntime(); var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; gpuSample = sample; }
+        try { await FollowRuntime(); var sample = await EngineDevices.Read(librarySettings.LlamaServer, librarySettings.Python, ct.Token); if (loadedPreview != null) return; LeastUsed.Learn(Store.Root, sample); gpuSample = GpuTelemetry.Steady(gpuSample, sample); }
         catch (OperationCanceledException) { return; }
         finally { gpuRead = null; }
         ModelsChanged?.Invoke();
@@ -530,7 +556,7 @@ public sealed partial class MainWindow
         root.Loaded += async (_, _) =>
         {
             if (started) return; started = true;
-            ModelNeeds.Changed += () => DispatcherQueue.Later(() => { exactNeeds.Clear(); ModelsChanged?.Invoke(); });
+            ModelNeeds.Changed += () => DispatcherQueue.Later(() => { exactNeeds.Clear(); discoverFits.Clear(); ModelsChanged?.Invoke(); });
             await ShowLastModels(); await RefreshRuntimeFacts(); _ = RefreshLlamaNotice(false); await RefreshGpu(); await ScanModels();
         };
         // Every server Mason started stops with it, loaded alongside or not.

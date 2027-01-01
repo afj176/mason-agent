@@ -71,7 +71,7 @@ ModelRow row_for(const Controller& controller, const LocalModel& model, const mo
         row.tone = fits.tone;
         row.context = fits.context;
     }
-    row.size = models_view::gb_text(static_cast<double>(model.bytes));
+    row.size = models_view::gb_text(static_cast<double>(model.on_disk()));
     return row;
 }
 

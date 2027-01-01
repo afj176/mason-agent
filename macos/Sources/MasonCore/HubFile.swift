@@ -65,6 +65,12 @@ final class HubBytes: NSObject, HeaderBytes, URLSessionDataDelegate, @unchecked 
         task?.cancel()
     }
 
+    /// The first `end` bytes, once they are here: a header, for the engine's own tool (FitCheck).
+    func copy(upTo end: Int64) -> Data? {
+        state.lock(); defer { state.unlock() }
+        return end > 0 && Int64(data.count) >= end ? Data(data.prefix(Int(end))) : nil
+    }
+
     /// How much has arrived, for tests.
     var received: Int { state.lock(); defer { state.unlock() }; return data.count }
     /// Why the file stopped arriving; nil when nothing went wrong.
@@ -119,6 +125,17 @@ final class HubBytes: NSObject, HeaderBytes, URLSessionDataDelegate, @unchecked 
         if let error, !ended, problem == nil { problem = error }
         ended = true
         state.broadcast(); state.unlock()
+    }
+}
+
+/// The start of a file that is longer.
+final class PartBytes: HeaderBytes {
+    private let part: [UInt8]
+    let length: Int64
+    init(_ part: [UInt8], length: Int64) { self.part = part; self.length = length }
+    func bytes(at offset: Int64, count: Int) throws -> [UInt8] {
+        guard offset >= 0, offset + Int64(count) <= Int64(part.count) else { throw ModelMemory.Invalid() }
+        return Array(part[Int(offset)...])
     }
 }
 
@@ -183,17 +200,71 @@ public struct HubFile: Equatable {
     /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1.
     static func read(_ build: HubBuild, in repository: HubRepository, site: URL, allowLoopbackHTTP: Bool) async throws -> HubFile {
         if let known = kept(build, in: repository) { return known }
-        var files: [GgufFile] = []
+        return try await reading(build, in: repository, copies: nil, site: site, allowLoopbackHTTP: allowLoopbackHTTP).file
+    }
+
+    /// Everything one reading gives: the file as the card shows it, and for the other builds of the model where the list of
+    /// tensors is and what this one weighs (docs/design/model-pages.md, section 4).
+    struct Reading {
+        var file: HubFile
+        var place: GgufPlace?
+        var own: BuildWeights?
+        /// Every part has its stand-in, so the engine can be asked.
+        var copied = false
+    }
+    /// Always asks Hugging Face. `copies` keeps the headers as stand-ins for the files.
+    static func reading(_ build: HubBuild, in repository: HubRepository, copies: FitCheck?, site: URL = Hub.site, allowLoopbackHTTP: Bool = false) async throws -> Reading {
+        var files: [GgufFile] = [], copied = 0
         let until = Date().addingTimeInterval(HubBytes.patience)
         for part in build.files {
             try Task.checkCancellation()
             let source = try HubBytes(try Hub.address(part.file, in: repository, site: site), allowLoopbackHTTP: allowLoopbackHTTP)
-            files.append(try await header(source, within: until.timeIntervalSinceNow))
+            let file = try await header(source, within: until.timeIntervalSinceNow)
+            files.append(file)
+            if let copies, let end = file.place?.end, let start = source.copy(upTo: end), copies.add(part.file, header: start, length: source.length) { copied += 1 }
         }
         guard let first = files.first, !first.architecture.isEmpty else { throw MasonError(HubCardWords.failed) }
-        let file = HubFile(header: first, tensors: GgufTensors.sum(files.map(\.tensors)), build: build, projector: repository.projectorForDownload)
+        let tensors = GgufTensors.sum(files.map(\.tensors))
+        let file = HubFile(header: first, tensors: tensors, build: build, projector: repository.projectorForDownload)
         keep(file, key(build, in: repository))
-        return file
+        return Reading(file: file, place: first.place, own: BuildWeights(tensors, of: file.profile), copied: copied == build.files.count)
+    }
+
+    /// How much is read around the place where another build has its list: their metadata differ by a few words.
+    static let listBefore: Int64 = 8192, listAfter: Int64 = 16384, partHeader: Int64 = 1 << 20, mostParts = 12
+    /// A part of a file on Hugging Face, from one byte up to another.
+    typealias Part = (URL, Range<Int64>) async throws -> HubAnswer
+
+    /// The tensors of another build of a model whose header is known: about 80 KB instead of a header of 11 MB. nil when they
+    /// aren't where that one has them.
+    static func tensors(_ build: HubBuild, in repository: HubRepository, like place: GgufPlace, site: URL = Hub.site, part read: Part) async throws -> GgufTensors? {
+        let files = build.files
+        guard files.count <= mostParts, files.allSatisfy({ $0.bytes > 0 }), place.end - place.start <= HubBytes.limit else { return nil }
+        var parts: [GgufTensors?] = []
+        for (index, file) in files.enumerated() {
+            // Only the first part has the model's metadata, and in some split builds it has nothing else.
+            if index == 0, files.count > 1, file.bytes <= place.start + listAfter {
+                var empty = GgufTensors()
+                empty.length = file.bytes
+                parts.append(empty)
+                continue
+            }
+            let from = index == 0 ? max(0, place.start - listBefore) : 0
+            let to = min(file.bytes, index == 0 ? place.end + listAfter : partHeader)
+            guard from < to else { return nil }
+            let answer = try await read(try Hub.address(file.file, in: repository, site: site), from..<to)
+            guard answer.status == 206 || answer.status == 200 && from == 0 else {
+                // That it isn't there is an answer; anything else is none.
+                if [200, 401, 403, 404, 416].contains(answer.status) { return nil }
+                throw answer.status == 429 ? HubBusy() as Error : MasonError(DiscoverWords.silent)
+            }
+            let bytes = [UInt8](answer.data.prefix(Int(to - from)))
+            let found = index == 0 ? GgufFile.tensors(in: bytes, at: from, like: place, length: file.bytes)
+                : (try? GgufFile.read(HeaderReader(PartBytes(bytes, length: file.bytes))))?.tensors
+            guard let found else { return nil }
+            parts.append(found)
+        }
+        return GgufTensors.sum(parts)
     }
     private static func keep(_ file: HubFile, _ key: String) { lock.lock(); known[key] = file; lock.unlock() }
 

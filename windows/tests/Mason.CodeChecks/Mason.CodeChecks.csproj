@@ -18,6 +18,8 @@
     <Compile Include="../../src/MasonAgent/ComposerModels.cs" Link="ComposerModels.cs" />
     <Compile Include="../../src/MasonAgent/HubModels.cs" Link="HubModels.cs" />
     <Compile Include="../../src/MasonAgent/Discover*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/MasonAgent/FitCheck.cs" Link="FitCheck.cs" />
+    <Compile Include="../../src/MasonAgent/LeastUsed.cs" Link="LeastUsed.cs" />
     <Compile Include="../../src/MasonAgent/GgufHeader.cs" Link="GgufHeader.cs" />
     <Compile Include="../../src/MasonAgent/ModelCompatibility*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../../src/MasonAgent/ModelDiscovery.cs" Link="ModelDiscovery.cs" />

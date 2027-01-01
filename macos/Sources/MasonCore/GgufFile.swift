@@ -146,6 +146,14 @@ struct GgufTensors: Equatable {
 
     struct Entry { var name: String; var elements: Double; var type: UInt32; var offset: UInt64 }
 
+    /// Where a tensor ends in the file, when its data starts at `data`; nil for a type that isn't known.
+    static func end(_ tensor: Entry, data: Int64) -> Int64? {
+        guard tensor.offset <= UInt64(most), let block = blocks[tensor.type] else { return nil }
+        let bytes = (tensor.elements / block.values * block.bytes).rounded(.up)
+        guard bytes <= Double(most) else { return nil }
+        return data + Int64(tensor.offset) + Int64(bytes)
+    }
+
     /// From the list as the file has it. A tensor's size is the distance to the next one; the last one's comes from its
     /// shape and type. nil when the offsets don't follow each other, which llama.cpp refuses too.
     static func from(_ list: [Entry], data: Int64, length: Int64) -> GgufTensors? {
@@ -212,6 +220,14 @@ struct GgufTensors: Equatable {
     }
 }
 
+/// Where a file has its list of tensors, and what the first one is called.
+struct GgufPlace: Codable, Equatable {
+    var start: Int64
+    var end: Int64
+    var first: String
+    var alignment: Int64
+}
+
 /// What a GGUF file's header says.
 struct GgufFile {
     enum Value { case numbers([Double]), number(Double), text(String), flag(Bool) }
@@ -226,6 +242,8 @@ struct GgufFile {
     var cut = false
     /// The list of tensors; nil when it can't be read.
     var tensors: GgufTensors?
+    /// Where that list stands in the file; nil when there is none.
+    var place: GgufPlace?
 
     /// general.architecture, such as "qwen3"; empty when the file doesn't say.
     var architecture: String { text("general.architecture") }
@@ -265,7 +283,7 @@ struct GgufFile {
             guard tensors <= tensorLimit, count <= 100_000 else { throw ModelMemory.Invalid() }
             do { try file.readValues(reader, count) } catch is ModelMemory.Invalid { file.stopped = true; return file }
             // A list that can't be read leaves the estimate to the file's size.
-            do { file.tensors = try file.readTensors(reader, Int(tensors)) } catch is ModelMemory.Invalid {}
+            do { try file.readTensors(reader, Int(tensors)) } catch is ModelMemory.Invalid {}
         } catch is HeaderReader.Cut {
             file.stopped = true
             file.cut = true
@@ -327,7 +345,8 @@ struct GgufFile {
         }
     }
 
-    private func readTensors(_ reader: HeaderReader, _ count: Int) throws -> GgufTensors? {
+    private mutating func readTensors(_ reader: HeaderReader, _ count: Int) throws {
+        let start = reader.position
         var list: [GgufTensors.Entry] = []
         for _ in 0..<count {
             let name = try reader.text(keep: 1024), dimensions = try reader.u32()
@@ -340,7 +359,52 @@ struct GgufFile {
         var alignment: Int64 = 32
         if let said = number("general.alignment"), said >= 1, said <= 1_048_576 { alignment = Int64(said) }
         let data = (reader.position + alignment - 1) / alignment * alignment
-        return GgufTensors.from(list, data: data, length: reader.length)
+        tensors = GgufTensors.from(list, data: data, length: reader.length)
+        if tensors != nil { place = GgufPlace(start: start, end: reader.position, first: list.first?.name ?? "", alignment: alignment) }
+    }
+
+    /// The list of tensors of another build of a model, from the part of its file around where `like` has its own
+    /// (docs/design/model-pages.md, section 4). The builds of one model name the same tensors, so the first name finds it, and it
+    /// is whole when its last tensor ends where the file does. nil when it isn't there. `part` starts at `start` in the
+    /// file, which is `length` long.
+    static func tensors(in part: [UInt8], at start: Int64, like: GgufPlace, length: Int64) -> GgufTensors? {
+        let name = Array(like.first.utf8)
+        guard !name.isEmpty, name.count <= 256 else { return nil }
+        let size = UInt64(name.count)
+        let mark: [UInt8] = (0..<8).map { UInt8(truncatingIfNeeded: size >> (8 * UInt64($0))) } + name
+        guard part.count >= mark.count else { return nil }
+        for from in 0...(part.count - mark.count) where part[from] == mark[0] && part[from..<(from + mark.count)].elementsEqual(mark) {
+            if let found = tensors(in: part, from: from, at: start, like: like, length: length) { return found }
+        }
+        return nil
+    }
+    private static func tensors(in part: [UInt8], from: Int, at start: Int64, like: GgufPlace, length: Int64) -> GgufTensors? {
+        func number(_ at: Int, _ width: Int) -> UInt64 {
+            var value: UInt64 = 0
+            for shift in 0..<width { value |= UInt64(part[at + shift]) << (8 * UInt64(shift)) }
+            return value
+        }
+        var list: [GgufTensors.Entry] = [], here = from
+        while UInt64(list.count) < tensorLimit, here + 8 <= part.count {
+            let size = number(here, 8)
+            guard size > 0, size <= 1024, here + 12 + Int(size) <= part.count else { return nil }
+            let text = String(decoding: part[(here + 8)..<(here + 8 + Int(size))], as: UTF8.self)
+            here += 8 + Int(size)
+            let dimensions = Int(number(here, 4))
+            here += 4
+            guard dimensions <= 8, here + dimensions * 8 + 12 <= part.count else { return nil }
+            var elements = 1.0
+            for _ in 0..<dimensions { elements *= Double(number(here, 8)); here += 8 }
+            let tensor = GgufTensors.Entry(name: text, elements: elements, type: UInt32(number(here, 4)), offset: number(here + 4, 8))
+            list.append(tensor)
+            here += 12
+            // Only the last tensor ends with the file, so the count, which stands at the file's start, isn't needed.
+            let data = (start + Int64(here) + like.alignment - 1) / like.alignment * like.alignment
+            if let end = GgufTensors.end(tensor, data: data), end <= length, length - end < like.alignment {
+                return list[0].offset == 0 ? GgufTensors.from(list, data: data, length: length) : nil
+            }
+        }
+        return nil
     }
 
     // MARK: files on this Mac

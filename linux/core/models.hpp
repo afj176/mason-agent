@@ -18,7 +18,12 @@ struct LocalModel {
     bool transformers = false;
     /// Why the file can't be run whatever the engine ("The file is cut short."), or empty. It is listed all the same.
     std::string problem = "";
+    /// The image reader (mmproj) that was here with it when the folders were read, and its size; empty and 0 when none was.
+    std::string reader = "";
+    int64_t reader_bytes = 0;
 
+    /// What the model takes on the disk: its own file and the image reader that goes with it. Every page shows this as its size.
+    int64_t on_disk() const { return bytes + reader_bytes; }
     /// coding, vision, projector, embeddings or reranker.
     std::string role() const;
     /// Exclude known non-chat model IDs from automatic server selection without probing files.
@@ -72,6 +77,8 @@ bool in_folder(const LocalModel& model, const fs::path& folder);
 std::vector<fs::path> trash_paths(const LocalModel& model);
 /// The vision companion files that load with a model in the list: part of that model, not models of their own.
 std::set<std::string> companion_files(const std::vector<LocalModel>& models);
+/// What several models take together. Builds of one model share an image reader, which counts once.
+int64_t together(const std::vector<const LocalModel*>& models);
 /// Every model file in the folders. None is left out: one Mason can't run says why.
 std::vector<LocalModel> scan_models(const std::vector<ModelFolder>& folders = model_folders());
 

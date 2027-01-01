@@ -130,13 +130,22 @@ public enum ContextSizes {
         public var enough: Bool
         /// No larger size fits.
         public var largest = true
+        /// It is enough for coding and only just fits, with no reserve left. `fits` is false then.
+        public var tight = false
+        /// It fits, if only just.
+        public var sits: Bool { fits || tight }
     }
 
-    /// Best fit: the largest size that is enough for coding and fits; with none, the largest size that fits; with none
-    /// of those either, the coding floor (or the most the model holds, when that is less). It has no ceiling of its own.
-    public static func bestFit(_ sizes: [Int], floor: Int, fits: (Int) -> Bool, enough: (Int) -> Bool) -> Best {
-        let fitting = sizes.sorted().filter(fits)
+    /// Best fit: the largest size that is enough for coding and fits; with none, the smallest that is enough for coding,
+    /// when that just fits (`tight`): less room to spare is better than too little context to work with; with none, the
+    /// largest size that fits; with none of those either, the coding floor (or the most the model holds, when that is
+    /// less). It has no ceiling of its own.
+    public static func bestFit(_ sizes: [Int], floor: Int, fits: (Int) -> Bool, enough: (Int) -> Bool, tight: (Int) -> Bool = { _ in false }) -> Best {
+        let sizes = sizes.sorted(), fitting = sizes.filter(fits)
         if let size = fitting.last(where: enough) { return Best(tokens: size, fits: true, enough: true, largest: size == fitting.last) }
+        if let size = sizes.first(where: enough), tight(size) {
+            return Best(tokens: size, fits: false, enough: true, largest: !sizes.contains { $0 > size && tight($0) }, tight: true)
+        }
         if let size = fitting.last { return Best(tokens: size, fits: true, enough: false) }
         let top = sizes.max() ?? floor
         let size = min(floor, top)
@@ -149,7 +158,8 @@ public enum ContextSizes {
         func best(_ memory: MemoryReading?) -> Best {
             bestFit(sizes, floor: codingFloor(sizes, record: record),
                     fits: { ContextAdvice.fits($0, profile: profile, memory: memory, record: record) },
-                    enough: { enoughForCoding($0, record: record) })
+                    enough: { enoughForCoding($0, record: record) },
+                    tight: { ContextAdvice.justFits($0, profile: profile, memory: memory, record: record) })
         }
         let all = best(memory)
         guard let less = memory?.leavingPrompts(profile) else { return all }

@@ -169,7 +169,7 @@ public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToke
     public ModelPrediction? Prediction { get; init; }
     /// <summary>Which facts this was read with: one kept by an earlier version is read again.</summary>
     public int Facts { get; init; }
-    public const int CurrentFacts = 1;
+    public const int CurrentFacts = 2;
     /// <summary>The part of the weights on the chip with a plan: without the experts of the first layers, or <see cref="ShareOf(int)"/>.</summary>
     public double ShareOf(CachePlan plan) => plan.ExpertsOut == 0 ? ShareOf(plan.Layers)
         : WeightBytes > 0 ? 1 - Math.Min(WeightBytes, ExpertBytes.Take(Math.Min(plan.ExpertsOut, Blocks - (Prediction?.Layers ?? 0))).Sum()) / WeightBytes : 1;

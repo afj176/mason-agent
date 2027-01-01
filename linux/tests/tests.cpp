@@ -53,6 +53,7 @@
 #include "browse.hpp"
 #include "shell.hpp"
 #include "sandbox.hpp"
+#include "model_panels.hpp"
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "saved_prompts.hpp"
@@ -504,6 +505,13 @@ static void test_sha_and_models() {
     for (const LocalModel& model : models) { names.push_back(model.name); roles.push_back(model.role()); CHECK(!model.verdict().empty()); }
     CHECK(names == (std::vector<std::string>{"Big-00001-of-00002", "Qwen-Coder-Q4_K_M", "Seer-Q8_0", "mmproj-Seer-f16", "nomic-embed-text-Q8", "stub"}));
     CHECK(roles == (std::vector<std::string>{"coding", "coding", "vision", "projector", "embeddings", "coding"}));
+    // What a model takes on the disk: its own file and the image reader that goes with it, which two builds share.
+    CHECK(models[2].bytes == 1'100'000 && models[2].on_disk() == 2'200'000 && fs::path(models[2].reader).filename() == "mmproj-Seer-f16.gguf");
+    CHECK(models[1].on_disk() == models[1].bytes && models[3].on_disk() == models[3].bytes && models[4].on_disk() == models[4].bytes);
+    fs::copy_file(root / "vision/Seer-Q8_0.gguf", root / "vision/Seer-Q4_K_M.gguf");
+    const std::vector<LocalModel> both = scan_models({{ModelFolder::Kind::Added, "Test", root / "vision"}});
+    CHECK(both.size() == 3 && both[0].on_disk() == 2'200'000 && both[1].on_disk() == 2'200'000 && together({&both[0], &both[1]}) == 3'300'000);
+    CHECK(model_panels::held(both, companion_files(both)).bytes == 3'300'000 && model_panels::runnable_sizes(both, companion_files(both)).size() == 2);
     // A file that can't run stays in the list and says why.
     CHECK(models.back().name == "stub" && !models.back().startable() && !models.back().problem.empty() && models.back().verdict() == models.back().problem);
 
@@ -10547,13 +10555,13 @@ static void test_small_model_harness() {
 #include "design_tests.inc"
 #include "run_fixes_tests.inc"
 #include "discover.hpp"
-#include "model_panels.hpp"
 #include "models_tests.inc"
 #include "shared_memory_tests.inc"
 #include "hub_model_tests.inc"
 #include <cmath>
 #include "design_live_tests.inc"
 #include "discover_tests.inc"
+#include "model_pages_tests.inc"
 #include "sanitized_export_tests.inc"
 #include "turn_places_tests.inc"
 #include "mcp_server_tests.inc"
@@ -10689,11 +10697,11 @@ int main(int argc, char** argv) {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
         {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments and milestones", test_planning}, {"Transformers models", test_transformers}, {"computer use: the engine", test_computer_use_engine}, {"computer use: the agent", test_computer_use_agent}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
-        {"Discover: the shared examples", test_discover_examples}, {"Discover: fits and search", test_discover_rules}, {"Discover: reading Hugging Face", test_discover_reader}, {"Discover: words in the terminal", test_discover_terminal},
+        {"Discover: the shared examples", test_discover_examples}, {"Discover: fits and search", test_discover_rules}, {"Discover: reading Hugging Face", test_discover_reader}, {"Discover: words in the terminal", test_discover_terminal}, {"model pages: the shared examples", test_pages_examples}, {"model pages: what fits", test_pages_fits}, {"model pages: nothing else open", test_nothing_else_open}, {"model pages: the card beside another build", test_card_beside}, {"model pages: builds that couldn't be read", test_unread_builds}, {"model pages: exact fits before a download", test_exact_fits_before_a_download},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the speed measured here", test_models_page_speed},
-        {"engine devices", test_engine_devices}, {"shared memory: the card", test_shared_card}, {"several cards", test_several_cards}, {"below the coding floor", test_below_the_floor}, {"the same memory arguments", test_same_memory_arguments}, {"exact needs", test_exact_needs}, {"large headers", test_large_headers}, {"tensor estimate", test_tensor_estimate}, {"cut-off files", test_cut_off_files}, {"templates that call tools", test_template_tools}, {"recommended settings", test_recommended_sampling}, {"a model on Hugging Face", test_model_on_hugging_face}, {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models}, {"one model: the Files and Engine panels", test_model_panels},
+        {"engine devices", test_engine_devices}, {"shared memory: the card", test_shared_card}, {"several cards", test_several_cards}, {"just enough for coding", test_just_enough_for_coding}, {"below the coding floor", test_below_the_floor}, {"the same memory arguments", test_same_memory_arguments}, {"exact needs", test_exact_needs}, {"large headers", test_large_headers}, {"tensor estimate", test_tensor_estimate}, {"cut-off files", test_cut_off_files}, {"templates that call tools", test_template_tools}, {"recommended settings", test_recommended_sampling}, {"a model on Hugging Face", test_model_on_hugging_face}, {"one model: the card", test_model_card}, {"one model: sizes, best fit and the coding floor", test_model_sizes}, {"one model: names, fits and what it can do", test_model_words}, {"one model: folders and files", test_model_folders}, {"one model: several loaded", test_loaded_models}, {"one model: the Files and Engine panels", test_model_panels},
         {"one model: thinking and old files", test_thinking_choice}, {"one model: a picture it can't read", test_read_images_ask},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
         {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"harness like Codex and Claude", test_harness_like_codex_claude}, {"no model, no send", test_no_model_no_send},

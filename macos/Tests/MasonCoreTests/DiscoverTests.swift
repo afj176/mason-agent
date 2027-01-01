@@ -1,7 +1,7 @@
 import XCTest
 @testable import MasonCore
 
-/// Discover (docs/design/discover.md): the shared examples, what fits, search, compare, the title bar's row and the reader
+/// Discover (docs/design/discover.md): the shared examples, what fits, search, the title bar's row and the reader
 /// against a stand-in for Hugging Face.
 final class DiscoverTests: XCTestCase {
     static let now = ISO8601DateFormatter().date(from: "2026-12-22T12:00:00Z")!
@@ -65,8 +65,10 @@ final class DiscoverTests: XCTestCase {
         let r = try rules()
         for c in r["ladders"] as! [[String: Any]] {
             let builds = (c["builds"] as! [[Any]]).map { build($0[0] as! String, ($0[1] as! NSNumber).doubleValue) }
-            let best = builds.first { $0.quant == c["best"] as! String }!
-            XCTAssertEqual(Discover.ladder(builds, best: best, fits: c["fits"] as! Bool).map { [$0.label, $0.build.quant] }, c["is"] as! [[String]])
+            let best = builds.first { $0.quant == c["best"] as! String }!, open = c["alone"] as? String
+            let alone = builds.first { $0.quant == open }
+            XCTAssertEqual(alone == nil, open == nil)
+            XCTAssertEqual(Discover.ladder(builds, best: best, fits: c["fits"] as! Bool, alone: alone).map { [$0.label, $0.build.quant] }, c["is"] as! [[String]])
         }
         for c in r["whole"] as! [[String: Any]] {
             let builds = (c["builds"] as! [[Any]]).map { build($0[0] as! String, ($0[1] as! NSNumber).doubleValue) }
@@ -166,8 +168,6 @@ final class DiscoverTests: XCTestCase {
         let (matches, close) = Discover.find(all, ask, codingKey: key, now: now)
         XCTAssertEqual(matches.map(\.id), ["a/Strong-30B", "b/Popular-27B"])
         XCTAssertTrue(close.contains { $0.id == "c/Tiny-3B" && $0.miss == "Can’t read images" }); XCTAssertFalse(close.contains { $0.id == "d/Wide-95B" })
-        XCTAssertEqual(Discover.whyFirst(matches[0], of: matches, ask, order: .bestMatch, day: day, now: now),
-                       "Reads images, is under 20 GB, has room for coding sessions here and has the top SWE score of these results (74.1).")
         XCTAssertEqual(Discover.find(all, ask, order: .trending, codingKey: key, now: now).matches[0].id, "b/Popular-27B")
         XCTAssertEqual(Discover.find(all, DiscoverAsk(), order: .smallest, codingKey: key, now: now).matches[0].id, "c/Tiny-3B")
         XCTAssertEqual(Discover.find(all, Discover.parse("huge under 10 gb with audio"), codingKey: key, now: now).close[0].id, "e/Huge-600B")
@@ -179,7 +179,7 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(Discover.spotlight(hits).map(\.id), ["b/Popular-27B", "a/Strong-30B", "c/Tiny-3B"])
         XCTAssertEqual(Discover.trending(hits, most: 2)[1].id, "e/Huge-600B")
         XCTAssertEqual(Discover.bestAtCoding(hits, key).map(\.id), ["a/Strong-30B", "b/Popular-27B", "c/Tiny-3B"]); XCTAssertEqual(Discover.small(hits).map(\.id), ["c/Tiny-3B"])
-        XCTAssertEqual(Array(Discover.facts(hit(strong), day, all: hits).dropFirst()), ["74.1 on SWE, the top coding score of today’s models that fit here", "Calls tools, thinks and reads images"])
+        XCTAssertEqual(Discover.facts(hit(strong), day, all: hits), ["74.1 on SWE, the top coding score of today’s models that fit here", "Calls tools, thinks and reads images"])
         let alike = Discover.alike(hit(popular), hits, day)
         XCTAssertEqual(alike.first?.differs, "Scores higher on SWE"); XCTAssertEqual(Set(alike.map { $0.differs.split(separator: ",")[0] }).count, alike.count)
         XCTAssertGreaterThan(alike.count, 1)
@@ -223,12 +223,25 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(Discover.mine(m, other)?.file, "Nova-30B-Q3_K_M.gguf"); XCTAssertEqual(m.bytes(Discover.mine(m, other)!), 7_000_000_000, "a file from elsewhere keeps its own size")
         XCTAssertNil(Discover.mine(m, own, quant: "Q8_0")); XCTAssertNil(Discover.mine(m, sharp, underGb: 15)); XCTAssertNotNil(Discover.mine(m, own, quant: "q4_k_m", underGb: 15))
 
+        // A build that is here is as large as what is on the disk; one that isn't is as large as its download.
+        var whole = own; whole.reader = "/m/mmproj-F16.gguf"; whole.readerBytes = 500_000_000
+        var seeing = m; seeing.build = HubRepository(id: m.build!.id, revision: "", license: "", gated: false, builds: [small, large, build("mmproj-F16", 1)], task: "image-text-to-text")
+        XCTAssertGreaterThan(seeing.bytes(small), small.bytes)
+        for one in [own, whole] { XCTAssertEqual(DiscoverHere(memory: memory, files: [one]).hit(seeing, build: small).fit.bytes, one.onDisk) }
+        XCTAssertEqual(DiscoverHere(memory: memory, files: [own]).hit(seeing, build: large).fit.bytes, seeing.bytes(large))
+        let between = (Double(own.onDisk) + 250_000_000) / 1_073_741_824
+        XCTAssertNotNil(Discover.mine(m, own, underGb: between)); XCTAssertNil(Discover.mine(m, whole, underGb: between))
+
         let best = DiscoverHere(memory: memory).hit(m).fit.build!
         for one in [other, best == small ? sharp : own] {
             let here = DiscoverHere(memory: memory, files: [one]), hit = here.hit(m)
             XCTAssertEqual(hit.fit.here, "On this computer"); XCTAssertEqual(hit.fit.bytes, one.bytes); XCTAssertEqual(here.hit(m, best: true).fit.build, best); XCTAssertEqual(here.hit(m, best: true).fit.here, "")
             let block = DiscoverFitBlock(m, fit: hit.fit, best: here.hit(m, best: true).fit, card: nil)
-            XCTAssertNotEqual(block.label, DiscoverWords.bestFit); XCTAssertEqual(block.steps.first { $0.label == "Best fit" }?.build, best)
+            XCTAssertNotEqual(block.label, DiscoverWords.bestFit); XCTAssertFalse(block.isBest)
+            // It stands among the others, which can all still be picked.
+            let list = DiscoverBuilds(here.withFiles(m), chosen: hit.fit.build, all: false, open: false) { build, _ in build.map { here.hit(m, build: $0).fit } ?? here.hit(m, best: true).fit }
+            XCTAssertEqual(list.rows.first { $0.tag == "Best fit" }?.step.build, best); XCTAssertEqual(list.rows.filter(\.chosen).map(\.here), ["On this computer"])
+            XCTAssertEqual(list.count, one == other ? 3 : 2)
             XCTAssertEqual(here.hit(m, build: best).fit.here, "", "another build that is picked can still be had")
         }
         // A size or a precision the file doesn't have shows the build that does; of two files, the one that was asked for.
@@ -236,6 +249,7 @@ final class DiscoverTests: XCTestCase {
         let both = DiscoverHere(memory: memory, files: [own, sharp]).hit(m, ask: DiscoverAsk().with { $0.quant = "Q8_0" }).fit
         XCTAssertEqual(both.build, large); XCTAssertEqual(both.here, "On this computer")
         XCTAssertEqual(DiscoverHere(memory: memory, files: [own, sharp], inUse: sharp.path).hit(m).fit.build, large, "the one in use first")
+        for files in [[own, sharp], [sharp, own]] { XCTAssertEqual(DiscoverHere(memory: memory, files: files).hit(m).fit.build, best, "of two files the best fit, not the first by name") }
     }
 
     func testTheWayBackLeadsWhereItCameFrom() {
@@ -250,7 +264,8 @@ final class DiscoverTests: XCTestCase {
         let strong = model("a/Strong-30B", 50, 74.1, 14.6, images: true), tiny = model("c/Micro-3B", 20, 21.2, 2.6)
         let day = DiscoverDay(at: now, models: [strong, tiny], codingKey: key)
         var search = DiscoverSearch()
-        func ids() -> [String] { search.hits(day, judge: { m, _ in hit(m) }, now: now).matches.map(\.id) }
+        func hits() -> DiscoverFound { search.hits(day, judge: { m, _ in hit(m) }, now: now) }
+        func ids() -> [String] { let all = hits(); return (all.today + all.more).map(\.id) }
         search.start(Discover.quick[1].ask); XCTAssertEqual(ids(), ["a/Strong-30B"]); XCTAssertEqual(search.text, "")
         // More is typed, and the pressed filter stays; removing it leaves the name in the box and the rest as chips.
         search.text = "micro under 10 gb"; search.read()
@@ -258,13 +273,16 @@ final class DiscoverTests: XCTestCase {
         search.remove(Discover.chips(search.ask).first { $0.label == "Reads images" }!)
         XCTAssertEqual(search.text, "micro"); XCTAssertEqual(search.ask.underGb, 10); XCTAssertEqual(ids(), ["c/Micro-3B"])
         search.start(DiscoverAsk().with { $0.maker = "A" }); XCTAssertEqual(ids(), ["a/Strong-30B"], "only that maker's")
-        search.found = [tiny]; XCTAssertEqual(ids(), [])
+        search.found = [tiny]; XCTAssertEqual(ids(), ["a/Strong-30B"], "the day's list stays where it is, and another maker's model isn't added")
         // Typed by hand, owner/name lists what it can still become; pasted, it opens at once.
         search.start(""); for text in ["a", "a/", "a/S"] { XCTAssertFalse(search.type(text)) }
         XCTAssertEqual(ids(), ["a/Strong-30B"]); search.found = [tiny]; XCTAssertFalse(search.type("a/St")); XCTAssertNil(search.found, "the old results don't stay under it")
         search.start(""); XCTAssertTrue(search.type("https://huggingface.co/a/Strong-30B")); XCTAssertFalse(search.type("https://huggingface.co/a/Strong-30Bx"), "typed on"); search.start(""); XCTAssertFalse(search.type("nova under"))
         search.start("micro"); XCTAssertNil(search.found); XCTAssertEqual(ids(), ["c/Micro-3B"])
-        search.showAll(day); XCTAssertTrue(search.ask.isEmpty); XCTAssertEqual(ids(), ["a/Strong-30B", "c/Micro-3B"])
+        // What Hugging Face has besides comes under it, each model once.
+        search.found = [model("z/Micro-7B", 90, nil, 4), tiny]
+        XCTAssertEqual(hits().today.map(\.id), ["c/Micro-3B"]); XCTAssertEqual(hits().more.map(\.id), ["z/Micro-7B"])
+        search.showAll(); XCTAssertTrue(search.ask.isEmpty); XCTAssertEqual(ids(), ["a/Strong-30B", "c/Micro-3B"]); XCTAssertNotNil(search.found, "there is nothing to ask Hugging Face")
     }
 
     func testRowsPutAwayAreKept() throws {
@@ -292,7 +310,10 @@ final class DiscoverTests: XCTestCase {
     func testTheFitIsTheCardsOnceItsHeaderIsRead() throws {
         let m = model("a/Strong-30B", 1, nil, 14.6), best = hit(m).fit
         let early = DiscoverFitBlock(m, fit: best, best: best, card: nil)
-        XCTAssertEqual(early.label, "Best fit for this Mac"); XCTAssertEqual(early.headline, best.text); XCTAssertEqual(early.note, DiscoverWords.fromSize); XCTAssertEqual(early.steps.map(\.label), ["Best fit", "Sharpest"])
+        func tags(_ chosen: HubBuild?) -> [String] {
+            DiscoverBuilds(m, chosen: chosen, all: false, open: false) { build, _ in build.map { Discover.fit(m, build: $0, memory: memory) } ?? best }.rows.map { $0.name + " " + $0.tag }
+        }
+        XCTAssertEqual(early.label, "Best fit for this Mac"); XCTAssertEqual(early.headline, best.text); XCTAssertEqual(early.note, DiscoverWords.fromSize); XCTAssertEqual(tags(best.build), ["Q4_K_M Best fit", "Q8_0 Sharpest"])
         let mac = CardMemory(ceiling: Int64(24 * ModelMemory.gib), physical: Int64(32 * ModelMemory.gib), others: 0, loaded: [])
         func card(_ build: HubBuild) -> ModelCard {
             let profile = ModelMemoryProfile(weightBytes: Double(build.bytes), kvBytesPerToken: 2000, workspaceBytes: ModelMemory.gib, maxContext: 262_144)
@@ -302,7 +323,7 @@ final class DiscoverTests: XCTestCase {
         XCTAssertEqual(own.label, "Best fit for this Mac"); XCTAssertEqual(own.headline, "256K context"); XCTAssertTrue(own.note.hasPrefix("All on your Apple M4 Max, full speed. ")); XCTAssertEqual(own.lines.count, 3)
         let sharp = m.build!.builds[1], picked = Discover.fit(m, build: sharp, memory: memory)
         let other = DiscoverFitBlock(m, fit: picked, best: best, card: card(sharp))
-        XCTAssertTrue(other.tooBig); XCTAssertTrue(other.headline.hasPrefix("Needs ")); XCTAssertEqual(picked.short, "Too big"); XCTAssertEqual(other.steps.map(\.build.quant), ["Q4_K_M", "Q8_0"])
+        XCTAssertTrue(other.tooBig); XCTAssertTrue(other.headline.hasPrefix("Needs ")); XCTAssertEqual(picked.word.text, "Too big"); XCTAssertEqual(tags(sharp), ["Q4_K_M Best fit", "Q8_0 Sharpest"], "picking another moves and renames nothing")
         var none = m; none.build = nil
         XCTAssertEqual(DiscoverFitBlock(none, fit: hit(none).fit, best: hit(none).fit, card: nil).headline, "No build to run yet")
     }
@@ -368,11 +389,13 @@ final class DiscoverTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: home) }
         let hub = FakeHub(), headers = Counter()
         func reader() -> DiscoverReader {
-            DiscoverReader(home: home, web: hub.read) { build, repository in
+            let made = DiscoverReader(home: home, web: hub.read, header: { build, _, _ in
                 headers.add()
-                return HubFile(profile: ModelMemoryProfile(weightBytes: Double(build.bytes), kvBytesPerToken: 2000, workspaceBytes: ModelMemory.gib + 900_000_000, maxContext: 262_144, architecture: "nova").seeing(900_000_000),
-                               declared: DeclaredAbilities(source: "file"), bytes: build.bytes)
-            }
+                let profile = ModelMemoryProfile(weightBytes: Double(build.bytes), kvBytesPerToken: 2000, workspaceBytes: ModelMemory.gib + 900_000_000, maxContext: 262_144, architecture: "nova").seeing(900_000_000)
+                return HubFile.Reading(file: HubFile(profile: profile, declared: DeclaredAbilities(source: "file"), bytes: build.bytes))
+            }, engine: { nil })
+            made.again = 0
+            return made
         }
         let first = reader()
         XCTAssertNil(first.saved()); XCTAssertEqual(hub.asked, 0, "nothing is asked before Discover opens")

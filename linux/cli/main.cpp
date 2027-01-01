@@ -17,6 +17,7 @@
 #include "generation.hpp"
 #include "notes.hpp"
 #include "language.hpp"
+#include "least_used.hpp"
 #include "agent.hpp"
 #include "open_question.hpp"
 #include "edits.hpp"
@@ -689,18 +690,24 @@ private:
             if (again || listed_.empty()) listed_ = look_for_models();
             return listed_;
         };
-        host.room = [this] {
-            memory_ = recent_memory(std::chrono::seconds(5));
+        host.room = [this](const std::optional<MemoryReading>& reading) {
+            memory_ = reading ? *reading : recent_memory(std::chrono::seconds(5));
             return room();
+        };
+        host.judged = [this](const LocalModel& file, const model_card::Room& where) -> std::optional<DiscoverTerminal::Host::Judged> {
+            const MemoryProfile& profile = profile_of(file);
+            if (profile.unreadable) return std::nullopt;
+            const model_card::Room own = room_of(where, file);
+            return DiscoverTerminal::Host::Judged{model_card::under(file, profile, {}, llama::find(), own.memory), own.free_for(file.path), records::find(abilities::key_of_file(file.path), store_.home())};
         };
         host.loaded = [this](const std::string& path) -> std::optional<int> {
             const ModelServer* server = loaded_.find(path);
             return server ? std::optional<int>(server->context) : std::nullopt;
         };
         host.in_use = [this] { return loaded_.in_use() ? std::string(loaded_.in_use()->model.path) : std::string(); };
-        host.busy = [this](const std::string& label, const std::function<void(const CancelToken&)>& work) {
-            busy<bool>(label, [&](const auto&, const CancelToken& cancel) {
-                work(cancel);
+        host.busy = [this](const std::string& label, const std::function<void(const CancelToken&, const DiscoverTerminal::Host::Say&)>& work) {
+            busy<bool>(label, [&](const auto& progress, const CancelToken& cancel) {
+                work(cancel, progress);
                 return true;
             });
         };
@@ -2356,6 +2363,7 @@ private:
             {"/models list", "The files on this computer with what fits; choose one with the arrow keys"},
             {"/models all", "The list with vision companion files as rows of their own"},
             {"/models library [--images] [--page N]", "Six files at a time, or only those that read images"},
+            {"/models builds [NUMBER]", "The other builds of the model in use, or of a file, and what fits"},
             {"/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; a size such as 64k or 1m skips the picker"},
             {"/models start NUMBER|NAME --alongside", "Load a model and keep the others"},
             {"/models setup NUMBER|NAME [SIZE] [cpu|gpu]", "Review the best fit and settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"},
@@ -2367,7 +2375,8 @@ private:
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
             {"/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"},
-            {"/discover N, get N [BUILD]", "Details of a result, or download it"},
+            {"/discover N, N builds", "Details of a result, or every build of it"},
+            {"/discover get N [BUILD]", "Download its best fit, or the build you name"},
             {"/models search TEXT", "Search Hugging Face for repositories"},
             {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
             {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
@@ -2960,6 +2969,7 @@ private:
             term::line("New downloads go to " + download_folder().string());
         }
         else if (verb == "library") library(argument, page);
+        else if (verb == "builds") discover_terminal().builds_of(argument, endpoint && !loaded_.in_use() ? endpoint_name : "");
         else if (verb == "connections") connections(argument);
         else if (verb == "info") model_info(argument);
         else if (verb == "setup" && !argument.empty()) start_named(argument, true);
@@ -3007,7 +3017,7 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, builds, search, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
     }
 
     // ---- the Models page's views (docs/design/models-page.md), with the same words ----
@@ -3062,7 +3072,7 @@ private:
             const model_card::Card card = model_card::card(name, model.path, settings, [&](const model_card::Settings& asked) { return model_card::under(model, profile_of(model), asked, runtime, now.memory); }, settings, false, now,
                                                            record ? &*record : nullptr, !model.transformers);
             term::line("  " + paint(term::green, "● " + card.state_line));
-            term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.bytes))}, " · ")));
+            term::line("  " + paint(term::bold, name) + "  " + paint(term::dim, join(std::vector<std::string>{model_card::quant(model, &profile_of(model)), models_view::gb_text(static_cast<double>(model.on_disk()))}, " · ")));
             std::vector<std::string> can;
             for (const model_card::Can& item : model_card::can_do(declared_of(model))) can.push_back((item.yes ? paint(term::green, "✓ ") : paint(term::yellow, "✕ ")) + item.text);
             term::line("  " + join(can, "   "));
@@ -3075,8 +3085,16 @@ private:
             term::line("  " + paint(card.label_tone == Tone::Over ? term::red : term::accent, card.label) + "  " + paint(term::bold, card.headline));
             for (const model_card::Line& line : card.lines) term::line("  " + (line.tone == Tone::Good ? paint(term::green, "✓ ") : paint(tone_style(line.tone), "· ")) + line.text);
             if (!card.sentence.empty()) term::line(paint(term::dim, "  " + card.sentence));
+            // What it could hold, said only where that is another answer.
+            if (const auto open = least_used::room(room(), store_.home())) {
+                const auto best = [&](const model_card::Room& where) {
+                    const model_card::Room own = room_of(where, model);
+                    return discover::placed({}, 0, model_card::under(model, profile_of(model), {}, runtime, own.memory), own.free_for(model.path), record ? &*record : nullptr);
+                };
+                if (const discover::Fit alone = best(*open); alone.wholly() && alone.differs(best(room()))) term::line(paint(term::dim, "  With nothing else open: ") + context_label(alone.room) + " context");
+            }
             term::line();
-            term::line("  " + paint(term::dim, "Other sizes · " + card.floor_note));
+            term::line("  " + paint(term::dim, "Context size · " + card.floor_note));
             for (const model_card::Chip& chip : card.chips) {
                 term::line("  " + paint(chip.chosen ? term::accent : term::dim, chip.chosen ? "› " : "  ") + table_cell(chip.label, 6) + table_cell(chip.need, 10) + paint(tone_style(chip.tone), chip.line));
             }
@@ -3188,7 +3206,7 @@ private:
             const std::string speed = runs || measured ? records::speed_cell(record == all.end() ? nullptr : &record->second) : "–";
             const model_card::Loaded* loaded = now.find(model.path);
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + table_cell(name, 44) + table_cell(runs ? model_card::reads_images(declared) : "–", 14) + paint(style, table_cell(fits, 27)) +
-                       paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.bytes)), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
+                       paint(term::dim, table_cell(speed, 14)) + term::right_align(models_view::gb_text(static_cast<double>(model.on_disk())), 8) + (loaded ? paint(term::green, loaded->in_use ? "  In use" : "  Loaded") : ""));
             if (!runs) term::line("      " + paint(term::yellow, term::clip(model.verdict() + ".", std::max(30, term::width() - 8))));
         }
         if (rows.empty()) term::line(paint(term::dim, images ? "  No model on this computer says it reads images. /models search finds one." : "  No models on this computer yet. /models picks suggests one, /models folders add PATH looks in a folder."));
@@ -3300,7 +3318,7 @@ private:
         const ModelServer* loaded = loaded_.find(model.path);
         const std::string name = term::pad(term::clip(model.name, static_cast<int>(name_width)), name_width);
         const std::string shown_name = highlighted && term::styled ? paint(term::inverse, name) : model.startable() ? paint(term::bold, name) : name;
-        return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.bytes)), 9) + "  " +
+        return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.on_disk())), 9) + "  " +
                term::pad(model.startable() ? model_card::reads_images(declared_of(model)) : "–", 14) + marks + std::string(mark_room, ' ') + paint(term::dim, model.startable() ? fit.note : model.verdict()) + (loaded ? paint(term::green, loaded == loaded_.in_use() ? "  ● in use" : "  ● loaded") : "") +
                precision_column(model);
     }
@@ -3467,7 +3485,7 @@ private:
         facts.push_back(model.transformers ? "Transformers" : "GGUF");
         if (!profile.architecture.empty()) facts.push_back(profile.architecture);
         facts.push_back("max " + context_label(profile.context_cap()));
-        facts.push_back(gib(static_cast<double>(model.bytes)) + " on disk");
+        facts.push_back(gib(static_cast<double>(model.on_disk())) + " on disk");
         lines.push_back("  " + paint(term::dim, join(facts, " · ")));
         if (profile.squeezed_too_far()) lines.push_back("  " + paint(term::yellow, kSqueezedTooFar));
         lines.push_back("");
@@ -4237,7 +4255,7 @@ private:
             }
             term::line("  Nothing is answering yet. Models on this computer:");
             for (size_t i = 0; i < choices.size(); i++) {
-                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].bytes)));
+                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(choices[i].name, 60)) + paint(term::dim, "  " + byte_text(choices[i].on_disk())));
             }
             term::write("  Start which? Type a number, or press Enter to skip: ");
             const int number = std::atoi(answer_line().c_str());
@@ -4640,8 +4658,8 @@ const char* const kUsage =
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
     "mason discover [TEXT]\n"
     "  Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search in plain\n"
-    "  words, such as: mason discover reads images under 20 GB. An OWNER/NAME or a link shows that model, and\n"
-    "  mason discover get OWNER/NAME [BUILD] downloads it.\n"
+    "  words, such as: mason discover reads images under 20 GB. An OWNER/NAME or a link shows that model,\n"
+    "  mason discover OWNER/NAME builds lists its builds, and mason discover get OWNER/NAME [BUILD] downloads it.\n"
     "mason --run-due\n"
     "  Starts the scheduled requests that are due as background runs, and exits. For cron or a systemd timer; the app does this itself while open.\n"
     "mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]\n"

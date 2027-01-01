@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "discover_state.hpp"
+#include "least_used.hpp"
 #include "models_parts.hpp"
 
 namespace mason::app {
@@ -42,6 +43,11 @@ menubutton.mp-name > button { min-height: 36px; padding: 0 10px; border: 1px sol
 menubutton.mp-name > button:hover { background: mix(@card_bg_color, @view_fg_color, 0.09); }
 menubutton.mp-name { margin-left: -10px; }
 menubutton.mp-name > button label { font-size: 24px; font-weight: 700; }
+menubutton.mp-build { margin-left: -10px; }
+menubutton.mp-build > button { min-height: 30px; padding: 0 12px; border: 1px solid @mason_seam; border-radius: 8px; background: mix(@card_bg_color, @view_fg_color, 0.05); box-shadow: none; font-size: 13px; font-weight: 400; }
+menubutton.mp-build > button:hover { background: mix(@card_bg_color, @view_fg_color, 0.09); }
+menubutton.mp-build > button:checked { border-color: @accent_color; }
+menubutton.mp-build > button .mp-mono { font-size: 13px; }
 .mp-tile { padding: 10px 12px; border-radius: 7px; border: 1px solid @mason_seam; background: transparent; box-shadow: none; font-weight: 400; min-height: 0; }
 .mp-tile:hover { background: alpha(@view_fg_color, 0.04); }
 .mp-tile:checked, .mp-tile.mp-picked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.1); }
@@ -53,6 +59,7 @@ menubutton.mp-select > button { min-height: 30px; padding: 0 11px; border: 1px s
 menubutton.mp-select > button:hover { background: mix(@card_bg_color, @view_fg_color, 0.09); }
 popover.mp-menu > contents { padding: 12px 8px; border-radius: 12px; background-clip: border-box; border: 1px solid alpha(@view_fg_color, 0.16); }
 menubutton.mp-select popover.mp-menu > contents, menubutton.thinking-chip popover.mp-menu > contents { padding: 5px; border-radius: 10px; }
+popover.mp-menu.mp-builds > contents { padding: 16px 10px 14px 10px; }
 .mp-menu-row { padding: 8px 10px; border-radius: 6px; background: transparent; box-shadow: none; font-weight: 400; min-height: 0; font-size: 13px; }
 .mp-list-row { padding: 0 12px; border-radius: 8px; background: transparent; box-shadow: none; font-weight: 400; min-height: 0; font-size: 13px; }
 .mp-menu-row:hover, .mp-list-row:hover, .mp-menu-row:focus-visible, .mp-list-row:focus-visible { background: alpha(@view_fg_color, 0.05); }
@@ -72,6 +79,7 @@ menubutton.mp-menu > button:hover { background: mix(@card_bg_color, @view_fg_col
 button.mp-small-button { min-height: 26px; padding: 0 11px; font-size: 12px; }
 button.mp-link, menubutton.mp-link > button { background: none; box-shadow: none; color: @accent_color; padding: 0; min-height: 0; min-width: 0; font-size: 12px; font-weight: 400; }
 button.mp-link.mp-link-13 { font-size: 13px; }
+button.mp-link.mp-strong, menubutton.mp-link.mp-strong > button { font-size: 13px; font-weight: 600; }
 button.mp-link:disabled { color: @mason_muted; }
 .mp-folder { padding: 8px 12px; border-radius: 8px; background: transparent; box-shadow: none; font-weight: 400; font-size: 13px; min-height: 0; }
 .mp-folder:hover { background: alpha(@view_fg_color, 0.04); }
@@ -153,7 +161,7 @@ SegmentBar::SegmentBar(int height, int gap, double radius) : height_(height), ga
 }
 
 std::string SegmentBar::print() const {
-    std::string print;
+    std::string print = std::to_string(height_) + ":";
     for (const Part& part : parts_) print += std::to_string(std::lround(part.fraction * 200)) + part.color + part.text + ",";
     return print;
 }
@@ -382,6 +390,7 @@ void ModelsPage::build_card(Gtk::Box& page) {
     kind_.add_css_class("mp-mono");
     kind_.add_css_class("mp-muted");
     about->append(kind_);
+    build_builds(*about);
     can_.set_margin_top(5);
     about->append(can_);
     top->append(*about);
@@ -413,6 +422,7 @@ void ModelsPage::build_card(Gtk::Box& page) {
     // One slim bar, and a sentence only when there is something to say.
     auto* shared = column(8);
     shared->append(memory_bar_);
+    shared->append(open_part_);
     sentence_.set_xalign(0);
     sentence_.set_wrap(true);
     sentence_.add_css_class("mp-small-text");
@@ -420,10 +430,10 @@ void ModelsPage::build_card(Gtk::Box& page) {
     shared->append(sentence_);
     details_.append(*shared);
 
-    // Other sizes: four chips, then every size and a size of your own.
+    // The context sizes: four chips, then every size and a size of your own.
     auto* other = column(8);
     auto* heading = row(10);
-    heading->append(*label("Other sizes", {"mp-strong"}));
+    heading->append(*label("Context size", {"mp-strong"}));
     heading->append(*spacer());
     floor_note_.add_css_class("mp-note");
     heading->append(floor_note_);
@@ -433,6 +443,7 @@ void ModelsPage::build_card(Gtk::Box& page) {
     size_links_.set_margin_top(2);
     for (Gtk::MenuButton* menu : {&all_sizes_, &custom_size_}) {
         menu->add_css_class("mp-link");
+        menu->add_css_class("mp-strong");
         menu->set_halign(Gtk::Align::START);
         size_links_.append(*menu);
     }
@@ -509,6 +520,227 @@ void ModelsPage::build_card(Gtk::Box& page) {
     build_picker();
 }
 
+// ---- the builds of the model on the card (docs/design/model-pages.md §1) -------------------------------------------
+
+const discover::Model* ModelsPage::family_of(const LocalModel& model) const {
+    if (model.transformers) return nullptr;
+    DiscoverState& state = controller_.discover_state();
+    state.known_day();
+    if (const Controller::HubModelOpen* open = hub_model(); open && open->model.path == model.path) return state.family_of(open->found.repository.id);
+    return state.family_of(model);
+}
+
+bool ModelsPage::same_model(const LocalModel& one, const LocalModel& other, const discover::Model* family) const {
+    if (one.transformers || other.transformers) return false;
+    return to_lower(model_card::display_name(one)) == to_lower(model_card::display_name(other)) || (family && discover::is_file(*family, one) && discover::is_file(*family, other));
+}
+
+discover::Model ModelsPage::builds_of(const LocalModel& model, bool& whole) const {
+    const discover::Model* family = family_of(model);
+    const Controller::HubModelOpen* open = hub_model();
+    if (open && open->model.path != model.path) open = nullptr;
+    discover::Model all;
+    if (family) {
+        all = *family;
+    } else if (open) {
+        // As far as the list under the name knows it: its page reads the rest.
+        all.id = open->found.id;
+        all.build = open->found.repository;
+        all.missed = true;
+    } else {
+        all.id = model_card::display_name(model);
+    }
+    whole = family || open;
+    std::vector<const LocalModel*> here;
+    for (const LocalModel& file : controller_.local_models) {
+        if (file.startable() && !file.transformers && (file.path == model.path || same_model(file, model, family))) here.push_back(&file);
+    }
+    return discover::with_files(std::move(all), here);
+}
+
+std::string ModelsPage::build_of(const LocalModel& model) const {
+    if (const Controller::HubModelOpen* open = hub_model(); open && open->model.path == model.path) return discover::build_name(open->found.build);
+    return discover::build_name({fs::path(model.path).filename().string(), model.bytes, ""});
+}
+
+std::string ModelsPage::sibling_in_use(const LocalModel& model) const {
+    const ModelServer* used = controller_.server();
+    if (!used || used->model.path == model.path || controller_.starting_path == model.path || controller_.loaded().find(model.path)) return "";
+    return same_model(used->model, model, family_of(model)) ? build_of(used->model) : "";
+}
+
+void ModelsPage::build_builds(Gtk::Box& about) {
+    auto* face = row(10);
+    face->append(*label("Build", {"mp-muted"}));
+    build_name_.add_css_class("mp-mono");
+    build_name_.add_css_class("mp-strong");
+    face->append(build_name_);
+    face->append(build_size_);
+    auto* arrow = Gtk::make_managed<Gtk::Image>();
+    arrow->set_from_icon_name("pan-down-symbolic");
+    arrow->add_css_class("mp-muted");
+    face->append(*arrow);
+    build_button_.set_child(*face);
+    build_button_.add_css_class("mp-build");
+    build_button_.set_valign(Gtk::Align::CENTER);
+    build_row_.append(build_button_);
+    builds_here_.set_xalign(0);
+    builds_here_.set_ellipsize(Pango::EllipsizeMode::END);
+    builds_here_.add_css_class("mp-13");
+    builds_here_.add_css_class("mp-muted");
+    build_row_.append(builds_here_);
+    build_row_.set_margin_top(1);
+    build_row_.set_visible(false);
+    about.append(build_row_);
+
+    auto* top = row(12);
+    top->set_margin_start(12);
+    top->set_margin_end(12);
+    auto* title = label("Choose a build", {"dp-17"});
+    title->set_hexpand(true);
+    top->append(*title);
+    top->append(*label("Bigger files give sharper answers", {"mp-13", "mp-muted"}));
+    builds_body_.append(*top);
+    builds_scroll_.set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+    builds_scroll_.set_propagate_natural_height(true);
+    builds_scroll_.set_child(builds_list_);
+    builds_body_.append(builds_scroll_);
+    builds_body_.append(*box(Gtk::Orientation::HORIZONTAL, 0, {"mp-rule"}));
+    auto* foot = row(12);
+    foot->set_margin_start(12);
+    foot->set_margin_end(12);
+    builds_note_.set_xalign(0);
+    builds_note_.set_hexpand(true);
+    builds_note_.set_wrap(true);
+    builds_note_.add_css_class("mp-13");
+    builds_note_.add_css_class("mp-muted");
+    foot->append(builds_note_);
+    for (const char* css : {"mp-link", "mp-strong"}) builds_see_.add_css_class(css);
+    builds_see_.set_valign(Gtk::Align::CENTER);
+    builds_see_.signal_clicked().connect([this] {
+        builds_.popdown();
+        soon([this, alive = alive_] { if (*alive) see_in_discover(); });
+    });
+    foot->append(builds_see_);
+    builds_body_.append(*foot);
+    builds_.set_has_arrow(false);
+    builds_.set_halign(Gtk::Align::START);
+    builds_.add_css_class("mp-menu");
+    builds_.add_css_class("mp-builds");
+    builds_.set_child(builds_body_);
+    build_button_.set_popover(builds_);
+    builds_.signal_show().connect([this] {
+        // What the repository has is asked only now, and then what each build needs is worked out.
+        const LocalModel* model = selected();
+        if (!model) return;
+        DiscoverState& state = controller_.discover_state();
+        const Controller::HubModelOpen* open = hub_model();
+        const std::string repository = open ? open->found.repository.id : model->repository();
+        if (const discover::Model* family = family_of(*model)) state.learn_builds(discover::Model(*family));
+        else if (!repository.empty()) state.read_model(repository);
+        builds_body_.set_size_request(std::clamp(width_ - 40, 320, 588), -1);
+        builds_scroll_.set_max_content_height(std::clamp(get_height() - 330, 240, 620));
+        fill_builds();
+        soon([this, alive = alive_] {
+            Gtk::Widget* list = *alive ? builds_list_.get_first_child() : nullptr;
+            for (Gtk::Widget* line = list ? list->get_first_child() : nullptr; line; line = line->get_next_sibling()) {
+                if (line->has_css_class("dp-chosen")) line->grab_focus();
+            }
+        });
+    });
+    controller_.discover_state().changed.connect([this, alive = alive_] {
+        soon([this, alive] {
+            if (*alive && page_ == "card" && get_mapped()) refresh();
+        });
+    });
+}
+
+void ModelsPage::refresh_builds(const LocalModel& model) {
+    kind_.set_visible(model.transformers);
+    build_row_.set_visible(!model.transformers);
+    if (model.transformers) return;
+    const std::string name = build_of(model), size = models_view::gb_text(static_cast<double>(model.on_disk()));
+    build_name_.set_text(name);
+    build_size_.set_text(size);
+    accessible(build_button_, "Choose a build. " + name + ", " + size);
+    bool whole = false;
+    const discover::Model all = builds_of(model, whole);
+    const std::vector<HubBuild> builds = discover::runnable(all.build);
+    int here = 0;
+    for (const HubBuild& build : builds) here += controller_.on_this_computer(discover::found_of(all, build)) != nullptr;
+    builds_here_.set_text(model_card::builds_here(here, whole ? std::optional(static_cast<int>(builds.size())) : std::nullopt));
+    if (builds_.get_visible()) fill_builds();
+}
+
+void ModelsPage::fill_builds() {
+    const LocalModel* model = selected();
+    if (!model || model->transformers) {
+        builds_.popdown();
+        return;
+    }
+    DiscoverState& state = controller_.discover_state();
+    const Controller::HubModelOpen* open = hub_model();
+    const std::string repository = open ? open->found.repository.id : model->repository();
+    bool whole = false;
+    const discover::Model all = builds_of(*model, whole);
+    const std::string chosen = open ? open->found.build.file : discover::mine(all, *model)->file;
+    // The card is about loading now, so what fits with nothing else open has no column here.
+    auto next = std::make_unique<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    next->append(*build_list(state, all, chosen, true, 36, [this, alive = alive_](const HubBuild& build) { if (*alive) pick_build(build.file); }, BuildsIn::Card));
+    if (!whole && !repository.empty()) {
+        if (state.reading_model(repository)) {
+            next->append(*builds_reading(state, repository, 34));
+        } else if (state.missing(repository)) {
+            auto* gone = wrapped(repository + " isn’t on Hugging Face any more.", {"mp-13", "mp-muted"});
+            gone->set_margin_start(13);
+            gone->set_margin_end(13);
+            gone->set_margin_top(4);
+            next->append(*gone);
+        } else if (state.failed(repository)) {
+            next->append(*builds_unread(state, repository, false));
+        }
+    }
+    settle_lines(builds_list_, *next);
+    builds_note_.set_text(controller_.server() ? "Picking one doesn’t stop the model that is running." : "Picking one doesn’t load it yet.");
+    const std::string see = whole ? "See it in Discover" : "Find it in Discover";
+    if (builds_see_.get_label().raw() != see) builds_see_.set_label(see);
+}
+
+void ModelsPage::pick_build(const std::string& file) {
+    builds_.popdown();
+    const LocalModel* model = selected();
+    if (!model) return;
+    bool whole = false;
+    const discover::Model all = builds_of(*model, whole);
+    const Controller::HubModelOpen* open = hub_model();
+    if (file == (open ? open->found.build.file : discover::mine(all, *model)->file)) return;
+    for (const HubBuild& build : discover::runnable(all.build)) {
+        if (build.file != file) continue;
+        const models_view::Found found = discover::found_of(all, build);
+        if (!found.id.empty() || controller_.on_this_computer(found)) open_found(found);
+        return;
+    }
+}
+
+void ModelsPage::see_in_discover() {
+    const LocalModel* model = selected();
+    if (!model) return;
+    bool whole = false;
+    const discover::Model all = builds_of(*model, whole);
+    if (!whole) {
+        const std::string name = replace_all(model_card::display_name(*model), "-", " ");
+        show_page("discover");
+        discover_->search(name);
+        return;
+    }
+    // The page has the builds that were in the list here, with the one on the card picked.
+    const Controller::HubModelOpen* open = hub_model();
+    const HubBuild build = open ? open->found.build : *discover::mine(all, *model);
+    const discover::Model* family = family_of(*model);
+    controller_.discover_state().go_to(family ? *family : all, build);
+    show_page("discover");
+}
+
 void ModelsPage::refresh_card() {
     Controller& c = controller_;
     // The card shows the model in use until another is picked, and follows it when it changes elsewhere.
@@ -570,6 +802,8 @@ void ModelsPage::refresh_card() {
         name_label_.set_text("Choose a model");
         accessible(name_button_, "Choose a model");
         kind_.set_visible(false);
+        build_row_.set_visible(false);
+        tabs_["card"]->set_free("");
         can_.set_visible(false);
         notice_.set_visible(false);
         details_.set_visible(false);
@@ -582,19 +816,26 @@ void ModelsPage::refresh_card() {
     }
 
     // A model on Hugging Face: the same card, with Get in place of what needs the file here.
+    c.know_open();
     const Controller::HubModelOpen* open = hub_model();
+    // Another build of this very model is in use: the two are told apart by the build, and one takes the other's place.
+    const std::string sibling = sibling_in_use(*model);
     const auto set_get = [&](bool accent) {
-        const auto [text, can_get] = c.get_words(open->found);
-        set_buttons("hub|" + open->model.path + "|" + text + (accent ? "*" : ""), {{text, accent && can_get, can_get ? std::function<void()>([this, found = open->found] { controller_.fetch(found); }) : nullptr}});
+        auto [text, can_get] = c.get_words(open->found);
+        if (can_get) text = "Get " + build_of(open->model) + ", " + models_view::gb_text(open->found.bytes);
+        std::vector<std::tuple<std::string, bool, std::function<void()>>> list{{text, accent && can_get, can_get ? std::function<void()>([this, found = open->found] { controller_.fetch(found); }) : nullptr}};
+        const std::string keep = sibling.empty() ? "" : model_card::switch_buttons(sibling, "").second;
+        if (!sibling.empty()) list.push_back({keep, false, [this] { act(Action::Keep); }});
+        set_buttons("hub|" + open->model.path + "|" + text + (accent ? "*" : "") + "|" + keep, std::move(list));
     };
     const std::string publisher = open ? "On Hugging Face · " + open->found.id.substr(0, open->found.id.find('/')) : "";
     if (open && !open->header) {
-        const std::string shown = model_card::display_name(*model), packed = model_card::quant(*model, nullptr);
-        show_state(publisher, "");
+        const std::string shown = model_card::display_name(*model);
+        show_state(sibling.empty() ? publisher : model_card::build_in_use(sibling), sibling.empty() ? "" : "mp-good");
         name_label_.set_text(shown);
         accessible(name_button_, shown + ". Choose another model");
-        kind_.set_text((packed.empty() ? "" : packed + " · ") + models_view::gb_text(static_cast<double>(model->bytes)));
-        kind_.set_visible(true);
+        tabs_["card"]->set_free("");
+        refresh_builds(*model);
         for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&can_, &notice_, &details_, &size_block_, &problem_}) part->set_visible(false);
         set_bear(pose::choose_model, 92, "not on this computer");
         remembers_.set_text(open->failed ? "Mason couldn't read the file on Hugging Face. It checks the model after the download." : "Reading the file on Hugging Face…");
@@ -602,7 +843,6 @@ void ModelsPage::refresh_card() {
         return;
     }
 
-    const auto profile = c.profiles.find(model->path);
     const ModelServer* server = c.loaded().find(model->path);
     const bool loading = c.starting_path == model->path;
     // Until a size is picked the card follows the model: what it runs with, else Mason's placement for the memory free now.
@@ -624,6 +864,18 @@ void ModelsPage::refresh_card() {
     model_card::Card card = model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, room.memory); }, running, loading, room,
                                                    record ? &*record : nullptr, !model->transformers);
 
+    if (!sibling.empty()) model_card::beside_build(card, sibling, build_of(*model), !open);
+    // The same sizes with nothing else open, said only where they give another answer (docs/design/model-pages.md §5).
+    model_card::Alone alone;
+    std::string apps;
+    if (const std::optional<model_card::Room> all = least_used::room(c.room(), c.home())) {
+        const model_card::Room then = c.room_of(*all, *model, !draft_changed_ || (server && draft_.context == server->context));
+        alone = model_card::beside_open(card, model_card::card(name, model->path, draft_, [&](const model_card::Settings& settings) { return c.profile_under(*model, settings, then.memory); }, running, loading, then,
+                                                               record ? &*record : nullptr, !model->transformers));
+        apps = least_used::apps_line(room, then);
+    }
+    tabs_["card"]->set_free(alone.differs ? model_card::free_line(model_card::emptied(room)) : "");
+
     if (!card.notice && server && !server->reader_note.empty()) card.notice = model_card::reader_notice(server->reader_note, c.runtime_update ? c.runtime_update->tag : "", llama::managed(c.runtime_path));
 
     // What it needs exactly, worked out behind the card: the sizes on show first, then the rest.
@@ -635,18 +887,19 @@ void ModelsPage::refresh_card() {
             }
         }
         c.measure_needs(*model, room.memory, draft_.cpu || !room.memory.gpu, std::move(sizes));
+    } else {
+        c.measure_files();
     }
 
     const bool waiting = c.waiting_path() == model->path;
     // The model in use says how fast it is beside its state: "Ready · 131 tok/s", or "Ready · testing speed".
     std::string state_line = card.state_line;
     if (card.state == model_card::State::InUse) state_line += records::speed_mark(c.speed_testing, record ? &*record : nullptr);
-    show_state(open ? publisher : waiting ? "Loads when the running request ends" : state_line, card.state == model_card::State::InUse ? "mp-good" : loading ? "mp-accent" : "");
+    show_state(open && sibling.empty() ? publisher : waiting ? "Loads when the running request ends" : state_line, card.state == model_card::State::InUse || (!sibling.empty() && !waiting) ? "mp-good" : loading ? "mp-accent" : "");
     name_label_.set_text(name);
     accessible(name_button_, name + ". Choose another model");
-    const std::string quant = model_card::quant(*model, profile == c.profiles.end() ? nullptr : &profile->second);
-    kind_.set_text((quant.empty() ? model->transformers ? "Safetensors · " : "" : quant + " · ") + models_view::gb_text(static_cast<double>(model->bytes)));
-    kind_.set_visible(true);
+    kind_.set_text("Safetensors · " + models_view::gb_text(static_cast<double>(model->on_disk())));
+    refresh_builds(*model);
     can_.set_visible(true);
     details_.set_visible(true);
     size_block_.set_visible(true);
@@ -727,8 +980,14 @@ void ModelsPage::refresh_card() {
     }
     memory_bar_.set_parts(parts);
     memory_bar_.set_visible(!parts.empty());
+    if (const std::string shown = alone.answer.empty() ? "" : apps + "|" + alone.answer; shown != open_shown_) {
+        open_shown_ = shown;
+        clear(open_part_);
+        if (!shown.empty()) open_part_.append(*open_lines(apps, alone.answer));
+    }
+    open_part_.set_visible(!alone.answer.empty());
     // Before the first reading comes back there is nothing to say about it yet.
-    const bool said = !card.sentence.empty() && (c.memory_read || c.memory.usable());
+    const bool said = !card.sentence.empty() && (c.memory_read || c.memory.usable()) && (alone.answer.empty() || !sibling.empty());
     sentence_.set_text(said ? card.sentence : "");
     sentence_.set_visible(said);
     accessible(memory_bar_, "How the memory is shared: " + shares + card.sentence);
@@ -928,6 +1187,10 @@ void ModelsPage::act(Action action) {
             in_use_before_ = controller_.server() ? controller_.server()->model.path : "";
             break;
         case Action::TestSpeed: controller_.test_speed(); break;
+        case Action::Keep:
+            // Back to the build in use: the card follows it again.
+            if (const ModelServer* used = controller_.server()) selected_ = used->model.path;
+            break;
     }
     draft_set_ = draft_changed_ = false;
     refresh();

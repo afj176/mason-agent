@@ -224,6 +224,8 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertEqual(LibraryFolder.visionFiles(models, in: rows[0]), "1 vision file loads with its model, 100 MB.")
         XCTAssertNil(LibraryFolder.visionFiles(models, in: rows[2]))
         XCTAssertEqual(LibraryFolder.summary(rows), "3 models · 5.5 GB in 2 folders")
+        var seeing = models; for at in 0...1 { seeing[at].reader = "/hf/hub/mmproj.gguf"; seeing[at].readerBytes = gb }
+        XCTAssertEqual(LibraryFolder.list(seeing, places: places, folders: folders).map(\.line)[2], "2 models · 6.0 GB", "a reader that two builds share is on the disk once")
         XCTAssertEqual(LibraryFolder.summary(LibraryFolder.list([], places: places, folders: folders)), "No models yet")
         XCTAssertTrue(models.allSatisfy { rows[0].holds($0.path) })
         XCTAssertEqual(ModelsWords.checked(secondsAgo: 70, added: 0, removed: 0), "Checked 1 minute ago")

@@ -16,11 +16,13 @@ extension CLI {
         }
         if let running = server {
             let file = running.model
-            let card = ModelCard(name: file.displayName, path: file.path, setup: running.setup, running: running.setup, inUse: (file.displayName, file.path),
+            LeastUsed.learn(home: home)
+            var card = ModelCard(name: file.displayName, path: file.path, setup: running.setup, running: running.setup, inUse: (file.displayName, file.path),
                                  memory: CardMemory.now(loaded: loaded.servers.map(\.use)), profile: ModelMemory.read(file),
                                  record: ModelRecords.record(ModelRecords.key(file: file.path), home: home),
                                  graphics: Gpu.read().adapters.first?.name ?? "", packs: !file.transformers)
-            let facts = [ModelPrecision.label(file), ModelsWords.gb(file.bytes), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
+            card.open = LeastUsed.open(card.memory, stopping: [file.path], home: home)
+            let facts = [ModelPrecision.label(file), ModelsWords.gb(file.onDisk), "In use"].filter { !$0.isEmpty }.joined(separator: " · ")
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, card.name) + Term.paint(Term.dim, "  " + facts))
             let marks = AbilityMarks.of(ModelAbilities.fromFile(file, home: home))
             Term.line("  " + marks.map { Term.paint($0.has ? Term.green : Term.dim, $0.has ? "✓ " : "✕ ") + $0.text }.joined(separator: "   "))
@@ -31,6 +33,7 @@ extension CLI {
             if told.count < view.lines.count { Term.line("  " + Term.paint(Term.yellow, ModelCard.squeezedTooFar)) }
             Term.line(Term.paint(Term.dim, "  " + ([view.headline] + told.map(\.text)).joined(separator: " · ")))
             if let note = card.barNote { Term.line(Term.paint(Term.dim, "  " + note)) }
+            if !view.alone.isEmpty { Term.line(Term.paint(Term.dim, "  " + DiscoverWords.withAlone + ": " + view.alone)) }
         } else {
             Term.line("  " + Term.paint(Term.green, "● ") + Term.paint(Term.bold, endpointName) + Term.paint(Term.dim, "  Connected · " + hostAndPort(endpoint.url)))
         }
@@ -38,6 +41,44 @@ extension CLI {
         for other in loaded.servers where other.endpoint != endpoint {
             Term.line("  " + Term.paint(Term.dim, "● ") + other.model.displayName + Term.paint(Term.dim, "  Loaded · \(ModelMemory.label(other.context)) · \(ModelsWords.gb(other.use.bytes)) · /model switches to it"))
         }
+    }
+
+    /// /models builds [NUMBER]: every build of the model in use, or of a file, with what fits (docs/design/model-pages.md,
+    /// sections 1 and 6).
+    func modelsBuilds(_ which: String) async throws {
+        let shelf = discover, reader = shelf.reader, lines = shelf.lines
+        var chosen = server?.model
+        if !which.isEmpty {
+            if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
+            guard let number = Int(which), number >= 1, number <= listed.count else { throw MasonError("Use /models builds, or /models builds NUMBER. /models lists them.") }
+            chosen = listed[number - 1]
+        }
+        guard let file = chosen else {
+            let said = endpoint == nil ? "No model is loaded." : endpointName + " is a connected server, so Mason doesn’t know its builds."
+            Term.line("  " + said + Term.paint(Term.dim, " /models builds NUMBER shows those of a file."))
+            return
+        }
+        if file.transformers { Term.line("  " + file.displayName + Term.paint(Term.dim, " has no other builds. It is a Transformers folder.")); return }
+        await readDiscoverMac()
+        if lines.day == nil { lines.day = reader.saved() }
+        func known() -> DiscoverModel? { Discover.family(file, among: Array(shelf.opened.values) + (lines.day?.models ?? [])) }
+        var family = known(), problem = "", again = ""
+        if family == nil, let repository = file.repository {
+            do {
+                if let read = try await busy("Reading the builds on Hugging Face", { _ in try await reader.model(repository) }) {
+                    shelf.opened[repository.lowercased()] = read
+                    family = known()
+                    if read.unread { problem = DiscoverWords.silent }
+                } else { problem = DiscoverWords.gone(repository) }
+            } catch {
+                if CLI.wasCancelled(error) { throw CancellationError() }
+                problem = CLI.discoverTrouble(error)
+            }
+            if !problem.isEmpty, problem != DiscoverWords.gone(repository) { again = "/models builds" + (which.isEmpty ? "" : " " + which) }
+        }
+        if let family { try await learnDiscover([family], most: 1, every: true) }
+        let files = Discover.siblings(file, family: family, files: lines.here.files)
+        printLines(lines.printBuilds(file, name: file.displayName, family: family, files: files, problem: problem, again: again, width: Term.width))
     }
 
     /// /models stop [NAME]: the model in use, or the named one. Another loaded model takes over when there is one.
@@ -96,7 +137,7 @@ extension CLI {
             // A file Mason can't run has no speed to show, as it has no context that fits.
             let speed = model.cannotRun == nil ? ModelRecords.speedCell(records[ModelRecords.key(file: model.path)]) : ContextFit.none.text
             let name = Term.paint(Term.dim, String(index + 1).leftPad(4)) + "  " + Term.paint(Term.bold, column(model.name, 40))
-            Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(speed, 14)) + ModelsWords.gb(model.bytes) + Term.paint(Term.green, state))
+            Term.line(name + column(row.images, 14) + Term.paint(tone, column(row.fit.text, 19)) + Term.paint(Term.dim, column(speed, 14)) + ModelsWords.gb(model.onDisk) + Term.paint(Term.green, state))
             if let why = model.cannotRun { Term.line(Term.paint(Term.dim, "        " + why)) }
             else if !model.transformers, let why = RuntimeGate.check(model, runtime: runtime).text { Term.line(Term.paint(Term.yellow, "        " + why)) }
         }
@@ -110,7 +151,7 @@ extension CLI {
                                  update: Preferences.load().llamaServer == nil ? status.available?.tag : nil)
         let coming = getting.flatMap { $0.isRunning ? $0.progress : nil }.map { [DownloadJob(.running(fraction: $0.fraction), received: $0.received, total: $0.total)] } ?? []
         let runs = listed.filter { $0.role != .projector && $0.cannotRun == nil }
-        let disk = ModelPanels.disk(free: ModelLibrary.freeSpace(ModelLibrary.downloadFolder), coming: DownloadJob.coming(coming), models: runs.map(\.bytes))
+        let disk = ModelPanels.disk(free: ModelLibrary.freeSpace(ModelLibrary.downloadFolder), coming: DownloadJob.coming(coming), models: runs.map(\.onDisk))
         let feet = ModelPanels.foot(LibraryFolder.list(listed, places: .load(home: home)), disk: disk, engine: engine)
         let wide = feet.map(\.text.count).max() ?? 0
         Term.line()

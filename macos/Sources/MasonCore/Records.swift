@@ -518,6 +518,11 @@ public enum ContextAdvice {
         return Set(ContextSizes.ladder(profile) + seen).contains { $0 > tokens && fitsAlone($0, profile: profile, memory: memory, record: record) }
     }
 
+    /// The lower estimate of a size fits with no reserve left, and it isn't known not to start.
+    static func justFits(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Bool {
+        assess(tokens, profile: profile, memory: memory, record: record).state == .tight && !failedAtOrBelow(tokens, record: record)
+    }
+
     /// The estimate for one size as the command line words it, read through `fits`: a size that is known to fit, or sits
     /// below one that does, never reads "Just fits" or "Too large".
     public static func assess(_ tokens: Int, profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> FitAssessment {
@@ -541,18 +546,18 @@ public enum ContextAdvice {
         return Double(PickSizing.needed(weights: Int64(bounded: profile.weightBytes), context: tokens)) <= memory.freeBytes
     }
 
-    /// The suggested size: the best fit (ContextSizes.bestFit) among `sizes` when it fits and is enough for coding;
+    /// The suggested size: the best fit (ContextSizes.bestFit) among `sizes` when it fits, if only just, and is enough for coding;
     /// nil when no size does both. There is no ceiling: a model that holds a million tokens is offered them when
     /// they fit.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
         let best = ContextSizes.bestFit(sizes, profile: profile, memory: memory, record: record)
-        return best.fits && best.enough ? best.tokens : nil
+        return best.sits && best.enough ? best.tokens : nil
     }
 
     /// The size a model loads with when the user chose none: its best fit. Shared by the command line and the app.
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord?) -> ContextRecommendation {
         let best = ContextSizes.bestFit(profile, memory: memory, record: record), size = ModelMemory.label(best.tokens)
-        if best.fits {
+        if best.sits {
             let onProcessor = best.largest ? "Largest that fits in memory" : ModelCard.suggested
             let what = memory.processor ? onProcessor : "Best fit"
             let why = note(best.tokens, profile: profile, memory: memory, record: record)

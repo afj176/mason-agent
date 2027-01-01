@@ -23,6 +23,8 @@ public sealed partial class MainWindow
     readonly ContentControl modelsWhole = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, IsTabStop = false };
     ScrollViewer? modelsScroll; FrameworkElement? modelsTop;
     string modelsSeen = "", modelsPlace = ""; bool modelsQueued;
+    /// <summary>With nothing else open the card would say something else.</summary>
+    bool cardDiffers;
     string? testingSpeed;
     readonly Dictionary<string, ImageSource> cardPoses = [];
 
@@ -31,7 +33,7 @@ public sealed partial class MainWindow
         connectionsEditor = connections;
         modelsTop = BuildModelsTabs(); var column = Down(18, modelsTop, modelsHead, modelsBody);
         modelsScroll = new ScrollViewer { Content = column, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        (int, bool, bool)? room = null; modelsScroll.SizeChanged += (_, _) => { FitModels(); var now = (DiscoverRoom, PanelsStacked, ToolsUnder); if (room != now) { room = now; ModelsChanged?.Invoke(); } };
+        (int, bool, bool, bool)? room = null; modelsScroll.SizeChanged += (_, _) => { FitModels(); var now = (DiscoverRoom, BuildsNarrow, PanelsStacked, ToolsUnder); if (room != now) { room = now; ModelsChanged?.Invoke(); } };
         var page = new Grid(); page.Children.Add(modelsScroll); page.Children.Add(modelsWhole);
         modelsPage = page;
         AutomationProperties.SetName(page, "Models");
@@ -116,14 +118,14 @@ public sealed partial class MainWindow
         if (modelsPage == null || openMenus > 0 || modelsView == ModelsView.Connections || currentRoute != "Models and connections") return;
         if (!libraryReadable) ReadLibrarySettings(); // the file may be right again
         var next = modelsView switch { ModelsView.Files => FilesPage(), ModelsView.Engine => EnginePage(), ModelsView.Discover => DiscoverPage(), _ => CardPage() };
-        FreshenHead();
+        FreshenHead(); MeasureFiles();
         var seen = modelsView + Seen(next);
         if (seen == modelsSeen) return;
         // A redraw keeps the keyboard where it was.
         var held = root.XamlRoot != null && FocusManager.GetFocusedElement(root.XamlRoot) is Control c && Inside(c, modelsBody) ? c : null; string? focused = held == null ? null : AutomationProperties.GetName(held);
         // A download moves these pages every second: only the parts that changed are swapped.
-        var place = modelsView + "|" + (modelsView == ModelsView.Card ? CardModel()?.Path : filesFolder);
-        bool settled = modelsSeen.Length > 0 && place == modelsPlace && (modelsView is ModelsView.Card ? SettleCard(modelsBody.Content as UIElement, next) : modelsView is not ModelsView.Discover && Settle(modelsBody.Content as UIElement, next));
+        var place = modelsView + "|" + (modelsView == ModelsView.Card ? CardModel()?.Path : modelsView == ModelsView.Discover ? discoverAt.Step + discoverAt.Id + DiscoverRoom : filesFolder);
+        bool settled = modelsSeen.Length > 0 && place == modelsPlace && (modelsView is ModelsView.Card ? SettleCard(modelsBody.Content as UIElement, next) : Settle(modelsBody.Content as UIElement, next));
         modelsSeen = seen; modelsPlace = place; if (!settled) modelsBody.Content = next;
         if (focused != null && !(settled && Inside(held!, modelsBody))) DispatcherQueue.Later(() =>
         {
@@ -201,11 +203,13 @@ public sealed partial class MainWindow
         bool loading = loadingModel != null && m.Path.Equals(loadingModel, StringComparison.OrdinalIgnoreCase);
         var setup = SetupFor(m); bool changed = live != null && !ModelsCard.Same(setup, SetupOf(live));
         var state = ModelsCard.State(loading, live != null, live != null && live.Id == now?.Id, now != null, changed);
+        // Another build of this very model is in use: the two are told apart by the build, and one takes the other's place.
+        bool same = now != null && now.Model.Path != m.Path && SameModel(now.Model, m, FamilyOf(m)); if (same) others = BuildNameOf(now!.Model); string sibling = same && !loading && live == null ? others : ""; cardDiffers = false;
         var reason = live == null && !loading ? CantRun(m) : null;
 
         var card = Down(20);
         var hub = HubOf(m);
-        card.Children.Add(CardTop(m, name, state, others, reason));
+        card.Children.Add(CardTop(m, name, state, others, reason, sibling));
         if (hub is { Profile: null } && reason == null) { card.Children.Add(HubWaiting(hub)); return Panel(card, new Thickness(24, 20, 24, 20)); }
         if (reason != null)
         {
@@ -221,6 +225,11 @@ public sealed partial class MainWindow
         int best = ModelsCard.Best(tiles.Where(t => sizes.Contains(t.Tokens)).ToArray(), record).Tokens;
         var chosen = tiles.First(t => t.Tokens == setup.Context);
         var room = RoomFor(m);
+        // The same sizes with nothing else open, said only where they give another answer.
+        var openTiles = OpenRoomFor(m) is { } openRoom ? TilesIn(m, openRoom, setup.Context) : []; string apps2 = openTiles.Length > 0 ? LeastUsed.AppsLine(room, OpenRoomFor(m)) : "";
+        bool Freed(ContextTile t) => !t.Good && t.OverGiB is > 0 && openTiles.FirstOrDefault(o => o.Tokens == t.Tokens)?.Good == true;
+        int openBest = openTiles.Length == 0 ? 0 : ModelsCard.Best(openTiles.Where(t => sizes.Contains(t.Tokens)).ToArray(), record).Tokens; bool differs = openTiles.FirstOrDefault(t => t.Tokens == openBest)?.Sits == true && (openBest != best || tiles.FirstOrDefault(t => t.Tokens == best)?.Sits == false); cardDiffers = differs || tiles.Any(Freed);
+        (string Text, SizeTone Tone) LineOf(ContextTile t) => Freed(t) && t.Tokens != best ? (ModelsCard.FitsAlone, SizeTone.Plain) : ModelsCard.Line(t, best, sizes, record);
         var stays = Staying(m).Where(s => s.OnGpu == setup.Gpu || ModelsCard.Shared(room)).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s))).Where(s => s.Item2 > 0).ToArray();
         // The memory it goes in: the graphics chip's, or the system's for a model on the processor.
         // The setup in view, as it sits with the memory there is now.
@@ -235,7 +244,8 @@ public sealed partial class MainWindow
         bool tooBig = placed?.TooBig == true && (live == null || changed);
         var problem = gguf && live == null && setup is { ByHand: false } ? ModelsCard.Problem(gpuSample, profile, setup.Context) : null;
         if (problem != null) card.Children.Add(EngineProblem(problem));
-        var label = Txt(tooBig ? ModelsCard.TooBigForComputer : setup.Context == best && !setup.ByHand ? ModelsCard.LabelText(ModelsCard.LabelOf(tiles.First(t => t.Tokens == best))) : "Your choice", 12, tooBig ? Ink.Bad : Ink.Accent, strong: true);
+        string called = tooBig ? ModelsCard.TooBigForComputer : setup.Context == best && !setup.ByHand && sibling.Length == 0 ? ModelsCard.LabelText(ModelsCard.LabelOf(tiles.First(t => t.Tokens == best))) : "Your choice";
+        var label = Txt(differs ? ModelsCard.When(called, false) : called, 12, tooBig ? Ink.Bad : Ink.Accent, strong: true);
         var (headlineText, freeLine, riskLine) = ModelsCard.TooBigLines(view.WholeGiB ?? 0, ModelsCard.FreeForModel(room));
         var headline = Txt(tooBig ? headlineText : ModelLadder.Label(setup.Context) + " context", 36, strong: true); headline.FontFamily = DisplayFont; headline.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         AutomationProperties.SetHeadingLevel(headline, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
@@ -247,11 +257,11 @@ public sealed partial class MainWindow
         bool busy = modelLoad != null || live != null && unloading.Contains(live.Id);
         if (loading) { var wait = Act("Loading…", () => { }, true, 34); wait.IsEnabled = false; buttons.Children.Add(Wide(wait)); }
         if (hub != null) buttons.Children.Add(HubGet(hub, !tooBig));
-        else foreach (var (text, main) in ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
+        foreach (var (text, main) in hub != null ? sibling.Length > 0 ? ModelsCard.SwitchButtons(sibling, BuildNameOf(m)).Where(b => !b.Main) : [] : sibling.Length > 0 ? ModelsCard.SwitchButtons(sibling, BuildNameOf(m)) : ModelsCard.Buttons(state, setup.Context, changed).OrderByDescending(b => b.Main))
         {
             // A size that is likely to fail, or a problem to solve first, doesn't get the accent.
             var button = Wide(Act(tooBig && text == "Load model" ? "Load anyway" : text, () => Press(m, live, setup, text), main && !tooBig && problem == null, 34));
-            button.IsEnabled = text == "Cancel" || !busy && !(text == "Test speed" && testingSpeed != null);
+            button.IsEnabled = text == "Cancel" || text.StartsWith("Keep ", StringComparison.Ordinal) || !busy && !(text == "Test speed" && testingSpeed != null);
             buttons.Children.Add(button);
         }
         var inView = Columns("* auto", 28, Down(10, label, headline, lines), buttons);
@@ -269,24 +279,26 @@ public sealed partial class MainWindow
             var use = (setup.Gpu ? new MemoryUse(total, apps, weights, context, stays) : new MemoryUse(total, apps, weights, context, stays, needs)) with { AtLeast = view.AtLeast };
             var bar = Down(8, MemoryBar(use, name, chosen.Label));
             (string, double)? beside = state == ModelCardState.OtherInUse && setup.Gpu && now is { OnGpu: true } ? (others, HeldGiB(now)) : null;
-            if (ModelsCard.Sentence(use, beside, tooBig ? 0 : system, shared ? chipName : "") is { Length: > 0 } says) bar.Children.Add(Plain(says));
+            if (sibling.Length == 0 && !differs && ModelsCard.Sentence(use, beside, tooBig ? 0 : system, shared ? chipName : "") is { Length: > 0 } says) bar.Children.Add(Plain(says));
+            if (differs) bar.Children.Add(OpenLines(apps2, ModelLadder.Label(openBest) + " context"));
+            if (sibling.Length > 0) bar.Children.Add(Plain(ModelsCard.KeepsRunning(sibling, BuildNameOf(m), hub == null)));
             card.Children.Add(bar);
         }
 
-        // Other sizes
+        // The context sizes
         var row = new Grid { ColumnSpacing = 10 };
         foreach (int size in ContextSizes.Chips(sizes, best, setup.Context))
         {
             var tile = tiles.First(t => t.Tokens == size);
-            var chip = Chip(tile, ModelsCard.Line(tile, best, sizes, record), size == setup.Context, loading, () => Resize(m, size));
+            var chip = Chip(tile, LineOf(tile), size == setup.Context, loading, () => Resize(m, size));
             Grid.SetColumn(chip, row.ColumnDefinitions.Count); row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.Children.Add(chip);
         }
-        var other = Down(8, Columns("* auto", 12, Heading2("Other sizes"), Txt(ModelsCard.FloorLine(), 12, Ink.Muted)), row);
+        var other = Down(8, Columns("* auto", 12, Heading2("Context size"), Txt(ModelsCard.FloorLine(), 12, Ink.Muted)), row);
         if (sizes.Length > row.Children.Count)
         {
-            var all = Link("All " + sizes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " sizes", () => { });
-            all.Click += (_, _) => OpenAllSizes(all, m, Tiles(m), best, setup.Context); all.IsEnabled = !loading;
-            var custom = Link("Custom size", () => { });
+            var all = StrongLink("All " + sizes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " context sizes", () => { });
+            all.Click += (_, _) => OpenAllSizes(all, m, Tiles(m), LineOf, setup.Context); all.IsEnabled = !loading;
+            var custom = StrongLink("Custom size", () => { });
             custom.Click += (_, _) => OpenCustomSize(custom, m, name); custom.IsEnabled = !loading;
             var links = Across(20, all, custom); links.Margin = new Thickness(0, 2, 0, 0); other.Children.Add(links);
         }
@@ -351,16 +363,85 @@ public sealed partial class MainWindow
     {
         cardPath = m.Path;
         if (label == "Cancel") CancelModelLoad();
+        // Back to the build in use: the card follows it again.
+        else if (label.StartsWith("Keep ", StringComparison.Ordinal)) { cardPath = null; hubCard = null; ModelsChanged?.Invoke(); }
         else if (label == "Unload" && live != null) await UnloadModel(live);
         else if (label == "Use this model" && live != null) UseModel(live.Profile.Id);
         else if (label == "Test speed" && live != null) await TestSpeed(live);
         else await LoadModel(m, setup, alongside: label == "Load alongside" || live != null && live.Id != ModelInUseNow()?.Id);
     }
 
-    Grid CardTop(LocalModel m, string name, ModelCardState state, string others, string? reason)
+    // ---- the builds of the model on the card (docs/design/model-pages.md §1) ------------------------------------------
+
+    /// <summary>The model a file or repository belongs to, with that repository's builds, once they were read. Every page has the same one.</summary>
+    DiscoverModel? FamilyOf(string repository) => discoverOpened.Values.Concat(KnownDay()?.Models ?? []).Concat(discoverFound ?? []).FirstOrDefault(m => !m.Unread && m.Build is { } build && build.Id.Equals(repository, StringComparison.OrdinalIgnoreCase));
+    DiscoverModel? FamilyOf(LocalModel m)
+    {
+        if (HubOf(m) is { } hub) return FamilyOf(hub.Repository.Id) ?? new DiscoverModel { Id = hub.Listed.Id, Architecture = hub.Listed.Architecture, Parameters = hub.Listed.Parameters, Build = hub.Repository };
+        if (RepositoryOf(m) is { } repository) return FamilyOf(repository);
+        return discoverOpened.Values.Concat(KnownDay()?.Models ?? []).Concat(discoverFound ?? []).FirstOrDefault(x => !x.Unread && Discover.IsFile(x, m));
+    }
+    static string? RepositoryOf(LocalModel m) => ModelLadder.Repository(m);
+    /// <summary>The files here that are the same model: by name, or as a build of its repository.</summary>
+    LocalModel[] SiblingsOf(LocalModel m, DiscoverModel? family) => ListedFiles().Where(f => f.Format == "GGUF" && f.Launchable && (f.Path == m.Path || SameModel(f, m, family))).ToArray();
+    static bool SameModel(LocalModel a, LocalModel b, DiscoverModel? family) => a.Format == "GGUF" && b.Format == "GGUF" && (ModelsPage.Name(a).Equals(ModelsPage.Name(b), StringComparison.OrdinalIgnoreCase) || family != null && Discover.IsFile(family, a) && Discover.IsFile(family, b));
+    string BuildNameOf(LocalModel m) => HubOf(m) is { } hub ? Discover.BuildName(hub.Variant) : Discover.BuildName(new HubVariant(Path.GetFileName(m.Path), "GGUF", [new(Path.GetFileName(m.Path), m.Bytes, "", true)], ""));
+    /// <summary>The model of the list: its repository's builds and what is here, or only what is here.</summary>
+    DiscoverModel BuildsOf(LocalModel m, out bool whole)
+    {
+        var family = FamilyOf(m); whole = family != null; var files = SiblingsOf(m, family);
+        return Discover.WithFiles(family ?? new DiscoverModel { Id = ModelsPage.Name(m), Architecture = m.Architecture, Parameters = m.Parameters ?? 0 }, files);
+    }
+    /// <summary>"Build  Q4_K_M  17.2 GB ⌄" and how many of its builds are here.</summary>
+    StackPanel BuildButton(LocalModel m)
+    {
+        string name = BuildNameOf(m), size = ModelsPage.Size(m.OnDisk); var model = BuildsOf(m, out bool whole); var files = ListedFiles();
+        var button = new Button { Content = Across(10, Txt("Build", 13, Ink.Muted), Txt(name, 13, strong: true, mono: true), Txt(size, 13), Sign("\uE70D", 10, Ink.Muted)), Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), Margin = new Thickness(-10, 0, 0, 0), CornerRadius = new CornerRadius(8) };
+        button.Click += (_, _) => OpenBuilds(button, m); Accessible(button, $"Choose a build. {name}, {size}");
+        var builds = Discover.Runnable(model.Build); var here = Txt(ModelsCard.BuildsHere(builds.Count(v => OnThisPc(v, files) != null), whole ? builds.Length : null), 13, Ink.Muted);
+        return Across(14, button, here);
+    }
+    void OpenBuilds(Button anchor, LocalModel m)
+    {
+        var repository = HubOf(m)?.Repository.Id ?? RepositoryOf(m); if (repository != null && FamilyOf(m) == null) ReadModel(repository); else if (FamilyOf(m) is { } known) _ = LearnShapes([known], 1, discoverClosing.Token, true);
+        var list = Down(8); var scroll = new ScrollViewer { Content = list, MaxHeight = Math.Clamp(root.ActualHeight - 330, 240, 620), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var hint = Txt("Bigger files give sharper answers", 13, Ink.Muted); var head = Columns("* auto", 12, Section("Choose a build"), hint); head.Margin = new Thickness(12, 0, 12, 0); var foot = new ContentControl { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(12, 0, 12, 0) };
+        var body = Down(10, head, scroll, Painted(new Border { Height = 1 }, (b, dark) => b.Background = InkBrush(Ink.Line, dark)), foot); body.Width = 588; var menu = Menu(body, new Thickness(10, 16, 10, 14), 12); string seen = ""; var chosen = BuildNameOf(m);
+        void Rows()
+        {
+            var model = BuildsOf(m, out bool whole); var files = ListedFiles(); var hub = HubOf(m); var next = Down(8);
+            var now = Discover.Runnable(model.Build).FirstOrDefault(v => hub != null ? v.Name == hub.Variant.Name : OnThisPc(v, [m]) != null);
+            next.Children.Add(BuildList(model, now, true, 36, v => { menu.Hide(); PickOnCard(m, model, v); }, BuildsIn.Card));
+            if (!whole && repository != null) next.Children.Add(ReadingModel(repository) ? BuildsReading(repository, 34) : discoverMissing.Contains(repository) ? Padded(Txt(repository + " isn’t on Hugging Face any more.", 13, Ink.Muted), 13, 4) : discoverFailed.Contains(repository) ? BuildsUnread(repository, false) : new Grid());
+            var see = Link(whole ? "See it in Discover" : "Find it in Discover", () => { menu.Hide(); SeeInDiscover(m, model, whole); }, 13); see.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            var last = Columns("* auto", 12, Txt(ModelInUseNow() != null ? "Picking one doesn’t stop the model that is running." : "Picking one doesn’t load it yet.", 13, Ink.Muted), see);
+            var shown = Seen(next) + Seen(last); if (shown == seen) return; seen = shown; list.Children.Clear(); foreach (var part in next.Children.ToArray()) { next.Children.Remove(part); list.Children.Add(part); }
+            foot.Content = last;
+        }
+        menu.Opened += (_, _) => { refreshPicker = Rows; Painted(anchor, (b, dark) => b.BorderBrush = InkBrush(Ink.Accent, dark)); Controls(list).FirstOrDefault(c => AutomationProperties.GetItemStatus(c) == "Selected")?.Focus(FocusState.Programmatic); };
+        menu.Closed += (_, _) => { refreshPicker = null; modelsSeen = ""; ModelsChanged?.Invoke(); };
+        Rows(); menu.ShowAt(anchor);
+    }
+    /// <summary>Puts a build on the card: its file, or what Hugging Face has of it. Nothing that runs is stopped.</summary>
+    void PickOnCard(LocalModel m, DiscoverModel model, HubVariant v)
+    {
+        if (OnThisPc(v, ListedFiles()) is { } here) { cardPath = here.Path; hubCard = null; ModelsChanged?.Invoke(); return; }
+        if (model.Build is not { Id.Length: > 0 } repo) return;
+        OpenHub(HubOf(m) is { } hub && hub.Repository.Id == repo.Id ? hub.Listed : new HubModel(repo.Id, repo.PipelineTag, repo.Tags, model.Downloads, "") { Architecture = model.Architecture, Parameters = model.Parameters }, repo, v);
+    }
+    void SeeInDiscover(LocalModel m, DiscoverModel model, bool whole)
+    {
+        if (!whole) { OpenDiscover(ModelsPage.Name(m).Replace('-', ' ')); return; }
+        // The page has the builds that were in the list here.
+        if (FamilyOf(m) is { } family && ModelOf(model.Id)?.Build?.Id != family.Build?.Id) { discoverOpened[model.Id] = family; discoverFits.Clear(); }
+        discoverPicked[model.Id] = Discover.Runnable(model.Build).FirstOrDefault(v => HubOf(m) is { } hub ? v.Name == hub.Variant.Name : OnThisPc(v, [m]) != null)?.Name ?? ""; OpenDiscover(at: new(DiscoverStep.Model, model.Id));
+    }
+
+    Grid CardTop(LocalModel m, string name, ModelCardState state, string others, string? reason, string sibling)
     {
         var mark = state switch { ModelCardState.Loading => Ink.Accent, ModelCardState.InUse or ModelCardState.Changed => Ink.Good, _ => Ink.Faint };
-        string line = HubOf(m) is { } hub ? "On Hugging Face · " + hub.Listed.Publisher : reason != null ? "Can’t run here" : ModelsCard.StateLine(state, others);
+        if (sibling.Length > 0) mark = Ink.Good;
+        string line = sibling.Length > 0 ? ModelsCard.BuildInUse(sibling) : HubOf(m) is { } hub ? "On Hugging Face · " + hub.Listed.Publisher : reason != null ? "Can’t run here" : ModelsCard.StateLine(state, others);
         if (state == ModelCardState.Loading && modelServing.Starting?.Percent is { } percent) line += $" · {percent}%";
         if (state is ModelCardState.InUse or ModelCardState.Changed) line += ModelRecords.SpeedMark(testingSpeed == m.Path, RecordOf(m));
         var told = Txt(line, 12, mark, strong: true); AutomationProperties.SetLiveSetting(told, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
@@ -369,7 +450,7 @@ public sealed partial class MainWindow
         var pick = new Button { Content = Columns("auto auto", 10, title, Sign("", 12, Ink.Muted)), Padding = new Thickness(10, 1, 12, 3), Margin = new Thickness(-10, 0, 0, 0), CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Left };
         pick.Click += (_, _) => OpenPicker(pick); Accessible(pick, "Choose a model. " + name);
 
-        var left = Down(5, told, pick, Txt((ModelLadder.QuantLabel(m) ?? m.Format) + " · " + ModelsPage.Size(m.Bytes), 12, Ink.Muted, mono: true));
+        var left = Down(6, told, pick, m.Format == "GGUF" ? BuildButton(m) : Txt(m.Format + " · " + ModelsPage.Size(m.OnDisk), 12, Ink.Muted, mono: true));
         var can = Across(16); can.Margin = new Thickness(0, 5, 0, 0);
         if (m.Launchable && Described(m) is { } about)
         {
@@ -405,14 +486,14 @@ public sealed partial class MainWindow
     static T Right<T>(T element) where T : FrameworkElement { element.HorizontalAlignment = HorizontalAlignment.Right; return element; }
 
     /// <summary>All N sizes: every size the model offers with its memory and the same line as a chip.</summary>
-    void OpenAllSizes(FrameworkElement anchor, LocalModel m, ContextTile[] tiles, int best, int chosen)
+    void OpenAllSizes(FrameworkElement anchor, LocalModel m, ContextTile[] tiles, Func<ContextTile, (string Text, SizeTone Tone)> line, int chosen)
     {
-        var list = Down(2); list.Width = 400; var sizes = tiles.Select(t => t.Tokens).ToArray(); var record = RecordOf(m);
+        var list = Down(2); list.Width = 400;
         var scroll = new ScrollViewer { Content = list, MaxHeight = Math.Clamp(root.ActualHeight - 260, 200, 560), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         var menu = Menu(scroll, new Thickness(6), 10);
         foreach (var tile in tiles)
         {
-            var (text, tone) = ModelsCard.Line(tile, best, sizes, record);
+            var (text, tone) = line(tile);
             var cells = Columns("64 78 *", 10, Txt(tile.Label, 13, strong: true), Txt(tile.Need, 12, Ink.Muted), Txt(text, 12, ToneInk(tone)));
             list.Children.Add(RowButton(cells, $"{tile.Label} context. {(tile.Need.Length > 0 ? "Needs " + tile.Need + ". " : "")}{text}", () => { menu.Hide(); Resize(m, tile.Tokens); }, tile.Tokens == chosen, 36, 7, 10));
         }
@@ -513,7 +594,7 @@ public sealed partial class MainWindow
             var (text, good) = FitOf(m); says = text;
             var dot = Across(8, Spot(good ? Ink.Good : text.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn, 7), Txt(text, 13, Ink.Muted)); dot.Width = size ? 122 : 106; fit = dot;
         }
-        var content = size ? Columns("* auto 62", 8, words, fit, Right(Txt(ModelsPage.Size(m.Bytes), 13, Ink.Muted))) : Columns("* auto", 8, words, fit);
+        var content = size ? Columns("* auto 62", 8, words, fit, Right(Txt(ModelsPage.Size(m.OnDisk), 13, Ink.Muted))) : Columns("* auto", 8, words, fit);
         return RowButton(content, $"{name} {ModelLadder.QuantLabel(m)}. {(used ? "In use. " : live != null ? "Loaded. " : "")}{says}", pick, selected, height, radius);
     }
 

@@ -156,7 +156,7 @@ public struct LibraryFolder: Equatable, Identifiable {
         }
         for index in rows.indices {
             let held = models.filter { rows[index].holds($0.path) }
-            rows[index].count = held.count; rows[index].bytes = held.reduce(0) { $0 + $1.bytes }
+            rows[index].count = held.count; rows[index].bytes = LocalModel.together(held)
         }
         return rows.filter { $0.count > 0 || [.all, .mason, .added].contains($0.kind) }
     }

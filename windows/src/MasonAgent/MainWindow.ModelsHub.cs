@@ -46,12 +46,14 @@ public sealed partial class MainWindow
         try
         {
             using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-            var header = await modelHub.Header(repository.Id, repository.Revision, variant, ct.Token);
+            // The header Mason read to work out what fits says it for every build beside it, so it isn't read again for each.
+            var model = FamilyOf(repository.Id); var smallest = model == null ? null : Discover.Runnable(model.Build).FirstOrDefault(); if (model != null) await LearnShapes([model], 1, ct.Token, true);
+            var read = model != null && smallest != null && Reader().Known(model, variant) != null ? smallest : variant; var header = await modelHub.Header(repository.Id, repository.Revision, read, ct.Token);
             var declared = await Task.Run(() => header.Declared);
             next = opened with
             {
-                Model = stand with { Architecture = header.File.Architecture, FileType = header.File.FileType, Parameters = header.File.Parameters },
-                Profile = header.Profile(variant), About = ([], ModelDeclaration.Merge(null, declared, listed.Declared), ModelDeclaration.Specialty(listed.Task, listed.Tags))
+                Model = stand with { Architecture = header.File.Architecture, FileType = read == variant ? header.File.FileType : null, Parameters = header.File.Parameters },
+                Profile = (model == null ? null : Reader().Known(model, variant)) ?? header.Profile(variant), About = ([], ModelDeclaration.Merge(null, declared, listed.Declared), ModelDeclaration.Specialty(listed.Task, listed.Tags))
             };
         }
         catch { next = opened with { Failed = true }; }
@@ -60,11 +62,11 @@ public sealed partial class MainWindow
     }
 
     ModelDownload? JobFor(string repository, HubVariant variant) => Queue().LastOrDefault(j => j.Repository.Equals(repository, StringComparison.OrdinalIgnoreCase) && j.Files.Length > 0 && j.Files[0].Path == variant.Files[0].Path && j.State != "Cancelled");
-    static string GetLabel(HubVariant variant, ModelDownload? job) => job == null ? "Get · " + ModelsPage.Size(variant.Bytes) : job.State == "Ready in library" ? "On this PC" : ModelsPage.QueueCell(job) ?? "Downloading";
+    static string GetLabel(HubVariant variant, ModelDownload? job, bool named = false) => job == null ? $"Get{(named ? " " + Discover.BuildName(variant) : "")}, {ModelsPage.Size(variant.Bytes)}" : job.State == "Ready in library" ? "On this PC" : ModelsPage.QueueCell(job) ?? "Downloading";
     Button HubGet(HubCard hub, bool main)
     {
         var job = JobFor(hub.Repository.Id, hub.Variant);
-        var get = Wide(Act(GetLabel(hub.Variant, job), () => GetModel(hub.Repository, hub.Variant), main && job == null, 34)); get.IsEnabled = job == null;
+        var get = Wide(Act(GetLabel(hub.Variant, job, true), () => GetModel(hub.Repository, hub.Variant), main && job == null, 34)); get.IsEnabled = job == null;
         Accessible(get, get.Content + ". " + ModelsPage.Name(hub.Model)); return get;
     }
     /// <summary>The card while the header is read, and when it couldn't be.</summary>

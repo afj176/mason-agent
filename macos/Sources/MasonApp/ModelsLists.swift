@@ -174,7 +174,7 @@ struct PickerRow: View {
     }
 }
 
-/// A model on Hugging Face: what fits and why, Get with its size, and a menu with its other sizes.
+/// A model on Hugging Face: what fits and why, Get with its size, and a menu with its other builds.
 struct HubRowView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
@@ -220,8 +220,8 @@ struct HubRowView: View {
             Image(systemName: "ellipsis").font(.system(size: 12))
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("Other sizes")
-        .accessibilityLabel("Other sizes of \(row.name)")
+        .help("Other builds")
+        .accessibilityLabel("Other builds of \(row.name)")
     }
 }
 
@@ -233,7 +233,7 @@ struct HubGetButton: View {
     /// The main button of the card, rather than one in the list.
     var large = false
 
-    var style: ShellButtonStyle { large ? ShellButtonStyle(primary: true, height: 30, size: 13, padding: 14) : ShellButtonStyle() }
+    var style: ShellButtonStyle { large ? ShellButtonStyle(primary: true, height: 34, size: 13, padding: 14, wide: true) : ShellButtonStyle() }
 
     @ViewBuilder var body: some View {
         if let build = row.build, let state = model.downloadState(of: build, in: row.id) {
@@ -242,7 +242,7 @@ struct HubGetButton: View {
                 .help("Show the downloads")
         } else if let build = row.build, let here = model.localFile(for: build) {
             Button("On this Mac") { page.select(here.path) }.buttonStyle(style).help("Choose this model")
-        } else if let get = row.get, let build = row.build {
+        } else if let get = large ? row.getNamed : row.get, let build = row.build {
             Button(get) { model.downloadModel(build, from: row.repository, projector: row.repository.projectorForDownload) }
                 .buttonStyle(style)
                 .disabled(model.download != nil)

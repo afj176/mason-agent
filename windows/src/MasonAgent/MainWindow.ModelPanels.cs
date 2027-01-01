@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Mason.Code;
 
 namespace Mason;
@@ -15,7 +16,7 @@ public sealed partial class MainWindow
 
     sealed record ModelsTab(ModelsView View, string Name, Button Button, TextBlock Title, TextBlock News, FrameworkElement Dot);
     ModelsTab[] modelsTabs = []; readonly ContentControl modelsTools = new() { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
-    TextBlock? modelsChip; ModelsView? tabsShown; bool? tabsNarrow;
+    TextBlock? modelsChip; ModelsView? tabsShown; bool? tabsNarrow; (bool Button, bool Alone) chipShown;
 
     /// <summary>"Models", the four tabs and, on the right, the computer's graphics or the page's own tools. Built once: moving
     /// between pages and news only repaint it.</summary>
@@ -35,7 +36,28 @@ public sealed partial class MainWindow
             (b, dark) => { b.Background = InkBrush(Ink.Card, dark); b.BorderBrush = InkBrush(Ink.Line, dark); });
         return Columns("auto auto * auto", 20, title, tabs, new Grid(), modelsTools);
     }
-    string GraphicsLine() => ModelsCard.CardName(gpuSample) is { Length: > 0 } name ? name + (ModelsCard.TotalGiB(gpuSample) is > 0 and var total ? $", {total:0} GB {(ModelsCard.Shared(gpuSample) ? "shared" : "graphics")} memory" : "") : "";
+    /// <summary>What stands on the right of the tabs: the graphics and, when other apps change the answer, how much of it is free
+    /// (docs/design/model-pages.md §5). On Discover it opens what fits then.</summary>
+    bool AnswerDiffers => modelsView switch { ModelsView.Card => cardDiffers, ModelsView.Discover => Alone || DayDiffers || discoverAt.Step == DiscoverStep.Search && discoverFound?.Any(m => OtherFit(m) != null) == true, _ => false };
+    string GraphicsLine() => AnswerDiffers ? Alone && modelsView == ModelsView.Discover ? "Nothing else open, " + ModelsCard.FreeOnly(PcOpen()?.Room) : ModelsCard.FreeLine(modelsView == ModelsView.Card && CardModel() is { } on ? RoomFor(on) : PcNow().Room) : WholeLine();
+    void OpenWhatFits(Button anchor)
+    {
+        if (PcOpen() is not { } open) return; var now = PcNow(); var models = KnownDay()?.Models ?? []; Flyout? menu = null;
+        Button Choice(string title, DiscoverPc pc, bool alone)
+        {
+            int fits = Discover.Fitting(models.Select(m => FitHere(m, alone: alone))); var count = Down(0, Right(Section($"{fits} of {models.Length}")), Right(Txt(models.Length == 1 ? "model fits" : "models fit", 13, Ink.Muted))); string free = ModelsCard.FreeOnly(pc.Room, true);
+            var row = new Button { Content = Columns("auto * auto", 12, RoundMark(Alone == alone), Down(1, Txt(title, 14, strong: true), Txt(free, 13, Ink.Muted)), count), Padding = new Thickness(13, 11, 13, 12), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            row.Click += (_, _) => { discoverAlone = alone; menu?.Hide(); modelsSeen = ""; ModelsChanged?.Invoke(); }; Accessible(row, $"{title}. {free}. {fits} of {models.Length} models fit"); AutomationProperties.SetItemStatus(row, Alone == alone ? "Selected" : "");
+            return Painted(row, (b, dark) => { b.Background = Alone == alone ? InkBrush(Ink.Tint, dark) : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderBrush = InkBrush(Alone == alone ? Ink.Accent : Ink.Line, dark); });
+        }
+        StackPanel Used(string name, double apps, double total) => Down(6, Columns("* auto", 12, Txt(name, 13), Txt($"other apps use {apps.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} of {ModelsPage.Gb(total)}", 13, Ink.Muted)), Meter(total > 0 ? Math.Clamp(apps / total, 0, 1) : 0, Ink.Apps, 8));
+        var body = Down(12, Section("Show what fits", 16), Down(8, Choice("Right now", now, false), Choice("With nothing else open", open, true))); body.Width = 392; var room = now.Room;
+        foreach (var (name, apps, total) in ModelsCard.AppsHold(room)) body.Children.Add(Used(name, apps, total));
+        body.Children.Add(Wrapped("“Nothing else open” is the least your other apps have used since Mason was installed, so Windows itself is still counted.", 13));
+        menu = Menu(body, new Thickness(18, 17, 18, 17), 12, FlyoutPlacementMode.BottomEdgeAlignedRight);
+        menu.Opened += (_, _) => Painted(anchor, (b, dark) => b.BorderBrush = InkBrush(Ink.Accent, dark)); menu.Closed += (_, _) => { tabsShown = null; FreshenHead(); }; menu.ShowAt(anchor);
+    }
+    string WholeLine() => ModelsCard.CardName(gpuSample) is { Length: > 0 } name ? name + (ModelsCard.TotalGiB(gpuSample) is > 0 and var total ? $", {total:0} GB {(ModelsCard.Shared(gpuSample) ? "shared" : "graphics")} memory" : "") : "";
     /// <summary>The Files tools need room beside the tabs; without it they stand under them.</summary>
     bool ToolsUnder => DiscoverWidth < 900;
     bool PanelsStacked => DiscoverWidth < 700;
@@ -54,13 +76,19 @@ public sealed partial class MainWindow
             else { tab.Button.ClearValue(Control.BackgroundProperty); tab.Button.ClearValue(Control.BorderBrushProperty); tab.Button.ClearValue(Control.BorderThicknessProperty); }
             Accessible(tab.Button, says.Length > 0 ? tab.Name + ", " + says : tab.Name); AutomationProperties.SetItemStatus(tab.Button, on ? "Selected" : "");
         }
-        if (tabsShown != modelsView || tabsNarrow != ToolsUnder)
+        var chip = modelsView == ModelsView.Discover ? (AnswerDiffers, Alone) : default;
+        if (tabsShown != modelsView || tabsNarrow != ToolsUnder || chipShown != chip)
         {
-            tabsShown = modelsView; tabsNarrow = ToolsUnder; modelsChip = null; modelsTools.Content = null;
+            tabsShown = modelsView; tabsNarrow = ToolsUnder; chipShown = chip; modelsChip = null; modelsTools.Content = null;
             if (modelsView == ModelsView.Files) { modelsHead.Content = ToolsUnder ? FilesTools() : null; if (!ToolsUnder) modelsTools.Content = FilesTools(); modelsHead.Visibility = ToolsUnder ? Visibility.Visible : Visibility.Collapsed; }
+            else if (chip.Item1)
+            {
+                modelsChip = Txt("", 13); var open = new Button { Content = Across(9, chip.Item2 ? Ring() : Sign("\uE950", 15, Ink.Text), modelsChip, Sign("\uE70D", 9, Ink.Muted)), Height = 34, MinHeight = 34, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1) };
+                open.Click += (_, _) => OpenWhatFits(open); modelsTools.Content = Painted(open, (b, paint) => b.BorderBrush = InkBrush(Ink.Line, paint));
+            }
             else { modelsChip = Txt("", 13, Ink.Muted); modelsTools.Content = Across(8, Sign("\uE950", 15, Ink.Muted), modelsChip); }
         }
-        if (modelsChip == null) return; var line = GraphicsLine(); if (modelsChip.Text != line) modelsChip.Text = line;
+        if (modelsChip == null) return; var line = GraphicsLine(); if (modelsChip.Text != line) modelsChip.Text = line; if (modelsTools.Content is Button named) Accessible(named, line + ". Show what fits");
         modelsTools.Visibility = line.Length > 0 && DiscoverWidth >= 860 ? Visibility.Visible : Visibility.Collapsed;
     }
     bool LlamaInstalled => File.Exists(librarySettings.LlamaServer);
@@ -107,7 +135,7 @@ public sealed partial class MainWindow
         });
     /// <summary>Review captures draw a disk of their own.</summary>
     (long Free, string Drive)? spacePreview;
-    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? SpaceHere(), Queue(), runs.Select(m => m.Bytes));
+    ModelPanels.Disk DiskNow(LocalModel[] runs) => ModelPanels.DiskOf(spacePreview ?? SpaceHere(), Queue(), runs.Select(m => m.OnDisk));
     (string Folder, DateTime At, (long Free, string Drive)? Space) spaceSeen = ("", default, null); bool spaceAsked;
     /// <summary>What the downloads' disk has left. A network folder is asked beside the window, because a computer that is
     /// away takes its time to say so; until there is an answer nothing is said.</summary>
@@ -129,7 +157,7 @@ public sealed partial class MainWindow
         var all = ListedFiles(); var runs = all.Where(m => m.Launchable && CantRun(m) == null).ToArray(); var parts = new List<FrameworkElement>();
         var add = Act("Add folder", () => _ = AddModelFolder()); add.FontSize = 13; add.Content = Across(7, Sign("\uE710", 11, Ink.Text), Txt("Add folder", 13));
         bool looking = all.Length == 0 && modelScan != null;
-        var head = PanelHead("\uE8B7", "Files", looking ? "Looking for models…" : all.Length == 0 ? "No models yet" : ModelsPage.Count(all.Length, all.Sum(m => m.Bytes)), add);
+        var head = PanelHead("\uE8B7", "Files", looking ? "Looking for models…" : all.Length == 0 ? "No models yet" : ModelsPage.Count(all.Length, LocalModel.Together(all)), add);
         var queue = Queue(); if (ModelPanels.First(queue) is { } job) parts.Add(PanelDownload(job, queue.Count(j => !j.Terminal) - 1));
         var disk = DiskNow(runs);
         if (disk.Low) parts.Add(PanelNotice(disk.Title, Txt(disk.Text, 12, Ink.Muted), Act("Free up space", () => OpenModels(ModelsView.Files)), true));
@@ -140,7 +168,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            var rows = Down(4); foreach (var m in ModelPanels.Others(runs.Where(m => m.Path != onCard?.Path), RoomOf, m => m.Bytes)) rows.Children.Add(PanelModel(m));
+            var rows = Down(4); foreach (var m in ModelPanels.Others(runs.Where(m => m.Path != onCard?.Path), RoomOf, m => m.OnDisk)) rows.Children.Add(PanelModel(m));
             if (rows.Children.Count > 0) parts.Add(rows);
         }
         return LivePanel(head, parts, Columns("* auto", 12, Txt(disk.Foot, 12, Ink.Muted), Link("All files and folders", () => OpenModels(ModelsView.Files), 13)));
@@ -149,7 +177,7 @@ public sealed partial class MainWindow
     {
         var (fit, good) = FitOf(m); var name = ModelsPage.Name(m); var title = Txt(name, 13, strong: true); ToolTipService.SetToolTip(title, name + " " + ModelLadder.QuantLabel(m));
         var choose = Act("Choose", () => { cardPath = m.Path; hubCard = null; modelsScroll?.ChangeView(null, 0, null); ModelsChanged?.Invoke(); }, false, 26); Accessible(choose, "Choose " + name + " " + ModelLadder.QuantLabel(m));
-        return new Border { Tag = m.Path, Height = 40, Child = Columns("* auto auto", 12, Down(0, title, Across(6, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn), Txt(fit, 12, Ink.Muted))), Txt(ModelsPage.Size(m.Bytes), 12, Ink.Muted), choose) };
+        return new Border { Tag = m.Path, Height = 40, Child = Columns("* auto auto", 12, Down(0, title, Across(6, Spot(good ? Ink.Good : fit.StartsWith("Checked", StringComparison.Ordinal) ? Ink.Bar : Ink.Warn), Txt(fit, 12, Ink.Muted))), Txt(ModelsPage.Size(m.OnDisk), 12, Ink.Muted), choose) };
     }
     Border PanelDownload(ModelDownload job, int more)
     {

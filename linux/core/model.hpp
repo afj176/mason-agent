@@ -99,11 +99,19 @@ struct RangeReply {
     long status = 0;
     std::string location;
 };
+/// The host answered that the file isn't there, or isn't open to this person.
+struct NotServed : Error {
+    using Error::Error;
+};
 using RangeRequest = std::function<RangeReply(const std::string& url, const std::vector<std::string>& headers, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel, double seconds)>;
 /// The first `limit` bytes of a file, until `take` has enough. Redirects are followed by hand, as for a download: every
 /// host has to be one of `allowed_hosts`, and all of it ends by `deadline`. `request` stands in for the network in tests.
 void http_first_bytes(const std::string& url, int64_t limit, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
                       std::chrono::steady_clock::time_point deadline, const RangeRequest& request = nullptr);
+/// The bytes from `from` up to and not including `to`, in the same way; nothing when the server doesn't serve a part of the
+/// file, and less when the file ends sooner.
+std::optional<std::string> http_part(const std::string& url, int64_t from, int64_t to, const std::vector<std::string>& allowed_hosts, const CancelToken& cancel,
+                                     std::chrono::steady_clock::time_point deadline, const RangeRequest& request = nullptr);
 
 // ---- models ----------------------------------------------------------------------------------------------------
 

@@ -76,7 +76,7 @@ struct DiscoverRoot: View {
     @ViewBuilder func opened(_ width: CGFloat) -> some View {
         switch state.trail.at {
         case .home, .search: EmptyView()
-        case .model(let id): DiscoverModelPage(page: page, state: state, id: id, room: DiscoverRoom(width))
+        case .model(let id): DiscoverModelPage(page: page, state: state, id: id, room: DiscoverRoom(width), narrow: width < 600 || (900..<1094).contains(width))
         case .made(let id, let kind): DiscoverMadePage(state: state, id: id, kind: DiscoverKind.of(kind))
         }
     }
@@ -103,7 +103,14 @@ struct DiscoverSearchBox: View {
                     model.searchTyped("")
                     return .handled
                 }
-            if state.search.text.isEmpty, !typing {
+            // While there is something in it: that Hugging Face is being asked, and a way to clear it.
+            if state.searching { ProgressView().controlSize(.small).accessibilityHidden(true) }
+            if !state.search.text.isEmpty {
+                Button { model.searchTyped(""); typing = true } label: {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted).frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).padding(.trailing, -6).help(DiscoverWords.clear + " (Esc)").accessibilityLabel(DiscoverWords.clear)
+            } else if !typing {
                 Text("⌘F").font(.system(size: 11)).foregroundStyle(Brand.muted).padding(.horizontal, 7).padding(.vertical, 3)
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Brand.seam)).accessibilityHidden(true)
             }
@@ -132,6 +139,7 @@ struct DayPage: View {
                     RoundChip(name: quick.label, action: { model.searchFor(quick.ask) }) { Text(quick.label) }
                 }
             }
+            AloneBanner(page: page, state: state, room: room)
             if let day = state.day {
                 if !state.problem.isEmpty {
                     HStack(spacing: 12) {
@@ -140,8 +148,21 @@ struct DayPage: View {
                     }
                 }
                 sections(day)
-            } else if !state.problem.isEmpty, !state.reading { nothing } else { DiscoverWaiting(room: room) }
+            } else if let coming = state.arriving, !coming.models.isEmpty {
+                arriving(coming)
+            } else if !state.problem.isEmpty, !state.reading { nothing } else { DiscoverWaiting(state: state, room: room) }
         }
+    }
+
+    /// The first list of the day while it is read: the models that are there, and quiet cards for those that aren't yet.
+    @ViewBuilder func arriving(_ coming: DiscoverState.Arriving) -> some View {
+        let day = DiscoverDay(at: Date(), models: coming.models), all = coming.models.map { model.discoverHit($0) }
+        let titles = Discover.titles(all.map(\.id)), spotlight = Discover.spotlight(all), trending = Discover.trending(all, most: 4)
+        let read = coming.models.count, total = coming.total
+        ReadingLine(text: DiscoverWords.arriving(read, total), fraction: total > 0 ? Double(read) / Double(total) : 0)
+        if spotlight.isEmpty { QuietSpotlight() }
+        else { SpotlightCard(page: page, state: state, shown: spotlight, all: all, day: day, titles: titles, room: room) }
+        TrendRow(state: state, note: DiscoverWords.trendingNote, hits: trending, quiet: max(0, min(4, total) - trending.count), titles: titles, room: room) { EmptyView() }
     }
 
     var nothing: some View {
@@ -163,16 +184,8 @@ struct DayPage: View {
         let spotlight = Discover.spotlight(all), trending = Discover.trending(all, most: 4)
         if !spotlight.isEmpty { SpotlightCard(page: page, state: state, shown: spotlight, all: all, day: day, titles: titles, room: room) }
         if !trending.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    DiscoverTitle(text: DiscoverWords.trending)
-                    if room > .one { Text(DiscoverWords.trendingNote).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1) }
-                    Spacer(minLength: 0)
-                    Button("See all") { model.showAllTrending() }.buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold).accessibilityLabel("See all trending models")
-                }
-                EvenRows(items: trending, across: room == .full ? 4 : room == .some ? 2 : 1) { hit in
-                    TrendCard(state: state, hit: hit, name: titles[hit.id] ?? hit.id)
-                }
+            TrendRow(state: state, note: DiscoverWords.trendingNote, hits: trending, titles: titles, room: room) {
+                Button("See all") { model.showAllTrending() }.buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold).accessibilityLabel("See all trending models")
             }
         }
         lists(day, Discover.bestAtCoding(all, day.codingKey), Discover.small(all), titles)
@@ -210,24 +223,123 @@ struct DayPage: View {
     }
 }
 
-/// The page's shape while the first list is read.
-struct DiscoverWaiting: View {
+/// What everything here is about while Discover shows nothing else open, and the way back.
+struct AloneBanner: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
     let room: DiscoverRoom
-    struct Block: Identifiable { let id: Int }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text(DiscoverWords.readingDay).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+        if model.discoverAlone {
+            HStack(spacing: 9) {
+                AloneRing()
+                Text(DiscoverWords.showingAlone).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).layoutPriority(1)
+                if room > .one { Text(DiscoverWords.appsNow(page.memory)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted) }
+                Spacer(minLength: 0)
+                Button(DiscoverWords.showNow) { state.alone = false }.buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold).fixedSize()
             }
-            quiet(320)
-            EvenRows(items: (0..<4).map { Block(id: $0) }, across: room == .full ? 4 : room == .some ? 2 : 1) { _ in quiet(180) }
-            quiet(280)
+            .lineLimit(1)
         }
-        .accessibilityElement(children: .combine)
     }
-    func quiet(_ height: CGFloat) -> some View { RoundedRectangle(cornerRadius: 12).fill(Brand.surface).opacity(0.55).frame(height: height) }
+}
+
+/// That the day's list is being read, and how far it is.
+struct ReadingLine: View {
+    let text: String
+    let fraction: Double
+
+    var body: some View {
+        HStack(spacing: 13) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.system(size: Size.ui).monospacedDigit()).foregroundStyle(Brand.muted).fixedSize()
+            SegmentBar(fraction: fraction, color: Brand.accent, height: 4)
+        }
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+/// The page's shape until the first model is there.
+struct DiscoverWaiting: View {
+    @ObservedObject var state: DiscoverState
+    let room: DiscoverRoom
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            ReadingLine(text: DiscoverWords.readingList, fraction: 0)
+            QuietSpotlight()
+            TrendRow(state: state, note: DiscoverWords.trendingNote, hits: [], quiet: 4, titles: [:], room: room) { EmptyView() }
+        }
+    }
+}
+
+struct QuietSpotlight: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            QuietBar(width: 170)
+            HStack(spacing: 15) {
+                QuietBar(width: 52, height: 52, radius: 10)
+                VStack(alignment: .leading, spacing: 10) { QuietBar(width: 280, height: 24, radius: 7); QuietBar(width: 160) }
+            }
+            VStack(alignment: .leading, spacing: 9) { QuietBar(width: 520); QuietBar(width: 420) }
+            QuietBar(width: 240)
+            HStack(spacing: 10) { QuietBar(width: 134, height: 36); QuietBar(width: 104, height: 36) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 28).padding(.vertical, 26)
+        .modelsCard()
+        .accessibilityHidden(true)
+    }
+}
+
+/// The place of a model that isn't there yet.
+struct QuietCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 11) {
+                QuietBar(width: 38, height: 38, radius: 8)
+                VStack(alignment: .leading, spacing: 8) { QuietBar(width: 110); QuietBar(width: 74, height: 10, radius: 5) }
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: 8) { QuietBar(); QuietBar(); QuietBar(width: 140) }
+            VStack(alignment: .leading, spacing: 12) { QuietBar(width: 86); QuietBar(width: 130, height: 10, radius: 5) }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .modelsCard()
+        .accessibilityHidden(true)
+    }
+}
+
+/// "Trending this week" with its cards, and quiet ones in the places of models that aren't there yet.
+struct TrendRow<Beside: View>: View {
+    @ObservedObject var state: DiscoverState
+    let note: String
+    let hits: [DiscoverHit]
+    var quiet = 0
+    let titles: [String: String]
+    let room: DiscoverRoom
+    @ViewBuilder let beside: () -> Beside
+
+    struct Place: Identifiable { let id: String; let hit: DiscoverHit? }
+    var places: [Place] {
+        let there = hits.map { Place(id: $0.id, hit: $0) }
+        return there + (0..<quiet).map { Place(id: "quiet \($0)", hit: nil) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                DiscoverTitle(text: DiscoverWords.trending)
+                if room > .one { Text(note).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1) }
+                Spacer(minLength: 0)
+                beside()
+            }
+            EvenRows(items: places, across: room == .full ? 4 : room == .some ? 2 : 1) { place in
+                if let hit = place.hit { TrendCard(state: state, hit: hit, name: titles[hit.id] ?? hit.id) } else { QuietCard() }
+            }
+        }
+    }
 }
 
 /// One model at a time that is trending and fits, with dots. It never moves by itself.
@@ -241,10 +353,15 @@ struct SpotlightCard: View {
     let titles: [String: String]
     let room: DiscoverRoom
 
-    var at: Int { min(max(0, state.spotlight), shown.count - 1) }
+    /// The order may change while the list is read, so the spotlight stays on its model.
+    var at: Int { shown.firstIndex { $0.id == state.spotlight } ?? 0 }
     var wide: Bool { room == .full }
 
     var body: some View {
+        card.onChange(of: shown[at].id, initial: true) { _, id in if state.spotlight != id { state.spotlight = id } }
+    }
+
+    @ViewBuilder var card: some View {
         if wide {
             HStack(alignment: .top, spacing: 24) {
                 words(shown[at]).frame(maxWidth: .infinity, alignment: .leading)
@@ -280,6 +397,13 @@ struct SpotlightCard: View {
             }
             if !hit.model.words.isEmpty { DiscoverProse(text: hit.model.words, size: 14, lines: 3).frame(maxWidth: 580, alignment: .leading) }
             VStack(alignment: .leading, spacing: 7) {
+                if hit.fit.checking {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(DiscoverWords.checkingHere).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                    }
+                    .accessibilityElement(children: .combine)
+                } else { DiscoverHitLine(hit: hit, size: Size.ui, build: true) }
                 ForEach(Discover.facts(hit, day, all: all), id: \.self) { fact in
                     HStack(alignment: .firstTextBaseline, spacing: 11) {
                         Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.success)
@@ -298,7 +422,7 @@ struct SpotlightCard: View {
         if shown.count > 1 {
             HStack(spacing: 3) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { index, hit in
-                    Button { state.spotlight = index } label: {
+                    Button { state.spotlight = hit.id } label: {
                         Capsule().fill(index == at ? Brand.accent : Brand.muted.opacity(0.4)).frame(width: index == at ? 18 : 7, height: 7)
                             .padding(.horizontal, 5).padding(.vertical, 8).contentShape(Rectangle())
                     }
@@ -331,7 +455,7 @@ struct TrendCard: View {
                 }
                 DiscoverProse(text: m.words, lines: 3).padding(.top, 12).padding(.bottom, 14)
                 Spacer(minLength: 0)
-                DiscoverFitLine(text: hit.fit.text, tone: hit.fit.tone)
+                DiscoverHitLine(hit: hit)
                 Text(DiscoverWords.counts(m)).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).padding(.top, 9)
             }
             .padding(.horizontal, 16).padding(.vertical, 15)
@@ -379,7 +503,7 @@ struct CodingCard: View {
                 Text(name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).frame(maxWidth: room > .one ? 170 : .infinity, alignment: .leading)
                 if room > .one { SegmentBar(fraction: Discover.meter(value), color: Brand.accent, height: 11) }
                 Text(Discover.scoreText(value)).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).monospacedDigit().frame(width: 40, alignment: .trailing)
-                if room > .one { Text(hit.fit.room.map { ContextSizes.label($0) + " context" } ?? "").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 90, alignment: .trailing) }
+                if room > .one { Text(hit.fit.checking ? hit.fit.word.text : hit.fit.room.map { ContextSizes.label($0) + " context" } ?? "").font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 90, alignment: .trailing) }
             }
             .frame(height: 40).contentShape(Rectangle())
         }
@@ -434,34 +558,34 @@ struct DiscoverSearchPage: View {
     let room: DiscoverRoom
     let width: CGFloat
 
+    /// Hugging Face was asked and didn't answer.
+    var failed: Bool { !state.searching && !state.search.problem.isEmpty }
+    var chips: [Discover.Chip] { Discover.chips(state.search.ask, makerName: state.reader.makerName(state.search.ask.maker)) }
+
     var body: some View {
-        let hits = model.searchHits(), all = hits.matches + hits.close
+        let hits = model.searchHits(), all = hits.all
         let titles = Discover.titles(all.map(\.id)), chosen = all.first { $0.id == state.search.chosen } ?? all.first
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .top, spacing: 12) {
-                chips
+                asked
                 Spacer(minLength: 0)
                 DiscoverSortMenu(state: state, label: room > .one)
             }
-            if !state.search.problem.isEmpty {
-                HStack(spacing: 12) {
-                    Text(state.search.problem + (all.isEmpty ? "" : " " + DiscoverWords.fromDay)).font(.system(size: Size.ui)).foregroundStyle(Brand.caution)
-                    Button("Try again") { model.askHub() }.buttonStyle(LinkButtonStyle(size: Size.ui))
-                }
-            }
-            if room == .full, let chosen {
-                HStack(alignment: .top, spacing: 22) {
+            AloneBanner(page: page, state: state, room: room)
+            if hits.isEmpty, !state.searching, !failed {
+                nothing
+            } else if room == .full, let chosen {
+                HStack(alignment: .top, spacing: 20) {
                     list(hits, titles, chosen: chosen.id, preview: true).frame(maxWidth: .infinity)
-                    DiscoverPreview(page: page, state: state, hit: chosen, name: titles[chosen.id] ?? chosen.id, matches: hits.matches).frame(width: 500)
+                    DiscoverPreview(page: page, state: state, hit: chosen, name: titles[chosen.id] ?? chosen.id).frame(width: 500)
                 }
             } else { list(hits, titles, chosen: state.moved ? chosen?.id : nil, preview: false) }
         }
     }
 
-    @ViewBuilder var chips: some View {
-        let chips = Discover.chips(state.search.ask, makerName: state.reader.makerName(state.search.ask.maker))
+    /// What Mason read in the box, each a chip that can be removed.
+    var asked: some View {
         WrapRow {
-            if !chips.isEmpty { Text(DiscoverWords.readAs).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(height: 32) }
             ForEach(chips) { chip in
                 RoundChip(on: true, name: "Remove " + chip.label, action: { model.removeChip(chip) }) {
                     HStack(spacing: 8) { Text(chip.label); ChipCross() }
@@ -470,31 +594,101 @@ struct DiscoverSearchPage: View {
         }
     }
 
-    func list(_ hits: (matches: [DiscoverHit], close: [DiscoverHit]), _ titles: [String: String], chosen: String?, preview: Bool) -> some View {
+    /// What matches on the day's list, then Hugging Face's answer under it, so nothing above moves, then what comes close.
+    func list(_ hits: DiscoverFound, _ titles: [String: String], chosen: String?, preview: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Text(DiscoverWords.models(hits.matches.count)).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                Text(state.searching ? DiscoverWords.looking : DiscoverWords.grouped).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
-                if state.searching { ProgressView().controlSize(.small) }
+            if !hits.today.isEmpty {
+                group(DiscoverWords.today, first: true, count: hits.today.count)
+                ForEach(hits.today) { hit in row(hit, titles, chosen, preview) }
             }
-            .padding(.leading, 14).padding(.bottom, 4)
-            .accessibilityElement(children: .combine).accessibilityAddTraits(.updatesFrequently)
-            if hits.matches.isEmpty, !state.searching {
-                DiscoverProse(text: hits.close.isEmpty ? DiscoverWords.noMatch : DiscoverWords.onlyClose, color: Brand.muted).padding(.horizontal, 14).padding(.vertical, 6)
-            }
-            ForEach(hits.matches) { hit in row(hit, titles, chosen, preview) }
-            if !hits.close.isEmpty {
-                DiscoverRule().padding(.top, 8).padding(.bottom, 6)
-                Text(DiscoverWords.close).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.muted).padding(.horizontal, 14).padding(.vertical, 4).accessibilityAddTraits(.isHeader)
+            more(hits, titles, chosen, preview)
+            if !hits.close.isEmpty, !state.searching {
+                let alone = hits.today.isEmpty && hits.more.isEmpty && !failed
+                if alone { DiscoverProse(text: DiscoverWords.onlyClose, color: Brand.muted).padding(.horizontal, 14).padding(.vertical, 6) }
+                group(DiscoverWords.close, first: false)
                 ForEach(hits.close) { hit in row(hit, titles, chosen, preview) }
             }
         }
+    }
+    @ViewBuilder func more(_ hits: DiscoverFound, _ titles: [String: String], _ chosen: String?, _ preview: Bool) -> some View {
+        let first = hits.today.isEmpty
+        if state.searching {
+            group(DiscoverWords.more, first: first, searching: true)
+            ForEach([147, 120, 164] as [CGFloat], id: \.self) { name in quiet(name) }
+        } else if failed {
+            group(DiscoverWords.more, first: first)
+            DiscoverNotice(title: problem, text: beyond(first), fill: Brand.surface) {
+                TryAgainButton(spoken: "Search Hugging Face again") { model.askHub() }
+            }
+        } else if !hits.more.isEmpty {
+            group(DiscoverWords.more, first: first, count: hits.more.count)
+            ForEach(hits.more) { hit in row(hit, titles, chosen, preview) }
+        }
+    }
+    /// What went wrong, as a title.
+    var problem: String { state.search.problem.hasSuffix(".") ? String(state.search.problem.dropLast()) : state.search.problem }
+    func beyond(_ nothingToday: Bool) -> String {
+        if nothingToday { return DiscoverWords.noFurther }
+        return DiscoverWords.named(state.search.ask).isEmpty ? DiscoverWords.moreThanToday : DiscoverWords.mayBeMore
+    }
+
+    func group(_ name: String, first: Bool, count: Int? = nil, searching: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Text(name).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+            if let count { Text(DiscoverWords.models(count)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted) }
+            if searching {
+                HStack(spacing: 9) { ProgressView().controlSize(.mini); Text(DiscoverWords.searching).font(.system(size: Size.ui)).foregroundStyle(Brand.muted) }
+            }
+        }
+        .padding(.leading, 14).padding(.top, first ? 0 : 20).padding(.bottom, 6)
+        .accessibilityElement(children: .combine).accessibilityAddTraits([.isHeader, .updatesFrequently])
+    }
+    func quiet(_ name: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 13) {
+            QuietBar(width: 40, height: 40, radius: 8)
+            VStack(alignment: .leading, spacing: 9) { QuietBar(width: name); QuietBar(width: 360, height: 11, radius: 5); QuietBar(width: 120, height: 10, radius: 5) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            QuietBar(width: 64)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .accessibilityHidden(true)
     }
 
     /// With the preview beside the list a click chooses, and a click on the chosen one opens it.
     func row(_ hit: DiscoverHit, _ titles: [String: String], _ chosen: String?, _ preview: Bool) -> some View {
         DiscoverResultRow(state: state, hit: hit, name: titles[hit.id] ?? hit.id, chosen: hit.id == chosen) {
             if preview, hit.id != chosen { state.search.chosen = hit.id } else { model.go(.model(hit.id)) }
+        }
+    }
+
+    /// Only said after an answer, with ways on.
+    @ViewBuilder var nothing: some View {
+        let words = DiscoverWords.nothing(state.search.ask)
+        let layout = room == .one ? AnyLayout(VStackLayout(alignment: .leading, spacing: 16)) : AnyLayout(HStackLayout(spacing: 28))
+        layout {
+            if room > .one { PoseImage(pose: .readingFiles, height: 148, meaning: "looking for it") }
+            VStack(alignment: .leading, spacing: 8) {
+                DiscoverTitle(text: words.title, size: 20)
+                DiscoverProse(text: words.text, color: Brand.muted)
+                WrapRow(spacing: 10) { waysOn }.padding(.top, 6)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 28).padding(.vertical, 26)
+        .modelsCard()
+        if let day = state.day {
+            let trending = Discover.trending(model.dayHits(), most: 4)
+            if !trending.isEmpty {
+                TrendRow(state: state, note: DiscoverWords.whileHere, hits: trending, titles: Discover.titles(day.models.map(\.id)), room: room) { EmptyView() }
+            }
+        }
+    }
+    @ViewBuilder var waysOn: some View {
+        let chips = self.chips, style = ShellButtonStyle(height: 32, size: 13, padding: 14)
+        Button(DiscoverWords.clear) { model.clearSearch() }.buttonStyle(style)
+        if !state.search.ask.name.isEmpty, let chip = chips.first {
+            if chips.count == 1 { Button(DiscoverWords.without(chip.label)) { model.removeChip(chip) }.buttonStyle(style) }
+            else { Button(DiscoverWords.withoutFilters) { model.searchNameOnly() }.buttonStyle(style) }
         }
     }
 }
@@ -552,8 +746,8 @@ struct DiscoverResultRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(hit.fit.build == nil ? "" : ModelsWords.gb(hit.fit.bytes)).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                    if hit.miss.isEmpty { DiscoverFitLine(text: fit, tone: hit.fit.tone).fixedSize() }
-                    else { DiscoverFitLine(text: fit, tone: .caution).frame(width: 210, alignment: .trailing) }
+                    if hit.miss.isEmpty { DiscoverHitLine(hit: hit).fixedSize() }
+                    else { DiscoverFitLine(text: fit, tone: .caution).frame(maxWidth: 210, alignment: .trailing) }
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
@@ -573,42 +767,64 @@ struct DiscoverPreview: View {
     @ObservedObject var state: DiscoverState
     let hit: DiscoverHit
     let name: String
-    let matches: [DiscoverHit]
-
-    /// The heading and the words of why it is here.
-    var why: (title: String, text: String)? {
-        if matches.first?.id == hit.id {
-            let text = Discover.whyFirst(hit, of: matches, state.search.ask, order: state.search.order, day: state.day, now: Date())
-            return text.isEmpty ? nil : (DiscoverWords.why, text)
-        }
-        return hit.miss.isEmpty ? nil : (DiscoverWords.whyClose, hit.miss + ".")
-    }
 
     var body: some View {
-        let m = hit.model, fit = model.pickedFit(m, ask: state.search.ask)
+        let m = model.discoverHere().withFiles(hit.model), fit = model.pickedFit(m, ask: state.search.ask)
+        let coming = model.isComing(m, fit), about = DiscoverWords.about(m, maker: state.reader.makerName(m.maker), now: nil, licence: true)
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 13) {
                 MakerLogo(state: state, maker: m.maker, size: 46)
                 VStack(alignment: .leading, spacing: 2) {
                     DiscoverTitle(text: name, size: 20)
-                    Text(DiscoverWords.about(m, maker: state.reader.makerName(m.maker), now: nil, licence: true)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
+                    Text(about).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                DiscoverGetButton(page: page, m: m, fit: fit, primary: true, height: 36)
             }
-            if !m.words.isEmpty { DiscoverProse(text: m.words, lines: 4) }
             DiscoverAbilities(m: m)
             DiscoverRule()
-            DiscoverFitView(state: state, m: m, block: model.fitBlock(m, ask: state.search.ask), whole: false, across: 5)
-            if let why {
+            fits(m, fit)
+            if coming { DiscoverGetPart(page: page, m: m, fit: fit) }
+            if !hit.miss.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(why.title).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                    DiscoverProse(text: why.text)
+                    Text(DiscoverWords.whyClose).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                    DiscoverProse(text: hit.miss + ".")
                 }
             }
-            Button("See details") { model.go(.model(m.id)) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
+            WrapRow(spacing: 10) {
+                if !m.unread, fit.build != nil, !coming { DiscoverGetPart(page: page, m: m, fit: fit, height: 36, wide: false) }
+                Button("See details") { model.go(.model(m.id)) }.buttonStyle(ShellButtonStyle(height: 36, size: 13, padding: 16))
+            }
         }
-        .padding(.horizontal, 22).padding(.vertical, 21)
+        .padding(.horizontal, 24).padding(.vertical, 20)
         .modelsCard()
+        // The builds of the model that stands here for a moment: typing goes past many.
+        .task(id: m.id) { await model.learnPreview(m) }
+    }
+
+    /// How it does here and the builds to choose from, or that they are being read, or couldn't be.
+    @ViewBuilder func fits(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
+        if m.unread {
+            if model.readingModel(m.id) { BuildsReading(slow: model.readingSlowly(m.id), height: 34).padding(.horizontal, -12) }
+            else { BuildsUnread { model.readModel(m.id) } }
+        } else if let chosen = fit.build {
+            let list = model.builds(m, chosen: chosen, all: false, narrow: true)
+            DiscoverFitView(block: model.fitBlock(m, ask: state.search.ask), memory: page.memory, alone: model.discoverAlone, whole: false)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(DiscoverWords.choose).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if list.count > 1 {
+                        Button(DiscoverWords.allBuilds(list.count)) { state.allBuilds.insert(m.id); model.go(.model(m.id)) }
+                            .buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold)
+                    }
+                }
+                BuildList(list: list, height: 34, narrow: true) { state.picked[m.id] = $0.file }.padding(.horizontal, -12)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                DiscoverTitle(text: DiscoverWords.noBuild)
+                DiscoverProse(text: DiscoverWords.noBuildNote, color: Brand.muted)
+            }
+        }
     }
 }

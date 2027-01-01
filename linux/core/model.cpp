@@ -689,22 +689,44 @@ RangeReply range_request(const std::string& url, const std::vector<std::string>&
 }
 }  // namespace
 
-void http_first_bytes(const std::string& first_url, int64_t limit, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
-                      std::chrono::steady_clock::time_point deadline, const RangeRequest& request) {
+namespace {
+/// Asks for a part of a file until a host answers with it; the answer's status, 200 or 206.
+long ask_range(const std::string& first_url, int64_t from, int64_t to, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
+               std::chrono::steady_clock::time_point deadline, const RangeRequest& request) {
     std::string url = first_url;
     for (int hop = 0; hop < 8; hop++) {
         if (!host_allowed(url, allowed_hosts)) throw Error("Refusing to read from " + (host_of(url).empty() ? std::string("an unknown host") : host_of(url)) + ".");
         const double left = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
         if (left < 0.001) throw Error("The file took too long to read.");
-        const RangeReply reply = (request ? request : range_request)(url, {"Range: bytes=0-" + std::to_string(limit - 1)}, take, cancel, left);
+        const RangeReply reply = (request ? request : range_request)(url, {"Range: bytes=" + std::to_string(from) + "-" + std::to_string(to - 1)}, take, cancel, left);
         if (reply.status >= 300 && reply.status < 400 && !reply.location.empty()) {
             url = reply.location;
             continue;
         }
-        if (reply.status != 200 && reply.status != 206) throw Error("The file could not be read (HTTP " + std::to_string(reply.status) + ").");
-        return;
+        const std::string refused = "The file could not be read (HTTP " + std::to_string(reply.status) + ").";
+        if (reply.status >= 400 && reply.status < 500 && reply.status != 408 && reply.status != 429) throw NotServed(refused);
+        if (reply.status != 200 && reply.status != 206) throw Error(refused);
+        return reply.status;
     }
     throw Error("Too many redirects.");
+}
+}  // namespace
+
+void http_first_bytes(const std::string& url, int64_t limit, const std::vector<std::string>& allowed_hosts, const std::function<bool(const char*, size_t)>& take, const CancelToken& cancel,
+                      std::chrono::steady_clock::time_point deadline, const RangeRequest& request) {
+    ask_range(url, 0, limit, allowed_hosts, take, cancel, deadline, request);
+}
+
+std::optional<std::string> http_part(const std::string& url, int64_t from, int64_t to, const std::vector<std::string>& allowed_hosts, const CancelToken& cancel,
+                                     std::chrono::steady_clock::time_point deadline, const RangeRequest& request) {
+    std::string held;
+    const size_t most = static_cast<size_t>(to - from);
+    const long status = ask_range(url, from, to, allowed_hosts, [&](const char* data, size_t size) {
+        held.append(data, std::min(size, most - held.size()));
+        return held.size() < most;
+    }, cancel, deadline, request);
+    // The whole file instead of a part of it: what came is its start.
+    return from > 0 && status != 206 ? std::nullopt : std::optional(std::move(held));
 }
 
 // ---- planning calls --------------------------------------------------------------------------------------------

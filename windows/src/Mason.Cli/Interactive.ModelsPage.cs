@@ -42,10 +42,17 @@ internal sealed partial class Interactive
     /// <summary>The graphics reading as it will be when a model loads: the models that stay and other apps keep theirs.</summary>
     GpuSample? RoomFor(LocalModel model, Reading reading, bool alongside = false)
     {
-        var loaded = Loaded;
-        var leaves = LoadedFile(model) ?? (alongside ? null : InUse);
-        return ModelsCard.Room(model.Format == "GGUF" ? reading.Sample : EngineDevices.ForTransformers(reading.Sample), loaded.Select(s => Held(s, reading)).ToArray(),
-            loaded.Where(s => s.Id != leaves?.Id).Select(s => Held(s, reading)).ToArray(), reading.Profiles.GetValueOrDefault(model.Path));
+        var (sample, loaded, stays) = Around(model, reading, alongside); return ModelsCard.Room(sample, loaded, stays, reading.Profiles.GetValueOrDefault(model.Path));
+    }
+    /// <summary>The same with nothing else open (docs/design/model-pages.md §5); null when that gives back too little to speak of.</summary>
+    GpuSample? OpenRoomFor(LocalModel model, Reading reading)
+    {
+        var (sample, loaded, stays) = Around(model, reading, false); return LeastUsed.Room(host, sample, loaded, stays, reading.Profiles.GetValueOrDefault(model.Path));
+    }
+    (GpuSample? Sample, HeldMemory[] Loaded, HeldMemory[] Stays) Around(LocalModel model, Reading reading, bool alongside)
+    {
+        var loaded = Loaded; var leaves = LoadedFile(model) ?? (alongside ? null : InUse);
+        return (model.Format == "GGUF" ? reading.Sample : EngineDevices.ForTransformers(reading.Sample), [.. loaded.Select(s => Held(s, reading))], [.. loaded.Where(s => s.Id != leaves?.Id).Select(s => Held(s, reading))]);
     }
     /// <summary>The file's sizes, each as it would sit wholly on the graphics card. The reading's sample is the room it loads into.</summary>
     ContextTile[] Tiles(LocalModel model, Reading reading, ModelRecord? record, params int[] also)
@@ -91,7 +98,7 @@ internal sealed partial class Interactive
             var setup = SetupOf(live); var name = ModelsPage.Name(live.Model);
             var memory = reading.Profiles.GetValueOrDefault(live.Model.Path); var room = RoomFor(live.Model, reading); var view = ModelsCard.View(memory, room, setup, HistoryOf(live.Model, setup, reading));
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsCard.StateLine(ModelCardState.InUse, name)) + "  " + Term.Paint(Term.Bold, name)
-                + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.Bytes), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
+                + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(live.Model), ModelsPage.Size(live.Model.OnDisk), ModelLadder.Label(setup.Context) + " context" }.Where(x => !string.IsNullOrEmpty(x)))));
             Term.Line("  " + string.Join(Term.Paint(Term.Dim, " · "), ModelsCard.Abilities(row.Declared, row.Specialty, memory?.ReaderSees == true && live.ReaderNote == null).Select(a => a.Can ? a.Text : Term.Paint(Term.Yellow, a.Text))));
             // Squeezed too far: that line stands alone, in the warning colour.
             var coding = ModelsCard.CodingLine(setup.Context, row.Record, memory); if (memory?.SqueezedTooFar == true) Term.Line("  " + Term.Paint(Term.Yellow, coding.Text));
@@ -103,6 +110,12 @@ internal sealed partial class Interactive
                 var (model, window) = ModelsCard.Shares(Tuned(live.Model, setup, reading), held, setup.Context);
                 var others = Loaded.Where(s => s.Id != live.Id).Select(s => (ModelsPage.Name(s.Model), HeldGiB(s, reading))).ToArray();
                 if (ModelsCard.Sentence(new(total, ModelsCard.AppsGiB(room), model, window, others), null, view.SystemGiB, shared ? chip : "") is { Length: > 0 } says) Term.Line(Term.Paint(Term.Dim, "  " + says));
+            }
+            // What it could hold, said only where that is another answer.
+            if (OpenRoomFor(live.Model, reading) is { } open)
+            {
+                var alone = Tiles(live.Model, reading with { Sample = open }, row.Record); int best = ModelsCard.Best(alone, row.Record).Tokens, now = ModelsCard.Best(row.Tiles, row.Record).Tokens;
+                if (alone.FirstOrDefault(t => t.Tokens == best)?.Sits == true && (best != now || row.Tiles.FirstOrDefault(t => t.Tokens == now)?.Sits != true)) Term.Line(Dim("  With nothing else open: ") + ModelLadder.Label(best) + " context");
             }
         }
         else if (profile is { } connected) Term.Line("  " + Term.Paint(Term.Green, "● In use") + "  " + Term.Paint(Term.Bold, connected.DisplayName) + Term.Paint(Term.Dim, "  connected at " + connected.Endpoint));
@@ -117,6 +130,39 @@ internal sealed partial class Interactive
         DownloadsSection();
     }
 
+    /// <summary>/models builds [NUMBER]: the builds of the model in use, or of a file, with what fits (docs/design/model-pages.md §6).</summary>
+    async Task BuildsCommand(string which)
+    {
+        await ReadDiscoverPc(); var file = InUse?.Model;
+        if (which.Length > 0) file = int.TryParse(which, out int n) && n >= 1 && n <= local.Length ? local[n - 1] : throw new ArgumentException("Use /models builds, or /models builds NUMBER from /models library.");
+        if (file == null) { Term.Line("  " + (profile is { } connected ? connected.DisplayName + " is a connected server, so Mason doesn’t know its builds." : "No model is loaded.") + Dim(" /models builds NUMBER shows those of a file.")); return; }
+        if (file.Format != "GGUF") { Term.Line("  " + ModelsPage.Name(file) + Dim(" has no other builds. It is a Transformers folder.")); return; }
+        discoverDay ??= Reader().Saved(); var repository = ModelLadder.Repository(file); string problem = "";
+        DiscoverModel? Family() => discoverOpened.Values.Concat(discoverDay?.Models ?? []).FirstOrDefault(m => !m.Unread && (repository != null ? m.Build is { } build && build.Id.Equals(repository, StringComparison.OrdinalIgnoreCase) : Discover.IsFile(m, file)));
+        if (Family() == null && repository != null)
+            try
+            {
+                if (await Busy("Reading the builds on Hugging Face", (ct, _) => Reader().Model(repository, ct)) is not { } read) problem = repository + " isn’t on Hugging Face any more.";
+                else { discoverOpened[repository] = read; if (read.Unread) problem = "Hugging Face didn’t answer."; }
+            }
+            catch (Exception e) when (Hubs(e)) { problem = Trouble(e); }
+        var family = Family(); var files = local.Where(f => f.Format == "GGUF" && f.Launchable && (f.Path == file.Path || ModelsPage.Name(f).Equals(ModelsPage.Name(file), StringComparison.OrdinalIgnoreCase) || family != null && Discover.IsFile(family, f))).ToArray();
+        var model = Discover.WithFiles(family ?? new DiscoverModel { Id = ModelsPage.Name(file), Architecture = file.Architecture, Parameters = file.Parameters ?? 0 }, files);
+        if (family != null) await LearnFits([family], 1, true);
+        var builds = Discover.Runnable(model.Build); var mine = builds.FirstOrDefault(v => FileOf(v)?.Path == file.Path); var table = BuildTable(model, mine?.Name ?? "", true, Term.Width - 4);
+        Term.Line(); Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(file)) + Dim("   " + ModelsCard.BuildsHere(builds.Count(v => FileOf(v) != null), family != null ? builds.Length : null))); Term.Line();
+        foreach (var line in table.Print) Term.Line("  " + line);
+        if (family?.Build is { } repo && builds.Length > 0) Term.Line("    " + Dim(Discover.HowKnown(MakerName(family.BuildMaker), Reader().Known(family, mine ?? builds[0]), false)));
+        if (table.Two && AppsNow is { Length: > 0 } apps) Term.Line("  " + Dim(apps));
+        if (problem.Length > 0) { Term.Line(); Term.Line("  " + Term.Paint(Term.Yellow, "Mason couldn’t read the other builds. ") + Dim(problem)); if (!problem.Contains("any more")) Term.Line("  " + Term.Paint(Term.Accent, "/models builds" + (which.Length > 0 ? " " + which : "")) + Dim(" tries again")); }
+        var hints = new List<string>();
+        if (files.FirstOrDefault(f => f.Path != InUse?.Model.Path && Startable(f)) is { } other) hints.Add(Term.Paint(Term.Accent, $"/models start {Array.IndexOf(local, other) + 1}") + Dim((InUse != null ? " switches to " : " loads ") + Plain(BuildOf(other))));
+        if (family?.Build is { Id.Length: > 0 } get && table.Rows.FirstOrDefault(r => r.Tag is BuildRow.BestFit or BuildRow.BestNow && FileOf(r.Variant) == null) is { } best) hints.Add(Term.Paint(Term.Accent, $"/discover get {get.Id} {Plain(Discover.BuildName(best.Variant)).ToLowerInvariant()}") + Dim(" gets the best fit"));
+        else if (family?.Build is { Id.Length: > 0 } any && table.Rows.FirstOrDefault(r => FileOf(r.Variant) == null) is { } next) hints.Add(Term.Paint(Term.Accent, $"/discover get {any.Id} {Plain(Discover.BuildName(next.Variant)).ToLowerInvariant()}") + Dim(" gets another"));
+        if (hints.Count > 0) { Term.Line(); foreach (var hint in hints) Term.Line("  " + hint); }
+    }
+    static string BuildOf(LocalModel m) => Discover.BuildName(new HubVariant(Path.GetFileName(m.Path), "GGUF", [new(Path.GetFileName(m.Path), m.Bytes, "", true)], ""));
+
     /// <summary>The Files and Engine panels in two lines; a disk that is nearly full or an unused graphics chip is said in amber.</summary>
     async Task PanelLines()
     {
@@ -126,8 +172,8 @@ internal sealed partial class Interactive
             int room = Math.Max(1, 58 - text.Length - (warn.Length > 0 ? warn.Length + 3 : 0));
             Term.Line("  " + text + (warn.Length > 0 ? " · " + Term.Paint(Term.Yellow, warn) : "") + new string(' ', room) + Term.Paint(Term.Dim, command));
         }
-        var disk = ModelPanels.DiskOf(Downloads().Folder, SavedDownloads(), shown.Where(r => r.Model.Launchable && r.Cant == null).Select(r => r.Model.Bytes));
-        string files = "Files · " + (shown.Length == 0 ? "No models yet" : ModelsPage.Count(shown.Length, shown.Sum(r => r.Model.Bytes)));
+        var disk = ModelPanels.DiskOf(Downloads().Folder, SavedDownloads(), shown.Where(r => r.Model.Launchable && r.Cant == null).Select(r => r.Model.OnDisk));
+        string files = "Files · " + (shown.Length == 0 ? "No models yet" : ModelsPage.Count(shown.Length, LocalModel.Together(shown.Select(r => r.Model))));
         Term.Line(); Say(disk.Low || disk.Foot.Length == 0 ? files : files + " · " + disk.Foot, disk.Title, "/models library");
         bool installed = File.Exists(server); var have = installed ? await LlamaRuntime.Inspect(server, CancellationToken.None) : null; var check = LlamaRuntime.LoadCheck(host);
         var notice = LlamaRuntime.Notice(have, check); var problem = installed ? ModelsCard.Problem(reading.Sample, null, Mason.Code.ContextSizes.CodingFloor()) : null;
@@ -151,7 +197,7 @@ internal sealed partial class Interactive
         // An image reader belongs to the model beside it, so it is counted here and listed by /models all.
         var shown = rows.Where(r => r.Model.Role != AgentRole.Projector).ToArray();
         Term.Line();
-        Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, "  " + ModelsPage.Count(shown.Length, shown.Sum(r => r.Model.Bytes)) + (images ? $" · {shown.Count(r => r.Reads == true)} read images" : "")));
+        Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, "  " + ModelsPage.Count(shown.Length, LocalModel.Together(shown.Select(r => r.Model))) + (images ? $" · {shown.Count(r => r.Reads == true)} read images" : "")));
         if (shown.Length == 0) { Term.Line(Term.Paint(Term.Dim, "  No model files yet. /models picks suggests one that fits · /models folders add PATH looks in another folder.")); return; }
         Term.Line(Term.Paint(Term.Dim, "     " + Cell("MODEL", 48) + Cell("READS IMAGES", 14) + Cell("CONTEXT THAT FITS", 23) + Cell("SPEED", 15) + "SIZE"));
         foreach (var r in ModelPage(shown.Where(r => !images || r.Reads == true).ToArray(), page, 6))
@@ -160,9 +206,9 @@ internal sealed partial class Interactive
             string name = Term.Clip((ModelsPage.Name(r.Model) + " " + ModelLadder.QuantLabel(r.Model)).Trim(), mark.Length > 0 ? 39 : 47);
             string cell = name + (mark.Length > 0 ? "  " + Term.Paint(Term.Green, mark) : "") + new string(' ', 48 - name.Length - (mark.Length > 0 ? mark.Length + 2 : 0));
             string number = $"  {Array.IndexOf(local, r.Model) + 1,2} ";
-            if (!r.Model.Launchable) { Term.Line(number + cell + Term.Paint(Term.Yellow, Term.Clip(r.Cant ?? "", 51).PadRight(52)) + ModelsPage.Size(r.Model.Bytes)); continue; }
+            if (!r.Model.Launchable) { Term.Line(number + cell + Term.Paint(Term.Yellow, Term.Clip(r.Cant ?? "", 51).PadRight(52)) + ModelsPage.Size(r.Model.OnDisk)); continue; }
             var fit = ModelsCard.Short(r.Tiles, r.Record);
-            Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelRecords.SpeedCell(r.Record), 15)) + ModelsPage.Size(r.Model.Bytes));
+            Term.Line(number + cell + Cell(ModelsCard.ImagesCell(r.Reads), 14) + Term.Paint(fit.Good ? Term.Green : Term.Yellow, Cell(fit.Text, 23)) + Term.Paint(Term.Dim, Cell(ModelRecords.SpeedCell(r.Record), 15)) + ModelsPage.Size(r.Model.OnDisk));
             if (r.Cant != null) Term.Line("       " + Term.Paint(Term.Yellow, r.Cant));
         }
         Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one and stops the one in use · add --alongside to keep both · /help lists the rest"));

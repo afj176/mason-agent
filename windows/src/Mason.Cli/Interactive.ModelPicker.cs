@@ -13,7 +13,7 @@ internal sealed partial class Interactive
     async Task<Reading> ReadMemory(IEnumerable<LocalModel> models) =>
         await Busy("Reading model sizes and GPU memory", async (ct, _) =>
         {
-            var settings = Library(); var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct); var device = sample.Adapters.FirstOrDefault()?.Device ?? "";
+            var settings = Library(); var sample = await EngineDevices.Read(settings.LlamaServer, settings.Python, ct); LeastUsed.Learn(host, sample); var device = sample.Adapters.FirstOrDefault()?.Device ?? "";
             var profiles = await Task.Run(() => { var last = ModelList.Read(Store.Root); return models.Where(m => m.Launchable).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(m => m.Path, m => last.MemoryOf(m, ct) with { Exact = m.Format == "GGUF" ? ModelNeeds.For(host, m.Path, settings.LlamaServer, device) : null }, StringComparer.OrdinalIgnoreCase); }, ct);
             return new Reading(sample, profiles);

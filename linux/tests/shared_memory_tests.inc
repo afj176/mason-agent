@@ -329,6 +329,49 @@ static void test_several_cards() {
     CHECK(where({computer({card("Vulkan0", 6, 8), chip}, 0), {}, ""}, model_of(6, 2, 131072)) == "Vulkan0");
 }
 
+/// A size that is enough for coding and just fits comes before a smaller one with room to spare.
+static void test_just_enough_for_coding() {
+    using sizes::Verdict;
+    const int floor = sizes::coding_floor();
+    const double each = 65536.0 / floor;  // GiB for a floor-sized conversation, as model_of takes it
+    const std::string name = context_label(floor);
+    const LocalModel file{"Model-Q4_K_M", "/m/model.gguf", 1, "Test"};
+    // The most memory in which the coding floor fits with no reserve left.
+    const auto snug = [&](const MemoryProfile& profile, MemoryReading memory) {
+        while (sizes::judge(profile, memory, floor, nullptr) == Verdict::Fits) memory.free_bytes -= 0.05 * kGiB;
+        return memory;
+    };
+    const MemoryReading card{"NVIDIA RTX 4090", 24 * kGiB, 24 * kGiB, true}, system{"System memory", 24 * kGiB, 24 * kGiB, false};
+    // A conversation of 4 GiB leaves no room for twice the floor, one of half a GiB does.
+    const MemoryProfile wide = model_of(8, 4 * each, 4 * floor), narrow = model_of(8, 0.5 * each, 4 * floor);
+    for (const MemoryReading& whole : {card, system}) {
+        const std::string where = whole.gpu ? "the graphics card" : "in system memory";
+        MemoryReading now = snug(wide, whole);
+        CHECK(sizes::judge(wide, now, floor / 2, nullptr) == Verdict::Fits && sizes::judge(wide, now, floor, nullptr) == Verdict::JustFits && sizes::judge(wide, now, 2 * floor, nullptr) == Verdict::TooBig);
+        sizes::BestFit best = sizes::best_fit(wide, now, nullptr);
+        CHECK(best.context == floor && !best.whole && !best.partly && !best.too_big && best.processor == !whole.gpu && best.largest && best.why == "just fits " + where);
+        // Every list says the same.
+        CHECK(model_card::fits(wide, now).text == "Just fits at " + name && sizes::summarize_fit(file, wide, now).note == "just fits at " + name);
+        const discover::Fit found = discover::placed(HubBuild{}, 8 * kGiB, wide, now, nullptr);
+        CHECK(found.room == floor && found.tight && found.wholly());
+        // Once it failed to start there it is the largest that fits again.
+        ModelRecord failed;
+        failed.contexts[floor].start_failures = 1;
+        if (whole.gpu) CHECK(sizes::best_fit(wide, now, &failed).context == floor / 2);
+        // Of two that just fit it is the smaller one, which isn't called the largest.
+        now = snug(narrow, whole);
+        best = sizes::best_fit(narrow, now, nullptr);
+        CHECK(sizes::judge(narrow, now, 2 * floor, nullptr) == Verdict::JustFits && best.context == floor && !best.largest);
+        // Where one with the reserve is enough for coding, nothing changes.
+        now.free_bytes += 1.5 * kGiB;
+        CHECK(sizes::best_fit(narrow, now, nullptr).whole);
+    }
+    // A model that holds less than the floor keeps the largest that fits.
+    MemoryProfile small = wide;
+    small.max_context = floor / 2;
+    CHECK(sizes::best_fit(small, snug(wide, card), nullptr).context == floor / 2 && sizes::best_fit(small, snug(wide, card), nullptr).whole);
+}
+
 /// The coding floor is too big for the computer: the largest smaller size that isn't.
 static void test_below_the_floor() {
     const int floor = sizes::coding_floor();
@@ -371,6 +414,9 @@ static void test_same_memory_arguments() {
                 auto start = launch_arguments("llama-server", "/m/n.gguf", 8099, "n", 65536, cpu, cpu ? "" : ids);
                 CachePlan{cpu ? "f16" : kv, -1}.apply(start);
                 const auto asked = facts(needs::arguments("llama-fit-params", "/m/n.gguf", ids, kv, cpu, 65536)), started = facts(start);
+                // Only the question leaves the processor's own arrangement out, so that every weight is counted.
+                const auto question = needs::arguments("llama-fit-params", "/m/n.gguf", ids, kv, cpu, 65536);
+                CHECK(std::count(question.begin(), question.end(), "--no-repack") == (cpu ? 1 : 0) && std::count(start.begin(), start.end(), "--no-repack") == 0);
                 CHECK(asked == started && started.at("--parallel") == "1" && started.count("--split-mode") == (!cpu && std::string(ids) == "Vulkan0") && started.count("-ctk") == (!cpu && std::string(kv) != "f16"));
             }
         }
@@ -422,6 +468,11 @@ static void test_exact_needs() {
     CHECK(!needs::measure(model, server, "Vulkan0", false, {4096, 8192, 16384}, nullptr, box.home));
     const std::string asked = read_file(box.base / "asked");
     CHECK(std::count(asked.begin(), asked.end(), '\n') == 3 && asked.find("-c 4096 -ngl 999 -b 2048 -ub 1024 --parallel 1 --device Vulkan0 --split-mode none") != std::string::npos && asked.find("--fit-print on") != std::string::npos);
+    // Three sizes say enough about a model; a small one has fewer.
+    MemoryProfile size;
+    size.context_declared = true;
+    const auto few = [&](int most) { size.max_context = most; return needs::few_sizes(size); };
+    CHECK((few(262144) == std::vector<int>{ladder_steps(size).front(), 131072, 262144}) && (few(131072) == std::vector<int>{ladder_steps(size).front(), 131072}) && few(32768).back() == 32768 && few(32768).size() == 2);
     // A file that changed is another file.
     std::ofstream(model) << "longer";
     CHECK(!needs::find(model, server, "Vulkan0", box.home));

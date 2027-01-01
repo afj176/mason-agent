@@ -122,7 +122,7 @@ Install bubblewrap to use Auto. Without it, Auto refuses to run commands instead
 
 ### Getting a model
 
-Mason Agent doesn't include a model. Open **Models › Discover** to see what is new on Hugging Face and fits this computer, or say what you need: "reads images under 20 GB". Each model shows how much context it gets here, its coding score and which build to take. Downloading leaves the running model in place.
+Mason Agent doesn't include a model. Open **Models › Discover** to see what is new on Hugging Face and fits this computer, or say what you need: "reads images under 20 GB". Each model shows how much context it gets here, its coding score and which build to take. Your own engine works out what fits before anything is downloaded, and you can pick another build at any time. When other apps hold memory, Mason also shows what would fit with nothing else open. Downloading leaves the running model in place.
 
 In the terminal, `mason discover` opens the same thing full screen. Use `/models` for the model in use and your files, and `/models picks` for recommendations. Use `--page 2` on `/models library` or `/models picks` to see the next page. [Model setup and CLI examples](docs/design/models-page.md)
 
@@ -132,7 +132,7 @@ In the terminal, `mason discover` opens the same thing full screen. Use `/models
 - **A server you already run**, such as llama.cpp, LM Studio or Ollama, on this computer or another one in your network.
 - **Transformers weights**, through your own Python with PyTorch and Transformers installed.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="Mason Agent showing a model, the best context size for this computer, the other sizes it can run at, and how graphics memory is used."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="Mason Agent showing a model, its build, the best context size for this computer, the other context sizes it can run at, and how graphics memory is used."></picture>
 
 ### Where your data is kept
 
@@ -162,8 +162,8 @@ Type a request and each step is printed as it finishes. To approve a step, press
 | `/design` | List the frames in `design/`; `open NAME` shows one in Mason Agent, and `system`, `variants NAME` and `export NAME` do the rest |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The model in use; `picks`, `library`, `start`, `search`, `download` and `setup` do the rest |
-| `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1` |
+| `/models` | The model in use; `builds`, `picks`, `library`, `start`, `search`, `download` and `setup` do the rest |
+| `/discover` | Models that are new and fit, or a search: `/discover reads images under 20 GB`, then `get 1`, or `1 builds` to choose a build |
 | `/thinking auto\|off\|low\|medium\|high` | How much the model thinks in this session |
 | `/update` | Check for a newer Mason; `/update install` installs it |
 | `/theme` | Choose the theme the app and `mason` share |

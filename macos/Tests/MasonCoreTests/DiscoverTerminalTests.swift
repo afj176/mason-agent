@@ -58,6 +58,8 @@ final class DiscoverTerminalTests: XCTestCase {
         XCTAssertEqual(try parse("  "), .day); XCTAssertEqual(try parse("3"), .details("3")); XCTAssertEqual(try parse("a/B-7B"), .details("a/B-7B"))
         XCTAssertEqual(try parse("https://huggingface.co/a/B-7B/tree/main"), .details("a/B-7B"))
         XCTAssertEqual(try parse("get 2"), .get("2", build: "")); XCTAssertEqual(try parse("GET a/B q5_k_m"), .get("a/B", build: "q5_k_m")); XCTAssertEqual(try parse("get https://hf.co/a/B"), .get("a/B", build: ""))
+        XCTAssertEqual(try parse("2 builds"), .builds("2")); XCTAssertEqual(try parse("a/B-7B BUILDS"), .builds("a/B-7B"))
+        guard case .search = try parse("nova builds") else { return XCTFail("a name isn't a number or a repository") }
         // Models are not put side by side any more: the word is searched for like any other.
         guard case .search = try parse("compare 1 2") else { return XCTFail("compare is no command") }
         guard case .search(let ask) = try parse("reads images under 20 GB") else { return XCTFail("a search") }
@@ -78,27 +80,76 @@ final class DiscoverTerminalTests: XCTestCase {
         XCTAssertEqual(none.printDay(width: 100).lines[1], "  " + DiscoverWords.busy); XCTAssertTrue(none.printDay(width: 100).listed.isEmpty)
     }
 
-    func testASearchDetailsAndACompareArePrinted() {
+    func testASearchAndDetailsArePrinted() {
         let lines = self.lines(day())
         var search = DiscoverSearch(); search.start("reads images under 20 GB")
         let found = lines.printSearch(search, width: 100), text = found.lines.joined(separator: "\n")
         XCTAssertEqual(found.lines[1], "  Reads images, under 20 GB, fits this computer"); XCTAssertEqual(found.listed.first?.id, "a/Strong-30B")
-        XCTAssertTrue(text.contains("DeepSWE 74.1 from Acme2J."), text); XCTAssertTrue(text.contains("  Close:  2  "), text)
-        search.start("zzz"); XCTAssertTrue(lines.printSearch(search, width: 100).lines.contains("  Nothing on Hugging Face matches that. Try fewer words."))
+        // In their groups, with numbers that go on.
+        XCTAssertEqual(found.lines[3], "  On today’s list"); XCTAssertTrue(text.contains(" 1  Strong 30B")); XCTAssertTrue(text.contains(" 14.6 GB  " + lines.fit(lines.day!.models[0]).text), text)
+        XCTAssertTrue(found.lines.contains("  Close to what you asked"), text); XCTAssertEqual(found.listed[1].id, "c/Micro-3B"); XCTAssertTrue(text.contains(" 2  Micro 3B")); XCTAssertTrue(text.contains("Can’t read images"))
+        search.start("micro"); search.found = [model("z/Micro-7B", 1, nil, 4)]
+        let more = lines.printSearch(search, width: 100)
+        XCTAssertEqual(more.listed.map(\.id), ["c/Micro-3B", "z/Micro-7B"]); XCTAssertTrue(more.lines.contains("  More on Hugging Face"))
+        search.start("zzz"); let nothing = lines.printSearch(search, typed: "zzz", width: 100).lines
+        XCTAssertTrue(nothing.contains("  No model is called “zzz”.")); XCTAssertTrue(nothing.contains("  " + DiscoverWords.searchedAll))
+        // "None" is only said of an answer.
+        search.problem = DiscoverWords.silent; let silent = lines.printSearch(search, typed: "zzz", width: 100).lines
+        XCTAssertTrue(silent.contains("  " + DiscoverWords.silent + " " + DiscoverWords.noFurther)); XCTAssertEqual(silent.last, "  /discover zzz tries again")
 
         let strong = lines.day!.models[0], details = lines.printDetails(strong, listed: found.listed, width: 100).joined(separator: "\n")
-        for part in ["Strong 30B   Acme2J, this week, Apache 2.0", "✓ calls tools  ✓ thinks  ✓ reads images", "best fit", "Builds", "14.6 GB", "Q4_K_M", "How it scores", "1,941 builds, 1 fine-tune", "https://huggingface.co/a/Strong-30B", "/discover get 1 q8_0 picks one"] {
+        for part in ["Strong 30B   Acme2J, this week, Apache 2.0", "✓ calls tools  ✓ thinks  ✓ reads images", "best fit", "Builds", "14.6 GB", "Q4_K_M", "How it scores", "1,941 builds, 1 fine-tune", "https://huggingface.co/a/Strong-30B",
+                     "From Acme2J. Estimated from the file’s size.", "/discover get 1 gets the best fit   /discover get 1 q8_0 gets another"] {
             XCTAssertTrue(details.contains(part), part + "\n" + details)
         }
-        lines.outside = true; XCTAssertTrue(lines.printDetails(strong, listed: found.listed, width: 100).last!.contains("mason discover get a/Strong-30B downloads"))
+        lines.outside = true; XCTAssertEqual(lines.printDetails(strong, listed: found.listed, width: 100).last, "  mason discover get a/Strong-30B q8_0 gets another"); lines.outside = false
+        let every = lines.printDetails(strong, listed: found.listed, every: true, width: 100).joined(separator: "\n")
+        XCTAssertTrue(every.contains("Q8_0")); XCTAssertFalse(every.contains("How it scores"))
         XCTAssertEqual(lines.build(strong, named: "q8_0")?.quant, "Q8_0"); XCTAssertEqual(lines.build(strong, named: "best fit")?.quant, "Q4_K_M"); XCTAssertNil(lines.build(strong, named: "q2"))
         XCTAssertEqual(lines.noBuild(strong, named: "q2"), "Strong 30B has no build called q2. It has Q4_K_M, Q8_0")
         XCTAssertNil(lines.refused(strong, nil)); var bare = strong; bare.build = nil; lines.forget()
         XCTAssertEqual(lines.refused(bare, nil)?.text, "Nobody has made a build of Strong 30B that Mason can run yet.")
+        bare.unread = true; XCTAssertEqual(lines.refused(bare, nil)?.text, "Mason couldn’t read the builds of Strong 30B. Hugging Face didn’t answer.")
+        let unread = lines.printDetails(bare, listed: found.listed, width: 100)
+        XCTAssertTrue(unread.contains("  Mason couldn’t read the builds. Hugging Face didn’t answer.")); XCTAssertTrue(unread.contains("  /discover 1 tries again"))
         let build = strong.build!.builds[0]
         lines.here.files = [LocalModel(name: "Strong-30B-Q4_K_M", path: "/m/" + build.file, bytes: build.bytes, source: "x")]
         XCTAssertEqual(lines.refused(strong, build)?.text, "Strong 30B is on this computer. /models start Strong-30B-Q4_K_M loads it."); XCTAssertNil(lines.refused(strong, strong.build!.builds[1]), "another build of it can still be had")
         XCTAssertTrue(lines.fitWord(lines.fit(strong)).contains("downloaded"))
+    }
+
+    func testWhatFitsWithNothingElseOpenIsPrinted() {
+        let lines = self.lines(day()), strong = lines.day!.models[0]
+        XCTAssertEqual(lines.countLine, "")
+        // Other apps hold 12 GB: without them the 14.6 GB build fits.
+        lines.memory = CardMemory(ceiling: Int64(24 * ModelMemory.gib), physical: Int64(32 * ModelMemory.gib), others: Int64(12 * ModelMemory.gib), loaded: [])
+        lines.here = DiscoverHere(memory: lines.memory.reading(stopping: []))
+        lines.here.open = memory
+        let printed = lines.printDay(width: 100).lines
+        XCTAssertTrue(printed.contains("  Discover   Apple M4 Pro, 12.0 of 32 GB free"), printed[1]); XCTAssertTrue(printed.contains("  Other apps are using 12.0 GB of this computer’s memory."))
+        XCTAssertTrue(lines.countLine.hasSuffix(" of today’s 7 models fit right now, 6 with nothing else open."), lines.countLine); XCTAssertTrue(printed.contains("  " + lines.countLine))
+        // Two columns where there is room for them, else a line.
+        let details = lines.printDetails(strong, listed: [], width: 100), narrow = lines.table(strong, marked: nil, all: false, width: 30)
+        XCTAssertTrue(details.contains { $0.contains("right now") && $0.contains("nothing else open") }, details.joined(separator: "\n"))
+        XCTAssertTrue(details.contains { $0.contains("Q4_K_M") && $0.contains("too big") && $0.contains(" context") }); XCTAssertFalse(narrow.two)
+        XCTAssertEqual(lines.aloneLines(strong, lines.fit(strong)).last?.hasPrefix("With nothing else open: "), true)
+        for width in [80, 100, 140] { XCTAssertTrue(lines.printDetails(strong, listed: [], width: width).allSatisfy { DiscoverText.columns($0) <= width }) }
+        // A list with the same answer has one column, and a model that is still worked out isn't counted.
+        XCTAssertFalse(lines.table(lines.day!.models[2], marked: nil, all: true, width: 100).two)
+        lines.here.checking = { _ in true }; XCTAssertEqual(lines.countLine, ""); XCTAssertEqual(lines.fitWord(lines.fit(strong)), "checking…")
+    }
+
+    func testTheBuildsOfAFileArePrinted() {
+        let lines = self.lines(day()), strong = lines.day!.models[0], build = strong.build!.builds[0]
+        let file = LocalModel(name: "Strong-30B-Q4_K_M", path: "/m/" + build.file, bytes: build.bytes, source: "x")
+        lines.here.files = [file]; lines.here.inUse = file.path
+        let all = lines.printBuilds(file, name: "Strong 30B", family: strong, files: [file], problem: "", again: "", width: 100)
+        XCTAssertEqual(all[1], "  Strong 30B   1 of 2 builds is on this computer"); XCTAssertTrue(all.contains { $0.contains("› Q4_K_M") && $0.contains("in use") }, all.joined(separator: "\n"))
+        XCTAssertEqual(all.last, "  /discover get a/Strong-30B-GGUF q8_0 gets another")
+        // Without an answer the file that is here is still listed, and the way to try again is said.
+        let alone = lines.printBuilds(file, name: "Strong 30B", family: nil, files: [file], problem: DiscoverWords.silent, again: "/models builds", width: 100)
+        XCTAssertEqual(alone[1], "  Strong 30B"); XCTAssertTrue(alone.contains { $0.contains("Q4_K_M") })
+        XCTAssertTrue(alone.contains("  Mason couldn’t read the other builds. Hugging Face didn’t answer.")); XCTAssertEqual(alone.last, "  /models builds tries again")
     }
 
     func testKeysAreReadFromTheBytesATerminalSends() {
@@ -114,9 +165,11 @@ final class DiscoverTerminalTests: XCTestCase {
         bytes = [0xFF, 0xC3, 0x28, 0x61]; _ = DiscoverKey.read(&bytes, last: true); XCTAssertTrue(bytes.isEmpty, "bytes that are no text don't stay")
     }
 
-    func testTheBrowserMovesSearchesComparesAndLeaves() {
+    func testTheBrowserMovesSearchesAndLeaves() {
         let lines = self.lines(nil), browser = DiscoverBrowser(lines: lines), day = self.day()
         var asked: [DiscoverAsk] = [], read: [String] = [], got: [String] = [], opened: [URL] = [], days = 0
+        var time = now
+        browser.clock = { time }
         browser.work.readDay = { days += 1 }; browser.work.search = { asked.append($0) }; browser.work.readModel = { read.append($0) }
         browser.work.get = { got.append($0.id + " " + ($1?.quant ?? "-")); return "" }; browser.work.open = { opened.append($0) }
         func screen(_ width: Int = 140, _ height: Int = 44) -> String { browser.draw(width: width, height: height).joined(separator: "\n") }
@@ -143,26 +196,49 @@ final class DiscoverTerminalTests: XCTestCase {
         // c and x are no keys: models are not put side by side any more.
         type(.text("c"), .up, .text("c"), .text("x")); XCTAssertEqual(browser.sight, .home); XCTAssertFalse(screen().contains("compare"))
 
-        // Search: the day's list answers while typing, Return asks Hugging Face, an old answer is dropped.
-        type(.text("/"), .text("m"), .text("icro")); XCTAssertEqual(browser.sight, .search); XCTAssertTrue(screen().contains("1 model")); XCTAssertTrue(screen().contains("Enter looks on Hugging Face"))
-        type(.enter); XCTAssertEqual(asked.map(\.name), ["micro"]); XCTAssertTrue(screen().contains("Looking on Hugging Face"))
-        browser.found([], for: DiscoverAsk().with { $0.name = "old" }); XCTAssertTrue(screen().contains("Micro 3B"))
-        browser.found(nil, problem: DiscoverWords.slow, for: asked[0]); XCTAssertTrue(screen().contains(DiscoverWords.slow + " " + DiscoverWords.fromDay))
+        // Search: the day's list answers while typing, a pause or Return asks Hugging Face, an old answer is dropped.
+        type(.text("/"), .text("m"), .text("icro")); XCTAssertEqual(browser.sight, .search); XCTAssertTrue(screen().contains("On today’s list")); XCTAssertTrue(screen().contains("Searching…")); XCTAssertTrue(screen().contains("enter search now"))
+        browser.tick(); XCTAssertTrue(asked.isEmpty, "not while it is typed")
+        type(.enter); XCTAssertEqual(asked.map(\.name), ["micro"]); XCTAssertTrue(screen().contains("Searching…"))
+        time += 5; browser.tick(); XCTAssertEqual(asked.count, 1, "and once")
+        browser.found([], for: DiscoverAsk().with { $0.name = "old" }); XCTAssertTrue(screen().contains("Searching…"))
+        browser.found(nil, problem: DiscoverWords.slow, for: asked[0]); XCTAssertTrue(screen().contains("Micro 3B")); XCTAssertTrue(screen().contains(DiscoverWords.slow)); XCTAssertTrue(screen().contains(DiscoverWords.moreThanToday))
+        type(.text("r")); XCTAssertEqual(asked.count, 2); browser.found([model("z/Micro-7B", 1, nil, 4)], for: asked[1])
+        XCTAssertTrue(screen().contains("More on Hugging Face")); XCTAssertTrue(screen().contains("Micro 7B"))
         type(.text("s")); XCTAssertEqual(browser.search.order, .trending); type(.text("/"), .backspace); XCTAssertEqual(browser.search.text, "micr"); type(.eraseWord); XCTAssertEqual(browser.sight, .home)
         // An owner/name opens with Return, a pasted one at once; one that isn't there says so.
         for letter in ["x", "/", "y"] { type(.text(letter)) }
         type(.enter); XCTAssertEqual(read, ["x/y"]); browser.modelRead("x/y", nil); XCTAssertTrue(screen().contains("Mason couldn’t find that model.")); XCTAssertTrue(screen().contains("x/y isn’t on Hugging Face"))
         type(.escape, .text("/https://huggingface.co/z/w")); XCTAssertEqual(read, ["x/y", "z/w"]); browser.modelRead("z/w", day.models[1]); XCTAssertTrue(screen().contains("Micro 3B")); type(.escape)
+        // One that got no answer isn't one that isn't there.
+        type(.text("/z/silent")); browser.modelRead("z/silent", nil, answered: false); XCTAssertTrue(screen().contains("Hugging Face didn’t answer.")); XCTAssertTrue(screen().contains("r tries again")); XCTAssertFalse(screen().contains(DiscoverWords.missing))
+        type(.text("r")); XCTAssertEqual(read, ["x/y", "z/w", "z/silent", "z/silent"]); type(.escape)
+        // After a pause in the typing Hugging Face is asked without a key.
+        type(.text("/"), .text("nova")); time += DiscoverBrowser.pause + 0.1; browser.tick(); XCTAssertEqual(asked.last?.name, "nova"); XCTAssertEqual(asked.count, 3); type(.escape, .escape); XCTAssertEqual(browser.sight, .home)
         // Pasted words outside the box are no keys.
         let before = got.count; type(.text("ggg")); XCTAssertEqual(got.count, before)
         // "All N trending" lists the whole day.
         while !screen().contains("› All 7 trending") { type(.down) }
-        type(.enter); XCTAssertTrue(screen().contains("7 models")); XCTAssertTrue(screen().contains("Every model of today’s list, trending first")); type(.escape)
+        type(.enter); XCTAssertTrue(screen().contains("Every model of today’s list, trending first")); XCTAssertFalse(screen().contains("Searching…")); XCTAssertEqual(asked.count, 3); type(.escape)
 
         // Leaving during a download warns once.
         browser.download = DiscoverDownload(name: "Strong 30B", received: 50, total: 100)
         XCTAssertTrue(screen().contains("Getting Strong 30B")); XCTAssertTrue(screen().contains("50%"))
         type(.escape); XCTAssertFalse(browser.quit); XCTAssertTrue(screen(140).contains("Esc again leaves.")); type(.escape); XCTAssertTrue(browser.quit)
         let other = DiscoverBrowser(lines: lines); other.press(.interrupt); XCTAssertTrue(other.quit)
+    }
+
+    func testTheBrowserFillsWhileTheFirstListArrives() {
+        let lines = self.lines(nil), browser = DiscoverBrowser(lines: lines), day = self.day()
+        func screen() -> String { browser.draw(width: 140, height: 44).joined(separator: "\n") }
+        var learned: [Int] = []
+        browser.work.learn = { models, _, _ in learned.append(models.count) }
+        browser.start(); browser.dayArriving([], of: 7); XCTAssertTrue(screen().contains("Reading today’s list, 0 of 7 models"))
+        browser.dayArriving(Array(day.models.prefix(2)), of: 7)
+        XCTAssertTrue(screen().contains("Reading today’s list, 2 of 7 models")); XCTAssertTrue(screen().contains("› Strong 30B")); XCTAssertTrue(screen().contains("checking…"), "what isn't known yet isn't guessed")
+        browser.dayArriving(Array(day.models.prefix(1)), of: 7); XCTAssertTrue(screen().contains("2 of 7"), "it never goes back")
+        browser.dayRead(day); XCTAssertFalse(screen().contains("of 7 models")); XCTAssertTrue(screen().contains("All 7 trending")); XCTAssertEqual(learned, [7])
+        // An earlier list stays while a newer one is read.
+        browser.press(.text("r")); browser.dayArriving(Array(day.models.prefix(1)), of: 9); XCTAssertTrue(screen().contains("All 7 trending"))
     }
 }

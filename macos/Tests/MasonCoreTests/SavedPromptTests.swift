@@ -176,7 +176,8 @@ final class SavedPromptTests: XCTestCase {
         suggests(nova, memory(64, metal: 48, free: 23.5, prompts: 2.5), floor, "Best fit for this Mac", "Best fit")
         suggests(nova, memory(64, metal: 48, free: 23.5, prompts: 0), floor, "Best fit for this Mac", "Best fit")
         let roomy = memory(64, metal: 48, free: 21, prompts: 0).reading(stopping: [])
-        XCTAssertEqual(ContextSizes.bestFit(nova, memory: roomy, record: nil).tokens, floor / 2, "which is what would leave them room")
+        XCTAssertTrue(ContextAdvice.fits(floor / 2, profile: nova, memory: roomy, record: nil), "which is what would leave them room")
+        XCTAssertFalse(ContextAdvice.fits(floor, profile: nova, memory: roomy, record: nil))
     }
 
     func testOnTheProcessorTheWordsDontCallItTheLargest() {

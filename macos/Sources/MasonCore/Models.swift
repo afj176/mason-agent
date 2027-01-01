@@ -30,6 +30,20 @@ public struct LocalModel: Equatable, Identifiable, Codable {
     /// How finely the weights are stored, read from the file's header during the library scan (off the main thread),
     /// so the Library, picker and model page do not read the file while drawing.
     public var precision: ModelPrecision?
+    /// The picture reader (mmproj) that was here with it at the last scan, and its size; nil when none was.
+    public var reader: String?
+    public var readerBytes: Int64?
+    /// What the model takes on the disk: its own file and the picture reader that goes with it. Every page shows this as its size.
+    public var onDisk: Int64 { bytes + (readerBytes ?? 0) }
+    /// What several take together. Builds of one model share a picture reader, which counts once.
+    public static func together(_ models: [LocalModel]) -> Int64 {
+        var all: Int64 = 0, readers = Set<String>()
+        for model in models {
+            all += model.bytes
+            if let reader = model.reader, readers.insert(reader).inserted { all += model.readerBytes ?? 0 }
+        }
+        return all
+    }
     public init(name: String, path: String, bytes: Int64, source: String, transformers: Bool = false) {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
         let header = transformers ? nil : ModelMemory.ggufProfile(at: path)
@@ -83,7 +97,7 @@ public struct LocalModel: Equatable, Identifiable, Codable {
         return trimmed.isEmpty ? name : trimmed
     }
     public var startable: Bool { incomplete == nil && (role == .coding || role == .vision) }
-    public var size: String { ByteText.size(bytes) }
+    public var size: String { ByteText.size(onDisk) }
 
     /// The Hugging Face repository the files came from, when that is known: a Mason download (Models/org--name) or
     /// the Hugging Face cache (models--org--name).
@@ -242,7 +256,7 @@ public enum ModelLibrary {
                 }
             }
         }
-        return sorted(Array(found.values))
+        return sorted(found.values.map(withReader))
     }
 }
 
@@ -289,6 +303,14 @@ extension ModelLibrary {
         if let data = try? JSONEncoder().encode(kept) { try? data.write(to: home.appendingPathComponent(listFile), options: .atomic) }
         return found
     }
+    /// The model with the picture reader that is here now. Looked for every time: it can arrive after the model, or go.
+    static func withReader(_ model: LocalModel) -> LocalModel {
+        var model = model
+        let found = model.role == .vision ? model.projector : nil
+        model.reader = found?.path; model.readerBytes = found.map { ModelMemory.size($0) }
+        return model
+    }
+
     static func sorted(_ models: [LocalModel]) -> [LocalModel] {
         models.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
     }

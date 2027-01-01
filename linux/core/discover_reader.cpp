@@ -11,7 +11,10 @@ namespace {
 const char* const kFields = "expand[]=pipeline_tag&expand[]=tags&expand[]=trendingScore&expand[]=baseModels&expand[]=downloads&expand[]=gated";
 constexpr const char* kNoAnswer = "Hugging Face didn’t answer.";
 constexpr const char* kBusy = "Hugging Face asked Mason to wait a few minutes.";
-constexpr size_t kKeptShapes = 400, kMostJson = 24 * 1024 * 1024, kMostPage = 400 * 1024, kMostPicture = 1024 * 1024;
+/// Up to which wait something that got no answer is worth asking for once more.
+constexpr std::chrono::seconds kPatient{20};
+constexpr std::time_t kShapeFresh = 30 * 24 * 3600;
+constexpr size_t kKeptShapes = 400, kKeptBuilds = 60, kMostJson = 24 * 1024 * 1024, kMostPage = 400 * 1024, kMostPicture = 1024 * 1024;
 
 WebReply web_get(const std::string& url, double seconds, size_t most, const CancelToken& cancel) {
     std::map<std::string, std::string> headers;
@@ -130,6 +133,13 @@ MemoryProfile profile_from(const json& saved) {
     return profile;
 }
 
+json weights_json(const BuildWeights& weights) { return {{"chip", weights.chip}, {"host", weights.host}, {"tied", weights.tied}, {"ahead", weights.ahead}, {"layerBits", weights.layer_bits}}; }
+BuildWeights weights_from(const json& saved) {
+    return {saved.at("chip").get<double>(), saved.value("host", 0.0), saved.value("tied", 0.0), saved.value("ahead", 0.0), saved.value("layerBits", 0.0)};
+}
+/// A build's first file by its hash, the same in every repository that has it.
+std::string file_of(const HubBuild& build) { return build.files().front().sha256; }
+
 /// A maker's id as the name of a file: nothing that could leave the folder.
 bool file_safe(const std::string& maker) {
     static const rx::regex shaped(R"(^[\w-][\w.-]{0,95}$)");
@@ -172,25 +182,61 @@ Reader::Reader(fs::path home, WebGet get, RangeRequest header) : home_(std::move
 
 // ---- asking ---------------------------------------------------------------------------------------------------------
 
-std::optional<json> Reader::ask(const std::string& path, Budget& budget, const CancelToken& cancel) {
-    if (!budget.take()) return std::nullopt;
-    const Turn turn(*this, cancel);
-    if (budget.stopped) return std::nullopt;
-    try {
-        const WebReply reply = get_("https://huggingface.co/api/" + replace_all(path, "[]", "%5B%5D"), 45, kMostJson, cancel);
-        if (reply.status == 429) budget.stopped = true;
-        // That something isn't there, or isn't open, is an answer.
-        if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
-        if (reply.status != 200) return std::nullopt;
-        json read = outside_json(reply.body);
-        if (read.is_discarded()) budget.missed = true;
-        return read.is_discarded() ? std::nullopt : std::optional(std::move(read));
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception&) {
-        budget.missed = true;
-        return std::nullopt;
+WebReply Reader::follow(std::string url, double seconds, size_t most, const CancelToken& cancel) {
+    for (int hop = 0; hop < 6; hop++) {
+        if (!own_host(url)) throw Error(kNoAnswer);
+        WebReply reply = get_(url, seconds, most, cancel);
+        if (reply.status < 300 || reply.status >= 400 || reply.location.empty()) return reply;
+        url = reply.location[0] == '/' ? url.substr(0, url.find('/', 8)) + reply.location : reply.location;
     }
+    throw Error(kNoAnswer);
+}
+
+std::optional<std::string> Reader::attempt(const std::string& url, double seconds, size_t most, Budget& budget, const CancelToken& cancel, const std::function<bool(const std::string&)>& good) {
+    using Clock = std::chrono::steady_clock;
+    for (bool second = false;; second = true) {
+        if (budget.stopped()) {
+            budget.miss();
+            return std::nullopt;
+        }
+        if (!budget.take()) return std::nullopt;
+        Clock::time_point began;
+        {
+            const Turn turn(*this, cancel);
+            began = Clock::now();
+            try {
+                WebReply reply = follow(url, seconds, most, cancel);
+                if (reply.status == 200 && (!good || good(reply.body))) return std::move(reply.body);
+                if (reply.status == 429) {
+                    budget.stop();
+                    return std::nullopt;
+                }
+                // That something isn't there, or isn't open, is an answer.
+                if (reply.status == 401 || reply.status == 403 || reply.status == 404 || reply.status == 410) return std::nullopt;
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception&) {
+                check_cancel(cancel);
+            }
+        }
+        if (second || Clock::now() - began > kPatient) {
+            budget.miss();
+            return std::nullopt;
+        }
+        for (const auto until = Clock::now() + again; Clock::now() < until;) {
+            check_cancel(cancel);
+            std::this_thread::sleep_for(std::min<Clock::duration>(std::chrono::milliseconds(50), until - Clock::now()));
+        }
+    }
+}
+
+std::optional<json> Reader::ask(const std::string& path, Budget& budget, const CancelToken& cancel) {
+    json read;
+    const auto text = attempt("https://huggingface.co/api/" + replace_all(path, "[]", "%5B%5D"), 45, kMostJson, budget, cancel, [&](const std::string& body) {
+        read = outside_json(body);
+        return !read.is_discarded();
+    });
+    return text ? std::optional(std::move(read)) : std::nullopt;
 }
 
 std::optional<Reader::Entry> Reader::read_entry(const json& item) {
@@ -246,25 +292,38 @@ std::shared_ptr<const Reader::Entry> Reader::one(const std::string& id, Budget& 
                 check_cancel(cancel);
                 freed_.wait_for(guard, std::chrono::milliseconds(50));
             }
+            if (other->stopped) budget.stop();
+            if (other->missed) budget.miss();
             if (other->entry) return other->entry;
             if (!other->cancelled) return nullptr;
         }
     }
+    // What went wrong is told to everyone who waits for it.
+    Budget own(2);
     const auto finish = [&](std::shared_ptr<const Entry> entry, bool cancelled) {
         {
             std::lock_guard<std::mutex> guard(lock_);
             if (!entry) entries_.erase(key);
             slot->entry = std::move(entry);
             slot->cancelled = cancelled;
+            slot->missed = own.missed();
+            slot->stopped = own.stopped();
             slot->done = true;
         }
         freed_.notify_all();
+        if (own.stopped()) budget.stop();
+        if (own.missed()) budget.miss();
     };
     try {
-        const std::optional<json> read = ask("models/" + id + "?" + kFields + "&expand[]=createdAt&expand[]=childrenModelCount&expand[]=evalResults&expand[]=safetensors&expand[]=cardData", budget, cancel);
+        if (!budget.take()) {
+            own.miss();
+            finish(nullptr, false);
+            return nullptr;
+        }
+        const std::optional<json> read = ask("models/" + id + "?" + kFields + "&expand[]=createdAt&expand[]=childrenModelCount&expand[]=evalResults&expand[]=safetensors&expand[]=cardData", own, cancel);
         std::shared_ptr<const Entry> entry;
         if (read && read->is_object()) {
-            if (auto own = read_entry(*read)) entry = std::make_shared<const Entry>(std::move(*own));
+            if (auto item = read_entry(*read)) entry = std::make_shared<const Entry>(std::move(*item));
         }
         finish(entry, false);
         return entry;
@@ -274,19 +333,7 @@ std::shared_ptr<const Reader::Entry> Reader::one(const std::string& id, Budget& 
     }
 }
 
-std::string Reader::page(const std::string& id, Budget& budget, const CancelToken& cancel) {
-    const Turn turn(*this, cancel);
-    try {
-        const WebReply reply = get_("https://huggingface.co/" + id + "/raw/main/README.md", 30, kMostPage, cancel);
-        if (reply.status != 200 && reply.status != 401 && reply.status != 403 && reply.status != 404) budget.missed = true;
-        return reply.status == 200 ? reply.body : "";
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception&) {
-        budget.missed = true;
-        return "";
-    }
-}
+std::string Reader::page(const std::string& id, Budget& budget, const CancelToken& cancel) { return attempt("https://huggingface.co/" + id + "/raw/main/README.md", 30, kMostPage, budget, cancel).value_or(""); }
 
 // ---- models ---------------------------------------------------------------------------------------------------------
 
@@ -313,8 +360,9 @@ std::vector<std::pair<std::string, double>> Reader::group(const std::vector<Entr
     return groups;
 }
 
-/// Everything Discover shows about a model. Nothing when Hugging Face doesn't have it.
-std::optional<Model> Reader::fill(const std::string& id, double trending, Budget& budget, const CancelToken& cancel) {
+/// Everything Discover shows about a model. Nothing when Hugging Face doesn't have it. One that got no answer is there with
+/// what is known of it (Model::unread).
+std::optional<Model> Reader::fill(const std::string& id, double trending, Budget& whole, const CancelToken& cancel) {
     {
         std::lock_guard<std::mutex> guard(lock_);
         if (const auto known = models_.find(to_lower(id)); known != models_.end()) {
@@ -323,10 +371,23 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
             return model;
         }
     }
-    const std::shared_ptr<const Entry> entry = one(id, budget, cancel);
-    if (!entry) return std::nullopt;
-    const std::vector<Entry> copies = list("limit=20&sort=downloads&filter=gguf&filter=" + encoded("base_model:quantized:" + id) + "&expand[]=downloads&expand[]=gated&expand[]=tags&expand[]=pipeline_tag&expand[]=gguf", budget, cancel);
-    const std::string card = page(id, budget, cancel);
+    Budget about(whole), builds(whole), other(whole);
+    std::shared_ptr<const Entry> entry;
+    std::vector<Entry> copies;
+    std::string card;
+    each(3, 3, [&](size_t i) {
+        if (i == 0) entry = one(id, about, cancel);
+        else if (i == 1) copies = list("limit=20&sort=downloads&filter=gguf&filter=" + encoded("base_model:quantized:" + id) + "&expand[]=downloads&expand[]=gated&expand[]=tags&expand[]=pipeline_tag&expand[]=gguf", builds, cancel);
+        else card = page(id, other, cancel);
+    });
+    if (!entry) {
+        if (!about.missed()) return std::nullopt;
+        Model model;
+        model.id = id;
+        model.trending = trending;
+        model.unread = model.missed = true;
+        return model;
+    }
     std::vector<std::pair<std::string, bool>> made;
     for (const Entry& copy : copies) made.push_back({copy.id, copy.gated});
     std::string from = build_of(id, made);
@@ -338,8 +399,8 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
     }
     std::optional<HubRepository> build;
     if (!from.empty()) {
-        if (declared.is_null()) declared = ask("models/" + from + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", budget, cancel).value_or(json(nullptr));
-        if (const auto info = ask("models/" + from + "?blobs=true", budget, cancel)) {
+        if (declared.is_null()) declared = ask("models/" + from + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", builds, cancel).value_or(json(nullptr));
+        if (const auto info = ask("models/" + from + "?blobs=true", builds, cancel)) {
             try {
                 build = hub_repository(from, *info, declared);
             } catch (const Error&) {
@@ -373,17 +434,22 @@ std::optional<Model> Reader::fill(const std::string& id, double trending, Budget
     model.audio = told.audio;
     model.context = file.context_train > 0 ? file.context_train : told.context_train;
     model.architecture = file.architecture;
+    model.unread = builds.missed() && !build;
+    model.missed = builds.missed() || other.missed();
     model.build = whole_model(std::move(build), model.parameters);
-    if (budget.whole() && (model.build || from.empty())) {
+    if (!model.missed) {
         std::lock_guard<std::mutex> guard(lock_);
         models_[to_lower(model.id)] = model;
     }
     return model;
 }
 
-std::vector<Model> Reader::fill_all(const std::vector<std::pair<std::string, double>>& ids, Budget& budget, const CancelToken& cancel) {
+std::vector<Model> Reader::fill_all(const std::vector<std::pair<std::string, double>>& ids, Budget& budget, const CancelToken& cancel, const std::function<void(const Model&)>& arrived) {
     std::vector<std::optional<Model>> filled(ids.size());
-    each(ids.size(), 6, [&](size_t i) { filled[i] = fill(ids[i].first, ids[i].second, budget, cancel); });
+    each(ids.size(), 6, [&](size_t i) {
+        filled[i] = fill(ids[i].first, ids[i].second, budget, cancel);
+        if (filled[i] && arrived) arrived(*filled[i]);
+    });
     std::vector<Model> models;
     std::set<std::string> seen;
     for (auto& model : filled) {
@@ -409,19 +475,69 @@ std::optional<Day> Reader::saved() {
     }
 }
 
-Day Reader::day(const CancelToken& cancel) {
+Day Reader::kept(Day day) {
+    try {
+        fs::create_directories(home_);
+        write_file_atomic(home_ / kCacheFile, to_json(day).dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+        // Without the file the list is read again next time.
+    }
+    return day;
+}
+
+Day Reader::with(Day day, const std::vector<Model>& newer) {
+    bool better = false;
+    for (const Model& own : newer) {
+        for (Model& model : day.models) {
+            if (to_lower(model.id) != to_lower(own.id) || !model.missed || (own.missed && !(model.unread && !own.unread))) continue;
+            const double trending = model.trending;
+            model = own;
+            model.trending = trending;
+            better = true;
+        }
+    }
+    if (!better) return day;
+    day.makers = makers();
+    return kept(std::move(day));
+}
+
+Day Reader::mend(const Day& day, const CancelToken& cancel) {
+    std::vector<std::pair<std::string, double>> missed;
+    for (const Model& model : day.models) {
+        if (model.missed) missed.push_back({model.id, model.trending});
+    }
+    if (missed.empty()) return day;
+    Budget budget(80);
+    const std::vector<Model> read = fill_all(missed, budget, cancel);
+    read_makers(read, false, budget, cancel);
+    return with(day, read);
+}
+
+Day Reader::day(const CancelToken& cancel, const Arrived& arrived) {
     Budget budget(kDayRequests);
     const std::vector<Entry> found = list(std::string("limit=100&sort=trendingScore&filter=gguf&") + kFields, budget, cancel);
-    if (found.empty()) {
-        if (budget.stopped) throw HubBusy(kBusy);
+    const auto none = [&] {
+        if (budget.stopped()) throw HubBusy(kBusy);
         throw Error(kNoAnswer);
-    }
-    std::vector<std::pair<std::string, double>> groups = group(found, {}, budget, cancel);
+    };
+    if (found.empty()) none();
+    Budget grouping(budget);
+    std::vector<std::pair<std::string, double>> groups = group(found, {}, grouping, cancel);
     std::stable_sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     if (groups.size() > kDayModels) groups.resize(kDayModels);
     Day day;
-    day.models = fill_all(groups, budget, cancel);
-    if (day.models.empty()) throw Error(kNoAnswer);
+    day.facts = Day::kFacts;
+    day.loose = grouping.missed();
+    std::mutex coming;
+    std::vector<Model> here;
+    if (arrived) arrived(here, groups.size());
+    day.models = fill_all(groups, budget, cancel, !arrived ? std::function<void(const Model&)>() : [&](const Model& model) {
+        read_maker(model.maker(), budget, cancel);
+        std::lock_guard<std::mutex> guard(coming);
+        here.insert(std::upper_bound(here.begin(), here.end(), model, [](const Model& a, const Model& b) { return a.trending > b.trending; }), model);
+        arrived(here, groups.size());
+    });
+    if (std::all_of(day.models.begin(), day.models.end(), [](const Model& model) { return model.unread; })) none();
     // Only benchmarks two models share can be the day's coding score, so only their pages are read.
     std::map<std::string, int> shared;
     for (const Model& model : day.models) {
@@ -454,23 +570,10 @@ Day Reader::day(const CancelToken& cancel) {
         const std::string name = text_of(object_of(page_of(day.coding_key.substr(0, day.coding_key.find('|'))), "cardData"), "pretty_name");
         if (utf8_length(name) < 40) day.coding_name = name;
     }
-    std::set<std::string> names;
-    for (const Model& model : day.models) {
-        for (const std::string& name : {model.maker(), model.build_maker()}) {
-            if (!name.empty()) names.insert(name);
-        }
-    }
-    const std::vector<std::string> wanted(names.begin(), names.end());
-    each(wanted.size(), 6, [&](size_t i) { read_maker(wanted[i], budget, cancel); });
+    read_makers(day.models, true, budget, cancel);
     day.makers = makers();
     day.at = std::time(nullptr);
-    try {
-        fs::create_directories(home_);
-        write_file_atomic(home_ / kCacheFile, to_json(day).dump(-1, ' ', false, json::error_handler_t::replace));
-    } catch (const std::exception&) {
-        // Without the file the list is read again next time.
-    }
-    return day;
+    return kept(std::move(day));
 }
 
 // ---- search and one model -------------------------------------------------------------------------------------------
@@ -491,7 +594,7 @@ std::vector<Reader::Kept> Reader::kept_searches() const {
     if (!fs::exists(home_ / kSearchFile, problem)) return kept;
     try {
         for (const json& one : json::parse(read_file(home_ / kSearchFile))) {
-            if (auto answer = day_from(one.at("answer"))) kept.push_back({one.at("asked").get<std::string>(), std::move(*answer)});
+            if (auto answer = day_from(one.at("answer")); answer && answer->facts == Day::kFacts) kept.push_back({one.at("asked").get<std::string>(), std::move(*answer)});
         }
     } catch (const std::exception&) {
         kept.clear();
@@ -502,6 +605,7 @@ std::vector<Reader::Kept> Reader::kept_searches() const {
 void Reader::keep_search(const std::string& asked, const std::vector<Model>& models) {
     Day answer;
     answer.at = std::time(nullptr);
+    answer.facts = Day::kFacts;
     answer.models = models;
     for (const Model& own : models) {
         for (const std::string& name : {own.maker(), own.build_maker()}) {
@@ -560,17 +664,25 @@ std::vector<Model> Reader::ask_hub(const Ask& ask_for, const Day* day, const std
     const auto keep_whole = [&](const std::vector<Model>& all, size_t wanted) {
         {
             std::lock_guard<std::mutex> guard(lock_);
-            if (all.size() < wanted || !budget.whole() || !std::all_of(all.begin(), all.end(), [&](const Model& own) { return models_.count(to_lower(own.id)) > 0; })) return;
+            if (all.size() < wanted || budget.missed() || !std::all_of(all.begin(), all.end(), [&](const Model& own) { return models_.count(to_lower(own.id)) > 0; })) return;
         }
         keep_search(asked, all);
     };
+    // "There is none" is only said of an answer.
+    const auto answered = [&] {
+        if (budget.stopped()) throw HubBusy(kBusy);
+        if (budget.missed()) throw Error(kNoAnswer);
+    };
     if (!ask_for.repository.empty()) {
-        std::optional<Model> exact = model(ask_for.repository, budget, cancel);
-        if (!exact) return {};
-        keep_whole({*exact}, 1);
-        return {std::move(*exact)};
+        if (std::optional<Model> exact = model(ask_for.repository, budget, cancel)) {
+            keep_whole({*exact}, 1);
+            return {std::move(*exact)};
+        }
+        answered();
     }
-    const std::string& name = ask_for.name;
+    // An OWNER/NAME that isn't there may be the start of one that is: Hugging Face finds those by the same words.
+    const std::string& name = ask_for.repository.empty() ? ask_for.name : ask_for.repository;
+    const std::string words = ask_for.repository.empty() ? name : name.substr(name.find('/') + 1);
     const std::string query = std::string("&") + kFields + (name.empty() ? "" : "&search=" + encoded(name));
     std::vector<Entry> found;
     const bool named_or_maker = !name.empty() || !ask_for.maker.empty();
@@ -596,25 +708,21 @@ std::vector<Model> Reader::ask_hub(const Ask& ask_for, const Day* day, const std
         const std::string size = ask_for.under_gb ? "&num_parameters=" + encoded("max:" + std::to_string(std::max(1, static_cast<int>(std::ceil(*ask_for.under_gb * 2)))) + "B") : "";
         found = list("limit=60&sort=trendingScore&filter=gguf" + kind + size + query, budget, cancel);
     }
-    if (found.empty() && (named_or_maker || !day)) {
-        if (!budget.stopped && !ask("models?limit=1", budget, cancel) && !budget.stopped) throw Error(kNoAnswer);
-        if (budget.stopped) throw HubBusy(kBusy);
-    }
+    if (found.empty()) answered();
     std::vector<Model> models;
     if (day) {
         if (!named_or_maker) models = day->models;
         std::lock_guard<std::mutex> guard(lock_);
-        for (const Model& own : day->models) models_.try_emplace(to_lower(own.id), own);
+        for (const Model& own : day->models) {
+            if (day->facts == Day::kFacts && !own.missed) models_.try_emplace(to_lower(own.id), own);
+        }
     }
     // The search's own order holds: a group stands where its first repository does.
-    std::vector<std::pair<std::string, double>> groups = group(found, split(name, ' ', false), budget, cancel);
+    std::vector<std::pair<std::string, double>> groups = group(found, split(words, ' ', false), budget, cancel);
     std::erase_if(groups, [&](const auto& item) { return std::any_of(models.begin(), models.end(), [&](const Model& own) { return to_lower(own.id) == to_lower(item.first); }); });
     if (groups.size() > (named_or_maker ? 14U : 8U)) groups.resize(named_or_maker ? 14 : 8);
     std::vector<Model> filled = fill_all(groups, budget, cancel);
-    std::set<std::string> names;
-    for (const Model& own : filled) names.insert(own.maker());
-    const std::vector<std::string> wanted(names.begin(), names.end());
-    each(wanted.size(), 6, [&](size_t i) { read_maker(wanted[i], budget, cancel); });
+    read_makers(filled, false, budget, cancel);
     if (!found.empty()) keep_whole(filled, groups.size());
     std::move(filled.begin(), filled.end(), std::back_inserter(models));
     return models;
@@ -622,14 +730,15 @@ std::vector<Model> Reader::ask_hub(const Ask& ask_for, const Day* day, const std
 
 std::optional<Model> Reader::model(const std::string& id, const CancelToken& cancel) {
     Budget budget(30);
-    return model(id, budget, cancel);
+    std::optional<Model> found = model(id, budget, cancel);
+    if (!found && budget.stopped()) throw HubBusy(kBusy);
+    if (!found && budget.missed()) throw Error(kNoAnswer);
+    return found;
 }
 std::optional<Model> Reader::model(const std::string& id, Budget& budget, const CancelToken& cancel) {
     std::shared_ptr<const Entry> entry = one(id, budget, cancel);
-    if (!entry) {
-        if (budget.stopped) throw HubBusy(kBusy);
-        return std::nullopt;
-    }
+    if (!entry) return std::nullopt;
+    const std::shared_ptr<const Entry> asked = entry;
     // Only from a build to what it is a build of: a fine-tune that was asked for stays itself.
     for (int step = 0; step < 6 && entry->made && entry->made->relation == "quantized" && entry->made->models.size() == 1 && to_lower(entry->made->models.front()) != to_lower(entry->id); step++) {
         const auto above = one(entry->made->models.front(), budget, cancel);
@@ -638,18 +747,41 @@ std::optional<Model> Reader::model(const std::string& id, Budget& budget, const 
     }
     std::optional<Model> found = fill(entry->id, 0, budget, cancel);
     if (found) {
-        read_maker(found->maker(), budget, cancel);
-        read_maker(found->build_maker(), budget, cancel);
+        // A repository of builds that was asked for shows its own, not those most people get.
+        const bool gguf = std::any_of(asked->tags.begin(), asked->tags.end(), [](const std::string& tag) { return to_lower(tag) == "gguf"; });
+        if (!found->unread && gguf && to_lower(asked->id) != to_lower(entry->id) && to_lower(asked->id) != to_lower(found->build ? found->build->id : "")) {
+            Budget files(budget);
+            std::optional<HubRepository> own = build(asked->id, files, cancel);
+            if (own && !runnable(own).empty()) {
+                found->build = whole_model(std::move(*own), found->parameters);
+            } else if (!own && files.missed()) {
+                found->build.reset();
+                found->unread = found->missed = true;
+            }
+            // What it has can't be used, or isn't there: the model's own builds stay.
+        }
+        read_makers({*found}, true, budget, cancel);
     }
     return found;
 }
 
 HubRepository Reader::build(const std::string& id, const CancelToken& cancel) {
     Budget budget(2);
+    std::optional<HubRepository> found = build(id, budget, cancel);
+    if (!found && budget.stopped()) throw HubBusy(kBusy);
+    if (!found) throw Error("Its files couldn’t be read.");
+    return std::move(*found);
+}
+std::optional<HubRepository> Reader::build(const std::string& id, Budget& budget, const CancelToken& cancel) {
     const std::optional<json> info = repository_name(id) ? ask("models/" + id + "?blobs=true", budget, cancel) : std::nullopt;
-    if (budget.stopped) throw HubBusy(kBusy);
-    if (!info) throw Error("Its files couldn’t be read.");
-    return hub_repository(id, *info, ask("models/" + id + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", budget, cancel).value_or(json(nullptr)));
+    if (!info) return std::nullopt;
+    const json declared = ask("models/" + id + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", budget, cancel).value_or(json(nullptr));
+    try {
+        return hub_repository(id, *info, declared);
+    } catch (const std::exception&) {
+        // It names no commit: there is nothing to download.
+        return std::nullopt;
+    }
 }
 
 std::vector<Reader::Made> Reader::made_from(const std::string& id, const std::string& kind, const CancelToken& cancel) {
@@ -658,10 +790,24 @@ std::vector<Reader::Made> Reader::made_from(const std::string& id, const std::st
     if (!repository_name(id)) return made;
     for (const Entry& entry : list("limit=60&sort=downloads&expand[]=downloads&expand[]=tags&filter=" + encoded("base_model:" + kind + ":" + id), budget, cancel))
         made.push_back({entry.id, entry.downloads, std::find(entry.tags.begin(), entry.tags.end(), "gguf") != entry.tags.end()});
+    if (budget.stopped()) throw HubBusy(kBusy);
+    if (budget.missed()) throw Error(kNoAnswer);
     return made;
 }
 
 // ---- what models need -----------------------------------------------------------------------------------------------
+
+std::optional<FitEngine> FitEngine::of(const std::string& server, const MemoryReading& reading) {
+    if (server.empty() || !reading.usable() || reading.engine == MemoryReading::Engine::Unasked) return std::nullopt;
+    if (!reading.gpu) return FitEngine{server, "", true};
+    const std::string device = reading.devices.substr(0, reading.devices.find(','));
+    return device.empty() ? std::nullopt : std::optional(FitEngine{server, device, false});
+}
+
+void Reader::use(std::optional<FitEngine> engine) {
+    std::lock_guard<std::mutex> guard(lock_);
+    engine_ = std::move(engine);
+}
 
 /// With the lock held.
 void Reader::read_shapes() {
@@ -670,14 +816,42 @@ void Reader::read_shapes() {
     if (!fs::exists(home_ / kShapesFile, problem)) return;
     try {
         for (const json& saved : json::parse(read_file(home_ / kShapesFile))) {
-            const json& profile = saved.at("profile");
-            // One kept before its experts were counted is read again.
-            if (profile.contains("tensors") && !profile["tensors"].contains("experts")) continue;
-            Shape shape{saved.value("bytes", 0.0), profile_from(profile)};
-            if (shape.bytes > 0) shapes_.push_back({saved.value("shape", ""), std::move(shape)});
+            // One kept by an earlier version is read again: it says less.
+            if (!saved.contains("at")) continue;
+            Shape shape{saved.value("bytes", 0.0), profile_from(saved.at("profile")), saved["at"].get<std::time_t>(), {}, {}, {}};
+            if (saved.contains("place")) {
+                const json& place = saved["place"];
+                shape.place = gguf::Place{place.at("start").get<int64_t>(), place.at("end").get<int64_t>(), place.at("first").get<std::string>(), place.at("alignment").get<int64_t>()};
+            }
+            if (saved.contains("own")) shape.own = weights_from(saved["own"]);
+            for (const auto& [file, weights] : saved.at("builds").items()) shape.builds[file] = weights_from(weights);
+            if (shape.bytes > 0) shapes_[saved.at("shape").get<std::string>()] = std::move(shape);
         }
     } catch (const std::exception&) {
         // They are read again from the files' headers.
+    }
+}
+
+void Reader::keep_shapes() {
+    std::lock_guard<std::mutex> guard(lock_);
+    std::vector<const std::pair<const std::string, Shape>*> newest;
+    for (const auto& item : shapes_) newest.push_back(&item);
+    std::stable_sort(newest.begin(), newest.end(), [](const auto* a, const auto* b) { return a->second.at > b->second.at; });
+    if (newest.size() > kKeptShapes) newest.resize(kKeptShapes);
+    json saved = json::array();
+    for (const auto* item : newest) {
+        const Shape& shape = item->second;
+        json one = {{"shape", item->first}, {"bytes", shape.bytes}, {"profile", profile_json(shape.profile)}, {"at", shape.at}, {"builds", json::object()}};
+        if (shape.place) one["place"] = {{"start", shape.place->start}, {"end", shape.place->end}, {"first", shape.place->first}, {"alignment", shape.place->alignment}};
+        if (shape.own) one["own"] = weights_json(*shape.own);
+        for (const auto& [file, weights] : shape.builds) one["builds"][file] = weights_json(weights);
+        saved.push_back(std::move(one));
+    }
+    try {
+        fs::create_directories(home_);
+        write_file_atomic(home_ / kShapesFile, saved.dump(-1, ' ', false, json::error_handler_t::replace));
+    } catch (const std::exception&) {
+        // Without the file the headers are read again next time.
     }
 }
 
@@ -685,66 +859,237 @@ std::optional<MemoryProfile> Reader::known(const Model& model, const HubBuild& b
     const std::string key = shape_of(model);
     if (key.empty() || !model.build) return std::nullopt;
     Shape shape;
+    std::optional<FitEngine> engine;
     {
         std::lock_guard<std::mutex> guard(lock_);
         read_shapes();
-        const auto found = std::find_if(shapes_.begin(), shapes_.end(), [&](const auto& item) { return item.first == key; });
+        const auto found = shapes_.find(key);
         if (found == shapes_.end()) return std::nullopt;
         shape = found->second;
+        engine = engine_;
     }
-    return hub::scaled(std::move(shape.profile), shape.bytes, build, model.build->projector());
+    MemoryProfile profile = hub::scaled(shape.profile, shape.bytes, build, model.build->projector());
+    // What the first build weighs, and this one: by its own list of tensors, else by the size of its file.
+    BuildWeights from, own;
+    if (shape.own) from = *shape.own;
+    else from.chip = shape.bytes;
+    if (const auto weights = shape.builds.find(file_of(build)); weights != shape.builds.end()) {
+        profile = weights->second.on(std::move(profile));
+        own = weights->second;
+    } else if (shape.own && profile.tensors) {
+        own.chip = profile.tensors->chip();
+        own.host = profile.tensors->host;
+        own.tied = profile.tensors->has_output ? 0 : profile.tensors->embedding;
+    } else {
+        own = from;
+        own.chip += static_cast<double>(build.bytes) - shape.bytes;
+    }
+    constexpr double kMiB = 1048576.0;
+    if (const auto figures = engine ? needs::of(needs::hub_key(key, shape.bytes, engine->devices), home_) : nullptr)
+        profile.exact = std::make_shared<const needs::Table>(figures->moved((own.chip - from.chip) / kMiB, (own.host - from.host) / kMiB, (own.tied - from.tied) / kMiB));
+    return profile;
 }
 
-void Reader::learn(const std::vector<Model>& wanted, size_t most, const std::function<void()>& changed, const CancelToken& cancel) {
-    std::vector<const Model*> unknown;
+bool Reader::checking(const Model& model) {
+    const std::string key = model.build ? shape_of(model) : "";
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> guard(lock_);
+    read_shapes();
+    return !shapes_.count(key) && checking_.count(key);
+}
+
+bool Reader::wanting(const std::string& key) {
+    std::optional<FitEngine> engine;
+    double bytes = 0;
     {
         std::lock_guard<std::mutex> guard(lock_);
         read_shapes();
-        std::set<std::string> seen;
-        for (const auto& [key, shape] : shapes_) seen.insert(key);
-        for (const Model& model : wanted) {
-            const std::string key = shape_of(model);
-            if (unknown.size() < most && model.build && !model.build->gated && !key.empty() && seen.insert(key).second) unknown.push_back(&model);
+        const auto found = shapes_.find(key);
+        if (found == shapes_.end()) return true;
+        if (refused_.count(key)) return false;
+        if (std::time(nullptr) - found->second.at > kShapeFresh) return true;
+        bytes = found->second.bytes;
+        engine = engine_;
+    }
+    return engine && !needs::tool(engine->server).empty() && !needs::of(needs::hub_key(key, bytes, engine->devices), home_);
+}
+
+bool Reader::read_header(const Model& model, const CancelToken& cancel) {
+    const std::string key = shape_of(model);
+    {
+        std::unique_lock<std::mutex> guard(lock_);
+        // Someone else is reading it: theirs is enough. When that one was cancelled, it is this one's turn.
+        while (!learning_.insert(key).second) {
+            while (learning_.count(key)) {
+                check_cancel(cancel);
+                freed_.wait_for(guard, std::chrono::milliseconds(50));
+            }
+            guard.unlock();
+            const bool enough = !wanting(key);
+            guard.lock();
+            if (enough) return false;
         }
     }
-    if (unknown.empty()) return;
+    const auto finish = [&] {
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            learning_.erase(key);
+        }
+        freed_.notify_all();
+    };
+    try {
+        const bool more = read_header(key, model, cancel);
+        finish();
+        return more;
+    } catch (...) {
+        finish();
+        throw;
+    }
+}
+
+bool Reader::read_header(const std::string& key, const Model& model, const CancelToken& cancel) {
+    const HubBuild smallest = runnable(model.build).front();
+    std::optional<FitEngine> engine;
+    bool before = false;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        engine = engine_;
+        before = shapes_.count(key) > 0;
+    }
+    if (engine && needs::tool(engine->server).empty()) engine.reset();
+    const std::unique_ptr<FitCheck> copies = engine ? FitCheck::open(home_) : nullptr;
+    hub::Header header = hub::read(*model.build, smallest, cancel, downloads::Source(), header_, copies.get());
+    // The weights are told apart also for a model whose context Mason can't work out from its header: the engine can.
+    Shape shape{header.bytes, header.profile, std::time(nullptr), header.place, BuildWeights::of(header.tensors, header.profile), {}};
+    const auto keep = [&] {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (const auto older = shapes_.find(key); older != shapes_.end()) shape.builds = older->second.builds;
+        if (const std::string file = file_of(smallest); shape.own && !file.empty()) shape.builds[file] = *shape.own;
+        shapes_[key] = std::move(shape);
+    };
+    if (engine && header.copied && copies) {
+        const std::string name = needs::hub_key(key, header.bytes, engine->devices);
+        if (before) needs::forget(name, home_);
+        try {
+            needs::measure_as(name, copies->model(), engine->server, engine->devices, engine->cpu, needs::few_sizes(header.profile), cancel, home_);
+        } catch (const Cancelled&) {
+            // The header stays known also when nobody waits for the engine's answer.
+            keep();
+            throw;
+        }
+        if (needs::of(name, home_)) engine.reset();
+    }
+    keep();
+    if (engine) {
+        std::lock_guard<std::mutex> guard(lock_);
+        refused_.insert(key);
+    }
+    return true;
+}
+
+void Reader::learn(const std::vector<Model>& wanted, size_t most, const std::function<void()>& changed, const CancelToken& cancel, const std::function<std::vector<HubBuild>(const Model&)>& builds,
+                   std::optional<std::chrono::milliseconds> longest) {
+    const auto began = std::chrono::steady_clock::now();
+    std::vector<const Model*> all, unknown;
+    std::set<std::string> seen;
+    for (const Model& model : wanted) {
+        const std::string key = shape_of(model);
+        if (!model.build || model.build->gated || key.empty() || runnable(model.build).empty()) continue;
+        all.push_back(&model);
+        if (unknown.size() < most && seen.insert(key).second && wanting(key)) unknown.push_back(&model);
+    }
+    if (!unknown.empty()) {
+        std::lock_guard<std::mutex> guard(lock_);
+        for (const Model* model : unknown) checking_[shape_of(*model)]++;
+    }
+    const auto tell = [&] {
+        if (changed) changed();
+    };
+    if (!unknown.empty()) tell();
+    std::vector<std::atomic<bool>> done(unknown.size());
+    const auto finished = [&](size_t i) {
+        if (done[i].exchange(true)) return;
+        std::lock_guard<std::mutex> guard(lock_);
+        const auto own = checking_.find(shape_of(*unknown[i]));
+        if (own != checking_.end() && --own->second <= 0) checking_.erase(own);
+    };
     std::atomic<bool> learned = false;
     std::exception_ptr stopped;
     try {
         each(unknown.size(), 3, [&](size_t i) {
-            const Model& model = *unknown[i];
-            const std::vector<HubBuild> builds = runnable(model.build);
-            if (builds.empty()) return;
-            try {
-                hub::Header header = hub::read(*model.build, builds.front(), cancel, downloads::Source(), header_);
+            check_cancel(cancel);
+            if (!longest || std::chrono::steady_clock::now() - began < *longest) {
+                try {
+                    if (read_header(*unknown[i], cancel)) learned = true;
+                } catch (const Cancelled&) {
+                    learned = true;
+                    throw;
+                } catch (const std::exception&) {
+                    // This one keeps the estimate from its size.
+                }
+            }
+            finished(i);
+            tell();
+        });
+        if (builds) each(all.size(), 3, [&](size_t i) {
+            const Model& model = *all[i];
+            const std::string key = shape_of(model);
+            // A build's own weights can make another one the best, which is then read too.
+            for (int round = 0; round < 3; round++) {
+                const std::vector<HubBuild> named = builds(model);
+                std::vector<HubBuild> unread;
+                gguf::Place place;
+                MemoryProfile profile;
                 {
                     std::lock_guard<std::mutex> guard(lock_);
-                    shapes_.push_back({shape_of(model), Shape{header.bytes, std::move(header.profile)}});
+                    const auto shape = shapes_.find(key);
+                    if (shape == shapes_.end() || !shape->second.place || !shape->second.own) return;
+                    place = *shape->second.place;
+                    profile = shape->second.profile;
+                    for (const HubBuild& build : named) {
+                        if (const std::string file = file_of(build); !file.empty() && !shape->second.builds.count(file) && !refused_.count(file)) unread.push_back(build);
+                    }
                 }
-                learned = true;
-                if (changed) changed();
-            } catch (const Cancelled&) {
-                throw;
-            } catch (const std::exception&) {
-                // This one keeps the estimate from its size.
+                if (unread.empty()) return;
+                for (size_t from = 0; from < unread.size(); from += 4) {
+                    // Three at a time whether it is one model or the day's list.
+                    each(std::min<size_t>(4, unread.size() - from), all.size() == 1 ? 3 : 1, [&](size_t j) {
+                        const HubBuild& build = unread[from + j];
+                        const std::string file = file_of(build);
+                        std::optional<BuildWeights> weights;
+                        try {
+                            weights = BuildWeights::of(hub::tensors_of(*model.build, build, place, cancel, downloads::Source(), header_), profile);
+                        } catch (const Cancelled&) {
+                            throw;
+                        } catch (const NotServed&) {
+                            // It isn't there: that is an answer.
+                        } catch (const std::exception&) {
+                            return;
+                        }
+                        std::lock_guard<std::mutex> guard(lock_);
+                        const auto shape = shapes_.find(key);
+                        if (!weights || shape == shapes_.end()) {
+                            refused_.insert(file);
+                            return;
+                        }
+                        if (shape->second.builds.size() >= kKeptBuilds) shape->second.builds.clear();
+                        shape->second.builds[file] = *weights;
+                        learned = true;
+                    });
+                    tell();
+                }
             }
         });
     } catch (...) {
         stopped = std::current_exception();
     }
-    if (learned) {
-        json saved = json::array();
-        {
-            std::lock_guard<std::mutex> guard(lock_);
-            for (size_t i = shapes_.size() > kKeptShapes ? shapes_.size() - kKeptShapes : 0; i < shapes_.size(); i++) saved.push_back({{"shape", shapes_[i].first}, {"bytes", shapes_[i].second.bytes}, {"profile", profile_json(shapes_[i].second.profile)}});
-        }
-        try {
-            fs::create_directories(home_);
-            write_file_atomic(home_ / kShapesFile, saved.dump(-1, ' ', false, json::error_handler_t::replace));
-        } catch (const std::exception&) {
-        }
+    for (size_t i = 0; i < unknown.size(); i++) finished(i);
+    // What was read stays known also when the rest is no longer waited for.
+    if (learned) keep_shapes();
+    if (stopped) {
+        tell();
+        std::rethrow_exception(stopped);
     }
-    if (stopped) std::rethrow_exception(stopped);
 }
 
 // ---- makers ---------------------------------------------------------------------------------------------------------
@@ -770,6 +1115,17 @@ void Reader::read_maker(const std::string& id, Budget& budget, const CancelToken
     makers_[to_lower(id)] = {name.empty() || utf8_length(name) >= 60 ? id : rx::regex_replace(name, firm, ""), text_of(*about, "avatarUrl")};
 }
 
+void Reader::read_makers(const std::vector<Model>& models, bool builds, Budget& budget, const CancelToken& cancel) {
+    std::set<std::string> names;
+    for (const Model& model : models) {
+        names.insert(model.maker());
+        if (builds) names.insert(model.build_maker());
+    }
+    names.erase("");
+    const std::vector<std::string> wanted(names.begin(), names.end());
+    each(wanted.size(), 6, [&](size_t i) { read_maker(wanted[i], budget, cancel); });
+}
+
 std::string Reader::kept_picture(const std::string& maker) const {
     if (!file_safe(maker)) return "";
     const fs::path file = home_ / kPictureFolder / (to_lower(maker) + ".img");
@@ -785,24 +1141,16 @@ std::string Reader::picture(const std::string& maker, const CancelToken& cancel)
     std::error_code problem;
     if (!here.empty() && fs::file_time_type::clock::now() - fs::last_write_time(file, problem) < std::chrono::hours(24 * 30)) return here;
     try {
-        std::string url = about->picture;
-        for (int hop = 0; hop < 6; hop++) {
+        WebReply reply;
+        {
             // Pictures come only from Hugging Face's own hosts, also after a redirect.
-            if (!own_host(url)) return here;
-            WebReply reply;
-            {
-                const Turn turn(*this, cancel);
-                reply = get_(url, 30, kMostPicture, cancel);
-            }
-            if (reply.status >= 300 && reply.status < 400 && !reply.location.empty()) {
-                url = reply.location[0] == '/' ? url.substr(0, url.find('/', 8)) + reply.location : reply.location;
-                continue;
-            }
-            if (reply.status != 200 || !starts_with(to_lower(reply.type), "image/") || reply.body.empty()) return here;
-            fs::create_directories(file.parent_path());
-            write_file_atomic(file, reply.body);
-            return file.string();
+            const Turn turn(*this, cancel);
+            reply = follow(about->picture, 30, kMostPicture, cancel);
         }
+        if (reply.status != 200 || !starts_with(to_lower(reply.type), "image/") || reply.body.empty()) return here;
+        fs::create_directories(file.parent_path());
+        write_file_atomic(file, reply.body);
+        return file.string();
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception&) {

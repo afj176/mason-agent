@@ -41,6 +41,12 @@ public struct DiscoverModel: Codable, Equatable, Identifiable {
     public var architecture = ""
     /// The repository its builds come from (section 3); nil when there is no GGUF of it.
     public var build: HubRepository?
+    // Kept only when they are so: a list from an earlier Mason, which has neither, can still be shown.
+    private var isUnread: Bool?, isMissed: Bool?
+    /// Its builds couldn't be read, which is not the same as having none (docs/design/model-pages.md, section 2).
+    public var unread: Bool { get { isUnread == true } set { isUnread = newValue ? true : nil } }
+    /// Something of it couldn't be read. It is asked for again the next time.
+    public var missed: Bool { get { isMissed == true } set { isMissed = newValue ? true : nil } }
     public init(_ id: String) { self.id = id }
 
     public var maker: String { Discover.owner(id) }
@@ -67,8 +73,29 @@ public struct DiscoverDay: Codable, Equatable {
     public var makers: [String: DiscoverMaker]
     public var codingKey: String
     public var codingName: String
-    public init(at: Date, models: [DiscoverModel], makers: [String: DiscoverMaker] = [:], codingKey: String = "", codingName: String = "") {
-        self.at = at; self.models = models; self.makers = makers; self.codingKey = codingKey; self.codingName = codingName
+    /// What it was read with: a list kept by an earlier version is read again, since that one took "couldn't read" for
+    /// "there is none".
+    public var facts: Int
+    public static let currentFacts = 1
+    /// What belongs together couldn't all be read, so the whole list is read again after an hour.
+    public var loose: Bool
+    public init(at: Date, models: [DiscoverModel], makers: [String: DiscoverMaker] = [:], codingKey: String = "", codingName: String = "", facts: Int = DiscoverDay.currentFacts, loose: Bool = false) {
+        self.at = at; self.models = models; self.makers = makers; self.codingKey = codingKey; self.codingName = codingName; self.facts = facts; self.loose = loose
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = try c.decode(Date.self, forKey: .at)
+        models = try c.decode([DiscoverModel].self, forKey: .models)
+        makers = try c.decode([String: DiscoverMaker].self, forKey: .makers)
+        codingKey = try c.decode(String.self, forKey: .codingKey)
+        codingName = try c.decode(String.self, forKey: .codingName)
+        facts = try c.decodeIfPresent(Int.self, forKey: .facts) ?? 0
+        loose = try c.decodeIfPresent(Bool.self, forKey: .loose) ?? false
+    }
+    /// It is time to read a new one.
+    public func old(_ now: Date) -> Bool {
+        let age = now.timeIntervalSince(at)
+        return facts != DiscoverDay.currentFacts || age < 0 || age > (loose ? 3600 : DiscoverReader.fresh)
     }
 }
 
@@ -102,14 +129,14 @@ public enum DiscoverOrder: String, CaseIterable, Identifiable {
 
 /// Where a model sits. A Mac's memory is shared (model-fit.md, section 5): a model is wholly in it or it is too big, so
 /// there is no "part in system memory" here.
-public enum DiscoverPlace: Equatable { case graphics, tooBig, noBuild, needsAccess, needsEngine }
+public enum DiscoverPlace: Equatable { case graphics, tooBig, noBuild, needsAccess, needsEngine, unread }
 
 /// How a model sits on this Mac now. `room` is the context it is shown at.
 public struct DiscoverFit: Equatable {
     public static let inUse = "In use", onThisComputer = "On this computer"
     public var place: DiscoverPlace
     public var build: HubBuild?
-    /// What the build downloads.
+    /// The size shown: what the build downloads; for one that is here, what is on the disk.
     public var bytes: Int64 = 0
     public var room: Int?
     public var needGiB = 0.0
@@ -119,6 +146,8 @@ public struct DiscoverFit: Equatable {
     public var tight = false
     /// An Intel Mac: the model runs on the processor.
     public var processor = false
+    /// What it needs is still being worked out, so nothing is said about it yet.
+    public var checking = false
     public init(_ place: DiscoverPlace, build: HubBuild? = nil, bytes: Int64 = 0, room: Int? = nil, needGiB: Double = 0) {
         self.place = place; self.build = build; self.bytes = bytes; self.room = room; self.needGiB = needGiB
     }
@@ -126,23 +155,37 @@ public struct DiscoverFit: Equatable {
     public var enough: Bool { wholly && (room ?? 0) >= ContextSizes.codingFloor() }
     public var text: String {
         if !here.isEmpty { return here + (here == DiscoverFit.inUse ? room.map { ", " + ContextSizes.label($0) + " context" } ?? "" : "") }
+        if checking { return DiscoverWords.checking }
         switch place {
         case .graphics: return ContextSizes.label(room ?? 0) + " context"
         case .tooBig: return "Too big, needs \(Int(bounded: needGiB.rounded())) GB"
         case .needsAccess: return "Needs access"
         case .needsEngine: return "Needs a newer llama.cpp"
         case .noBuild: return "No build to run yet"
+        case .unread: return "Couldn’t read its builds"
         }
     }
     public var tone: CardTone {
         if !here.isEmpty { return .good }
+        if checking { return .plain }
         switch place {
         case .graphics: return .good
         case .tooBig: return .bad
         case .needsAccess, .needsEngine: return .caution
-        case .noBuild: return .plain
+        case .noBuild, .unread: return .plain
         }
     }
+    /// In the room of a row: "256K context", "Too big". What is here is said beside it.
+    public var word: (text: String, tone: CardTone) {
+        if checking { return ("Checking…", .plain) }
+        switch place {
+        case .graphics: return (ContextSizes.label(room ?? 0) + " context", .plain)
+        case .tooBig: return ("Too big", .bad)
+        case .noBuild, .needsAccess, .needsEngine, .unread: return (text, tone)
+        }
+    }
+    /// Another answer than `other`: another build, another context, or it fits instead of not.
+    public func differs(_ other: DiscoverFit) -> Bool { place != other.place || room != other.room || build?.file != other.build?.file }
 }
 
 /// A model with how it sits here, and what it misses of what was asked.
@@ -204,7 +247,7 @@ public enum Discover {
     // MARK: names (section 2)
 
     static func repo(_ id: String) -> String { id.firstIndex(of: "/").map { String(id[id.index(after: $0)...]) } ?? id }
-    static func owner(_ id: String) -> String { id.firstIndex(of: "/").map { String(id[..<$0]) } ?? "" }
+    public static func owner(_ id: String) -> String { id.firstIndex(of: "/").map { String(id[..<$0]) } ?? "" }
     private static func same(_ a: String, _ b: String) -> Bool { a.caseInsensitiveCompare(b) == .orderedSame }
 
     /// "Qwen/Qwen4-35B-A3B" is "Qwen4 35B".
@@ -288,7 +331,7 @@ public enum Discover {
 
     /// A small model that only makes another one faster: a speed helper, never a model of its own.
     public static func helper(_ id: String, tags: [String]) -> Bool {
-        tags.contains { same($0, "draft-model") } || repo(id).split { "-_.".contains($0) }.contains { DiscoverRx.has(String($0), #"^(draft|drafter|speculator|eagle\d?|dflash\d?)$"#) }
+        tags.contains { same($0, "draft-model") } || repo(id).split { "-_.".contains($0) }.contains { DiscoverRx.has(String($0), #"^(draft|drafter|speculator|eagle\d?|dflash\d?|dspark\d?)$"#) }
     }
 
     // MARK: builds (section 3)
@@ -312,15 +355,31 @@ public enum Discover {
     private static func file(_ build: HubBuild) -> String { (build.file as NSString).lastPathComponent }
     private static func fullPrecision(_ build: HubBuild) -> Bool { DiscoverRx.has(file(build), "(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])") }
 
+    public static let bestFit = "Best fit", bestNow = "Best fit now", bestAlone = "Best alone"
+    /// A build with its place among the others; the label is empty for one that is listed because it was picked, is here or
+    /// all of them are shown.
     public struct Step: Equatable, Identifiable {
         public var label: String
         public var build: HubBuild
         public var id: String { build.file }
     }
-    /// Up to five builds from smallest to sharpest around the one that is chosen as best.
-    public static func ladder(_ builds: [HubBuild], best: HubBuild, fits: Bool) -> [Step] {
-        let sorted = builds.sorted { ($0.bytes, $0.file) < ($1.bytes, $1.file) }, chosen = Step(label: fits ? "Best fit" : "Closest fit", build: best)
+    /// Up to five builds from smallest to sharpest around the one that is chosen as best. With `alone`, another one that is
+    /// best with nothing else open, that takes the place of its neighbour.
+    public static func ladder(_ builds: [HubBuild], best: HubBuild, fits: Bool, alone: HubBuild? = nil) -> [Step] {
+        let sorted = builds.sorted { ($0.bytes, $0.file) < ($1.bytes, $1.file) }, chosen = Step(label: fits ? bestFit : "Closest fit", build: best)
         guard let at = sorted.firstIndex(where: { $0.file == best.file }) else { return [chosen] }
+        if let alone, alone.file != best.file, let other = sorted.firstIndex(where: { $0.file == alone.file }) {
+            var around = [Step(label: fits ? bestNow : "Closest fit now", build: best), Step(label: bestAlone, build: alone)]
+            func add(_ label: String, _ build: HubBuild?) {
+                guard let build, !around.contains(where: { $0.build.file == build.file }) else { return }
+                around.append(Step(label: label, build: build))
+            }
+            let low = min(at, other), over = sorted[(max(at, other) + 1)...].filter { !fullPrecision($0) }
+            add("Smallest", low > 0 ? sorted[0] : nil)
+            if other > at { add("Smaller", low > 1 ? sorted[low - 1] : nil) } else if over.count > 1 { add("Sharper", over[0]) }
+            add("Sharpest", over.last)
+            return around.sorted { ($0.build.bytes, $0.build.file) < ($1.build.bytes, $1.build.file) }
+        }
         let below = Array(sorted[..<at]), above = sorted[(at + 1)...].filter { $0.bytes > best.bytes && !fullPrecision($0) }
         var steps: [Step] = []
         if let smallest = below.first { steps.append(Step(label: "Smallest", build: smallest)) }
@@ -330,12 +389,31 @@ public enum Discover {
         if let sharpest = above.last { steps.append(Step(label: "Sharpest", build: sharpest)) }
         return steps
     }
+    /// The builds to choose from, smallest first: those of the ladder with their labels, and among them the ones `also` names
+    /// (picked, or on this Mac); or all of them. Picking one never moves a row.
+    public static func rows(_ builds: [HubBuild], best: HubBuild?, fits: Bool, alone: HubBuild? = nil, all: Bool, also: (HubBuild) -> Bool) -> [Step] {
+        let tags = best.map { ladder(builds, best: $0, fits: fits, alone: alone) } ?? []
+        let labelled = builds.map { build in Step(label: tags.first { $0.build.file == build.file }?.label ?? "", build: build) }
+        return labelled.filter { all || !$0.label.isEmpty || also($0.build) }.sorted { ($0.build.bytes, $0.build.file) < ($1.build.bytes, $1.build.file) }
+    }
+    /// "From Unsloth. Worked out by your engine, nothing downloaded." `reading`: the file on Hugging Face is being read.
+    public static func howKnown(_ maker: String, _ known: ModelMemoryProfile?, reading: Bool) -> String {
+        let how = known.map { $0.needs.isEmpty ? "Worked out from the file on Hugging Face." : "Worked out by your engine, nothing downloaded." }
+        return "From \(maker). " + (how ?? (reading ? "Reading the file on Hugging Face…" : "Estimated from the file’s size."))
+    }
+    /// How many of the models fit.
+    public static func fitting(_ all: [DiscoverFit]) -> Int { all.filter(\.wholly).count }
+    /// "9 of today’s 24 models fit right now, 17 with nothing else open."; empty when it is the same number.
+    public static func fittingLine(_ now: [DiscoverFit], _ open: [DiscoverFit]) -> String {
+        let fit = fitting(now), alone = fitting(open)
+        return fit == alone ? "" : "\(fit) of today’s \(now.count) models fit right now, \(alone) with nothing else open."
+    }
     /// Only files that hold the whole model: less than 0.7 bits for each parameter is a helper or an add-on lying beside it.
     public static func whole(_ build: HubRepository?, _ parameters: Int64) -> HubRepository? {
         guard let build, parameters > 0 else { return build }
         let kept = build.builds.filter { $0.isProjector || Double($0.bytes) * 8 >= Double(parameters) * 0.7 }
         if !kept.contains(where: { !$0.isProjector }) { return build }
-        return HubRepository(id: build.id, revision: build.revision, license: build.license, gated: build.gated, builds: kept, task: build.task, tags: build.tags, declared: build.declared)
+        return build.with(builds: kept)
     }
     /// A build in a few letters: its quant, or the last part of its file's name ("NVFP4").
     public static func buildName(_ build: HubBuild) -> String {
@@ -344,6 +422,10 @@ public enum Discover {
         if let full = upper.range(of: "(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", options: .regularExpression) { return String(upper[full]) }
         let name = DiscoverRx.replace(file(build), #"(-\d+-of-\d+)?\.gguf.*$"#, "")
         return name.split(separator: "-").last.map(String.init) ?? name
+    }
+    /// The same for a file on this Mac.
+    public static func buildName(_ file: LocalModel) -> String {
+        buildName(HubBuild(file: (file.path as NSString).lastPathComponent, bytes: file.bytes, sha256: ""))
     }
     /// "30B", unless the model's name already says it.
     public static func weightBeside(_ m: DiscoverModel) -> String {
@@ -374,7 +456,7 @@ public enum Discover {
     public static func fit(_ m: DiscoverModel, memory: MemoryReading, quant: String = "", loads: ((String) -> Bool?)? = nil, here: String = "",
                            known: Known? = nil, underGb: Double? = nil) -> DiscoverFit {
         var builds = runnable(m.build)
-        guard m.build != nil, !builds.isEmpty else { var none = DiscoverFit(.noBuild); none.here = here; return none }
+        guard m.build != nil, !builds.isEmpty else { var none = DiscoverFit(m.unread ? .unread : .noBuild); none.here = here; return none }
         // A size that was asked for picks among the builds under it; with none, the model comes close and says so.
         if let underGb {
             let under = builds.filter { gigabytes(m.bytes($0)) <= underGb && !ModelPicks.tooLow($0.file) }
@@ -384,6 +466,7 @@ public enum Discover {
         let build = asked ?? best(builds) { judge(m, $0, memory: memory, known: known) } ?? builds.first { !ModelPicks.tooLow($0.file) } ?? builds[0]
         return fit(m, build: build, memory: memory, loads: loads, here: here, known: known)
     }
+    /// A file on this Mac is judged also while the builds on Hugging Face couldn't be read.
     public static func fit(_ m: DiscoverModel, build: HubBuild, memory: MemoryReading, loads: ((String) -> Bool?)? = nil, here: String = "", known: Known? = nil) -> DiscoverFit {
         var fit = judge(m, build, memory: memory, known: known)
         if here.isEmpty, m.build?.gated == true { fit.place = .needsAccess }
@@ -393,26 +476,41 @@ public enum Discover {
     }
     private static func judge(_ m: DiscoverModel, _ build: HubBuild, memory: MemoryReading, known: Known?) -> DiscoverFit {
         let bytes = m.bytes(build)
+        if let profile = known?(m, build) { return placed(build, bytes: bytes, profile, memory: memory) }
         var fit: DiscoverFit
-        if let profile = known?(m, build) {
-            // The very rules of the card, so opening the model never says something else.
-            let best = ContextSizes.bestFit(profile, memory: memory, record: nil), setup = CardSetup.placed(profile, memory: memory)
-            let judged = ModelMemory.assess(setup.cache.configured(profile), memory: memory, context: setup.context)
-            let sits = best.fits || judged.state == .likelyFits || judged.state == .tight
-            let need = judged.lowGiB ?? gigabytes(PickSizing.needed(weights: bytes, context: setup.context))
-            fit = DiscoverFit(sits ? .graphics : .tooBig, build: build, bytes: bytes, room: sits ? setup.context : nil, needGiB: need)
-            fit.tight = sits && !best.fits
-        } else {
-            switch PickSizing.fit(weights: bytes, graphics: Int64(bounded: memory.freeBytes), memory: Int64(bounded: memory.totalBytes), maxContext: m.context) {
-            case .fits(let room), .justFits(let room):
-                fit = DiscoverFit(.graphics, build: build, bytes: bytes, room: room, needGiB: gigabytes(PickSizing.needed(weights: bytes, context: room)))
-            case .spills, .tooLarge:
-                let least = min(ContextSizes.codingFloor(), m.context ?? ContextSizes.undeclaredTop)
-                fit = DiscoverFit(.tooBig, build: build, bytes: bytes, needGiB: gigabytes(PickSizing.needed(weights: bytes, context: least)))
-            }
+        switch PickSizing.fit(weights: bytes, graphics: Int64(bounded: memory.freeBytes), memory: Int64(bounded: memory.totalBytes), maxContext: m.context) {
+        case .fits(let room), .justFits(let room):
+            fit = DiscoverFit(.graphics, build: build, bytes: bytes, room: room, needGiB: gigabytes(PickSizing.needed(weights: bytes, context: room)))
+        case .spills, .tooLarge:
+            let least = min(ContextSizes.codingFloor(), m.context ?? ContextSizes.undeclaredTop)
+            fit = DiscoverFit(.tooBig, build: build, bytes: bytes, needGiB: gigabytes(PickSizing.needed(weights: bytes, context: least)))
         }
         fit.processor = memory.processor
         return fit
+    }
+    /// The very rules of the card, so opening the model never says something else. For a file on this Mac they get what
+    /// Mason has seen of it too.
+    public static func placed(_ build: HubBuild, bytes: Int64, _ profile: ModelMemoryProfile, memory: MemoryReading, record: ModelRecord? = nil) -> DiscoverFit {
+        let best = ContextSizes.bestFit(profile, memory: memory, record: record), setup = CardSetup.placed(profile, memory: memory, record: record)
+        let judged = ModelMemory.assess(setup.cache.configured(profile), memory: memory, context: setup.context)
+        let sits = best.fits || judged.state == .likelyFits || judged.state == .tight
+        let need = judged.lowGiB ?? gigabytes(PickSizing.needed(weights: bytes, context: setup.context))
+        var fit = DiscoverFit(sits ? .graphics : .tooBig, build: build, bytes: bytes, room: sits ? setup.context : nil, needGiB: need)
+        fit.tight = sits && !best.fits; fit.processor = memory.processor
+        return fit
+    }
+    /// A model with every build of it that is on this Mac, also those its repository doesn't have (any more). `files` are
+    /// the files here that are this model.
+    public static func withFiles(_ m: DiscoverModel, _ files: [LocalModel]) -> DiscoverModel {
+        let mine = files.filter { $0.startable && !$0.transformers }.compactMap { Discover.mine(m, $0) }
+        let own = distinct(mine.filter { m.build?.builds.contains($0) != true }) { $0.file }
+        if own.isEmpty { return m }
+        let from = m.build ?? HubRepository(id: "", revision: "", license: "", gated: false, builds: [])
+        var with = m
+        // The file that is here stands for a newer one of the same name, whatever folder that is in. Where several builds have one name it can't be told which.
+        let names = Dictionary(grouping: from.builds) { file($0).lowercased() }
+        with.build = from.with(builds: from.builds.filter { build in names[file(build).lowercased()]?.count != 1 || !own.contains { same(file($0), file(build)) } } + own)
+        return with
     }
     private static let flatLock = NSLock()
     private static var flatNames: [String: String] = [:]
@@ -434,14 +532,41 @@ public enum Discover {
     }
     public static func isFile(_ m: DiscoverModel, _ model: LocalModel) -> Bool { isFile(m, name: model.name, path: model.path, bytes: model.bytes) }
 
+    /// The model a file on this Mac belongs to among those that were read: the one whose builds come from the file's own
+    /// repository, or without one the model that has this file (docs/design/model-pages.md, section 1).
+    public static func family(_ file: LocalModel, among models: [DiscoverModel]) -> DiscoverModel? {
+        if let repository = file.repository { return family(repository, among: models) }
+        return models.first { !$0.unread && isFile($0, file) }
+    }
+    public static func family(_ repository: String, among models: [DiscoverModel]) -> DiscoverModel? {
+        models.first { !$0.unread && $0.build.map { same($0.id, repository) } == true }
+    }
+    /// The files here that are builds of the same model as `file`.
+    public static func siblings(_ file: LocalModel, family: DiscoverModel?, files: [LocalModel]) -> [LocalModel] {
+        files.filter { other in
+            guard other.startable, !other.transformers else { return false }
+            return other.path == file.path || same(other.displayName, file.displayName) || family.map { isFile($0, other) } == true
+        }
+    }
+
     /// The build a file on this Mac is, so the size and the fit shown are its own and not those of a build that isn't here.
     /// Nil when it is not what was asked for.
     public static func mine(_ m: DiscoverModel, _ model: LocalModel, quant: String = "", underGb: Double? = nil) -> HubBuild? {
         let own = (model.path as NSString).lastPathComponent
         let build = m.build?.builds.first { !$0.isProjector && same(file($0), own) && $0.bytes == model.bytes } ?? HubBuild(file: own, bytes: model.bytes, sha256: "")
         if !quant.isEmpty, !same(build.variant, quant), !same(build.quant, quant) { return nil }
-        if let underGb, gigabytes(m.bytes(build)) > underGb { return nil }
+        if let underGb, gigabytes(model.onDisk) > underGb { return nil }
         return build
+    }
+    /// Which of the files here is meant when no build was named: the one that is running, else the best fit among them. Nil when
+    /// none is what was asked for.
+    static func mine(_ m: DiscoverModel, _ files: [LocalModel], running: LocalModel?, memory: MemoryReading, known: Known?, quant: String, underGb: Double?) -> HubBuild? {
+        if let running, let build = mine(m, running, quant: quant, underGb: underGb) { return build }
+        let own = files.compactMap { mine(m, $0, quant: quant, underGb: underGb) }
+        guard own.count > 1, let from = m.build else { return own.first }
+        var among = m
+        among.build = from.with(builds: own)
+        return fit(among, memory: memory, known: known).build ?? own.first
     }
 
     public static func canDo(_ m: DiscoverModel) -> [String] {
@@ -631,6 +756,16 @@ public enum Discover {
                 ("Under 10 GB", fits.with { $0.underGb = smallGb }), ("New this month", fits.with { $0.new = true }), ("Coding score", fits.with { $0.coding = true })]
     }()
 
+    /// The models of the day's list whose name or maker is what was asked for; the other filters are judged by `find`. An
+    /// owner/name typed by hand lists that model; pasted or with Return it opens.
+    public static func onTheList(_ day: [DiscoverModel], _ ask: DiscoverAsk) -> [DiscoverModel] {
+        let words = ask.name.split(separator: " ")
+        return day.filter { m in
+            let name = m.id + " " + title(m.id)
+            return words.allSatisfy { name.range(of: $0, options: .caseInsensitive) != nil }
+                && (ask.repository.isEmpty || m.id.lowercased().hasPrefix(ask.repository.lowercased())) && (ask.maker.isEmpty || same(m.maker, ask.maker))
+        }
+    }
     /// What the model misses of what was asked, in words.
     public static func misses(_ m: DiscoverModel, _ fit: DiscoverFit, _ ask: DiscoverAsk, codingKey: String, now: Date) -> [String] {
         var misses: [String] = []
@@ -642,7 +777,7 @@ public enum Discover {
         if ask.thinks, m.thinks != true { misses.append("Doesn’t say it thinks") }
         if ask.coding, score(m, codingKey) == nil { misses.append("No coding score") }
         if ask.new, !isNew(m, now: now) { misses.append("Released " + (m.created == nil ? "earlier" : age(m.created, now: now))) }
-        if ask.fits, !fit.wholly, fit.here.isEmpty { misses.append(fit.text) }
+        if ask.fits, !fit.wholly, !fit.checking, fit.here.isEmpty { misses.append(fit.text) }
         return misses
     }
     /// The matches in order, then the ones that come close.
@@ -665,34 +800,9 @@ public enum Discover {
             return ranked(all) { [one(found($0.model.id, words)), one($0.fit.wholly), one(words.isEmpty || !isBuildName($0.model.id)), one($0.fit.enough || !words.isEmpty && ($0.model.context ?? .max) < ContextSizes.codingFloor()), score($0.model, codingKey)?.value ?? -1, $0.model.trending, Double($0.model.downloads)] }
         }
     }
-    /// "Reads images, is under 20 GB, has room for coding sessions here and has the top DeepSWE score of these results (74.1)."
-    public static func whyFirst(_ first: DiscoverHit, of matches: [DiscoverHit], _ ask: DiscoverAsk, order: DiscoverOrder, day: DiscoverDay?, now: Date) -> String {
-        var why: [String] = []
-        switch order {
-        case .bestMatch:
-            if found(first.model.id, ask.name.split(separator: " ").map(String.init)) { why.append("matches the name") }
-            if ask.images { why.append("reads images") }
-            if ask.audio { why.append("hears audio") }
-            if ask.tools { why.append("calls tools") }
-            if ask.thinks { why.append("thinks") }
-            if let gb = ask.underGb { why.append("is under " + short(gb) + " GB") }
-            if first.fit.enough { why.append("has room for coding sessions here") } else if first.fit.wholly { why.append("fits here") }
-            let key = day?.codingKey ?? ""
-            if let own = score(first.model, key), matches.count > 1, matches.allSatisfy({ (score($0.model, key)?.value ?? -1) <= own.value }) {
-                why.append("has the top \(scoreName(own, day)) score of these results (\(scoreText(own.value)))")
-            } else if matches.count > 1, matches.allSatisfy({ $0.model.trending <= first.model.trending }) { why.append("is the most trending of these") }
-        case .trending: why.append("is the most trending of these")
-        case .newest: if first.model.created != nil { why.append("came out " + age(first.model.created, now: now)) }
-        case .mostDownloaded: why.append("has the most downloads, " + count(first.model.downloads))
-        case .smallest: why.append("is the smallest download")
-        }
-        let text = sentence(why)
-        return text.isEmpty ? "" : text.prefix(1).uppercased() + text.dropFirst() + "."
-    }
-
     // MARK: the page's sections (section 6)
 
-    public static func spotlight(_ day: [DiscoverHit]) -> [DiscoverHit] { trending(day.filter { $0.fit.enough && $0.fit.here.isEmpty }, most: 5) }
+    public static func spotlight(_ day: [DiscoverHit]) -> [DiscoverHit] { trending(day.filter { ($0.fit.enough || $0.fit.checking) && $0.fit.here.isEmpty }, most: 5) }
     public static func trending(_ day: [DiscoverHit], most: Int) -> [DiscoverHit] { Array(ranked(day) { [$0.model.trending] }.prefix(most)) }
     public static func bestAtCoding(_ day: [DiscoverHit], _ key: String) -> [DiscoverHit] {
         Array(ranked(day.filter { $0.fit.wholly && score($0.model, key) != nil }) { [score($0.model, key)?.value ?? 0] }.prefix(5))
@@ -706,10 +816,9 @@ public enum Discover {
     public static func makerName(_ day: DiscoverDay?, _ maker: String) -> String {
         day?.makers[maker.lowercased()].flatMap { $0.name.isEmpty ? nil : $0.name } ?? maker
     }
-    /// The ticks under the spotlight's words: where it runs, its coding score and what it can do.
+    /// The ticks under the spotlight's fit: its coding score and what it can do.
     public static func facts(_ h: DiscoverHit, _ day: DiscoverDay, all: [DiscoverHit]) -> [String] {
         var facts: [String] = []
-        if h.fit.wholly { facts.append(ContextSizes.label(h.fit.room ?? 0) + " context. " + (h.fit.processor ? "Runs on the processor" : "All on your graphics, full speed")) }
         if let own = score(h.model, day.codingKey) {
             facts.append(scoreText(own.value) + " on " + scoreName(own, day) + (bestAtCoding(all, day.codingKey).first?.id == h.id ? ", the top coding score of today’s models that fit here" : ""))
         }
@@ -756,16 +865,35 @@ public enum Discover {
     }
 }
 
+/// A file on this Mac as its own card judges it: from the file itself, with what Mason has seen of it.
+public struct DiscoverOwn {
+    public var profile: ModelMemoryProfile
+    public var record: ModelRecord?
+    /// The memory once this file and the model in use have made room, right now and with nothing else open.
+    public var memory: MemoryReading
+    public var open: MemoryReading?
+    public init(profile: ModelMemoryProfile, record: ModelRecord? = nil, memory: MemoryReading, open: MemoryReading? = nil) {
+        self.profile = profile; self.record = record; self.memory = memory; self.open = open
+    }
+}
+
 /// This Mac as Discover judges models: the files here, the model in use and the memory there will be once that one has
 /// made room. One value for the page, the search, the title bar and the command line, so they never disagree.
 public struct DiscoverHere {
     public var memory: MemoryReading
+    /// The same with nothing else open; nil when that gives back too little to speak of (LeastUsed).
+    public var open: MemoryReading?
     public var files: [LocalModel]
     /// The file of the model in use and the context it runs with.
     public var inUse: String?
     public var context: Int?
     public var loads: ((String) -> Bool?)?
     public var known: Discover.Known?
+    public var own: ((LocalModel) -> DiscoverOwn?)?
+    /// What a model needs is still being worked out.
+    public var checking: ((DiscoverModel) -> Bool)?
+    /// The day's list is still arriving, so a header that isn't known yet will be read.
+    public var arriving = false
     public init(memory: MemoryReading, files: [LocalModel] = [], inUse: String? = nil, context: Int? = nil, loads: ((String) -> Bool?)? = nil, known: Discover.Known? = nil) {
         self.memory = memory; self.files = files; self.inUse = inUse; self.context = context; self.loads = loads; self.known = known
     }
@@ -776,6 +904,14 @@ public struct DiscoverHere {
         return { architecture in architecture.isEmpty ? nil : names.map { $0.contains(architecture) } }
     }
 
+    /// The builds whose weights are read first: those that would be shown first, or with `every` all of them.
+    public func toRead(_ m: DiscoverModel, every: Bool = false) -> [HubBuild] {
+        if every { return Discover.runnable(m.build) }
+        let best = [hit(m, best: true).fit.build, open == nil ? nil : hit(m, best: true, alone: true).fit.build]
+        return Discover.distinct(best.compactMap { $0 }) { $0.file }
+    }
+    /// The model with the builds of it that are here among its own (Discover.withFiles).
+    public func withFiles(_ m: DiscoverModel) -> DiscoverModel { Discover.withFiles(m, files.filter { Discover.isFile(m, $0) }) }
     /// The file of the model on this Mac, the one in use first.
     public func file(_ m: DiscoverModel) -> LocalModel? {
         let own = files.filter { $0.startable && Discover.isFile(m, $0) }
@@ -788,17 +924,37 @@ public struct DiscoverHere {
         return files.first { $0.incomplete == nil && $0.bytes == build.bytes && ($0.path as NSString).lastPathComponent == name }
     }
     /// How a model does here: the build on this Mac, else (or with `best`) the best fit.
-    public func hit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk(), best: Bool = false) -> DiscoverHit {
+    /// Right now, or with `alone` as it would be with nothing else open.
+    public func hit(_ m: DiscoverModel, ask: DiscoverAsk = DiscoverAsk(), best: Bool = false, alone: Bool = false) -> DiscoverHit {
+        let memory = alone ? open ?? self.memory : self.memory
         let own = best ? [] : files.filter { $0.startable && Discover.isFile(m, $0) }
-        let mine = (own.filter { $0.path == inUse } + own).lazy.compactMap { Discover.mine(m, $0, quant: ask.quant, underGb: ask.underGb) }.first
-        if let build = mine ?? Discover.fit(m, memory: memory, quant: ask.quant, known: known, underGb: ask.underGb).build { return hit(m, build: build) }
+        let mine = Discover.mine(m, own, running: own.first { $0.path == inUse }, memory: memory, known: known, quant: ask.quant, underGb: ask.underGb)
+        if let build = mine ?? Discover.fit(m, memory: memory, quant: ask.quant, known: known, underGb: ask.underGb).build { return hit(m, build: build, alone: alone) }
         return DiscoverHit(m, Discover.fit(m, memory: memory))
     }
-    public func hit(_ m: DiscoverModel, build: HubBuild) -> DiscoverHit {
-        let file = self.file(build), used = file != nil && file?.path == inUse
+    public func hit(_ m: DiscoverModel, build: HubBuild, alone: Bool = false) -> DiscoverHit {
+        let file = self.file(build), used = file != nil && file?.path == inUse, memory = alone ? open ?? self.memory : self.memory
         var fit = Discover.fit(m, build: build, memory: memory, loads: loads, here: file == nil ? "" : used ? DiscoverFit.inUse : DiscoverFit.onThisComputer, known: known)
+        let judged = fit.place == .graphics || fit.place == .tooBig
+        // A file that is here is judged as its card does.
+        if let file, judged, let own = own?(file) {
+            let here = fit.here
+            fit = Discover.placed(build, bytes: fit.bytes, own.profile, memory: alone ? own.open ?? own.memory : own.memory, record: own.record)
+            fit.here = here
+        }
+        if let file { fit.bytes = file.onDisk }
         if used, let context { fit.room = context }
+        // Until it is worked out nothing is said; what was only estimated could be another answer.
+        if fit.here.isEmpty, judged, checking?(m) == true || arriving && known?(m, build) == nil { fit.checking = true }
         return DiscoverHit(m, fit)
+    }
+    /// The answer in the other of the two rooms, when it is another one.
+    public static func other(_ shown: DiscoverFit, _ other: DiscoverFit) -> DiscoverFit? { shown.checking || other.checking || !shown.differs(other) ? nil : other }
+    /// The same for a model or one build of it: with nothing else open, or with `alone` right now.
+    public func other(_ m: DiscoverModel, build: HubBuild? = nil, best: Bool = false, alone: Bool = false) -> DiscoverFit? {
+        guard open != nil else { return nil }
+        func fit(_ alone: Bool) -> DiscoverFit { build.map { hit(m, build: $0, alone: alone).fit } ?? hit(m, best: best, alone: alone).fit }
+        return DiscoverHere.other(fit(alone), fit(!alone))
     }
     /// The model of the day's list that is in use.
     public func inUse(_ models: [DiscoverModel]) -> DiscoverModel? {

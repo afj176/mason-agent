@@ -27,6 +27,10 @@ public sealed class ModelNeedTable(IReadOnlyDictionary<string, ModelNeed> figure
         double share = (double)(tokens - low.Tokens) / (high.Tokens - low.Tokens); double Mix(double x, double y) => x + (y - x) * share;
         return new(Mix(low.Need.Model, high.Need.Model), Mix(low.Need.Context, high.Need.Context), Mix(low.Need.Compute, high.Need.Compute), Mix(low.Need.Host, high.Need.Host));
     }
+    /// <summary>The figures of another build of the same model: only its weights differ (docs/design/model-pages.md §4), here by so
+    /// many MiB on the device and beside it. <paramref name="tied"/> is the part of the first that the processor needs no copy of.</summary>
+    public ModelNeedTable Moved(double card, double host, double tied) => new(figures.ToDictionary(f => f.Key, f => f.Key.StartsWith("cpu|", StringComparison.Ordinal)
+        ? f.Value with { Model = Math.Max(0, f.Value.Model + card - tied + host) } : f.Value with { Model = Math.Max(0, f.Value.Model + card), Host = Math.Max(0, f.Value.Host + host) }));
     /// <summary>What llama.cpp keeps in system memory beside the device: the same memory when the chip shares it.</summary>
     public double HostBytes(CachePlan plan, bool cpu, int tokens) => cpu ? 0 : ((At(plan.Kv, false, tokens) ?? At("f16", false, tokens))?.Host ?? 0) * 1048576;
     /// <summary>The bytes a setup takes where it runs. A packed conversation or a part of the layers that was not measured
@@ -68,15 +72,29 @@ public static class ModelNeeds
     static string? Key(string model, string server, string device)
     {
         if (Mason.Code.ModelFileDeclarations.Version(model) is not { } file || Mason.Code.ModelFileDeclarations.Version(server) is not { } engine) return null;
-        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"1|{file}|{engine}|{Backend(device)}|{ModelMemory.BatchTokens}|{ModelMemory.MicroBatchTokens(true)}")))[..32];
+        return Hash($"2|{file}|{engine}|{Backend(device)}|{ModelMemory.BatchTokens}|{ModelMemory.MicroBatchTokens(true)}");
     }
+    static string Hash(string text) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
+    /// <summary>The key of a model that isn't here: its shape and the build that was asked about. Not the engine's version: the next one
+    /// says the same but for a few megabytes, and asking again costs a header.</summary>
+    public static string HubKey(string shape, double bytes, string device) => Hash($"hub|2|{shape}|{bytes:0}|{Backend(device)}|{ModelMemory.BatchTokens}|{ModelMemory.MicroBatchTokens(true)}");
+    /// <summary>The sizes that say enough about a model, since the others lie on the line between them: the smallest, 128K and the most it holds.</summary>
+    public static int[] FewSizes(ModelMemoryProfile? profile) => ModelLadder.Steps(profile) is var steps ? [.. new[] { steps[0], 131072, steps[^1] }.Where(s => s >= steps[0] && s <= steps[^1]).Distinct()] : [];
     static string Backend(string device) => new EngineDevice(device.Split(',')[0], "", 0, 0).Backend;
 
     /// <summary>What is known about a model with this engine and device; null when nothing is.</summary>
     public static ModelNeedTable? For(string home, string model, string server, string device)
     {
-        if (server.Length == 0 || Key(model, server, device) is not { } key) return null;
+        return server.Length == 0 || Key(model, server, device) is not { } key ? null : Of(home, key);
+    }
+    public static ModelNeedTable? Of(string home, string key)
+    {
         lock (gate) return Load(home).GetValueOrDefault(key) is { Figures.Count: > 0 } known ? new(new Dictionary<string, ModelNeed>(known.Figures)) : null;
+    }
+    /// <summary>Figures that have become old are measured again.</summary>
+    public static void Forget(string home, string key)
+    {
+        lock (gate) { Load(home).Remove(key); asked.RemoveWhere(a => a.StartsWith(key, StringComparison.Ordinal)); }
     }
     static Dictionary<string, Kept> Load(string home)
     {
@@ -91,7 +109,12 @@ public static class ModelNeeds
     /// Mason restarts.</summary>
     public static async Task Measure(string home, string model, string server, string device, bool cpu, IEnumerable<(string Kv, int Tokens)> sizes, CancellationToken ct)
     {
-        if (Tool(server) is not { } tool || Key(model, server, device) is not { } key) return;
+        if (Key(model, server, device) is { } key) await Measure(home, key, model, server, device, cpu, sizes, Changed, ct).ConfigureAwait(false);
+    }
+    /// <summary>The same under a key of the caller's own.</summary>
+    public static async Task Measure(string home, string key, string model, string server, string device, bool cpu, IEnumerable<(string Kv, int Tokens)> sizes, Action? changed, CancellationToken ct)
+    {
+        if (Tool(server) is not { } tool) return;
         foreach (var (kv, tokens) in sizes)
         {
             var name = ModelNeedTable.Name(kv, cpu, tokens);
@@ -106,21 +129,22 @@ public static class ModelNeeds
                 {
                     var all = Load(home); if (!all.TryGetValue(key, out var mine)) all[key] = mine = new();
                     mine.At = DateTimeOffset.UtcNow; mine.Figures[name] = need;
-                    foreach (var old in all.OrderByDescending(x => x.Value.At).Skip(200).Select(x => x.Key).ToArray()) all.Remove(old);
+                    foreach (var old in all.OrderByDescending(x => x.Value.At).Skip(600).Select(x => x.Key).ToArray()) all.Remove(old);
                     try { Mason.Code.ModelRecords.WriteAtomic(Path.Combine(home, FileName), JsonSerializer.Serialize(all)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
             }
             catch (OperationCanceledException) { lock (gate) asked.Remove(key + name); throw; }
             finally { running.Release(); }
-            Changed?.Invoke();
+            changed?.Invoke();
         }
     }
-    /// <summary>The memory arguments <see cref="ModelServing.Arguments"/> starts the model with.</summary>
+    /// <summary>The memory arguments <see cref="ModelServing.Arguments"/> starts the model with. On the processor the engine rearranges
+    /// some weights, and its printed lines leave those out: asked not to, it counts them all, and they weigh the same.</summary>
     public static string[] Arguments(string model, string device, string kv, bool cpu, int tokens)
     {
         string first = device.Split(',')[0];
         return ["-m", model, "-c", tokens.ToString(CultureInfo.InvariantCulture), "--parallel", "1", "--device", cpu || first.Length == 0 ? "none" : first, "--split-mode", "none", "-ngl", cpu ? "0" : "999",
-            "-b", ModelMemory.BatchTokens.ToString(CultureInfo.InvariantCulture), "-ub", ModelMemory.MicroBatchTokens(!cpu).ToString(CultureInfo.InvariantCulture), .. cpu ? [] : new CachePlan(kv).Arguments, "--fit-print", "on"];
+            "-b", ModelMemory.BatchTokens.ToString(CultureInfo.InvariantCulture), "-ub", ModelMemory.MicroBatchTokens(!cpu).ToString(CultureInfo.InvariantCulture), .. cpu ? ["--no-repack"] : new CachePlan(kv).Arguments, "--fit-print", "on"];
     }
     /// <summary>"CUDA0 16332 835 1575" and "Host 469 0 126": MiB of model, context and compute on each device. Null when
     /// no line says what the place asked for takes.</summary>

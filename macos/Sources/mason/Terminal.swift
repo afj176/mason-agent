@@ -145,10 +145,11 @@ enum Term {
         put(cleared + shown(text))
     }
 
-    /// Replaces the live area with one status line; an empty value removes it. Ignored when output is not a terminal.
-    static func setStatus(_ text: String) {
+    /// Replaces the live area with one status line, under the lines `above`; an empty value removes it all. Ignored when
+    /// output is not a terminal.
+    static func setStatus(_ text: String, above: [String] = []) {
         let next = clip(text.replacingOccurrences(of: "\n", with: " "), width - 1)
-        frame(print: [], live: next.isEmpty ? [] : [paint(dim, next)])
+        frame(print: [], live: next.isEmpty ? [] : above + [paint(dim, next)])
     }
 
     /// Hides the cursor while a run draws its live area, and shows it again.

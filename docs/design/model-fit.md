@@ -77,15 +77,22 @@ Host 469 0 126
 Each line is a device, then the model, context and compute MiB. What the graphics chip needs is every line but `Host`,
 plus the image reader's file size when one is loaded with it. A chip that shares the computer's memory needs the `Host`
 part from the same memory, so it is added there. Some models keep over 10 GB of tables on `Host` by design. On the processor it is the `Host` line, plus the reader.
+There the question has `--no-repack` too, which the start does not: the engine rearranges some weights for the processor, and its printed lines leave those out
+(7.2 GB for a model of 18.3 GB). Asked not to rearrange, it counts them all, and they weigh the same.
 
 - It runs in the background for the model on the card, one process at a time, for the sizes on show first and then the
   rest. The card shows the header estimate until a figure arrives. It never delays the page or a start.
+- Then come the other models on this computer, once each, at three sizes: the smallest, 128K and the most the model holds. So the
+  lists, Files and Discover say what the card would say, and a model is not judged by a rougher figure after its download than
+  before it. Another model on the card, or a start, goes first. The terminal asks about the builds that are here when their
+  model is opened in Discover.
 - Figures are kept in `model-needs.json` in the data folder, keyed by the file (path, size, time), the engine (path,
   size, time), the device, the cache format, the layers and the size. A failure is remembered for the session only.
 - A size between two measured ones is worked out along the straight line between them.
 - With a figure, the low and high estimates are both that figure. The reserve does not change. Mason's own measured
   starts still come first.
-- Without the tool, or for a model that isn't downloaded, the header estimate stays.
+- A model that isn't downloaded is asked about too, with its header alone ([model-pages.md](model-pages.md) §4).
+- Without the tool the header estimate stays.
 
 ### The estimate, until there is a figure
 
@@ -122,7 +129,8 @@ The estimate adds up the file's own list of tensors (section 6) instead of takin
 
 - **Best fit** is said only of a size that sits wholly on the graphics chip.
 - On the processor the size Mason picks is the largest one enough for coding that fits free system memory with the
-  reserve, not the coding floor. When part goes to the chip it stays the coding floor, since a larger one is slower.
+  reserve, not the coding floor. The smallest one enough for coding also counts when it just fits and none has the reserve
+  ([models-page.md](models-page.md)). When part goes to the chip it stays the coding floor, since a larger one is slower.
 - The size Mason suggests also leaves room for the prompts the server keeps, as long as a size enough for coding still
   fits then ([review-fixes.md](review-fixes.md), section 21). Whether a size *fits* is judged without them.
 - **Too big** compares with system memory once. With a card that has its own memory, the overflow must fit in free
@@ -222,7 +230,8 @@ is downloaded.
 - The same reader and the same estimate give the card its abilities, sizes, bar and answers. A file for its images
   (`mmproj`) counts by its size.
 - The line above the name is "On Hugging Face · PUBLISHER". The button is "Get · 17.6 GB", then the download's own
-  words. There is nothing to load, so the other buttons are not there. The last line is "Worked out from the file on Hugging Face."
+  words. There is nothing to load, so the other buttons are not there. The last line is "Worked out by your engine, nothing downloaded." when it was
+  ([model-pages.md](model-pages.md) §4), else "Worked out from the file on Hugging Face."
 - While it reads, the card shows the name and "Reading the file on Hugging Face…"; Get already works. If it can't be read:
   "Mason couldn't read the file on Hugging Face. It checks the model after the download."
 - When the download is in the library, the card shows the file on this computer.

@@ -3,112 +3,6 @@ import MasonCore
 
 // One model on Discover and what was made from it (docs/design/discover.md, sections 8 to 10).
 
-/// What fits: the card's own words, bar and rules, then the builds to pick from.
-struct DiscoverFitView: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var state: DiscoverState
-    let m: DiscoverModel
-    let block: DiscoverFitBlock
-    /// The model's own page, with every line; beside the results there is less room.
-    let whole: Bool
-    /// The builds side by side.
-    let across: Int
-    @State private var showsAll = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: whole ? 14 : 12) {
-            if !block.warning.isEmpty { DiscoverProse(text: block.warning, color: Brand.caution) }
-            VStack(alignment: .leading, spacing: 4) {
-                if !block.label.isEmpty { Text(block.label).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(block.tooBig ? Brand.fitOver : Brand.accent) }
-                Text(block.headline).font(Brand.display(whole ? 36 : 26, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
-                if whole, !block.lines.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) { ForEach(block.lines, id: \.text) { line in CardLineView(line: line) } }.padding(.top, 6)
-                } else {
-                    if block.squeezed { CardLineView(line: block.lines[0]) }
-                    DiscoverProse(text: block.note, color: block.card == nil ? Brand.muted : Brand.ink)
-                }
-            }
-            .accessibilityElement(children: .combine)
-            if let card = block.card { CardMemoryBar(card: card) }
-            if block.builds.count > 1 { builds }
-        }
-    }
-
-    var builds: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(DiscoverWords.pick).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                Spacer(minLength: 0)
-                if whole, across > 2 { Text(DiscoverWords.ladderNote).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1) }
-                Button("All \(block.builds.count) builds") { showsAll = true }.buttonStyle(LinkButtonStyle())
-                    .popover(isPresented: $showsAll, arrowEdge: .bottom) { all }
-            }
-            EvenRows(items: block.steps, across: min(across, max(1, block.steps.count)), spacing: 8) { step in
-                BuildTile(step: step, fit: model.discoverFit(m, build: step.build), chosen: step.build.file == block.chosen?.file, whole: whole) { pick(step.build) }
-            }
-        }
-    }
-
-    var all: some View {
-        ScrollView {
-            VStack(spacing: 2) {
-                ForEach(block.builds, id: \.file) { build in allRow(build) }
-            }
-            .padding(6)
-        }
-        .frame(width: 430, height: min(420, CGFloat(block.builds.count) * 36 + 12))
-    }
-
-    func allRow(_ build: HubBuild) -> some View {
-        let fit = model.discoverFit(m, build: build), name = Discover.buildName(build), size = ModelsWords.gb(m.bytes(build)), chosen = build.file == block.chosen?.file
-        return Button { showsAll = false; pick(build) } label: {
-            HStack(spacing: 10) {
-                Text(name).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.ink).lineLimit(1).frame(width: 110, alignment: .leading)
-                Text(size).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).frame(width: 74, alignment: .leading)
-                Text(fit.text).font(.system(size: 12)).foregroundStyle(sizeTone(fit.tone)).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10).frame(height: 34)
-            .background(chosen ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(build.file)
-        .accessibilityLabel("\(name). \(size). \(fit.text)")
-        .accessibilityAddTraits(chosen ? .isSelected : [])
-    }
-
-    func pick(_ build: HubBuild) { state.picked[m.id] = build.file }
-}
-
-struct BuildTile: View {
-    let step: Discover.Step
-    let fit: DiscoverFit
-    let chosen: Bool
-    let whole: Bool
-    let action: () -> Void
-
-    var body: some View {
-        let name = Discover.buildName(step.build), size = ModelsWords.gb(fit.bytes)
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(step.label).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(step.label == "Best fit" ? Brand.success : Brand.ink).lineLimit(1)
-                Text(size).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                Text(fit.short).font(.system(size: 12)).foregroundStyle(fit.tone == .good || fit.tone == .plain ? Brand.muted : sizeTone(fit.tone))
-                    .lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                if whole { Text(name).font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted).lineLimit(1) }
-            }
-            .padding(.leading, 11).padding(.trailing, 8).padding(.vertical, 9)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .discoverTile(chosen: chosen, fill: .clear, radius: 8)
-        }
-        .buttonStyle(.plain)
-        .help(step.build.file)
-        .accessibilityLabel("\(step.label). \(size). \(fit.short). \(name)")
-        .accessibilityAddTraits(chosen ? .isSelected : [])
-    }
-}
-
 // MARK: a model
 
 struct DiscoverModelPage: View {
@@ -117,86 +11,189 @@ struct DiscoverModelPage: View {
     @ObservedObject var state: DiscoverState
     let id: String
     let room: DiscoverRoom
+    /// The builds have no room for two columns: those need all of a wide page's left half, or a page that is one below the other.
+    let narrow: Bool
 
     var body: some View {
-        if let m = model.discoverModel(id) { content(m) }
+        if let read = model.discoverModel(id) { content(model.discoverHere().withFiles(read)) }
         else if state.missing.contains(id.lowercased()) { missing }
-        else {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("Reading \(id) on Hugging Face…").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
-            }
-        }
+        else { content(quiet) }
+    }
+
+    /// The page has its shape from the start: a model that isn't read yet has its name and its maker, and quiet parts for the rest.
+    var quiet: DiscoverModel {
+        var m = DiscoverModel(id)
+        m.unread = true; m.missed = true
+        return m
     }
 
     var missing: some View {
         VStack(alignment: .leading, spacing: 10) {
             DiscoverTitle(text: DiscoverWords.missing)
-            DiscoverProse(text: id + " isn’t on Hugging Face, or it didn’t answer.", color: Brand.muted)
-            Button("Try again") { model.readModel(id) }.buttonStyle(ShellButtonStyle(primary: true, height: 34, size: 13, padding: 16))
+            DiscoverProse(text: id + " isn’t on Hugging Face.", color: Brand.muted)
+            TryAgainButton(spoken: "Look for the model again", primary: true, height: 34) { model.readModel(id) }
         }
         .discoverPanel()
     }
 
-    func content(_ m: DiscoverModel) -> some View {
-        let fit = model.pickedFit(m)
-        return VStack(alignment: .leading, spacing: 22) {
+    func reading(_ m: DiscoverModel) -> Bool { model.readingModel(id) || model.readingModel(m.id) }
+    /// More than its name was read.
+    func known(_ m: DiscoverModel) -> Bool { !m.architecture.isEmpty || m.downloads > 0 || !m.missed }
+
+    @ViewBuilder func content(_ m: DiscoverModel) -> some View {
+        let fit = model.pickedFit(m), shown = m.unread || fit.build != nil
+        VStack(alignment: .leading, spacing: 24) {
+            title(m)
             if room == .full {
-                HStack(spacing: 20) { title(m); Spacer(minLength: 0); buttons(m, fit) }
-                SplitRow(shares: [6, 5]) { left(m, fit); right(m, fit) }
+                SplitRow(shares: [6, 5]) {
+                    VStack(spacing: 16) { builds(m, fit); words(m) }
+                    VStack(spacing: 16) { if shown { result(m, fit) }; scores(m, fit); under(m) }
+                }
             } else {
-                title(m)
-                buttons(m, fit)
-                left(m, fit)
-                right(m, fit)
+                VStack(spacing: 16) {
+                    builds(m, fit)
+                    if shown { result(m, fit) }
+                    words(m)
+                    scores(m, fit)
+                    under(m)
+                }
             }
         }
     }
 
     func title(_ m: DiscoverModel) -> some View {
-        HStack(spacing: room == .full ? 20 : 16) {
+        let maker = state.reader.makerName(m.maker)
+        let about = known(m) ? DiscoverWords.about(m, maker: maker, now: Date(), released: true, licence: true) : maker
+        return HStack(spacing: room == .full ? 20 : 16) {
             MakerLogo(state: state, maker: m.maker, size: room == .full ? 72 : 52)
             VStack(alignment: .leading, spacing: 4) {
                 DiscoverTitle(text: Discover.title(m.id), size: room == .full ? 32 : 24)
-                Text(DiscoverWords.about(m, maker: state.reader.makerName(m.maker), now: Date(), released: true, licence: true)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                Text(about).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 DiscoverAbilities(m: m)
             }
         }
     }
 
-    func buttons(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
-        DiscoverGetButton(page: page, m: m, fit: fit, primary: true, height: 38).fixedSize()
-    }
+    // MARK: the builds
 
-    func left(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
-        VStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 14) {
-                DiscoverFitView(state: state, m: m, block: model.fitBlock(m), whole: true, across: room == .one ? 2 : 6)
-                if let build = fit.build {
-                    Text(DiscoverWords.source(state.reader.makerName(m.buildMaker), read: state.reader.known(m, build) != nil)).font(.system(size: 12)).foregroundStyle(Brand.muted)
+    @ViewBuilder func builds(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
+        if m.unread {
+            if reading(m) {
+                buildsPanel(14) { heading; BuildsReading(slow: model.readingSlowly(id) || model.readingSlowly(m.id)) }
+            } else {
+                buildsPanel(24) {
+                    heading
+                    BuildsUnread { model.readModel(id) }
+                    DiscoverProse(text: DiscoverWords.unreadFoot, size: 12, color: Brand.muted)
                 }
             }
-            .discoverPanel()
+        } else if let chosen = fit.build {
+            let all = state.allBuilds.contains(m.id), list = model.builds(m, chosen: chosen, all: all, narrow: narrow)
+            buildsPanel(14) {
+                heading
+                BuildList(list: list, narrow: narrow) { state.picked[m.id] = $0.file }
+                foot(m, list.more(all: all), how(m, fit, chosen))
+            }
+        } else {
+            buildsPanel(24) {
+                DiscoverTitle(text: DiscoverWords.noBuild)
+                DiscoverProse(text: DiscoverWords.noBuildNote, color: Brand.muted)
+            }
+        }
+    }
+    func buildsPanel<Content: View>(_ sides: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12, content: content)
+            .padding(.horizontal, sides).padding(.top, 20).padding(.bottom, sides > 14 ? 20 : 16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .modelsCard()
+    }
+    var heading: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            DiscoverTitle(text: DiscoverWords.choose)
+            Spacer(minLength: 0)
+            if room > .one { Text(DiscoverWords.sharper).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1) }
+        }
+    }
+    /// Who made the builds, and how Mason knows what fits.
+    func how(_ m: DiscoverModel, _ fit: DiscoverFit, _ chosen: HubBuild) -> String {
+        guard !m.buildMaker.isEmpty else { return "" }
+        return Discover.howKnown(state.reader.makerName(m.buildMaker), state.reader.known(m, chosen), reading: fit.checking)
+    }
+    func foot(_ m: DiscoverModel, _ more: String, _ how: String) -> some View {
+        let layout = room == .one ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 16))
+        return layout {
+            if !more.isEmpty {
+                Button(more) { if state.allBuilds.remove(m.id) == nil { state.allBuilds.insert(m.id) } }
+                    .buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold).fixedSize()
+            }
+            if room > .one { Spacer(minLength: 0) }
+            DiscoverProse(text: how, size: 12, color: Brand.muted)
+        }
+        .padding(.leading, 12).padding(.top, 2)
+    }
+
+    // MARK: how it does here
+
+    func result(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if m.unread, reading(m) {
+                FitReading(whole: true)
+                Button("Get") {}.buttonStyle(ShellButtonStyle(height: 38, size: 13, padding: 16, wide: true)).disabled(true)
+            } else if m.unread {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(DiscoverWords.fitLabel).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.muted)
+                    DiscoverTitle(text: DiscoverWords.notKnown, size: 30)
+                    DiscoverProse(text: DiscoverWords.notKnownNote, color: Brand.muted)
+                }
+            } else {
+                DiscoverFitView(block: model.fitBlock(m), memory: page.memory, alone: model.discoverAlone, whole: true)
+                DiscoverGetPart(page: page, m: m, fit: fit)
+                if let best = model.discoverHit(m, best: true).fit.build, best.file != fit.build?.file {
+                    Button(DiscoverWords.backToBest) { state.picked[m.id] = best.file }
+                        .buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold)
+                }
+            }
+        }
+        .discoverPanel()
+    }
+
+    // MARK: its maker's words, its scores and what is like it
+
+    @ViewBuilder func words(_ m: DiscoverModel) -> some View {
+        if !m.words.isEmpty || !m.missed {
             VStack(alignment: .leading, spacing: 10) {
                 DiscoverTitle(text: "From " + state.reader.makerName(m.maker))
                 DiscoverProse(text: m.words.isEmpty ? DiscoverWords.noWords : m.words)
-                Button(DiscoverWords.fullCard) { openHubPage(m.id) }.buttonStyle(LinkButtonStyle(size: Size.ui))
+                Button(DiscoverWords.fullCard) { openHubPage(m.id) }.buttonStyle(LinkButtonStyle(size: Size.ui)).fontWeight(.semibold)
+            }
+            .discoverPanel()
+        } else if reading(m) {
+            VStack(alignment: .leading, spacing: 12) {
+                DiscoverTitle(text: "From " + state.reader.makerName(m.maker))
+                QuietBar()
+                QuietBar()
+                QuietBar(width: 240)
             }
             .discoverPanel()
         }
     }
-
-    func right(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
-        let alike = state.day.map { Discover.alike(model.discoverHit(m), model.dayHits(), $0) } ?? []
-        let made = DiscoverKind.all.filter { $0.count(m) > 0 }
-        return VStack(spacing: 16) {
-            DiscoverScores(state: state, m: m, fit: fit)
-            if !made.isEmpty, !alike.isEmpty, room > .one {
-                SplitRow(shares: [1, 1], stretches: true) { MadeFromIt(m: m, kinds: made); IfYouLikeThis(state: state, alike: alike) }
-            } else {
-                if !made.isEmpty { MadeFromIt(m: m, kinds: made) }
-                if !alike.isEmpty { IfYouLikeThis(state: state, alike: alike) }
-            }
+    @ViewBuilder func scores(_ m: DiscoverModel, _ fit: DiscoverFit) -> some View {
+        if known(m) { DiscoverScores(state: state, m: m, fit: fit) }
+    }
+    func alike(_ m: DiscoverModel) -> [Discover.Similar] {
+        guard known(m), let day = state.day else { return [] }
+        return Discover.alike(model.discoverHit(m), model.dayHits(), day)
+    }
+    @ViewBuilder func under(_ m: DiscoverModel) -> some View {
+        let alike = self.alike(m), made = DiscoverKind.all.filter { $0.count(m) > 0 }
+        // Its place while the builds are read: what is like a model depends on how it fits.
+        let waits = alike.isEmpty && known(m) && m.unread && reading(m) && state.day != nil
+        let similar = !alike.isEmpty || waits
+        if !made.isEmpty, similar, room > .one {
+            SplitRow(shares: [1, 1], stretches: true) { MadeFromIt(m: m, kinds: made); IfYouLikeThis(state: state, alike: alike) }
+        } else {
+            if !made.isEmpty { MadeFromIt(m: m, kinds: made) }
+            if similar { IfYouLikeThis(state: state, alike: alike) }
         }
     }
 }
@@ -282,6 +279,7 @@ struct MadeFromIt: View {
     }
 }
 
+/// Three others that are like it; quiet rows until that can be told.
 struct IfYouLikeThis: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var state: DiscoverState
@@ -290,9 +288,19 @@ struct IfYouLikeThis: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             DiscoverTitle(text: "If you like this")
-            VStack(spacing: 2) { ForEach(alike) { one in row(one) } }
+            VStack(spacing: 2) {
+                if alike.isEmpty { ForEach(0..<3, id: \.self) { _ in quiet } } else { ForEach(alike) { one in row(one) } }
+            }
         }
         .discoverPanel()
+    }
+    var quiet: some View {
+        HStack(spacing: 11) {
+            QuietBar(width: 32, height: 32, radius: 7)
+            VStack(alignment: .leading, spacing: 7) { QuietBar(width: 92); QuietBar(width: 120, height: 10, radius: 5) }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 54)
     }
 
     func row(_ one: Discover.Similar) -> some View {

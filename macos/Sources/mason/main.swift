@@ -108,8 +108,8 @@ final class CLI: ModelSelection {
         mason discover [TEXT]
           Browse the models that are new on Hugging Face and fit this computer; with TEXT, prints a search
           in plain words, such as: mason discover reads images under 20 GB
-        mason discover OWNER/NAME · get OWNER/NAME [BUILD]
-          Prints one model, or downloads it.
+        mason discover OWNER/NAME [builds] · get OWNER/NAME [BUILD]
+          Prints one model or every build of it, or downloads its best fit or the build you name.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|tidepool|saffron|rosewood|ultraviolet|light|dark|system]
           Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.
         """
@@ -898,8 +898,9 @@ final class CLI: ModelSelection {
         return answer == "y" || answer == "yes"
     }
 
-    /// Runs async work behind a status line. Esc or Ctrl+C cancels it.
-    func busy<T>(_ label: String, stop: String = "Esc to cancel", _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
+    /// Runs async work behind a status line. Esc or Ctrl+C cancels it. `above` are lines that stand over the status line and
+    /// go with it.
+    func busy<T>(_ label: String, stop: String = "Esc to cancel", above: [String] = [], _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
         let detail = Box(label), result = Box<Result<T, Error>?>(nil), started = Date()
         let task = Task { do { result.value = .success(try await work { detail.value = $0.isEmpty ? label : $0 }) } catch { result.value = .failure(error) } }
         current.value = task
@@ -910,7 +911,7 @@ final class CLI: ModelSelection {
             if isatty(0) == 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
             else if Typing.stopPressed() { task.cancel() }
             frame += 1
-            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)")
+            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)", above: above)
         }
         current.value = nil
         Term.setStatus(""); Term.raw(false)
@@ -1413,6 +1414,7 @@ final class CLI: ModelSelection {
             ("/models picks [smallest] [--page N]", "Models ranked for this Mac"),
             ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
             ("/models list", "List the models on this computer and choose one to start"),
+            ("/models builds [NUMBER]", "The other builds of the model in use, or of a file, and what fits"),
             ("/models info NUMBER · all", "What a model declares and its track record here; list companion files too"),
             ("/models setup NUMBER|NAME [16k] [cpu|gpu]", "Review settings before loading. Also on start: --kv f16|q8_0|q4_0, --gpu-layers N and --dry-run"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Load a model and stop the one in use; without a size such as 16k or 1m, choose one in the picker"),
@@ -1421,7 +1423,8 @@ final class CLI: ModelSelection {
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
             ("/discover [TEXT]", "What is new and fits this computer, or a search in plain words: /discover reads images under 20 GB"),
-            ("/discover N, get N [BUILD]", "Details of a result, or download it"),
+            ("/discover N, N builds", "Details of a result, or every build of it"),
+            ("/discover get N [BUILD]", "Download its best fit, or the build you name"),
             ("/models search TEXT", "Search Hugging Face for repositories"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
             ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
@@ -1763,6 +1766,7 @@ final class CLI: ModelSelection {
             for folder in ModelLibrary.commonFolders() { Term.line(folder.name + " · " + folder.url.path) }
         case "library": try await modelsLibrary(images: images, page: page)
         case "picks": try await modelsPicks(smallest: argument == "smallest", page: page)
+        case "builds": try await modelsBuilds(argument)
         case "connections": try await modelsConnections(argument)
         case "record", "info":
             if listed.isEmpty { listed = ModelLibrary.look().filter { $0.role != .projector } }
@@ -1794,7 +1798,7 @@ final class CLI: ModelSelection {
         case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, builds, picks, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
         }
     }
 

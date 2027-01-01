@@ -134,6 +134,7 @@ internal sealed partial class Interactive
                 case "picks": await PicksTable(argument == "smallest", page); break;
                 case "folders": ModelFolders(argument); break;
                 case "library": await LibraryTable(images, page); break;
+                case "builds": await BuildsCommand(argument); break;
                 case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "setup" when argument.Length > 0: await StartNamed(argument, setup: true); break;
@@ -146,7 +147,7 @@ internal sealed partial class Interactive
                 case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, library, folders, picks, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, or /models start, stop, builds, library, folders, picks, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }

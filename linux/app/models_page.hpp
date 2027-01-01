@@ -25,6 +25,7 @@ public:
     /// `gap` pixels are left between the parts.
     explicit SegmentBar(int height, int gap = 0, double radius = -1);
     void set_parts(std::vector<Part> parts);
+    const std::vector<Part>& parts() const { return parts_; }
     /// What it shows, in words, to tell whether it changed.
     std::string print() const;
 
@@ -81,6 +82,31 @@ private:
     Gtk::Box card_{Gtk::Orientation::VERTICAL, 20}, details_{Gtk::Orientation::VERTICAL, 20};
     Gtk::Label state_, name_label_, kind_;
     Gtk::MenuButton name_button_;
+
+    // ---- the builds of the model on the card (docs/design/model-pages.md §1) ----
+    /// "Build  Q4_K_M  17.2 GB" and how many of its builds are here; what a Transformers model is has `kind_`.
+    Gtk::Box build_row_{Gtk::Orientation::HORIZONTAL, 14};
+    Gtk::MenuButton build_button_;
+    Gtk::Label build_name_, build_size_, builds_here_;
+    Gtk::Popover builds_;
+    Gtk::Box builds_body_{Gtk::Orientation::VERTICAL, 10}, builds_list_{Gtk::Orientation::VERTICAL, 8};
+    Gtk::ScrolledWindow builds_scroll_;
+    Gtk::Label builds_note_;
+    Gtk::Button builds_see_;
+    /// The model a file belongs to with its repository's builds, once they were read. Every page has the same one.
+    const discover::Model* family_of(const LocalModel& model) const;
+    bool same_model(const LocalModel& one, const LocalModel& other, const discover::Model* family) const;
+    /// The builds to choose from: its repository's and what is here, or (`whole` is false then) only what is here.
+    discover::Model builds_of(const LocalModel& model, bool& whole) const;
+    std::string build_of(const LocalModel& model) const;
+    /// The build in use when it is another one of the model on the card, else empty.
+    std::string sibling_in_use(const LocalModel& model) const;
+    void build_builds(Gtk::Box& about);
+    void refresh_builds(const LocalModel& model);
+    void fill_builds();
+    /// Puts a build on the card: its file, or what Hugging Face has of it. Nothing that runs is stopped.
+    void pick_build(const std::string& file);
+    void see_in_discover();
     Gtk::Box can_{Gtk::Orientation::HORIZONTAL, 16};
     PoseView bear_;
     /// "Your engine can't use your Radeon 8065S", with the button that puts it right.
@@ -99,8 +125,11 @@ private:
     Gtk::Box buttons_{Gtk::Orientation::VERTICAL, 8};
     /// One slim bar, and a sentence under it only when there is something to say.
     SegmentBar memory_bar_{10};
+    /// What would fit with nothing else open, when that is another answer (§5).
+    Gtk::Box open_part_{Gtk::Orientation::VERTICAL, 0};
+    std::string open_shown_;
     Gtk::Label sentence_, problem_, remembers_;
-    /// Other sizes: the chips, then "All N sizes" and "Custom size".
+    /// The context sizes: the chips, then "All N context sizes" and "Custom size".
     struct ChipView {
         Gtk::ToggleButton* button;
         Gtk::Label* line;

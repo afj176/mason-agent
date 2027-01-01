@@ -16,17 +16,99 @@ public sealed partial class MainWindow
         foreach (var text in can) row.Children.Add(Across(7, Sign("\uE73E", 12, Ink.Good), Txt(text, 13, Ink.Muted))); return row;
     }
 
-    /// <summary>What fits: the card's own words, bar and rules, then the builds to pick from.</summary>
-    StackPanel FitBlock(DiscoverModel m, DiscoverFit fit, bool whole)
+    // ---- choosing a build (docs/design/model-pages.md, section 1) ----------------------------------------------------
+
+    /// <summary>A quiet bar in the place of words that are still being read.</summary>
+    Border Quiet(double width, double height = 12, double radius = 6) => Painted(new Border { Width = width, Height = height, CornerRadius = new CornerRadius(radius), HorizontalAlignment = double.IsNaN(width) ? HorizontalAlignment.Stretch : HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center }, (b, dark) => b.Background = InkBrush(Ink.Track, dark));
+    ProgressRing Busy(double size = 14) => new() { Width = size, Height = size, MinWidth = 0, MinHeight = 0, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+    /// <summary>The hollow ring that marks everything about "nothing else open".</summary>
+    Microsoft.UI.Xaml.Shapes.Ellipse Ring(double size = 9) => Painted(new Microsoft.UI.Xaml.Shapes.Ellipse { Width = size, Height = size, StrokeThickness = 2, VerticalAlignment = VerticalAlignment.Center }, (e, dark) => e.Stroke = InkBrush(Ink.Accent, dark));
+    Grid RoundMark(bool on)
     {
-        var block = Down(whole ? 14 : 12); var room = PcNow().Room; var ladder = Ladder(m); var best = ladder.FirstOrDefault(s => s.Label is "Best fit" or "Closest fit").Variant;
-        bool own = fit.Variant?.Name == best?.Name; var profile = fit.Variant is { } v ? Reader().Known(m, v) : null;
-        if (fit.Variant == null) { block.Children.Add(Section("No build to run yet", whole ? 24 : 20)); block.Children.Add(Prose("Nobody has made a GGUF build of this model that Mason can run. Check again in a few days.", 13, ink: Ink.Muted)); return block; }
+        var mark = new Grid { Width = 17, Height = 17, VerticalAlignment = VerticalAlignment.Center };
+        mark.Children.Add(Painted(new Microsoft.UI.Xaml.Shapes.Ellipse { StrokeThickness = 1 }, (e, dark) => { e.Stroke = InkBrush(on ? Ink.Accent : Ink.Muted, dark); e.Fill = InkBrush(on ? Ink.Card : Ink.Segment, dark); }));
+        if (on) mark.Children.Add(Painted(new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 9, Height = 9 }, (e, dark) => e.Fill = InkBrush(Ink.Accent, dark)));
+        return mark;
+    }
+    const string OneFit = "18 90 78 60 * auto", TwoFits = "18 74 100 62 84 *", NarrowFit = "18 74 100 56 *";
+    /// <param name="narrow">What is here stands where the tag would, for lack of a place at the end. So it does with two columns.</param>
+    Button BuildLine(BuildRow row, DiscoverFit fit, DiscoverFit? open, bool chosen, double height, Action pick, bool narrow)
+    {
+        string name = Discover.BuildName(row.Variant), size = ModelsPage.Size(fit.Bytes), tag = row.Tag.Length > 0 || open == null && !narrow ? row.Tag : fit.Here;
+        TextBlock Word(DiscoverFit f) => Txt(f.Word.Text, 13, f.Word.Tone is SizeTone.Plain or SizeTone.Good ? f.Checking ? Ink.Muted : Ink.Text : ToneInk(f.Word.Tone));
+        FrameworkElement[] parts = [RoundMark(chosen), Txt(name, 13, strong: true, mono: true), Txt(tag, 12, tag is BuildRow.BestFit or BuildRow.BestNow || tag == fit.Here && tag.Length > 0 ? Ink.Good : tag == BuildRow.BestAlone ? Ink.Accent : Ink.Muted, strong: true),
+            Right(Txt(size, 13)), Word(fit)]; if (!narrow) parts = [.. parts, open == null ? Txt(fit.Here, 13, Ink.Good) : Word(open)];
+        var content = Columns(narrow ? NarrowFit : open == null ? OneFit : TwoFits, narrow ? 10 : open == null ? 14 : 12, parts);
+        var line = new Button { Content = content, Height = height, MinHeight = height, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center };
+        line.Click += (_, _) => pick(); ToolTipService.SetToolTip(line, row.Variant.Name); AutomationProperties.SetItemStatus(line, chosen ? "Selected" : "");
+        Accessible(line, string.Join(". ", new[] { name, row.Tag, size, fit.Word.Text, open == null ? "" : "With nothing else open: " + open.Word.Text, fit.Here }.Where(x => x.Length > 0)));
+        return Painted(line, (b, dark) => { b.Background = chosen ? InkBrush(Ink.Tint, dark) : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderBrush = chosen ? InkBrush(Ink.Accent, dark) : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent); });
+    }
+    /// <summary>The builds of a model, the same list on its page, beside the search and on the card. <paramref name="onlyNow"/>: the card is
+    /// about loading now.</summary>
+    StackPanel BuildList(DiscoverModel m, HubVariant? chosen, bool all, double height, Action<HubVariant> pick, BuildsIn place)
+    {
+        var builds = Discover.Runnable(m.Build); var files = ListedFiles(); bool narrow = place == BuildsIn.Narrow, shown = narrow && Alone; var now = FitHere(m, best: true, alone: shown); var open = place != BuildsIn.Page || PcOpen() == null ? null : FitHere(m, best: true, alone: true);
+        BuildRow[] Rows(HubVariant? alone) => Discover.Rows(builds, now.Variant, now.Wholly, alone, v => v.Name == chosen?.Name || OnThisPc(v, files) != null, all);
+        var rows = Rows(open?.Variant); bool two = open != null && rows.Any(r => FitHere(m, r.Variant, alone: false).Differs(FitHere(m, r.Variant, alone: true))); if (!two) rows = Rows(null);
+        var list = Down(height > 40 ? 0 : 2);
+        if (two)
+        {
+            var heads = Columns(TwoFits, 12, new Grid(), new Grid(), new Grid(), new Grid(), Txt("Right now", 12, Ink.Muted), Across(7, Ring(), Txt("Nothing else open", 12, Ink.Muted))); heads.Margin = new Thickness(13, 0, 13, 0); heads.Height = 22; list.Children.Add(heads);
+        }
+        foreach (var row in rows) list.Children.Add(BuildLine(row, FitHere(m, row.Variant, alone: shown), two ? FitHere(m, row.Variant, alone: true) : null, row.Variant.Name == chosen?.Name, height, () => pick(row.Variant), narrow));
+        return list;
+    }
+    void PickBuild(DiscoverModel m, HubVariant v) { discoverPicked[m.Id] = v.Name; ModelsChanged?.Invoke(); }
+
+    /// <summary>The five quiet rows while the builds are read, and what is said when they couldn't be.</summary>
+    StackPanel BuildsReading(string id, double height)
+    {
+        var list = Down(0); foreach (var (name, i) in new double[] { 66, 72, 50, 60, 44 }.Select((w, i) => (w, i))) { var row = Columns(OneFit, 14, Quiet(17, 17, 5), Quiet(name), Quiet(52), Quiet(54), Quiet(96), new Grid()); row.Height = height; row.Margin = new Thickness(13, 0, 13, 0); list.Children.Add(row); }
+        var said = Txt("Reading the builds on Hugging Face." + (ReadingSlowly(id) ? " This is slower than usual, Mason keeps going." : ""), 13, Ink.Muted); AutomationProperties.SetLiveSetting(said, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        var foot = Across(11, Busy(), said); foot.Margin = new Thickness(13, 10, 13, 4); list.Children.Add(foot); return list;
+    }
+    StackPanel BuildsUnread(string id, bool page = true)
+    {
+        var again = Bold("Try again", () => ReadModel(id), true, glyph: "\uE72C"); Accessible(again, "Try to read the builds again");
+        var box = Notice2("Mason couldn’t read the builds", "Hugging Face didn’t answer. There are probably builds, Mason just hasn’t seen them yet.", again, Ink.Paper);
+        return page ? Down(14, box, Txt("Mason also tries again by itself the next time you open this page.", 12, Ink.Muted)) : Down(14, box);
+    }
+    /// <summary>What went wrong, in the page's own colours: an amber mark, two lines and the button that helps.</summary>
+    Border Notice2(string title, string text, FrameworkElement act, Ink fill)
+    {
+        var words = Down(2, Txt(title, 13, strong: true), Prose(text, 13, ink: Ink.Muted)); words.VerticalAlignment = VerticalAlignment.Center; AutomationProperties.SetLiveSetting(words.Children[0], Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        var box = Panel(Columns("auto * auto", 14, Sign("\uE7BA", 17, Ink.Warn), words, act), new Thickness(18, 15, 18, 16), 12, Ink.Line, fill); box.Tag = title; return box;
+    }
+    /// <param name="id">What the page was opened with: also a repository of builds, which is then the one to read again.</param>
+    Border BuildsCard(DiscoverModel m, DiscoverFit fit, string id)
+    {
+        var hint = Txt(DiscoverRoom == 0 ? "" : "Bigger files give sharper answers", 13, Ink.Muted); var body = Down(12, Columns("* auto", 12, Section("Choose a build"), hint));
+        if (m.Unread) { body.Children.Add(ReadingModel(id) ? BuildsReading(id, 44) : BuildsUnread(id)); return Panel(body, ReadingModel(id) ? new Thickness(14, 20, 14, 14) : new Thickness(24, 20, 24, 20)); }
+        if (fit.Variant == null) return Panel(Down(8, Section("No build to run yet"), Prose("Nobody has made a GGUF build of this model that Mason can run. Check again in a few days.", 13, ink: Ink.Muted)), new Thickness(24, 20, 24, 20));
+        bool all = discoverAllBuilds.Contains(m.Id); var list = BuildList(m, fit.Variant, all, 44, v => PickBuild(m, v), BuildsNarrow ? BuildsIn.Narrow : BuildsIn.Page); int count = Discover.Runnable(m.Build).Length, shown = list.Children.OfType<Button>().Count();
+        var known = Reader().Known(m, fit.Variant); var from = Txt(m.Build is { Id.Length: 0 } ? "" : Discover.HowKnown(MakerName(m.BuildMaker), known, fit.Checking), 12, Ink.Muted);
+        var more = shown < count || all && count > 5 ? StrongLink(all ? "Show fewer" : $"Show all {count} builds", () => { if (!discoverAllBuilds.Remove(m.Id)) discoverAllBuilds.Add(m.Id); ModelsChanged?.Invoke(); }) : null;
+        if (DiscoverRoom == 0) from.TextWrapping = TextWrapping.WrapWholeWords; else from.HorizontalAlignment = HorizontalAlignment.Right;
+        FrameworkElement foot = more == null ? from : DiscoverRoom == 0 ? Down(8, more, from) : Columns("auto *", 16, more, from); foot.Margin = new Thickness(12, 2, 0, 0); if (more != null) more.HorizontalAlignment = HorizontalAlignment.Left;
+        body.Children.Add(list); body.Children.Add(foot); return Panel(body, new Thickness(14, 20, 14, 16));
+    }
+
+    // ---- how the chosen build does here --------------------------------------------------------------------------------
+
+    /// <summary>What fits: the card's own words, bar and rules, then what it would be in the other of the two rooms.</summary>
+    StackPanel FitWords(DiscoverModel m, DiscoverFit fit, bool whole)
+    {
+        var block = Down(whole ? 14 : 10); var best = FitHere(m, best: true); bool own = fit.Variant?.Name == best.Variant?.Name; var profile = fit.Variant is { } v ? Reader().Known(m, v) : null;
+        var other = OtherFit(m, own ? null : fit.Variant, own); string Called(string label) => other == null ? label : ModelsCard.When(label, Alone); var room = PcShown().Room;
+        if (fit.Checking) { block.Children.Add(FitReading(whole)); return block; }
         if (fit.Place == DiscoverPlace.NeedsEngine) block.Children.Add(Prose("Your llama.cpp doesn’t know this model yet. Update it on the Engine page.", 13, ink: Ink.Warn));
         if (profile == null || ModelsCard.TotalGiB(room) <= 0)
-        {
             // Until the file's header is read, only what its size says.
-            block.Children.Add(Down(4, Txt(own && fit.Wholly ? "Best fit for this computer" : "Your choice", 13, Ink.Accent, strong: true), Section(fit.Line.Text, whole ? 34 : 26), Txt(m.Build is { Gated: true } && hubToken.Length == 0 ? "The maker asks you to accept its terms first." : "Worked out from the file’s size. Mason checks when it loads.", 13, Ink.Muted)));
+        {
+            var sized = Down(4); if (Discover.LabelOf(fit, own) is { Length: > 0 } says) sized.Children.Add(Txt(own ? Called(says) : says, 13, own && fit.Place == DiscoverPlace.TooBig ? Ink.Bad : Ink.Accent, strong: true));
+            foreach (var part in new FrameworkElement[] { Section(fit.Line.Text, whole ? 34 : 26), Prose(m.Build is { Gated: true } && hubToken.Length == 0 ? "The maker asks you to accept its terms first." : "Worked out from the file’s size. Mason checks when it loads.", 13, ink: Ink.Muted) }) sized.Children.Add(part);
+            block.Children.Add(sized);
         }
         else
         {
@@ -34,7 +116,7 @@ public sealed partial class MainWindow
             int tokens = fit.Room ?? ModelsCard.Best(tiles, null).Tokens; var placed = ModelsCard.Place(profile, room, tokens, systemFreeGiB: room.SystemFreeGiB); var setup = placed.Setup; var view = ModelsCard.View(profile, room, setup);
             bool shared = setup.Gpu && ModelsCard.Shared(room), tooBig = placed.TooBig; string chip = ModelsCard.CardName(room); double total = setup.Gpu ? ModelsCard.TotalGiB(room) : room.SystemTotalGiB ?? 0;
             var (needs, free, risk) = ModelsCard.TooBigLines(view.WholeGiB ?? 0, ModelsCard.FreeForModel(room));
-            string label = tooBig ? ModelsCard.TooBigForComputer : own ? ModelsCard.LabelText(ModelsCard.LabelOf(tiles.FirstOrDefault(t => t.Tokens == tokens) ?? tiles[0])) : "Your choice";
+            string label = tooBig ? Called(ModelsCard.TooBigForComputer) : own ? Called(ModelsCard.LabelText(ModelsCard.LabelOf(tiles.FirstOrDefault(t => t.Tokens == tokens) ?? tiles[0]))) : "Your choice";
             var head = Down(whole ? 4 : 2, Txt(label, 13, tooBig ? Ink.Bad : Ink.Accent, strong: true), Section(tooBig ? needs : ContextSizes.Label(tokens) + " context", whole ? 38 : 28));
             var placement = ModelsCard.PlacementLine(setup, chip, view.SystemGiB, profile.Blocks, view.Known, false, shared, placed.PackOnly, ModelsCard.NoGraphics(room)); var memory = ModelsCard.MemoryLine(setup, view.NeedGiB, total, view.FreeGiB, view.AtLeast, shared, ModelsCard.InAll(view));
             if (tooBig) head.Children.Add(Down(6, SizeLine((free, SizeTone.Warn)), SizeLine((risk, SizeTone.Warn))));
@@ -52,57 +134,64 @@ public sealed partial class MainWindow
                 block.Children.Add(MemoryBar((setup.Gpu ? new MemoryUse(total, apps, weights, context, []) : new MemoryUse(total, apps, weights, context, [], need)) with { AtLeast = view.AtLeast }, Discover.Title(m.Id), ContextSizes.Label(tokens)));
             }
         }
-        // Pick a build
-        var builds = Discover.Runnable(m.Build); if (builds.Length < 2) return block;
-        var steps = ladder.ToList(); if (!steps.Any(s => s.Variant.Name == fit.Variant.Name)) { steps.Add(("Your choice", fit.Variant)); steps = [.. steps.OrderBy(s => s.Variant.Bytes)]; }
-        var all5 = Even(DiscoverRoom == 0 ? 2 : steps.Count, 8, steps.Select(s => (FrameworkElement)BuildTile(m, s.Label, s.Variant, s.Variant.Name == fit.Variant.Name, whole)).ToArray());
-        var more = Link($"All {builds.Length} builds", () => { }, 12); more.Click += (_, _) => OpenAllBuilds(more, m, builds, fit.Variant.Name);
-        block.Children.Add(Down(9, Columns("auto * auto", 12, Heading2("Pick a build"), Right(Txt(whole && DiscoverRoom == 2 ? "Smaller downloads on the left, sharper answers on the right" : "", 12, Ink.Muted)), more), all5));
+        if (other != null) block.Children.Add(OtherLines(other, other.Variant?.Name == fit.Variant?.Name));
         return block;
     }
-    (string Label, HubVariant Variant)[] Ladder(DiscoverModel m) => FitHere(m, best: true) is { Variant: { } best } fit ? Discover.Ladder(Discover.Runnable(m.Build), best, fit.Wholly) : [];
-    void PickBuild(DiscoverModel m, HubVariant v) { discoverPicked[m.Id] = v.Name; ModelsChanged?.Invoke(); }
-    Button BuildTile(DiscoverModel m, string label, HubVariant v, bool chosen, bool whole)
+    /// <summary>"Other apps are using 8.2 GB of graphics memory." and "With nothing else open: NVFP4, 256K context".</summary>
+    StackPanel OtherLines(DiscoverFit other, bool sameBuild)
     {
-        var fit = FitHere(m, v); var (text, tone) = ShortFit(fit); var says = Txt(text, 12, tone is SizeTone.Good or SizeTone.Plain ? Ink.Muted : ToneInk(tone)); says.TextWrapping = TextWrapping.WrapWholeWords;
-        var words = Down(3, Txt(label, 13, label == "Best fit" ? Ink.Good : Ink.Text, strong: true), Txt(ModelsPage.Size(v.Bytes), 13, strong: true), says); if (whole) words.Children.Add(Txt(Discover.BuildName(v), 11, Ink.Muted, mono: true));
-        var tile = Tile(words, $"{label}. {ModelsPage.Size(v.Bytes)}. {text}. {Discover.BuildName(v)}", () => PickBuild(m, v), new Thickness(11, 9, 8, 10), chosen, Ink.Paper, Ink.Line, 8); tile.VerticalContentAlignment = VerticalAlignment.Top; ToolTipService.SetToolTip(tile, v.Name); return tile;
+        string answer = (sameBuild || other.Variant == null ? "" : Discover.BuildName(other.Variant) + ", ") + other.Word.Text;
+        return Alone ? Down(5, Txt("Right now: " + answer, 13, Ink.Muted)) : OpenLines(LeastUsed.AppsLine(PcNow().Room, PcOpen()?.Room), answer);
     }
-    /// <summary>A build's fit in the room of a tile: "64K context", "Slower", "Too big".</summary>
-    static (string Text, SizeTone Tone) ShortFit(DiscoverFit fit) => fit.Here.Length > 0 ? (fit.Here, SizeTone.Good) : fit.Place switch { DiscoverPlace.Split => ("Slower", SizeTone.Warn), DiscoverPlace.TooBig => ("Too big", SizeTone.Bad), _ => fit.Line };
-    void OpenAllBuilds(FrameworkElement anchor, DiscoverModel m, HubVariant[] builds, string chosen)
+    StackPanel OpenLines(string apps, string answer) => Down(5, Txt(apps, 12, Ink.Muted), Across(9, Ring(), Txt("With nothing else open:", 13, Ink.Muted), Txt(answer, 13, strong: true)));
+    StackPanel FitReading(bool whole) => Down(whole ? 13 : 10, Txt("Working out the fit", 13, Ink.Muted, strong: true), Quiet(220, whole ? 34 : 26, 7), Down(10, Quiet(278), Quiet(314), Quiet(296)), Quiet(double.NaN, 10, 5));
+    Border FitCard(DiscoverModel m, DiscoverFit fit, string id)
     {
-        var list = Down(2); list.Width = 420; var menu = Menu(new ScrollViewer { Content = list, MaxHeight = Math.Clamp(root.ActualHeight - 260, 200, 520), VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, new Thickness(6), 10, Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight);
-        foreach (var v in builds)
+        var body = Down(14);
+        if (m.Unread && ReadingModel(id)) { var wait = Wide(Bold("Get", () => { }, false, 38)); wait.IsEnabled = false; body.Children.Add(FitReading(true)); body.Children.Add(wait); }
+        else if (m.Unread) body.Children.Add(Down(5, Txt("Fit for this computer", 13, Ink.Muted, strong: true), Section("Not known yet", 30), Prose("Mason works this out as soon as it has read the builds.", 13, ink: Ink.Muted)));
+        else
         {
-            var (text, tone) = FitHere(m, v).Line; string quant = Discover.BuildName(v);
-            list.Children.Add(RowButton(Columns("110 74 *", 10, Txt(quant, 12, mono: true), Txt(ModelsPage.Size(v.Bytes), 13), Txt(text, 12, ToneInk(tone))), $"{quant}. {ModelsPage.Size(v.Bytes)}. {text}", () => { menu.Hide(); PickBuild(m, v); }, v.Name == chosen, 34, 7, 10));
+            body.Children.Add(FitWords(m, fit, true)); if (GetPart(m, fit, 38) is { } get) body.Children.Add(get);
+            if (fit.Variant != null && FitHere(m, best: true).Variant is { } best && best.Name != fit.Variant.Name) { var back = StrongLink("Back to the best fit", () => { if (FitHere(ModelOf(m.Id) ?? m, best: true).Variant is { } now) PickBuild(m, now); }); back.HorizontalAlignment = HorizontalAlignment.Left; body.Children.Add(back); }
         }
-        menu.ShowAt(anchor);
+        return Panel(body, new Thickness(24, 22, 24, 22));
+    }
+    /// <summary>The one wide button for the build in view; while it downloads, how far it is and what can be done about it.</summary>
+    FrameworkElement? GetPart(DiscoverModel m, DiscoverFit fit, double height)
+    {
+        if (m.Build is { } repo && fit is { Variant: { } v, Here.Length: 0 } && JobFor(repo.Id, v) is { Terminal: false } job)
+        {
+            bool stopped = job.State == "Needs attention"; var acts = Across(8);
+            foreach (var action in ModelsPage.DownloadActions(job.State)) { var act = Bold(action, () => DownloadAction(job.Id, action), false, 32); Accessible(act, action + " " + Discover.BuildName(v)); acts.Children.Add(act); }
+            var words = Down(8, Columns("* auto", 12, Txt((stopped ? "Stopped: " : "") + Discover.BuildName(v), 13, strong: true), Txt(ModelPanels.Progress(job), 12, stopped ? Ink.Warn : Ink.Muted)), Meter(job.Percent / 100, stopped ? Ink.Warn : Ink.Accent, 6));
+            if (ModelPanels.Says(job) is { Length: > 0 } says) words.Children.Add(Wrapped(says, 12, stopped ? Ink.Warn : Ink.Muted)); words.Children.Add(acts); return new Border { Tag = job.Id, Child = words };
+        }
+        return GetOrUse(m, fit, true, height, true) is { } get ? Wide(get) : null;
     }
 
     // ---- the model's page --------------------------------------------------------------------------------------------------------
 
     FrameworkElement ModelPage(string id)
     {
-        if (ModelOf(id) is not { } m)
-        {
-            if (!discoverMissing.Contains(id)) return Txt("Reading " + id + " on Hugging Face…", 13, Ink.Muted);
-            return Panel(Down(8, Section("Mason couldn’t find that model"), Prose(id + " isn’t on Hugging Face, or it didn’t answer.", 13, ink: Ink.Muted), Across(8, Bold("Try again", () => { ReadModel(id); ModelsChanged?.Invoke(); }, true))), new Thickness(24, 20, 24, 22));
-        }
+        bool reading = ReadingModel(id);
+        if (ModelOf(id) == null && discoverMissing.Contains(id))
+            return Panel(Down(8, Section("Mason couldn’t find that model"), Prose(id + " isn’t on Hugging Face.", 13, ink: Ink.Muted), Across(8, Bold("Try again", () => ReadModel(id), true))), new Thickness(24, 20, 24, 22));
+        // The page has its shape from the start: a model that isn't read yet has its name and maker, and quiet parts for the rest.
+        var m = WithFilesHere(ModelOf(id) ?? new DiscoverModel { Id = id, Unread = true, Missed = true }); bool known = m.Architecture.Length > 0 || m.Downloads > 0 || !m.Missed;
         var day = discoverDay; bool wide = DiscoverRoom == 2; var fit = PickedFit(m); var name = Discover.Title(m.Id);
-        var title = Down(4, Display(name, wide ? 32 : 24), Txt(AboutLine(m, true, true), 13, Ink.Muted)); AutomationProperties.SetHeadingLevel(title.Children[0], Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1); if (Abilities(m) is { } can) title.Children.Add(can);
-        var buttons = Across(16); if (GetOrUse(m, fit, true, 42) is { } get) { get.MinWidth = 150; buttons.Children.Add(get); }
-        var top = wide ? Columns("auto * auto", 20, Logo(m.Maker, 72), title, buttons) : (FrameworkElement)Down(14, Columns("auto *", 16, Logo(m.Maker, 52), title), buttons);
+        var title = Down(4, Display(name, wide ? 32 : 24), Txt(known ? AboutLine(m, true, true) : MakerName(m.Maker), 13, Ink.Muted)); AutomationProperties.SetHeadingLevel(title.Children[0], Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level1); if (Abilities(m) is { } can) title.Children.Add(can);
+        var top = Columns("auto *", wide ? 20 : 16, Logo(m.Maker, wide ? 72 : 52), title);
 
-        var here = FitBlock(m, fit, true);
-        if (m.Build is { } repo && fit.Variant != null) here.Children.Add(Txt($"From {MakerName(m.BuildMaker)}. {(Reader().Known(m, fit.Variant) != null ? "Worked out from the file on Hugging Face." : "Reading the file on Hugging Face…")}", 12, Ink.Muted));
-        var words = Down(10, Section("From " + MakerName(m.Maker)), Prose(m.Words.Length > 0 ? m.Words : "Its page has no description."), Link("Read the full card on Hugging Face", () => OpenHubPage(m.Id), 13));
-        var left = Down(16, Panel(here, new Thickness(24, 22, 24, 20)), Panel(words, new Thickness(24, 20, 24, 20)));
-        var small = new List<FrameworkElement>(); if (MadeCard(m) is { } made) small.Add(made);
-        if (day != null && Discover.Alike(new(m, FitHere(m)), DayHits(), day) is { Length: > 0 } alike) small.Add(AlikeCard(alike));
-        var right = Down(16, ScoreCard(m, fit, day)); if (small.Count > 0) right.Children.Add(Even(small.Count, 16, small));
-        return Down(22, top, wide ? Top(Columns("6* 5*", 16, left, right)) : Down(16, left, right));
+        var builds = BuildsCard(m, fit, id); var result = m.Unread || fit.Variant != null ? FitCard(m, fit, id) : null; Border? words = null;
+        if (m.Words.Length > 0 || !m.Missed) words = Panel(Down(10, Section("From " + MakerName(m.Maker)), Prose(m.Words.Length > 0 ? m.Words : "Its page has no description."), StrongLink("Read the full card on Hugging Face", () => OpenHubPage(m.Id))), new Thickness(24, 20, 24, 20));
+        else if (reading) words = Panel(Down(12, Section("From " + MakerName(m.Maker)), Quiet(double.NaN), Quiet(double.NaN), Quiet(240)), new Thickness(24, 20, 24, 24));
+        var scores = known ? ScoreCard(m, fit, day) : null; var small = new List<FrameworkElement>(); if (MadeCard(m) is { } made) small.Add(made);
+        if (known && day != null && Discover.Alike(new(m, FitHere(m)), DayHits(), day) is { Length: > 0 } alike) small.Add(AlikeCard(alike));
+        else if (known && m.Unread && reading && day != null) small.Add(QuietAlike());
+        var under = small.Count > 0 ? Even(small.Count, 16, small) : null;
+        StackPanel Side(params FrameworkElement?[] parts) => Down(16, parts.OfType<UIElement>().ToArray());
+        return Down(24, top, wide ? Top(Columns("6* 5*", 16, Side(builds, words), Side(result, scores, under))) : Side(builds, result, words, scores, under));
     }
     async void OpenHubPage(string id) { if (System.Text.RegularExpressions.Regex.IsMatch(id, @"^[\w.-]+/[\w.-]+$")) await Windows.System.Launcher.LaunchUriAsync(new Uri("https://huggingface.co/" + id)); }
 
@@ -123,21 +212,25 @@ public sealed partial class MainWindow
         }
         return Panel(body, new Thickness(24, 20, 24, 20));
     }
-    static readonly (string Kind, string One, string Many)[] DiscoverKinds = [("quantized", "build in another size", "builds in other sizes"), ("finetune", "fine-tune", "fine-tunes"), ("adapter", "add-on", "add-ons"), ("drafter", "speed helper", "speed helpers")];
+    static readonly (string Kind, string One, string Many)[] DiscoverKinds = [("quantized", "other build", "other builds"), ("finetune", "fine-tune", "fine-tunes"), ("adapter", "add-on", "add-ons"), ("drafter", "speed helper", "speed helpers")];
     Border? MadeCard(DiscoverModel m)
     {
-        var list = Down(2); int[] counts = [m.Builds, m.FineTunes, m.AddOns, m.SpeedHelpers];
+        var list = Down(0); int[] counts = [m.Builds, m.FineTunes, m.AddOns, m.SpeedHelpers]; string Number(int n) => n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+        // The words stand under each other, whatever the numbers are.
+        int width = Math.Max(32, counts.Max(n => Number(n).Sum(c => c == ',' ? 5 : 11)));
         for (int i = 0; i < counts.Length; i++) if (counts[i] > 0)
         {
             var (kind, one, many) = DiscoverKinds[i]; string what = counts[i] == 1 ? one : many; var words = Prose(what); words.VerticalAlignment = VerticalAlignment.Center;
-            list.Children.Add(Row(Columns("auto * auto", 12, Display(counts[i].ToString("N0", System.Globalization.CultureInfo.InvariantCulture), 16), words, Sign("\uE76C", 10, Ink.Muted)), $"{counts[i]:N0} {what}", () => GoTo(new(DiscoverStep.Made, m.Id, kind)), 42));
+            list.Children.Add(Row(Columns(width + " * auto", 12, Display(Number(counts[i]), 16), words, Sign("\uE76C", 10, Ink.Muted)), $"{counts[i]:N0} {what}", () => GoTo(new(DiscoverStep.Made, m.Id, kind)), 37));
         }
         return list.Children.Count == 0 ? null : Panel(Down(10, Section("Made from it"), list), new Thickness(22, 20, 22, 16));
     }
+    /// <summary>Its place while the builds are read: what is like a model depends on how it fits.</summary>
+    Border QuietAlike() => Panel(Down(10, Section("If you like this"), Down(0, Enumerable.Range(0, 3).Select(_ => { var row = Columns("auto *", 11, Quiet(32, 32, 7), Down(7, Quiet(92), Quiet(120, 10, 5))); row.Height = 49; return (UIElement)row; }).ToArray())), new Thickness(22, 20, 22, 16));
     Border AlikeCard((DiscoverHit Hit, string Differs)[] alike)
     {
-        var list = Down(2);
-        foreach (var (h, differs) in alike) { var name = Discover.Title(h.Model.Id); var words = Prose(differs, 12, 2, Ink.Muted); list.Children.Add(Row(Columns("auto *", 11, Logo(h.Model.Maker, 32), Down(0, Txt(name, 13, strong: true), words)), name + ". " + differs, () => OpenModelOf(h.Model), 54)); }
+        var list = Down(0);
+        foreach (var (h, differs) in alike) { var name = Discover.Title(h.Model.Id); var words = Prose(differs, 12, 2, Ink.Muted); list.Children.Add(Row(Columns("auto *", 11, Logo(h.Model.Maker, 32), Down(0, Txt(name, 13, strong: true), words)), name + ". " + differs, () => OpenModelOf(h.Model), 49)); }
         return Panel(Down(10, Section("If you like this"), list), new Thickness(22, 20, 22, 16));
     }
 
@@ -164,7 +257,7 @@ public sealed partial class MainWindow
     /// <summary>"New and fits", from the list read before. Null when no model has earned it.</summary>
     Border? NewRow(Action close)
     {
-        if (KnownDay() is not { } day || Discover.NewAndFits(DayHits(), day.CodingKey, ModelInUseHere(), Kept.PutAway, DateTimeOffset.UtcNow) is not { } hit) return null;
+        if (KnownDay() is not { } day || Discover.NewAndFits(day.Models.Select(m => new DiscoverHit(m, FitHere(m, alone: false))), day.CodingKey, ModelInUseHere(), Kept.PutAway, DateTimeOffset.UtcNow) is not { } hit) return null;
         void PutAway() => Kept = Kept with { PutAway = [.. Kept.PutAway.Append(hit.Model.Id).TakeLast(200)] };
         var name = Discover.Title(hit.Model.Id); const string why = "Scores higher on code than the one in use";
         var open = RowButton(Columns("auto * auto", 12, Logo(hit.Model.Maker, 38), Down(1, Txt("New and fits: " + name, 13, strong: true), Txt(why, 12, Ink.Muted)), Sign("\uE76C", 10, Ink.Muted)), $"New and fits: {name}. {why}", () => { PutAway(); close(); OpenDiscover(at: new(DiscoverStep.Model, hit.Model.Id)); }, false, 60, 8, 12);

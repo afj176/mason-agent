@@ -1,6 +1,6 @@
 import Foundation
 
-// mason discover, full screen (docs/design/discover.md, section 11): the day's lists or a search on the left, the model
+// mason discover, full screen (docs/design/discover.md, section 11, and model-pages.md, section 6): the day's lists or a search on the left, the model
 // under the cursor on the right. Return opens a model with all its builds, g downloads. This keeps where the person is,
 // takes keys and makes the lines of the screen; the CLI draws them and does the reading.
 
@@ -68,7 +68,10 @@ public final class DiscoverBrowser {
         public var search: (DiscoverAsk) -> Void = { _ in }
         public var stopSearch: () -> Void = {}
         public var readModel: (String) -> Void = { _ in }
-        public var learn: ([DiscoverModel], Int) -> Void = { _, _ in }
+        /// Works out what models need, at most so many of them: the builds that are shown first, or with true every one.
+        public var learn: ([DiscoverModel], Int, Bool) -> Void = { _, _, _ in }
+        /// The day's list with a model that was read again.
+        public var keep: (DiscoverDay, DiscoverModel) -> DiscoverDay = { day, _ in day }
         /// Starts a download; what it says when it can't is for the line at the bottom.
         public var get: (DiscoverModel, HubBuild?) -> String = { _, _ in "" }
         public var open: (URL) -> Void = { _ in }
@@ -91,7 +94,12 @@ public final class DiscoverBrowser {
     private var back: [(sight: Sight, id: String, chosen: String)] = []
     private var openId = "", chosen = "", leaving = false
     private var reading = false, searching = false
-    private var opened: [String: DiscoverModel] = [:], opening = Set<String>(), missing = Set<String>()
+    /// Hugging Face is asked after a pause in the typing, or at once with Return.
+    static let pause: TimeInterval = 0.7
+    var clock: () -> Date = { Date() }
+    private var askAt: Date?
+    /// Models by their id in lower case: read, being read, not on Hugging Face, and those it gave no answer about.
+    private var opened: [String: DiscoverModel] = [:], opening = Set<String>(), missing = Set<String>(), silent = Set<String>()
     private var build = -1, scrolled = 0, height = 24
     private var rows: [Row] = [], builds: [HubBuild] = [], alike: [DiscoverModel] = []
     private var spinner = "⠋"
@@ -103,12 +111,17 @@ public final class DiscoverBrowser {
 
     public func start() { readDay() }
     private func readDay() { guard !reading else { return }; reading = true; lines.problem = ""; work.readDay() }
+    /// The models of the first list that are here, and how many there will be. An earlier list stays until the new one is whole.
+    public func dayArriving(_ models: [DiscoverModel], of total: Int) {
+        guard reading, lines.day == nil, models.count >= lines.arriving?.models.count ?? 0 else { return }
+        lines.arriving = (models, total)
+    }
     /// The day's list, or why there is no newer one.
     public func dayRead(_ day: DiscoverDay?, problem: String = "") {
-        reading = false
+        reading = false; lines.arriving = nil
         if let day { lines.day = day }
         lines.problem = problem
-        if let day = lines.day { work.learn(day.models.sorted { $0.trending > $1.trending }, DiscoverReader.dayModels) }
+        if let day = lines.day { work.learn(day.models.sorted { $0.trending > $1.trending }, DiscoverReader.dayModels, false) }
     }
     /// What Hugging Face answered to `ask`; an answer to an earlier one is dropped.
     public func found(_ models: [DiscoverModel]?, problem: String = "", for ask: DiscoverAsk) {
@@ -118,28 +131,59 @@ public final class DiscoverBrowser {
         guard let models else { return }
         search.found = models
         let hits = lines.hits(search)
-        work.learn((hits.matches + hits.close).map(\.model), 6)
+        work.learn((hits.more + hits.today + hits.close).map(\.model), 6, false)
     }
-    public func modelRead(_ id: String, _ model: DiscoverModel?) {
-        opening.remove(id.lowercased())
-        guard let model else { missing.insert(id.lowercased()); return }
-        opened[id.lowercased()] = model; opened[model.id.lowercased()] = model
-        work.learn([model], 1)
+    /// A model that was asked for. Without one: Hugging Face doesn't have it, or (`answered` is false) gave no answer.
+    public func modelRead(_ id: String, _ read: DiscoverModel?, answered: Bool = true) {
+        let key = id.lowercased()
+        opening.remove(key)
+        guard let read else { if answered { missing.insert(key) } else { silent.insert(key) }; return }
+        // What is known stays when the answer has less.
+        if read.unread, let known = model(id), !known.unread { return }
+        // A repository of builds that was asked for may be what couldn't be read, not the model's own.
+        let own = read.id.lowercased()
+        if !read.unread || model(own)?.unread != false { opened[own] = read }
+        opened[key] = read
+        // Only what was missing in the list, which has the builds most people get.
+        if own == key, let day = lines.day { lines.day = work.keep(day, read) } else { lines.forget() }
+        work.learn([read], 1, true)
     }
 
+    /// One that was read whole comes first.
     private func model(_ id: String) -> DiscoverModel? {
-        let key = id.lowercased()
-        return opened[key] ?? lines.day?.models.first { $0.id.lowercased() == key } ?? search.found?.first { $0.id.lowercased() == key }
+        let key = id.lowercased(), listed = (lines.day?.models ?? lines.arriving?.models ?? []) + (search.found ?? [])
+        let kept = opened[key], found = listed.first { $0.id.lowercased() == key }
+        if let kept, !kept.missed { return kept }
+        if let found, !found.missed { return found }
+        return kept ?? found
     }
     private func readModel(_ id: String) {
-        // Kept, so it stays when the search it came from is gone.
-        if let known = model(id) { opened[id.lowercased()] = known; work.learn([known], 1); return }
-        guard opening.insert(id.lowercased()).inserted else { return }
-        missing.remove(id.lowercased())
+        let key = id.lowercased()
+        if let known = model(id) {
+            // Kept, so it stays when the search it came from is gone.
+            opened[key] = known
+            if !known.missed { work.learn([known], 1, true); return }
+        }
+        guard opening.insert(key).inserted else { return }
+        missing.remove(key); silent.remove(key)
         work.readModel(id)
     }
-    private func askHub() { searching = true; search.problem = ""; work.search(search.ask) }
-    private func stopAsking() { if searching { searching = false; work.stopSearch() } }
+    private func askHub() { askAt = nil; searching = true; search.problem = ""; work.search(search.ask) }
+    private func stopAsking() { askAt = nil; if searching { searching = false; work.stopSearch() } }
+    /// Hugging Face is being asked, or will be as soon as the typing stops.
+    private var waits: Bool { searching || askAt != nil }
+    /// Called again and again: asks Hugging Face once the typing has paused.
+    public func tick() {
+        guard let at = askAt, clock() >= at else { return }
+        askAt = nil
+        if sight == .search, search.found == nil, !search.ask.isEmpty { askHub() }
+    }
+    /// This Mac's memory was read again. A reading that hardly moved changes nothing.
+    public func remember(_ memory: CardMemory, _ here: DiscoverHere) {
+        lines.memory = memory
+        lines.here = here
+        lines.here.arriving = lines.arriving != nil
+    }
 
     // MARK: moving about
 
@@ -169,7 +213,8 @@ public final class DiscoverBrowser {
         chosen = ""; scrolled = 0
         if search.ask.isEmpty { if sight == .search { sight = .home; back = [] }; return }
         if sight != .search { back = [(.home, "", "")]; sight = .search }
-        if pasted { openTyped() }
+        // One letter is a search only when nothing on today's list has it.
+        if pasted { openTyped() } else if text.trimmingCharacters(in: .whitespaces).count > 1 || lines.hits(search).today.isEmpty { askAt = clock().addingTimeInterval(DiscoverBrowser.pause) }
     }
     /// A link or owner/name: that model's page.
     private func openTyped() {
@@ -206,7 +251,7 @@ public final class DiscoverBrowser {
         case .escape, .down: typing = false
         case .enter:
             typing = false
-            if !search.ask.repository.isEmpty { openTyped() } else if !search.ask.isEmpty { askHub() }
+            if !search.ask.repository.isEmpty { openTyped() } else if !search.ask.isEmpty, search.found == nil, !searching { askHub() }
         case .backspace: if !search.text.isEmpty { typed(String(search.text.dropLast())) }
         case .eraseWord:
             let kept = search.text.reversed().drop { $0 == " " }.drop { $0 != " " }
@@ -229,7 +274,7 @@ public final class DiscoverBrowser {
         guard sight == .home || sight == .search, at >= 0 else { return }
         if rows[at].all {
             back = [(.home, "", chosen)]; sight = .search; chosen = ""
-            search.showAll(lines.day)
+            stopAsking(); search.showAll()
         } else if let hit = rows[at].hit { chosen = place(at); go(.model, hit.id) }
     }
     private func letter(_ letter: String) {
@@ -255,16 +300,24 @@ public final class DiscoverBrowser {
 
     /// One line of the left side. A line without a model is a heading, a gap or a sentence; `all` opens the whole day.
     private struct Row {
+        enum Kind { case plain, said, warns, waits }
         var text = ""
         var hit: DiscoverHit?
         var size = "", word = ""
-        var all = false, sentence = false
+        var all = false
+        var kind = Kind.plain
         var stops: Bool { hit != nil || all }
     }
     private func listRows() -> [Row] {
         var list: [Row] = []
+        func rows(_ hits: [DiscoverHit], _ titles: [String: String]) -> [Row] {
+            hits.map { Row(text: titles[$0.id] ?? $0.id, hit: $0, size: lines.size($0.fit), word: lines.fitWord($0.fit)) }
+        }
         if sight == .home {
-            guard let day = lines.day else { return [] }
+            guard let day = lines.day else {
+                guard let coming = lines.arriving, !coming.models.isEmpty else { return [] }
+                return [Row(text: DiscoverWords.arriving(coming.models.count, coming.total))] + rows(coming.models.map { lines.hit($0) }, lines.titles(coming.models.map(\.id)))
+            }
             let all = lines.dayHits(), titles = lines.titles(all.map(\.id))
             for section in lines.sections(all, day) {
                 if !list.isEmpty { list.append(Row()) }
@@ -272,14 +325,25 @@ public final class DiscoverBrowser {
                 list += section.rows.map { Row(text: titles[$0.hit.id] ?? $0.hit.id, hit: $0.hit, size: $0.size, word: $0.word) }
                 if section.title == DiscoverWords.trending, all.count > section.rows.count { list.append(Row(text: "All \(all.count) trending", all: true)) }
             }
+            let count = lines.countLine
+            if !count.isEmpty { list += [Row(), Row(text: lines.memory.appsLine, kind: .said), Row(text: count, kind: .said)] }
             return list
         }
-        let hits = lines.hits(search), titles = lines.titles((hits.matches + hits.close).map(\.id))
-        func row(_ hit: DiscoverHit) -> Row { Row(text: titles[hit.id] ?? hit.id, hit: hit, size: lines.size(hit.fit), word: lines.fitWord(hit.fit)) }
-        list.append(Row(text: DiscoverWords.models(hits.matches.count)))
-        if hits.matches.isEmpty, !searching { list.append(Row(text: hits.close.isEmpty ? "Nothing matches that. Try fewer words." : "Nothing matches all of that.", sentence: true)) }
-        list += hits.matches.map(row)
-        if !hits.close.isEmpty { list += [Row(), Row(text: DiscoverWords.close)] + hits.close.map(row) }
+        let hits = lines.hits(search), titles = lines.titles(hits.all.map(\.id))
+        func group(_ title: String, _ more: [Row]) { list += (list.isEmpty ? [] : [Row()]) + [Row(text: title)] + more }
+        if !hits.today.isEmpty { group(search.ask.isEmpty ? "All \(hits.today.count) trending" : DiscoverWords.today, rows(hits.today, titles)) }
+        // Hugging Face's answer comes under it: nothing above moves.
+        if waits { group(DiscoverWords.more, [Row(text: DiscoverWords.searching, kind: .waits)]) }
+        else if !search.problem.isEmpty {
+            let rest = hits.today.isEmpty ? DiscoverWords.noFurther : DiscoverWords.moreThanToday
+            group(DiscoverWords.more, [Row(text: search.problem, kind: .warns), Row(text: rest, kind: .said), Row(text: "Press r to try again.", kind: .said)])
+        } else if !hits.more.isEmpty { group(DiscoverWords.more, rows(hits.more, titles)) }
+        else if hits.isEmpty, search.found != nil {
+            let ask = search.ask, name = ask.name.isEmpty ? ask.repository : ask.name
+            list.append(Row(text: (name.isEmpty ? DiscoverWords.noneWithAll : DiscoverText.plain(DiscoverWords.noneCalled(name))) + "."))
+            list.append(Row(text: name.isEmpty ? DiscoverWords.lookedAtTrending : DiscoverWords.searchedAll, kind: .said))
+        }
+        if !hits.close.isEmpty, !waits { group(DiscoverWords.close, rows(hits.close, titles)) }
         return list
     }
     /// A model can be in two sections, so a row is known by where it is as well.
@@ -304,13 +368,13 @@ public final class DiscoverBrowser {
         guard width >= DiscoverBrowser.leastWidth, height >= DiscoverBrowser.leastHeight else { return [DiscoverText.cut(DiscoverBrowser.tooSmall, width)] }
         self.height = height
         let marks = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-        spinner = String(marks[frame % marks.count])
+        spinner = String(marks[frame % marks.count]); lines.spinner = spinner
         if sight == .home || sight == .search { rows = listRows() }
         let inner = width - 4
         func edge(_ text: String) -> String { "  " + DiscoverText.fill(text, inner) }
 
         var top = lines.mac
-        if reading { top += "   " + spinner + " Reading what’s new on Hugging Face" }
+        if reading { top += "   " + spinner + " " + readingLine }
         else if !lines.problem.isEmpty, sight == .home { top += "   " + (lines.day.map { DiscoverWords.from($0.at, why: lines.problem) } ?? lines.problem) + " Press r to try again." }
         var page = [edge(ink.paint(ink.bold, "Discover") + "   " + ink.faint(top))]
         page += box(inner)
@@ -324,26 +388,26 @@ public final class DiscoverBrowser {
         page.append(edge(keys.joined(separator: "   ")))
         return page
     }
+    private var readingLine: String {
+        guard let coming = lines.arriving, coming.total > 0 else { return DiscoverWords.readingList }
+        return DiscoverWords.arriving(coming.models.count, coming.total)
+    }
     private func box(_ inner: Int) -> [String] {
         let edge = typing ? ink.accent : ink.dim
         var shown = search.text
         while DiscoverText.columns(shown) > inner - 8 { shown.removeFirst() }
         let text = ink.paint(ink.accent + ink.bold, "/") + " " + (shown.isEmpty && !typing ? ink.faint("Type to search, or say what you need") : shown + (typing ? ink.paint(ink.accent, "▏") : ""))
         return ["  " + ink.paint(edge, "╭" + String(repeating: "─", count: inner - 2) + "╮"),
-                "  " + ink.paint(edge, "│") + " " + DiscoverText.fill(text, inner - 4) + " " + ink.paint(edge, "│"),
+                "  " + ink.paint(edge, "│") + " " + DiscoverText.fill(text, inner - 6) + " " + (waits ? spinner : " ") + " " + ink.paint(edge, "│"),
                 "  " + ink.paint(edge, "╰" + String(repeating: "─", count: inner - 2) + "╯")]
     }
     private var searchLine: String {
-        let ask = search.ask
-        if searching { return spinner + " Looking on Hugging Face" + ink.faint("   " + lines.asked(ask)) }
-        if !search.problem.isEmpty { return ink.paint(ink.yellow, search.problem + " " + DiscoverWords.fromDay + " Press r to try again.") }
-        let more = search.found != nil || ask.isEmpty ? "" : ask.repository.isEmpty ? ". Enter looks on Hugging Face" : ". Enter opens it"
-        return ink.faint((ask.isEmpty ? "Every model of today’s list" : lines.asked(ask)) + ", " + search.order.rawValue.lowercased() + " first" + more)
+        ink.faint((search.ask.isEmpty ? "Every model of today’s list" : lines.asked(search.ask)) + ", " + search.order.rawValue.lowercased() + " first")
     }
     private func body(_ inner: Int, _ height: Int) -> [String] {
         func padded(_ lines: [String]) -> [String] { (0..<height).map { "  " + DiscoverText.fill($0 < lines.count ? lines[$0] : "", inner) } }
-        if sight == .home, lines.day == nil { return padded(["", reading ? "Reading what’s new on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again."]) }
-        let wide = min(62, max(38, inner * 48 / 100)), side = inner - wide - 5
+        if sight == .home, lines.day == nil, rows.isEmpty { return padded(["", reading ? "Reading today’s list on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again."]) }
+        let wide = min(sight == .model ? 72 : 62, max(38, inner * 48 / 100)), side = inner - wide - 5
         let left = sight == .model ? modelLeft(wide, height) : listLeft(wide, height)
         let right = current.map { sight == .model ? more($0, side) : about($0, side) } ?? []
         scrolled = min(scrolled, max(0, right.count - height))
@@ -355,7 +419,7 @@ public final class DiscoverBrowser {
     }
     private var keys: [String] {
         func hint(_ key: String, _ what: String) -> String { ink.paint(ink.accent + ink.bold, key) + ink.faint(" " + what) }
-        if typing { return [hint("enter", "search"), hint("esc", "stop typing"), ink.faint("reads images under 20 GB, new coding models, a name or a link")] }
+        if typing { return [hint("enter", "search now"), hint("esc", "stop typing"), ink.faint("reads images under 20 GB, new coding models, a name or a link")] }
         switch sight {
         case .model: return [hint("↑↓", "build"), hint("g", "get"), hint("o", "open its page")] + (alike.isEmpty ? [] : [hint(alike.count == 1 ? "1" : "1–\(alike.count)", "like this")]) + [hint("esc", "back")]
         case .home, .search:
@@ -365,35 +429,55 @@ public final class DiscoverBrowser {
 
     private func listLeft(_ width: Int, _ height: Int) -> [String] {
         let at = self.at, name = max(16, width - 25)
-        let list = rows.enumerated().map { index, row -> String in
-            guard row.stops else { return row.text.isEmpty ? "" : "  " + (row.sentence ? row.text : ink.heading(row.text)) }
+        var list: [String] = [], focus = 0
+        for (index, row) in rows.enumerated() {
+            if index == at { focus = list.count }
+            guard row.stops else {
+                switch row.kind {
+                case .plain: list.append(row.text.isEmpty ? "" : "  " + ink.heading(row.text))
+                case .waits: list.append("  " + spinner + " " + ink.faint(row.text))
+                case .said: list += DiscoverText.wrap(row.text, width - 2).map { "  " + ink.faint($0) }
+                case .warns: list += DiscoverText.wrap(row.text, width - 2).map { "  " + ink.paint(ink.yellow, $0) }
+                }
+                continue
+            }
             let mark = index == at ? "› " : "  "
             let line = row.all ? mark + ink.faint(row.text) : mark + DiscoverText.fill(DiscoverText.cut(row.text, name), name) + " " + ink.faint(DiscoverText.right(row.size, 8)) + "  " + row.word
-            return index == at ? ink.paint(ink.selected, DiscoverText.fill(DiscoverText.bare(line), width)) : line
+            list.append(index == at ? ink.paint(ink.selected, DiscoverText.fill(DiscoverText.bare(line), width)) : line)
         }
         let first = at == rows.firstIndex(where: \.stops)
-        return Array(list.dropFirst(first ? 0 : min(max(0, list.count - height), max(0, at - height * 2 / 3))))
+        return Array(list.dropFirst(first ? 0 : min(max(0, list.count - height), max(0, focus - height * 2 / 3))))
+    }
+    /// The builds that couldn't be read are read again with r; meanwhile that is what is said.
+    private var again: String { ink.paint(ink.accent, "r") + ink.faint(" tries again") }
+    private func fits(_ m: DiscoverModel, _ fit: DiscoverFit, _ width: Int, says: Bool, alone: Bool) -> [String] {
+        if m.unread, reading || opening.contains(m.id.lowercased()) || opening.contains(openId.lowercased()) { return [spinner + " " + DiscoverWords.readingBuilds] }
+        return lines.fitLines(m, fit, width, says: says, alone: alone, again: again)
     }
     private func modelLeft(_ width: Int, _ height: Int) -> [String] {
         guard let m = model(openId) else {
-            guard missing.contains(openId.lowercased()) else { return [spinner + " Reading " + DiscoverText.cut(openId, width - 12)] }
-            return [DiscoverWords.missing + "."] + DiscoverText.wrap(openId + " isn’t on Hugging Face, or it didn’t answer.", width).map(ink.faint)
+            let id = DiscoverText.plain(openId)
+            if missing.contains(openId.lowercased()) { return [DiscoverWords.missing + "."] + DiscoverText.wrap(id + " isn’t on Hugging Face.", width).map(ink.faint) }
+            if silent.contains(openId.lowercased()) { return [ink.paint(ink.yellow, DiscoverWords.silent), again] }
+            return [spinner + " Reading " + DiscoverText.cut(id, width - 12)]
         }
         let first = lines.fit(m).build
-        builds = Discover.runnable(m.build)
-        let count = builds.count
         // A file from elsewhere is among them: it is the one that is here.
-        if let first, !builds.contains(where: { $0.file == first.file }) { builds = (builds + [first]).sorted { $0.bytes < $1.bytes } }
+        builds = lines.builds(m, all: true).rows.map(\.step.build)
+        let count = builds.count
         if !builds.indices.contains(build) { build = builds.firstIndex { $0.file == first?.file } ?? 0 }
         let shown = builds.isEmpty ? nil : builds[build], can = lines.abilities(m)
+        let table = lines.table(m, marked: shown, all: true, width: width)
         var left = [ink.paint(ink.bold, DiscoverText.cut(lines.title(m.id), width))] + DiscoverText.wrap(lines.about(m, licence: true), width).map(ink.faint)
         if !can.isEmpty { left.append(can.joined(separator: "  ")) }
-        left += [""] + lines.fitLines(m, shown.map { lines.fit(m, $0) } ?? lines.fit(m), width)
+        left += [""] + fits(m, shown.map { lines.fit(m, $0) } ?? lines.fit(m), width, says: false, alone: !table.two)
         guard count > 0 else { return left }
-        left += ["", ink.heading(count == 1 ? "Its build" : "All \(count) builds") + ink.faint(" from " + DiscoverText.cut(lines.maker(m.buildMaker), 20))]
-        let steps = lines.ladder(m), room = max(3, height - left.count), from = min(max(0, builds.count - room), max(0, build - room / 2))
-        for index in from..<min(builds.count, from + room) {
-            let line = lines.buildLine(m, builds[index], steps.first { $0.build.file == builds[index].file }?.label ?? "", chosen: index == build, names: true)
+        let maker = lines.maker(m.buildMaker)
+        left += ["", ink.heading(count == 1 ? "Its build" : DiscoverWords.allBuilds(count)) + (maker.isEmpty ? "" : ink.faint(" from " + DiscoverText.cut(maker, 20)))]
+        if !table.heads.isEmpty { left.append(table.heads) }
+        let room = max(3, height - left.count), from = min(max(0, table.lines.count - room), max(0, build - room / 2))
+        for index in from..<min(table.lines.count, from + room) {
+            let line = table.lines[index]
             left.append(index == build ? ink.paint(ink.selected, DiscoverText.fill(DiscoverText.bare(line), width)) : line)
         }
         return left
@@ -403,23 +487,21 @@ public final class DiscoverBrowser {
 
     /// The model under the cursor.
     private func about(_ m: DiscoverModel, _ width: Int) -> [String] {
-        let ask = sight == .search ? search.ask : DiscoverAsk(), fit = lines.fit(m, ask: ask), hit = rows[at].hit
+        let ask = sight == .search ? search.ask : DiscoverAsk(), fit = lines.fit(m, ask: ask)
         var about = [ink.paint(ink.bold, DiscoverText.cut(lines.title(m.id), width)), ink.faint(DiscoverText.cut(lines.about(m), width)), ""]
         let said = DiscoverText.wrap(DiscoverText.plain(m.words), width)
         if !said.isEmpty { about += said.prefix(4).enumerated().map { $0 == 3 && said.count > 4 ? DiscoverText.cut($1 + " …", width) : $1 } + [""] }
         let can = lines.abilities(m), row = can.joined(separator: "  ")
         if !can.isEmpty { about += (DiscoverText.columns(row) <= width ? [row] : can) + [""] }
-        about += lines.fitLines(m, fit, width, says: true)
-        let steps = lines.ladder(m, ask: ask)
-        if steps.count > 1 { about += ["", ink.heading("Builds")] + steps.map { lines.buildLine(m, $0.build, $0.label, chosen: $0.build.file == fit.build?.file, names: false) } }
+        let table = lines.table(m, marked: fit.build, all: false, width: width, ask: ask)
+        about += fits(m, fit, width, says: true, alone: !table.two)
+        if table.rows.count > 1 { about += [""] + (table.two ? [] : [ink.heading("Builds")]) + table.printed }
         about.append("")
         if let score = Discover.score(m, lines.day?.codingKey ?? "") {
             about += DiscoverText.wrap(DiscoverText.plain("\(Discover.scoreName(score, lines.day)) \(Discover.scoreText(score.value)), \(score.verified ? "checked by Hugging Face" : "reported by " + lines.maker(m.maker))"), width).map(ink.faint)
         } else { about.append(ink.faint("No coding score reported yet.")) }
-        if sight == .search, !ask.isEmpty, let hit {
-            let matches = rows.compactMap(\.hit).filter { $0.miss.isEmpty }
-            let why = matches.first?.id == m.id ? Discover.whyFirst(matches[0], of: matches, ask, order: search.order, day: lines.day, now: lines.now()) : hit.miss.isEmpty ? "" : hit.miss + "."
-            if !why.isEmpty { about += ["", ink.heading(hit.miss.isEmpty ? DiscoverWords.why : DiscoverWords.whyClose)] + DiscoverText.wrap(DiscoverText.plain(why), width) }
+        if sight == .search, let miss = rows[at].hit?.miss, !miss.isEmpty {
+            about += ["", ink.heading(DiscoverWords.whyClose)] + DiscoverText.wrap(DiscoverText.plain(miss + "."), width)
         }
         return about
     }

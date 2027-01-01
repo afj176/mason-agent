@@ -4,8 +4,8 @@ Finding a great model should not need a name to type. Discover shows what is new
 this computer, and searches in plain words. It is part of Models in all three apps, and `mason discover` in the terminal.
 
 Everything on it is read live from Hugging Face or worked out on this computer. There is no list of models, makers or
-scores in Mason. [models-page.md](models-page.md) still describes the model in use, and [model-fit.md](model-fit.md)
-what fits. The rules below have shared examples in `shared/discover/rules.json`. Each platform's tests run them.
+scores in Mason. [models-page.md](models-page.md) still describes the model in use, [model-fit.md](model-fit.md)
+what fits, and [model-pages.md](model-pages.md) how a build is chosen, slow lines, the search as it is typed, and what fits with nothing else open. The rules below have shared examples in `shared/discover/rules.json`. Each platform's tests run them.
 
 ## 1. Where it is
 
@@ -51,9 +51,9 @@ Hugging Face lists every copy. Mason groups them.
   context for coding; then room to spare beats just fitting; then the most context counts, up to a long session (eight times the coding floor); then the
   sharpest. Full precision is only taken when there is nothing else, and nothing below the picks' quality floor. With
   none that fits, the smallest above that floor. A size in the search ("under 20 GB") picks among the builds under it.
-- **Pick a build** shows up to five, smallest to sharpest: Smallest, Smaller, Best fit, Sharper, Sharpest. Smaller and Sharper are
+- **Choose a build** shows up to five, smallest to sharpest: Smallest, Smaller, Best fit, Sharper, Sharpest. Smaller and Sharper are
   the neighbours of the best fit, Sharpest is the largest that isn't full precision. Duplicates drop out. A build that was
-  picked, or is on this computer, stands among them as "Your choice". **All N builds** lists the rest. When nothing fits, "Best fit" reads "Closest fit".
+  picked, or is on this computer, stands among them in its place. **Show all N builds** opens the rest (model-pages.md, section 1). When nothing fits, "Best fit" reads "Closest fit".
 
 ## 4. What fits
 
@@ -66,12 +66,14 @@ Hugging Face lists every copy. Mason groups them.
 | "Needs access" | The maker asks people to accept terms first |
 | "Needs a newer llama.cpp" | The engine doesn't know its architecture |
 | "No build to run yet" | There is no GGUF of it |
+| "Checking the fit…", "Couldn't read its builds" (grey) | It is being worked out, or Hugging Face didn't answer (model-pages.md, section 2) |
 
 The figures are the card's own (model-fit.md): a model never says one thing in a list and another when it is opened. For
 that Mason needs the header of its file, about 11 MB. Models with the same architecture, parameter count and
-declared context have the same layers, so one header holds for all of them, and it is kept in `discover-shapes.json`. The
+declared context have the same layers, so one header holds for all of them, and it is kept in `discover-shapes.json`. The engine itself works out the
+figures from it, with nothing downloaded (model-pages.md, section 4). The
 day's list reads the headers it doesn't know yet after it is on screen, a search at most six, three at a time. Until
-then a row uses the estimate from the file's size. The memory counted is what will be free once the model in use has
+then a row says "Checking the fit…"; without a header it uses the estimate from the file's size. The memory counted is what will be free once the model in use has
 made room. A model that doesn't fit is never hidden.
 
 ## 5. Scores
@@ -93,14 +95,14 @@ Top to bottom, in a column up to 1116 wide:
 2. **Quick filters**: Fits this computer, Reads images, 1M context, Under 10 GB, New this month, Coding score.
 3. **The spotlight**: up to five models that fit wholly at a size enough for coding, most trending first, one at a time
    with dots. It never moves by itself. "Trending now, and it fits", the name, the maker, the size and age, the maker's
-   words, up to three facts with ticks (where it runs, its coding score, what it can do), then **Get, 14.6 GB** and
+   words, what fits, up to two facts with ticks (its coding score, what it can do), then **Get, 14.6 GB** and
    **See details**. The bear is on the right.
 4. **Trending this week**: four cards, and **See all**. Cards show the maker's words, the fit and "41.2M downloads, 1,941 builds".
 5. **Best at coding that fits here**: up to five, by the coding score, with bars, and the note about makers' scores.
    Beside it **Small and quick**: up to four trending models whose best build is under 10 GB and fits wholly.
 6. **By maker**: the makers of the day's models, most trending first, up to eight.
 
-A section with nothing to show is left out. While it loads, the page keeps its shape with quiet placeholders. If
+A section with nothing to show is left out. While it loads, the page keeps its shape with quiet placeholders and models take their place as they arrive. If
 Hugging Face doesn't answer, the last list stays with "From 21 Dec. Hugging Face didn't answer." and **Try again**. With
 no earlier list the page says so and offers **Try again** and **Files**.
 
@@ -132,20 +134,20 @@ Words become filters. Each shows as a chip that can be removed: "Mason read that
   model whose own longest context is below the coding floor isn't moved down for it. The other orders are Trending, Newest, Most downloaded and Smallest.
 - **Close to what you asked**: a model that misses exactly one filter, with what it misses ("33.8 GB, over your 20 GB",
   "Can't read images"). With a name, every match is listed there whatever it misses.
-- The first result is chosen, and its preview is beside the list: what fits, the bar, the builds, and **Why it's first**, made only of
-  facts used to order it. In a narrow window the preview is left out and a row opens the model.
+- Today's matches are there while Hugging Face is still being asked, and the rest follows under them (model-pages.md, section 3).
+- The first result is chosen, and its preview is beside the list: what fits, the bar and the builds. In a narrow window the preview is left out and a row opens the model.
 - A pasted Hugging Face link or `owner/name` opens that model, whatever filters were kept. Typed by hand it lists the model, and Enter opens it.
 
 ## 8. A model
 
-**‹ Discover** goes back to where you were. The name, maker, size, release month and licence; what it can do; and
-**Get**. Then:
+**‹ Discover** goes back to where you were. The name, maker, size, release month and licence, and what it can do. The builds are
+beside the result, which has the one **Get** (model-pages.md, section 1). Then:
 
 - **What is here comes first**: when a file of the model is on this computer, its own build is the one shown, with its size and
-  fit, in lists and on this page; the best fit keeps its mark in **Pick a build**. Picking a build that isn't here offers
+  fit, in lists and on this page; the best fit keeps its mark in **Choose a build**. Picking a build that isn't here offers
   its download. A search that asks for a size or a precision the file doesn't have shows the build that does.
-- **The fit**: the same words, bar and rules as the card in models-page.md, and **Pick a build**. "From Unsloth. Worked
-  out from the file on Hugging Face."
+- **The fit**: the same words, bar and rules as the card in models-page.md, and **Choose a build**. "From Unsloth. Worked
+  out by your engine, nothing downloaded."
 - **How it scores**: the coding score first, then others, up to four. **On your computer** follows when the model's
   file is here (section 9).
 - **Made from it**: builds, fine-tunes, add-ons and speed helpers with Hugging Face's counts. Each opens the list, one row
@@ -189,13 +191,13 @@ model in use has on the same benchmark. Opening it, or closing it with its ×, p
 | `mason discover TEXT` | Prints results, for pipes too |
 | `/discover` | The day's lists, numbered |
 | `/discover TEXT` | Search in plain words |
-| `/discover N` | Details of a result |
+| `/discover N` | Details of a result. `/discover N builds` lists every build |
 | `/discover get N` | Download its best build. `/discover get N q5_k_m` picks a build |
-| `mason discover OWNER/NAME` | Details of one model. A Hugging Face link works too |
+| `mason discover OWNER/NAME` | Details of one model, with `builds` every build of it. A Hugging Face link works too |
 | `mason discover get OWNER/NAME [BUILD]` | Downloads it and waits until it is here |
 
 In the browser, `s` changes the order of a search, `o` opens the model's page on Hugging Face, page down reads on, and
-a number opens one of "If you like this".
+a number opens one of "If you like this". `r` tries again what couldn't be read. Its words, columns and groups are in model-pages.md, section 6.
 A model's page there lists all its builds, and `g` gets the one under the cursor. The last line follows the download.
 Text from Hugging Face is shown without control characters.
 
@@ -204,9 +206,10 @@ window is smaller than 80 by 20. `/models search` and `/models picks` stay as th
 
 ## 12. Reading Hugging Face kindly
 
-- One reading of the day's list takes at most 200 requests, six at a time, for the 24 most trending models. The limit
+- One reading of the day's list takes at most 240 requests, six at a time, for the 24 most trending models. The limit
   without an account is 500 in five minutes. When Hugging Face says to slow down, Mason stops and shows what it has.
-- The day's list is kept in `discover-cache.json` in Mason's data folder and read again after 24 hours. **Fit is worked out each time it is shown**, so it follows the memory that is free.
+- The day's list is kept in `discover-cache.json` in Mason's data folder and read again after 24 hours; what got no answer is
+  asked for again sooner (model-pages.md, section 2). **Fit is worked out each time it is shown**, so it follows the memory that is free.
 - **Searches are kept for an hour**, the last 12, in `discover-searches.json`: the same search again is answered from this
   computer, also after Mason was closed. When Hugging Face doesn't answer, an older one is shown. Searches that differ
   only in filters Mason judges itself share one answer. An answer with something missing is never kept.

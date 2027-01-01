@@ -267,7 +267,7 @@ void ModelsPage::refresh_files() {
     for (const ModelFolder& folder : folders) print += "|" + folder.name + folder.path.string();
     const model_card::Room room = c.room();
     for (const LocalModel& model : c.local_models) {
-        print += "|" + model.path + std::to_string(model.bytes);
+        print += "|" + model.path + std::to_string(model.on_disk());
         if (model.startable()) {
             const ModelRow row = row_for(c, model, room);
             print += row.status + row.fit;
@@ -624,8 +624,8 @@ void ModelsPage::show_details(const LocalModel& model) {
     const DeclaredAbilities& declared = controller_.declared(model);
     const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
     std::vector<std::string> lines = {model.path};
-    const size_t files = model.transformers ? 1 : gguf_parts(model.path).size();
-    lines.push_back(models_view::gb_text(static_cast<double>(model.bytes)) + (files > 1 ? " in " + std::to_string(files) + " files" : ""));
+    const size_t files = model.transformers ? 1 : gguf_parts(model.path).size() + (model.reader.empty() ? 0 : 1);
+    lines.push_back(models_view::gb_text(static_cast<double>(model.on_disk())) + (files > 1 ? " in " + std::to_string(files) + " files" : ""));
     if (!model.startable()) lines.push_back(model.verdict());
     const auto profile = controller_.profiles.find(model.path);
     if (profile != controller_.profiles.end()) {

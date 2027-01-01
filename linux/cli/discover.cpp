@@ -2,23 +2,47 @@
 
 #include <cmath>
 
+#include "least_used.hpp"
+
 using namespace mason;
+using term::columns;
 using term::cut;
 using term::fill;
 using term::paint;
 using term::plain;
+
+namespace {
+bool same_id(const std::string& one, const std::string& other) { return to_lower(one) == to_lower(other); }
+const char* const kUnread = "Mason couldn’t read the builds.";
+const char* const kNoAnswer = "Hugging Face didn’t answer.";
+const char* const kTooLong = "Hugging Face took too long to answer.";
+
+/// A mark that turns while something is under way.
+std::string spinner() {
+    static const char* const marks[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return paint(term::accent, marks[now / 120 % 10]);
+}
+}  // namespace
 
 // ---- what is known -------------------------------------------------------------------------------------------------
 
 /// This computer: the graphics memory with the model in use out of the way, the files here and what llama.cpp loads.
 void DiscoverTerminal::read_pc() {
     files_ = host_.files(false);
-    pc_ = discover::pc_of(host_.room());
     if (const std::string runtime = llama::find(); runtime != runtime_ || !library_) {
         runtime_ = runtime;
         library_.reset();
         if (!runtime.empty()) library_ = llama::read_library(runtime);
     }
+    set_rooms(std::nullopt);
+}
+
+void DiscoverTerminal::set_rooms(const std::optional<MemoryReading>& reading) {
+    pc_ = discover::pc_of(host_.room(reading));
+    const std::optional<model_card::Room> open = least_used::room(pc_.room, host_.home);
+    pc_open_ = open ? std::optional(discover::pc_of(*open)) : std::nullopt;
+    reader_.use(discover::FitEngine::of(runtime_, pc_.room.memory));
     fits_.clear();
 }
 
@@ -28,18 +52,83 @@ std::vector<discover::Model> DiscoverTerminal::by_trend() const {
     return models;
 }
 
-void DiscoverTerminal::learn(const std::vector<Model>& models, size_t most) {
-    host_.busy("Working out what fits", [&](const CancelToken& cancel) { reader_.learn(models, most, nullptr, cancel); });
+bool DiscoverTerminal::within(std::chrono::seconds most, const CancelToken& cancel, const std::function<void(const CancelToken&)>& work) {
+    const CancelToken mine = make_cancel();
+    const auto until = std::chrono::steady_clock::now() + most;
+    std::future<void> answer = std::async(std::launch::async, [&] { work(mine); });
+    bool slow = false;
+    while (answer.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        slow = slow || std::chrono::steady_clock::now() > until;
+        if (*cancel || slow) mine->store(true);
+    }
+    try {
+        answer.get();
+    } catch (const Cancelled&) {
+        if (!slow || *cancel) throw;
+        return false;
+    }
+    return true;
+}
+
+std::function<std::vector<HubBuild>(const discover::Model&)> DiscoverTerminal::builds_to_read(bool every) {
+    if (every) return [](const Model& model) { return discover::runnable(model.build); };
+    std::vector<discover::Pc> rooms{pc_};
+    if (pc_open_) rooms.push_back(*pc_open_);
+    return [this, rooms](const Model& model) { return discover::best_in(model, rooms, [this](const Model& of, const HubBuild& one) { return reader_.known(of, one); }); };
+}
+
+/// The builds of a model that was opened and are here: the engine is asked about them as about the others, so the list
+/// doesn't set an exact figure beside a guess.
+std::vector<DiscoverTerminal::FileToMeasure> DiscoverTerminal::files_to_measure(const std::vector<Model>& models) const {
+    std::vector<FileToMeasure> all;
+    const std::string server = llama::find();
+    if (server.empty() || needs::tool(server).empty()) return all;
+    for (const Model& model : models) {
+        for (const LocalModel* file : files_here(model)) {
+            if (file->transformers) continue;
+            if (const auto judged = host_.judged(*file, pc_.room)) all.push_back({file->path, server, judged->memory.devices, !judged->memory.gpu, needs::few_sizes(judged->profile)});
+        }
+    }
+    return all;
+}
+
+void DiscoverTerminal::measure(const std::vector<FileToMeasure>& files, const CancelToken& cancel) const {
+    for (const FileToMeasure& file : files) {
+        if (is_cancelled(cancel)) return;
+        needs::measure(file.path, file.server, file.devices, file.cpu, file.sizes, cancel, host_.home);
+    }
+}
+
+void DiscoverTerminal::learn(const std::vector<Model>& models, size_t most, bool every) {
+    static const std::string label = "Working out what fits";
+    const auto builds = builds_to_read(every);
+    host_.busy(label, [&](const CancelToken& cancel, const Host::Say& say) {
+        const auto far = [&] {
+            const auto left = std::count_if(models.begin(), models.end(), [&](const Model& model) { return reader_.checking(model); });
+            say(models.size() > 1 && left > 0 ? label + ", " + std::to_string(models.size() - static_cast<size_t>(left)) + " of " + std::to_string(models.size()) + " models" : label);
+        };
+        within(std::chrono::seconds(60), cancel, [&, files = every ? files_to_measure(models) : std::vector<FileToMeasure>{}](const CancelToken& mine) {
+            reader_.learn(models, most, far, mine, builds, std::chrono::seconds(40));
+            measure(files, mine);
+        });
+        check_cancel(cancel);
+    });
     fits_.clear();
 }
 
-/// The day's list: from this computer when it is fresh, else read again. The old one stays when that fails.
+/// The day's list: from this computer when it is fresh, else read again. The old one stays when that fails, and only what
+/// couldn't be read is asked for again.
 void DiscoverTerminal::read_day() {
     if (!day_) day_ = reader_.saved();
     problem_.clear();
     try {
-        if (day_is_old()) host_.busy("Reading what’s new on Hugging Face", [&](const CancelToken& cancel) { day_ = reader_.day(cancel); });
-        learn(by_trend(), discover::kDayModels);
+        if (day_is_old()) {
+            host_.busy("Reading today’s list on Hugging Face", [&](const CancelToken& cancel, const Host::Say& say) {
+                day_ = reader_.day(cancel, [&](const std::vector<Model>& models, size_t total) { say(arriving_line(models.size(), total)); });
+            });
+        } else if (day_missed()) {
+            host_.busy("Reading what was missing", [&](const CancelToken& cancel, const Host::Say&) { day_ = reader_.mend(*day_, cancel); });
+        }
     } catch (const Cancelled&) {
         throw;
     } catch (const std::exception& error) {
@@ -48,9 +137,8 @@ void DiscoverTerminal::read_day() {
     fits_.clear();
 }
 
-const LocalModel* DiscoverTerminal::file_of(const Model& model, const HubBuild& build) const {
-    if (!model.build) return nullptr;
-    const std::string name = to_lower(fs::path(build.file).filename().string());
+const LocalModel* DiscoverTerminal::file_of(const HubBuild& build) const {
+    const std::string name = to_lower(fs::path(build.files().front().file).filename().string());
     for (const LocalModel& file : files_) {
         if (file.startable() && file.bytes == build.bytes && to_lower(fs::path(file.path).filename().string()) == name) return &file;
     }
@@ -68,52 +156,77 @@ std::vector<const LocalModel*> DiscoverTerminal::files_here(const Model& model) 
     return found;
 }
 
-const LocalModel* DiscoverTerminal::file_here(const Model& model, const Fit& fit) const {
-    // Another build of it is not this one.
-    if (fit.build && model.build) return file_of(model, *fit.build);
-    const auto files = files_here(model);
-    return files.empty() ? nullptr : files.front();
-}
-
-discover::Fit DiscoverTerminal::fit_here(const Model& model, const HubBuild* build, const discover::Ask* ask, bool best) {
-    const std::string key = model.id + "@" + (model.build ? model.build->id : "") + (best ? "|best|" : "|") + (build ? build->file : ask ? ask->quant : "") + "|" + (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
+discover::Fit DiscoverTerminal::fit_here(const Model& model, const HubBuild* build, const discover::Ask* ask, bool best, bool alone) {
+    alone = alone && pc_open_;
+    const std::string key = model.id + "@" + (model.build ? model.build->id + "#" + std::to_string(model.build->builds.size()) : "") + (model.unread ? "?" : "") + (best ? "|best|" : "|") + (alone ? "alone|" : "|") + (build ? build->file : ask ? ask->quant : "") + "|" +
+                            (build || !ask || !ask->under_gb ? "" : std::to_string(*ask->under_gb));
     if (const auto known = fits_.find(key); known != fits_.end()) return known->second;
+    const discover::Pc& pc = alone ? *pc_open_ : pc_;
     const discover::Loads loads = [this](const std::string& architecture) -> std::optional<bool> { return library_ ? llama::loads(*library_, architecture) : std::nullopt; };
     const discover::Known known = [this](const Model& of, const HubBuild& one) { return reader_.known(of, one); };
     const std::string quant = ask ? ask->quant : "";
     const std::optional<double> under_gb = ask ? ask->under_gb : std::nullopt;
-    // The build that is here is the one shown, unless another was asked for.
+    // The file that is here and was asked for; without one, the best build, which may be here too.
     std::optional<HubBuild> own;
-    if (!build && !best) {
-        for (const LocalModel* one : files_here(model)) {
-            if ((own = discover::mine(model, *one, quant, under_gb))) break;
+    if (build) own = *build;
+    if (!own && !best) {
+        const auto files = files_here(model);
+        own = discover::mine(model, files, !files.empty() && (files.front()->path == host_.in_use() || host_.loaded(files.front()->path)), pc, known, quant, under_gb);
+    }
+    if (!own) own = discover::fit(model, pc, quant, loads, "", known, under_gb).build;
+    if (!own) return fits_[key] = discover::fit(model, pc, "", nullptr, "", known);
+    const LocalModel* file = file_of(*own);
+    const std::string here = !file ? "" : file->path == host_.in_use() ? "In use" : "On this computer";
+    Fit fit = discover::fit_of(model, *own, pc, loads, here, known);
+    // A file that is here is judged as the card does, from the file itself and what Mason has seen of it.
+    if (file) {
+        if (const auto judged = host_.judged(*file, pc.room)) {
+            fit = discover::placed(*own, fit.bytes, judged->profile, judged->memory, judged->record ? &*judged->record : nullptr);
+            fit.here = here;
         }
     }
-    Fit fit;
-    if (build) own = *build;
-    else if (!own) {
-        fit = discover::fit(model, pc_, quant, loads, "", known, under_gb);
-        own = fit.build;
-    }
-    fit.build = own;
-    const LocalModel* file = file_here(model, fit);
-    const std::string here = !file ? "" : file->path == host_.in_use() ? "In use" : "On this computer";
-    fit = own ? discover::fit_of(model, *own, pc_, loads, here, known) : discover::fit(model, pc_, quant, loads, here, known, under_gb);
+    if (file) fit.bytes = static_cast<double>(file->on_disk());
     if (here == "In use") fit.room = host_.loaded(file->path).value_or(fit.room);
+    // Until it is worked out nothing is said; what was only estimated could be another answer.
+    using discover::Place;
+    if (here.empty() && (fit.place == Place::Graphics || fit.place == Place::Split || fit.place == Place::TooBig) && (reader_.checking(model) || (arriving_ && !reader_.known(model, *own)))) fit.checking = true;
     return fits_[key] = fit;
 }
 
-bool DiscoverTerminal::is_best(const Model& model, const Fit& fit) {
-    const Fit best = fit_here(model, nullptr, nullptr, true);
-    return best.build && fit.build && best.build->file == fit.build->file;
+std::optional<discover::Fit> DiscoverTerminal::open_fit(const Model& model, const HubBuild* build, bool best) {
+    if (!pc_open_) return std::nullopt;
+    const Fit now = fit_here(model, build, nullptr, best), open = fit_here(model, build, nullptr, best, true);
+    return now.checking || open.checking || !open.differs(now) ? std::nullopt : std::optional(open);
 }
 
-std::vector<discover::Hit> DiscoverTerminal::day_hits() {
+std::vector<discover::Hit> DiscoverTerminal::day_hits(bool alone) {
     std::vector<Hit> all;
     if (day_) {
-        for (const Model& model : day_->models) all.push_back({model, fit_here(model)});
+        for (const Model& model : day_->models) all.push_back({model, fit_here(model, nullptr, nullptr, false, alone)});
     }
     return all;
+}
+
+bool DiscoverTerminal::day_differs() {
+    return pc_open_ && day_ && std::any_of(day_->models.begin(), day_->models.end(), [this](const Model& model) { return open_fit(model).has_value(); });
+}
+
+std::string DiscoverTerminal::count_line() {
+    if (!pc_open_ || !day_) return "";
+    const auto fits = [this](bool alone) {
+        std::vector<Fit> all;
+        for (Hit& hit : day_hits(alone)) all.push_back(std::move(hit.fit));
+        return all;
+    };
+    const std::vector<Fit> now = fits(false);
+    return std::any_of(now.begin(), now.end(), [](const Fit& fit) { return fit.checking; }) ? "" : discover::fitting_line(now, fits(true));
+}
+
+std::vector<std::string> DiscoverTerminal::alone_lines() {
+    if (!pc_open_) return {};
+    std::vector<std::string> lines{least_used::apps_line(pc_.room, pc_open_->room), count_line()};
+    std::erase(lines, "");
+    return lines;
 }
 
 std::string DiscoverTerminal::maker_name(const std::string& maker) {
@@ -121,26 +234,58 @@ std::string DiscoverTerminal::maker_name(const std::string& maker) {
     return plain(about && !about->name.empty() ? about->name : discover::maker_name(day_ ? &*day_ : nullptr, maker));
 }
 
-/// The results in order. Until Hugging Face has answered (no `found`) they come from the day's list.
-discover::Results DiscoverTerminal::hits(const discover::Ask& ask, discover::Order order, const std::vector<Model>* found) {
-    std::vector<Model> all = found ? *found : day_ ? day_->models : std::vector<Model>{};
-    if (!found) {
-        const std::vector<std::string> words = split(ask.name, ' ', false);
-        std::erase_if(all, [&](const Model& model) {
-            if (!ask.repository.empty() && to_lower(model.id).rfind(to_lower(ask.repository), 0) != 0) return true;
-            return std::any_of(words.begin(), words.end(), [&](const std::string& word) { return !contains_ci(model.id + " " + discover::title(model.id), word); });
-        });
+std::vector<discover::Model> DiscoverTerminal::Found::all() const {
+    std::vector<Model> models;
+    for (const auto* part : {&more, &today, &close}) {
+        for (const Hit& hit : *part) models.push_back(hit.model);
     }
-    if (!ask.maker.empty()) std::erase_if(all, [&](const Model& model) { return to_lower(model.maker()) != to_lower(ask.maker); });
-    std::vector<Hit> judged;
-    for (const Model& model : all) judged.push_back({model, fit_here(model, nullptr, &ask)});
-    return discover::find(judged, ask, order, day_ ? day_->coding_key : "", std::time(nullptr));
+    return models;
+}
+
+DiscoverTerminal::Found DiscoverTerminal::search_hits(const discover::Ask& ask, discover::Order order, const std::vector<Model>* found) {
+    const std::vector<Model> today = discover::on_the_list(day_ ? day_->models : std::vector<Model>{}, ask);
+    std::vector<Model> more;
+    for (const Model& model : found ? *found : std::vector<Model>{}) {
+        const bool listed = std::any_of(today.begin(), today.end(), [&](const Model& one) { return same_id(one.id, model.id); });
+        if (!listed) more.push_back(model);
+    }
+    const auto in = [&](const std::vector<Model>& models) {
+        std::vector<Hit> judged;
+        for (const Model& model : models) judged.push_back({model, fit_here(model, nullptr, &ask)});
+        return discover::find(judged, ask, order, day_ ? day_->coding_key : "", std::time(nullptr));
+    };
+    discover::Results own = in(today), others = in(more);
+    Found all{std::move(own.matches), std::move(others.matches), std::move(own.close)};
+    std::move(others.close.begin(), others.close.end(), std::back_inserter(all.close));
+    const size_t most = ask.name.empty() ? 4 : 12;
+    if (all.close.size() > most) all.close.erase(all.close.begin() + static_cast<std::ptrdiff_t>(most), all.close.end());
+    return all;
+}
+
+discover::Model DiscoverTerminal::whole(const Model& model, const std::string& asked) {
+    if (!model.missed) return model;
+    std::optional<Model> read;
+    try {
+        host_.busy("Reading the builds on Hugging Face", [&](const CancelToken& cancel, const Host::Say&) { read = reader_.model(asked, cancel); });
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception&) {
+    }
+    if (!read || (read->unread && !model.unread)) return model;
+    if (day_ && same_id(read->id, asked)) day_ = reader_.with(*day_, {*read});
+    for (Model& one : list_) {
+        if (same_id(one.id, asked)) one = *read;
+    }
+    fits_.clear();
+    return *read;
 }
 
 /// The model a number of the last list or an OWNER/NAME means, with its builds' needs read.
 std::optional<discover::Model> DiscoverTerminal::listed(const std::string& word) {
     std::optional<Model> model;
-    if (number(word)) {
+    const bool counted = number(word);
+    if (!day_) day_ = reader_.saved();
+    if (counted) {
         if (list_.empty()) throw Error(prints_ ? "Name a model, such as mason discover OWNER/NAME." : "List some first with /discover, or search with /discover TEXT.");
         const size_t at = static_cast<size_t>(std::atoi(word.c_str()));
         if (at < 1 || at > list_.size()) throw Error("The last list has 1 to " + std::to_string(list_.size()) + ".");
@@ -148,52 +293,52 @@ std::optional<discover::Model> DiscoverTerminal::listed(const std::string& word)
     } else if (const auto known = opened_.find(to_lower(word)); known != opened_.end()) {
         model = known->second;
     } else {
-        try {
-            host_.busy("Reading " + word, [&](const CancelToken& cancel) { model = reader_.model(word, cancel); });
-        } catch (const Cancelled&) {
-            throw;
-        } catch (const HubBusy& busy) {
-            term::line("  " + warn(busy.what()));
-            return std::nullopt;
-        } catch (const std::exception&) {
+        for (const Model& one : day_ ? day_->models : std::vector<Model>{}) {
+            if (same_id(one.id, word)) model = one;
         }
-        // Without an answer, what the last list knows of it still helps.
         if (!model) {
-            if (const auto saved = reader_.saved()) {
-                for (const Model& one : saved->models) {
-                    if (to_lower(one.id) == to_lower(word)) model = one;
-                }
+            try {
+                host_.busy("Reading " + word, [&](const CancelToken& cancel, const Host::Say&) { model = reader_.model(word, cancel); });
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception& error) {
+                term::line();
+                term::line("  " + warn(trouble(error)));
+                term::line("  " + again_line(word));
+                return std::nullopt;
             }
         }
         if (!model) {
-            term::line("  " + warn("Mason couldn’t find that model. ") + dim(plain(word) + " isn’t on Hugging Face, or it didn’t answer."));
+            term::line("  " + warn("Mason couldn’t find that model. ") + dim(plain(word) + " isn’t on Hugging Face."));
             return std::nullopt;
         }
-        opened_[to_lower(word)] = *model;
     }
-    learn({*model}, 1);
+    // Asked for by a repository of builds, it is that one that is read again.
+    model = whole(*model, counted ? model->id : word);
+    if (!counted && !model->missed) opened_[to_lower(word)] = *model;
+    learn({*model}, 1, true);
     return model;
 }
 
 // ---- words and lines -----------------------------------------------------------------------------------------------
 
 /// A model's fit in the width of a list: "256K", "slower", "in use", "too big".
-std::string DiscoverTerminal::fit_word(const Fit& fit) {
+std::string DiscoverTerminal::fit_word(const Fit& fit) { return paint(ink(fit.line().tone), fit.here == "In use" ? "in use" : !fit.here.empty() ? "downloaded" : short_word(fit)); }
+
+std::string DiscoverTerminal::short_word(const Fit& fit) {
     using discover::Place;
-    std::string word;
-    if (!fit.here.empty()) word = fit.here == "In use" ? "in use" : "downloaded";
-    else {
-        switch (fit.place) {
-            case Place::Graphics: word = context_label(fit.room); break;
-            case Place::Split: word = "slower"; break;
-            case Place::TooBig: word = "too big"; break;
-            case Place::NeedsAccess: word = "needs access"; break;
-            case Place::NeedsEngine: word = "needs update"; break;
-            case Place::Unread: word = "unknown"; break;
-            default: word = "no build yet";
-        }
+    if (fit.checking) return "checking…";
+    switch (fit.place) {
+        case Place::Graphics: return context_label(fit.room);
+        case Place::Split: return "slower";
+        case Place::TooBig: return "too big";
+        case Place::NeedsAccess: return "needs access";
+        case Place::NeedsEngine: return "needs update";
+        case Place::Unread: return "couldn’t read";
+        case Place::Unchecked: return "unknown";
+        case Place::NoBuild: break;
     }
-    return paint(ink(fit.line().tone), word);
+    return "no build yet";
 }
 
 std::string DiscoverTerminal::about_line(const Model& model, bool licence) {
@@ -202,16 +347,6 @@ std::string DiscoverTerminal::about_line(const Model& model, bool licence) {
         if (!part.empty()) said.push_back(part);
     }
     return join(said, ", ");
-}
-
-/// "Reads images and calls tools. DeepSWE 74.1 from Meta."
-std::string DiscoverTerminal::result_line(const Model& model) {
-    std::string can = discover::sentence(discover::can_do(model));
-    if (!can.empty()) can += ". ";
-    if (const discover::Score* score = discover::score(model, day_ ? day_->coding_key : "")) {
-        can += plain(discover::score_name(*score, day_ ? &*day_ : nullptr)) + " " + discover::score_text(score->value) + (score->verified ? ", checked by Hugging Face." : " from " + maker_name(model.maker()) + ".");
-    }
-    return can.empty() ? plain(model.words) : trim(can);
 }
 
 std::string DiscoverTerminal::ask_line(const discover::Ask& ask) {
@@ -240,32 +375,68 @@ std::string DiscoverTerminal::bar(int width, const std::vector<std::pair<double,
     return bar + dim(repeat("─", width - at));
 }
 
+std::string DiscoverTerminal::best_word(const Model& model, const Fit& fit) {
+    if (!fit.wholly() || !fit.build) return "";
+    const Fit best = fit_here(model, nullptr, nullptr, true);
+    if (!best.build || best.build->file != fit.build->file) return "";
+    const auto open = open_fit(model, nullptr, true);
+    return open && open->build && open->build->file != fit.build->file ? "best fit now" : "best fit";
+}
+
+std::vector<std::string> DiscoverTerminal::alone_lines(const Model& model, const Fit& fit) {
+    if (!fit.build || !pc_open_) return {};
+    // For the best fit another build may be it.
+    const Fit best = fit_here(model, nullptr, nullptr, true);
+    const auto open = best.build && best.build->file == fit.build->file ? open_fit(model, nullptr, true) : open_fit(model, &*fit.build);
+    if (!open || !open->build) return {};
+    return {least_used::apps_line(pc_.room, pc_open_->room), "With nothing else open: " + (open->build->file == fit.build->file ? "" : plain(discover::build_name(*open->build)) + ", ") + lower_first(open->word().text)};
+}
+
 /// How a build sits here, with the numbers and words of the model card.
-std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const Fit& fit, bool own, int width) {
+std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const Fit& fit, int width, bool alone, const std::string& again) {
     std::vector<std::string> lines;
     const auto say = [&](const std::string& text, Tone tone) {
         for (const std::string& line : term::wrap(text, width)) lines.push_back(paint(tone == Tone::Good ? term::dim : ink(tone), line));
     };
+    const auto with_alone = [&] {
+        if (!alone) return lines;
+        for (const std::string& text : alone_lines(model, fit)) say(text, Tone::Muted);
+        return lines;
+    };
+    if (fit.place == discover::Place::Unread) {
+        if (width > 62) {
+            lines.push_back(warn(kUnread) + " " + dim(kNoAnswer));
+        } else {
+            say(kUnread, Tone::Tight);
+            say(kNoAnswer, Tone::Muted);
+        }
+        lines.push_back(again);
+        return lines;
+    }
+    if (fit.checking) return {spinner() + dim(" Checking the fit…")};
     if (!fit.build) {
         lines.push_back(bold("No build to run yet"));
         say("Nobody has made a GGUF build of this model that Mason can run. Check again in a few days.", Tone::Muted);
         return lines;
     }
     if (fit.place == discover::Place::NeedsEngine) say("Your llama.cpp doesn’t know this model yet. /models runtime updates it.", Tone::Tight);
-    const std::string best = own && fit.wholly() ? paint(term::green, "best fit") : "";
-    const std::optional<model_card::Card> card = discover::card_of(model, fit, pc_, reader_.known(model, *fit.build), runtime_);
+    const std::string word = best_word(model, fit), best = word.empty() ? "" : "   " + paint(term::green, word);
+    // A file that is here says more of itself than its header on Hugging Face.
+    const LocalModel* file = file_of(*fit.build);
+    const auto judged = file ? host_.judged(*file, pc_.room) : std::nullopt;
+    const std::optional<MemoryProfile> known = judged ? std::optional(judged->profile) : reader_.known(model, *fit.build);
+    const std::optional<model_card::Card> card = discover::card_of(file ? discover::with_files(model, {file}) : model, fit, pc_, known, runtime_);
     if (!card) {
-        lines.push_back(bold(fit.line().text) + (best.empty() ? "" : "   " + best));
-        say(model.build->gated ? "The maker asks you to accept its terms first." : "Worked out from the file’s size. Mason checks when it loads.", Tone::Muted);
-        return lines;
+        lines.push_back(bold(fit.line().text) + best);
+        say(model.build && model.build->gated ? "The maker asks you to accept its terms first." : "Worked out from the file’s size. Mason checks when it loads.", Tone::Muted);
+        return with_alone();
     }
     if (card->label_tone == Tone::Over) {
         lines.push_back(bold(card->headline) + "   " + paint(term::red, "too big"));
         for (const model_card::Line& line : card->lines) say(line.text, line.tone);
-        return lines;
+        return with_alone();
     }
-    const std::string mark = !best.empty() ? best : fit.wholly() ? "" : warn("slower");
-    lines.push_back(bold(card->headline) + (mark.empty() ? "" : "   " + mark));
+    lines.push_back(bold(card->headline) + (fit.wholly() ? best : "   " + warn("slower")));
     std::vector<std::pair<double, std::string>> parts;
     for (const model_card::Segment& segment : card->segments) {
         using Kind = model_card::Segment::Kind;
@@ -274,6 +445,16 @@ std::vector<std::string> DiscoverTerminal::fit_lines(const Model& model, const F
     if (!parts.empty()) lines.push_back(bar(std::min(40, width), parts));
     // The coding line is left out: the context says as much. That the model was squeezed too far stays.
     for (size_t i = card->lines.size() > 2 && card->lines.front().text != kSqueezedTooFar ? 1 : 0; i < card->lines.size(); i++) say(card->lines[i].text, card->lines[i].tone);
+    return with_alone();
+}
+
+std::vector<std::string> DiscoverTerminal::others_unread(const Model& model, const Fit& fit, int width, const std::string& again) {
+    if (!model.unread || !fit.build) return {};
+    std::vector<std::string> lines;
+    if (!fit.here.empty()) lines.push_back(paint(term::green, fit.here));
+    lines.push_back("");
+    for (const std::string& line : term::wrap("Mason couldn’t read the other builds. " + std::string(kNoAnswer), width)) lines.push_back(warn(line));
+    lines.push_back(again);
     return lines;
 }
 
@@ -283,23 +464,75 @@ std::vector<std::string> DiscoverTerminal::abilities(const Model& model) {
     return can;
 }
 
-std::vector<std::pair<std::string, HubBuild>> DiscoverTerminal::ladder(const Model& model, const discover::Ask* ask) {
-    const Fit fit = fit_here(model, nullptr, ask, true);
-    if (!fit.build) return {};
-    auto steps = discover::ladder(discover::runnable(model.build), *fit.build, fit.wholly());
-    // The build that is on this computer is always among those shown.
-    const Fit own = fit_here(model);
-    if (!own.here.empty() && own.build && std::none_of(steps.begin(), steps.end(), [&](const auto& step) { return step.second.file == own.build->file; })) {
-        steps.push_back({"Your choice", *own.build});
-        std::stable_sort(steps.begin(), steps.end(), [](const auto& a, const auto& b) { return a.second.bytes < b.second.bytes; });
-    }
-    return steps;
+std::vector<std::string> DiscoverTerminal::Table::print() const {
+    std::vector<std::string> all = lines;
+    if (!heads.empty()) all.insert(all.begin(), heads);
+    return all;
 }
 
-std::string DiscoverTerminal::build_line(const Model& model, const HubBuild& build, const std::string& label, bool chosen, bool names) {
-    const std::string style = label == "Best fit" ? term::green : "";
-    return (chosen ? accent("› ") : "  ") + paint(style, term::right_align(models_view::gb_text(discover::bytes_of(*model.build, build)), 8)) + "  " + fill(fit_word(fit_here(model, &build)), 12) + "  " +
-           (names ? fill(dim(cut(plain(discover::build_name(build)), 10)), 12) : "") + paint(style, lower_first(label));
+DiscoverTerminal::Table DiscoverTerminal::build_table(const Model& model, const std::string& marked, bool all, int width, const discover::Ask* ask) {
+    const std::vector<HubBuild> builds = discover::runnable(model.build);
+    const Fit best = fit_here(model, nullptr, ask, true);
+    const auto rows_with = [&](const std::optional<HubBuild>& alone) {
+        return discover::rows(builds, best.build, best.wholly(), alone, [&](const HubBuild& build) { return build.file == marked || file_of(build); }, all);
+    };
+    Table table;
+    table.rows = rows_with(pc_open_ ? fit_here(model, nullptr, ask, true, true).build : std::nullopt);
+    const bool differs = pc_open_ && std::any_of(table.rows.begin(), table.rows.end(), [&](const discover::BuildRow& row) { return open_fit(model, &row.build).has_value(); });
+    if (!differs) table.rows = rows_with(std::nullopt);
+    if (table.rows.empty()) return table;
+    struct Cell {
+        std::string name, size, tag;
+        Fit now, open;
+        bool marked = false;
+    };
+    std::vector<Cell> cells;
+    for (const discover::BuildRow& row : table.rows) {
+        Cell cell{cut(plain(discover::build_name(row.build)), 16), "", "", fit_here(model, &row.build), {}, row.build.file == marked};
+        cell.size = size_word(cell.now);
+        cell.open = differs ? fit_here(model, &row.build, nullptr, false, true) : cell.now;
+        const std::string& ink = row.tag == "Best alone" ? term::accent : starts_with(row.tag, "Best") || starts_with(row.tag, "Closest") ? term::bold : term::dim;
+        cell.tag = paint(ink, lower_first(row.tag));
+        if (!cell.now.here.empty()) cell.tag += (row.tag.empty() ? "" : dim(", ")) + paint(term::green, lower_first(cell.now.here));
+        cells.push_back(std::move(cell));
+    }
+    const std::string now_head = "right now", open_head = "nothing else open";
+    const auto word = [](const Fit& fit, bool tight) { return tight || fit.place == discover::Place::NeedsEngine ? short_word(fit) : lower_first(fit.word().text); };
+    const auto widest = [&](const std::function<std::string(const Cell&)>& part) {
+        int most = 0;
+        for (const Cell& cell : cells) most = std::max(most, columns(part(cell)));
+        return most;
+    };
+    const int name = widest([](const Cell& cell) { return cell.name; }), size = widest([](const Cell& cell) { return cell.size; }), tags = widest([](const Cell& cell) { return cell.tag; });
+    const auto now_wide = [&](bool two, bool tight) { return std::max(two ? columns(now_head) : 0, widest([&](const Cell& cell) { return word(cell.now, tight); })); };
+    const auto open_wide = [&](bool tight) { return std::max(columns(open_head), widest([&](const Cell& cell) { return word(cell.open, tight); })); };
+    const auto wide = [&](bool two, bool tight) { return 2 + name + size + (tight ? 4 : 7) + now_wide(two, tight) + (two ? 2 + open_wide(tight) : 0) + tags; };
+    // Two columns only where they have the room; else the line under the fit says it.
+    table.two = differs && wide(true, true) <= width;
+    const bool tight = wide(table.two, false) > width;
+    const auto gap = [&](int columns) { return std::string(static_cast<size_t>(tight ? 1 : columns), ' '); };
+    const int first = now_wide(table.two, tight), second = open_wide(tight);
+    const auto ink_of = [](const Fit& fit, bool now) -> std::string {
+        using discover::Place;
+        if (fit.checking) return term::dim;
+        switch (fit.place) {
+            case Place::Graphics: return now ? term::green : "";
+            case Place::Split:
+            case Place::NeedsAccess:
+            case Place::NeedsEngine: return term::yellow;
+            case Place::TooBig: return term::red;
+            default: return term::dim;
+        }
+    };
+    if (table.two) table.heads = std::string(static_cast<size_t>(2 + name + size), ' ') + gap(2) + gap(3) + dim(fill(now_head, first) + "  " + open_head);
+    for (const Cell& cell : cells) {
+        std::string line = (cell.marked ? accent("› ") : "  ") + fill(cell.marked ? bold(cell.name) : cell.name, name) + gap(2) + term::right_align(cell.size, static_cast<size_t>(size)) + gap(3) + fill(paint(ink_of(cell.now, true), word(cell.now, tight)), first) + "  " +
+                           (table.two ? fill(paint(ink_of(cell.open, false), word(cell.open, tight)), second) + "  " : "") + cell.tag;
+        line = fill(line, std::min(width, columns(line)));
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        table.lines.push_back(std::move(line));
+    }
+    return table;
 }
 
 std::vector<std::string> DiscoverTerminal::score_lines(const Model& model) {
@@ -355,19 +588,24 @@ bool DiscoverTerminal::command(const std::string& text, bool prints) {
     prints_ = prints;
     const std::string rest = trim(text);
     const std::vector<std::string> words = split(rest, ' ', false);
-    const std::string verb = words.empty() ? "" : to_lower(words[0]);
-    if (verb == "get" && (words.size() == 2 || words.size() == 3) && (number(words[1]) || words[1].find('/') != std::string::npos)) return get(words[1], words.size() > 2 ? words[2] : "");
+    const auto which = [](const std::string& word) { return number(word) || word.find('/') != std::string::npos; };
+    if ((words.size() == 2 || words.size() == 3) && to_lower(words[0]) == "get" && which(words[1])) return get(words[1], words.size() > 2 ? words[2] : "");
     read_pc();
+    const bool every = words.size() == 2 && to_lower(words[1]) == "builds" && which(words[0]);
+    const std::string named = every ? words[0] : rest;
     const auto details = [&](const std::string& word) {
         const auto model = listed(word);
-        if (model) print_details(*model);
+        if (model) print_details(*model, every);
         return model.has_value();
     };
-    if (words.size() == 1 && number(words[0]) && !prints) return details(words[0]);
+    if (number(named) && (every || !prints)) return details(named);
     read_day();
-    if (rest.empty()) return print_day();
-    const discover::Ask ask = discover::parse(rest);
-    return ask.repository.empty() ? print_search(ask) : details(ask.repository);
+    if (rest.empty()) {
+        if (day_) learn(by_trend(), discover::kDayModels);
+        return print_day();
+    }
+    const discover::Ask ask = discover::parse(named);
+    return ask.repository.empty() ? print_search(ask, rest) : details(ask.repository);
 }
 
 bool DiscoverTerminal::print_day() {
@@ -383,7 +621,7 @@ bool DiscoverTerminal::print_day() {
     const auto names = discover::titles(ids);
     std::vector<Model> shown;
     const int name = std::clamp(term::width() - 40, 20, 34);
-    term::line("  " + bold("Discover") + "   " + dim(pc_line()));
+    term::line("  " + bold("Discover") + "   " + dim(day_differs() ? model_card::free_line(pc_.free) : pc_line()));
     if (!problem_.empty()) term::line("  " + warn("From " + term::short_date(day_->at) + ". " + problem_));
     for (const auto& [heads, rows] : sections(all)) {
         term::line();
@@ -394,6 +632,10 @@ bool DiscoverTerminal::print_day() {
             if (at == shown.size()) shown.push_back(row.hit.model);
             term::line("  " + accent(term::left_pad(std::to_string(at + 1), 2)) + "  " + fill(cut(plain(names.at(row.hit.model.id)), name), name) + "  " + dim(term::right_align(row.size, 8)) + "  " + row.word);
         }
+    }
+    if (!count_line().empty()) {
+        term::line();
+        for (const std::string& line : alone_lines()) term::line("  " + dim(line));
     }
     list_ = std::move(shown);
     hints("search in plain words", "/discover reads images under 20 GB");
@@ -407,126 +649,293 @@ void DiscoverTerminal::hints(const std::string& what, const std::string& example
     else term::line("  " + accent("/discover 1") + dim(" details   ") + accent("/discover get 1") + dim(" download   ") + accent(example) + (what.empty() ? "" : dim(" " + what)));
 }
 
-bool DiscoverTerminal::print_search(const discover::Ask& ask) {
+/// What matches on today's list is there at once; what Hugging Face has besides comes under it (docs/design/model-pages.md §3).
+bool DiscoverTerminal::print_search(const discover::Ask& ask, const std::string& typed) {
     using discover::Order;
-    std::optional<std::vector<Model>> found;
-    std::string problem;
-    bool slow = false;
-    try {
-        host_.busy("Looking on Hugging Face", [&](const CancelToken& cancel) {
-            // A search that takes this long isn't coming.
-            const CancelToken mine = make_cancel();
-            const auto from = std::chrono::steady_clock::now();
-            std::future<std::vector<Model>> answer = std::async(std::launch::async, [&] { return reader_.search(ask, day_ ? &*day_ : nullptr, mine); });
-            while (answer.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
-                slow = slow || std::chrono::steady_clock::now() - from > std::chrono::seconds(60);
-                if (*cancel || slow) mine->store(true);
-            }
-            found = answer.get();
-        });
-        const discover::Results first = hits(ask, Order::BestMatch, &*found);
-        std::vector<Model> wanted;
-        for (const auto* part : {&first.matches, &first.close}) {
-            for (const Hit& hit : *part) wanted.push_back(hit.model);
+    const std::string more_heads = "More on Hugging Face";
+    const int name = std::clamp(term::width() - 48, 20, 34);
+    std::vector<Model> shown;
+    bool space = false;
+    const auto rows = [&](const std::string& heads, const std::vector<Hit>& hits, size_t most, const std::function<std::string(const Hit&)>& says) {
+        std::vector<std::string> ids;
+        for (const Hit& hit : hits) ids.push_back(hit.model.id);
+        const auto names = discover::titles(ids);
+        if (std::exchange(space, true)) term::line();
+        term::line("  " + bold(heads));
+        for (size_t i = 0; i < std::min(most, hits.size()); i++) {
+            shown.push_back(hits[i].model);
+            term::line("  " + accent(term::left_pad(std::to_string(shown.size()), 2)) + "  " + fill(bold(cut(plain(names.at(hits[i].model.id)), name)), name) + "  " + says(hits[i]));
         }
-        learn(wanted, 6);
-    } catch (const Cancelled&) {
-        if (!slow) throw;
-        problem = "Hugging Face took too long to answer.";
-    } catch (const std::exception& error) {
-        problem = trouble(error);
+        if (hits.size() > most) term::line(dim("      " + std::to_string(hits.size() - most) + " more match. Add a word to narrow them."));
+        list_ = shown;
+    };
+    const auto sized = [](const Hit& hit) { return term::right_align(size_word(hit.fit), 8) + "  " + paint(ink(hit.fit.line().tone), lower_first(hit.fit.line().text)); };
+    Found all = search_hits(ask, Order::BestMatch, nullptr);
+    if (all.today.size() + all.close.size() > 0) {
+        learn(all.all(), 6);
+        all = search_hits(ask, Order::BestMatch, nullptr);
     }
-    auto [matches, close] = hits(ask, Order::BestMatch, found ? &*found : nullptr);
-    const size_t most = matches.size();
-    if (matches.size() > 10) matches.erase(matches.begin() + 10, matches.end());
-    if (close.size() > 4) close.erase(close.begin() + 4, close.end());
-    std::vector<std::string> ids;
-    list_.clear();
-    for (const auto* part : {&matches, &close}) {
-        for (const Hit& hit : *part) {
-            ids.push_back(hit.model.id);
-            list_.push_back(hit.model);
-        }
-    }
-    const auto names = discover::titles(ids);
-    const auto named = [&](const Hit& hit) { return plain(names.at(hit.model.id)); };
-    int name = 18, maker = 8;
-    for (const auto* part : {&matches, &close}) {
-        for (const Hit& hit : *part) {
-            name = std::max(name, term::columns(named(hit)));
-            maker = std::max(maker, term::columns(maker_name(hit.model.maker())));
-        }
-    }
-    name = std::min(name, std::max(20, term::width() - 64));
-    maker = std::min(maker, 20);
     term::line();
-    term::line("  " + dim(ask_line(ask)));
-    if (!problem.empty()) term::line("  " + warn(problem + (ids.empty() ? "" : " These are from today’s list.")));
-    if (matches.empty() && problem.empty()) term::line(close.empty() ? "  Nothing on Hugging Face matches that. Try fewer words." : "  Nothing matches all of that. These come close.");
-    for (size_t i = 0; i < matches.size(); i++) {
-        const Hit& hit = matches[i];
+    if (!discover::chips(ask, maker_name(ask.maker)).empty()) {
+        term::line("  " + dim(ask_line(ask)));
         term::line();
-        term::line("  " + heading(term::left_pad(std::to_string(i + 1), 2)) + "  " + bold(fill(cut(named(hit), name), name)) + "  " + fill(dim(cut(maker_name(hit.model.maker()), maker)), maker) + "  " +
-                   term::right_align(size_word(hit.fit), 8) + "   " + paint(ink(hit.fit.line().tone), lower_first(hit.fit.line().text)));
-        term::line("      " + dim(cut(result_line(hit.model), term::width() - 8)));
     }
-    if (most > matches.size()) {
-        term::line();
-        term::line(dim("  " + std::to_string(most - matches.size()) + " more match. Add a word to narrow them."));
+    const std::vector<Hit> today = all.today;
+    if (!today.empty()) rows("On today’s list", today, 10, sized);
+    // The heading stands while it is asked, and goes again when there is nothing under it.
+    struct Stands {
+        explicit Stands(std::vector<std::string> lines) { term::set_rows(lines); }
+        ~Stands() { term::set_rows({}); }
+    };
+    std::string problem;
+    std::vector<Model> found;
+    {
+        const Stands stands(space ? std::vector<std::string>{"", "  " + bold(more_heads)} : std::vector<std::string>{"  " + bold(more_heads)});
+        try {
+            bool whole = true;
+            host_.busy("Searching…", [&](const CancelToken& cancel, const Host::Say&) {
+                whole = within(std::chrono::seconds(60), cancel, [&](const CancelToken& mine) { found = reader_.search(ask, day_ ? &*day_ : nullptr, mine); });
+            });
+            if (!whole) problem = kTooLong;
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& error) {
+            problem = trouble(error);
+        }
+        if (problem.empty()) {
+            all = search_hits(ask, Order::BestMatch, &found);
+            if (all.more.size() + all.close.size() > 0) {
+                std::vector<Model> wanted;
+                for (const auto* part : {&all.more, &all.close}) {
+                    for (const Hit& hit : *part) wanted.push_back(hit.model);
+                }
+                learn(wanted, 6);
+                all = search_hits(ask, Order::BestMatch, &found);
+            }
+        }
     }
-    if (!close.empty()) term::line();
-    for (size_t i = 0; i < close.size(); i++) {
-        term::line((i == 0 ? "  Close: " : "         ") + accent(term::left_pad(std::to_string(matches.size() + i + 1), 2)) + "  " + named(close[i]) + dim("  " + cut(plain(close[i].miss), std::max(10, term::width() - 16 - term::columns(named(close[i]))))));
+    if (!problem.empty()) {
+        if (space) term::line();
+        term::line("  " + warn(problem) + dim(!today.empty() ? " There may be more than today’s list has." : " Mason couldn’t look any further than today’s list."));
+        term::line("  " + again_line(typed));
+        return !today.empty();
+    }
+    if (!all.more.empty()) rows(more_heads, all.more, 10, sized);
+    if (!all.close.empty()) {
+        if (today.empty() && all.more.empty()) term::line(dim("  Nothing matches all of that. These come close."));
+        rows("Close to what you asked", all.close, 4, [&](const Hit& hit) { return dim(cut(plain(hit.miss), std::max(10, term::width() - name - 8))); });
+    } else if (today.empty() && all.more.empty()) {
+        const bool called = !ask.name.empty();
+        term::line("  " + bold(called ? "No model is called “" + plain(ask.name) + "”." : "No model has all of that."));
+        term::line(dim(called ? "  Mason searched today’s list and all of Hugging Face." : "  Mason looked at today’s list and what is trending on Hugging Face."));
+        return true;
     }
     hints("", "/discover");
-    return !ids.empty() || problem.empty();
+    return true;
 }
 
-void DiscoverTerminal::print_details(const Model& model) {
+void DiscoverTerminal::print_details(const Model& read, bool every) {
+    const Model model = with_here(read);
     const int width = std::min(92, term::width() - 4);
     const Fit fit = fit_here(model);
+    size_t at = 0;
+    while (at < list_.size() && list_[at].id != model.id) at++;
+    const std::string which = at < list_.size() && !prints_ ? std::to_string(at + 1) : plain(model.id);
+    const std::vector<HubBuild> builds = discover::runnable(model.build);
+    const Table table = build_table(model, fit.build ? fit.build->file : "", every, width);
     const auto part = [](const std::string& name) {
         term::line();
         term::line("  " + heading(name));
     };
     term::line();
     term::line("  " + bold(title(model.id)) + "   " + dim(about_line(model, true)));
-    if (!model.words.empty()) {
-        term::line();
-        for (const std::string& line : term::wrap(plain(model.words), width)) term::line("  " + line);
-    }
-    if (const auto can = abilities(model); !can.empty()) {
-        term::line();
-        term::line("  " + join(can, "  "));
-    }
-    term::line();
-    for (const std::string& line : fit_lines(model, fit, is_best(model, fit), width)) term::line("  " + line);
-    if (!fit.here.empty()) term::line("  " + paint(term::green, fit.here));
-    const auto steps = ladder(model);
-    if (!steps.empty()) {
-        part("Builds");
-        for (const auto& [label, build] : steps) term::line("  " + build_line(model, build, label, false, true));
-        if (const size_t many = discover::runnable(model.build).size(); many > steps.size()) term::line("  " + dim("  " + std::to_string(many) + " in all, from " + maker_name(model.build_maker())));
-    }
-    part("How it scores");
-    for (const std::string& line : score_lines(model)) term::line("  " + line);
-    if (const std::string made = made_line(model); !made.empty()) {
-        part("Made from it");
-        term::line("  " + made);
-    }
-    if (day_) {
-        if (const auto alike = discover::alike({model, fit}, day_hits(), *day_); !alike.empty()) {
-            part("If you like this");
-            for (const auto& [hit, differs] : alike) term::line("  " + fill(cut(title(hit.model.id), 28), 30) + dim(plain(differs)));
+    if (!every) {
+        if (!model.words.empty()) {
+            term::line();
+            for (const std::string& line : term::wrap(plain(model.words), width)) term::line("  " + line);
+        }
+        if (const auto can = abilities(model); !can.empty()) {
+            term::line();
+            term::line("  " + join(can, "  "));
         }
     }
+    if (!every || builds.empty()) {
+        term::line();
+        for (const std::string& line : fit_lines(model, fit, width, false, again_line(which))) term::line("  " + line);
+        for (const std::string& line : others_unread(model, fit, width, again_line(which))) term::line("  " + line);
+    }
+    if (!builds.empty()) {
+        // Files that are only here come from no repository.
+        const std::string from = model.build_maker().empty() ? "" : maker_name(model.build_maker());
+        term::line();
+        if (!table.two) term::line("  " + bold("Builds"));
+        for (const std::string& line : table.print()) term::line("  " + line);
+        if (table.rows.size() < builds.size()) {
+            const std::string many = "    " + dim(std::to_string(builds.size()) + " in all" + (from.empty() ? "." : ", from " + from + ".")), lists = accent((prints_ ? "mason discover " : "/discover ") + which + " builds") + dim(" lists every one.");
+            if (columns(many + " " + lists) < term::width()) {
+                term::line(many + " " + lists);
+            } else {
+                term::line(many);
+                term::line("    " + lists);
+            }
+        } else if (!from.empty()) {
+            term::line("    " + dim(discover::how_known(from, reader_.known(model, fit.build ? *fit.build : builds.front()), false)));
+        }
+        if (table.two) {
+            term::line();
+            for (const std::string& line : alone_lines()) term::line("  " + dim(line));
+        }
+    }
+    if (!every) {
+        part("How it scores");
+        for (const std::string& line : score_lines(model)) term::line("  " + line);
+        if (const std::string made = made_line(model); !made.empty()) {
+            part("Made from it");
+            term::line("  " + made);
+        }
+        if (day_) {
+            if (const auto alike = discover::alike({model, fit}, day_hits(), *day_); !alike.empty()) {
+                part("If you like this");
+                for (const auto& [hit, differs] : alike) term::line("  " + fill(cut(title(hit.model.id), 28), 30) + dim(plain(differs)));
+            }
+        }
+        term::line();
+        term::line("  " + dim("https://huggingface.co/" + plain(model.id)));
+    }
+    if (!fit.build) return;
+    // One way to get what is marked, and one to get another: the choice stays open also when a build is here.
+    const std::string get = (prints_ ? "mason discover get " : "/discover get ") + which;
+    std::vector<std::string> ways;
+    if (fit.here.empty()) ways.push_back(accent(get) + dim(fit.wholly() ? " gets the best fit" : " gets the closest fit"));
+    else if (const LocalModel* file = file_of(*fit.build); file && fit.here != "In use" && !prints_) ways.push_back(accent("/models start " + std::to_string(file - files_.data() + 1)) + dim(" loads it"));
+    size_t row = 0;
+    while (row < table.rows.size() && table.rows[row].build.file != fit.build->file) row++;
+    // The next sharper one that isn't here, else the nearest smaller one.
+    const HubBuild* other = nullptr;
+    for (size_t i = row == table.rows.size() ? 0 : row + 1; i < table.rows.size() && !other; i++) {
+        if (!file_of(table.rows[i].build)) other = &table.rows[i].build;
+    }
+    for (size_t i = row == table.rows.size() ? 0 : row; i > 0 && !other; i--) {
+        if (!file_of(table.rows[i - 1].build)) other = &table.rows[i - 1].build;
+    }
+    if (other) ways.push_back(accent(get + " " + to_lower(plain(discover::build_name(*other)))) + dim(" gets another"));
+    if (ways.empty()) return;
     term::line();
-    term::line("  " + dim("https://huggingface.co/" + plain(model.id)));
-    if (!fit.here.empty() || !fit.build) return;
-    size_t at = 0;
-    while (at < list_.size() && list_[at].id != model.id) at++;
-    const std::string which = at < list_.size() && !prints_ ? std::to_string(at + 1) : plain(model.id), get = (prints_ ? "mason discover get " : "/discover get ") + which;
-    term::line("  " + accent(get) + dim(" downloads the best build, ") + accent(get + " " + to_lower(plain(discover::build_name(steps.empty() ? *fit.build : steps.back().second)))) + dim(" picks one"));
+    if (const std::string one = join(ways, "   "); columns(one) <= term::width() - 4) {
+        term::line("  " + one);
+    } else {
+        for (const std::string& way : ways) term::line("  " + way);
+    }
+}
+
+void DiscoverTerminal::builds_of(const std::string& which, const std::string& connected) {
+    prints_ = false;
+    read_pc();
+    const std::string used = host_.in_use();
+    const LocalModel* file = nullptr;
+    if (!which.empty()) {
+        const size_t n = number(which) ? static_cast<size_t>(std::atoi(which.c_str())) : 0;
+        if (n < 1 || n > files_.size()) throw Error("Use /models builds, or /models builds NUMBER from /models library.");
+        file = &files_[n - 1];
+    } else {
+        for (const LocalModel& one : files_) {
+            if (!used.empty() && one.path == used) file = &one;
+        }
+    }
+    if (!file) {
+        term::line("  " + (connected.empty() ? "No model is loaded." : plain(connected) + " is a connected server, so Mason doesn’t know its builds.") + dim(" /models builds NUMBER shows those of a file."));
+        return;
+    }
+    const std::string name = plain(model_card::display_name(*file));
+    if (file->transformers) {
+        term::line("  " + name + dim(" has no other builds. It is a Transformers folder."));
+        return;
+    }
+    if (!day_) day_ = reader_.saved();
+    const std::string repository = file->repository();
+    const auto look = [&]() -> std::optional<Model> {
+        const auto ours = [&](const Model& model) { return !model.unread && (repository.empty() ? discover::is_file(model, *file) : model.build && same_id(model.build->id, repository)); };
+        for (const auto& [id, model] : opened_) {
+            if (ours(model)) return model;
+        }
+        for (const Model& model : day_ ? day_->models : std::vector<Model>{}) {
+            if (ours(model)) return model;
+        }
+        return std::nullopt;
+    };
+    std::optional<Model> family = look();
+    std::string problem;
+    bool gone = false;
+    if (!family && !repository.empty()) {
+        try {
+            std::optional<Model> read;
+            host_.busy("Reading the builds on Hugging Face", [&](const CancelToken& cancel, const Host::Say&) { read = reader_.model(repository, cancel); });
+            if (read) {
+                opened_[to_lower(repository)] = *read;
+                if (read->unread) problem = kNoAnswer;
+            } else {
+                gone = true;
+                problem = plain(repository) + " isn’t on Hugging Face any more.";
+            }
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& error) {
+            problem = trouble(error);
+        }
+        family = look();
+    }
+    std::vector<const LocalModel*> here;
+    for (const LocalModel& one : files_) {
+        if (one.transformers || !one.startable()) continue;
+        if (&one == file || to_lower(model_card::display_name(one)) == to_lower(model_card::display_name(*file)) || (family && discover::is_file(*family, one))) here.push_back(&one);
+    }
+    Model base;
+    base.id = model_card::display_name(*file);
+    const Model model = discover::with_files(family ? *family : base, here);
+    if (family) learn({*family}, 1, true);
+    const std::vector<HubBuild> builds = discover::runnable(model.build);
+    const HubBuild* mine = nullptr;
+    int count = 0;
+    for (const HubBuild& build : builds) {
+        const LocalModel* own = file_of(build);
+        count += own ? 1 : 0;
+        if (own == file) mine = &build;
+    }
+    const Table table = build_table(model, mine ? mine->file : "", true, term::width() - 4);
+    term::line();
+    term::line("  " + bold(name) + dim("   " + model_card::builds_here(count, family ? std::optional(static_cast<int>(builds.size())) : std::nullopt)));
+    term::line();
+    for (const std::string& line : table.print()) term::line("  " + line);
+    if (family && family->build && !builds.empty()) term::line("    " + dim(discover::how_known(maker_name(family->build_maker()), reader_.known(*family, mine ? *mine : builds.front()), false)));
+    // How many of today's models fit belongs to Discover.
+    if (const std::string apps = table.two && pc_open_ ? least_used::apps_line(pc_.room, pc_open_->room) : ""; !apps.empty()) term::line("  " + dim(apps));
+    if (!problem.empty()) {
+        term::line();
+        term::line("  " + warn("Mason couldn’t read the other builds. ") + dim(problem));
+        if (!gone) term::line("  " + accent("/models builds" + (which.empty() ? "" : " " + which)) + dim(" tries again"));
+    }
+    std::vector<std::string> ways;
+    for (const LocalModel* other : here) {
+        if (other->path == used) continue;
+        HubBuild own;
+        own.file = fs::path(other->path).filename().string();
+        ways.push_back(accent("/models start " + std::to_string(other - files_.data() + 1)) + dim((used.empty() ? " loads " : " switches to ") + plain(discover::build_name(own))));
+        break;
+    }
+    if (family && family->build && !family->build->id.empty()) {
+        const discover::BuildRow* next = nullptr;
+        bool best = false;
+        for (const discover::BuildRow& row : table.rows) {
+            if (!best && (row.tag == "Best fit" || row.tag == "Best fit now") && !file_of(row.build)) next = &row, best = true;
+        }
+        for (const discover::BuildRow& row : table.rows) {
+            if (!next && !file_of(row.build)) next = &row;
+        }
+        if (next) ways.push_back(accent("/discover get " + plain(family->build->id) + " " + to_lower(plain(discover::build_name(next->build)))) + dim(best ? " gets the best fit" : " gets another"));
+    }
+    if (ways.empty()) return;
+    term::line();
+    for (const std::string& way : ways) term::line("  " + way);
 }
 
 // ---- getting one ---------------------------------------------------------------------------------------------------
@@ -534,8 +943,16 @@ void DiscoverTerminal::print_details(const Model& model) {
 DiscoverTerminal::Got DiscoverTerminal::get_build(const Model& model, const HubBuild* chosen) {
     const std::string name = title(model.id);
     const Fit fit = fit_here(model, chosen);
-    const LocalModel* file = file_here(model, fit);
-    if (file) return {name + " is on this computer. /models start " + model_card::display_name(*file) + " loads it.", true};
+    const LocalModel* file = chosen ? file_of(*chosen) : fit.build ? file_of(*fit.build) : nullptr;
+    if (!file && !chosen) {
+        if (const auto files = files_here(model); !files.empty()) file = files.front();
+    }
+    if (file) {
+        HubBuild own;
+        own.file = fs::path(file->path).filename().string();
+        return {name + " " + plain(discover::build_name(own)) + " is on this computer. " + (prints_ ? "Mason loads it with " : "") + "/models start " + std::to_string(file - files_.data() + 1) + (prints_ ? "." : " loads it."), true};
+    }
+    if (model.unread) return {"Mason couldn’t read the builds of " + name + ". " + kNoAnswer};
     if (!model.build || !fit.build) return {"Nobody has made a build of " + name + " that Mason can run yet."};
     if (fit.place == discover::Place::NeedsAccess) return {name + " needs access. Accept its terms at https://huggingface.co/" + plain(model.build->id) + ", then download it there."};
     const models_view::Found found = discover::found_of(model, *fit.build);
@@ -547,8 +964,9 @@ DiscoverTerminal::Got DiscoverTerminal::get_build(const Model& model, const HubB
 
 bool DiscoverTerminal::get(const std::string& which, const std::string& build) {
     read_pc();
-    const auto model = listed(which);
+    auto model = listed(which);
     if (!model) return false;
+    model = with_here(*model);
     std::optional<HubBuild> chosen;
     if (!build.empty()) {
         const std::vector<HubBuild> builds = discover::runnable(model->build);
@@ -556,8 +974,8 @@ bool DiscoverTerminal::get(const std::string& which, const std::string& build) {
         for (const HubBuild& one : builds) {
             if (!chosen && same(discover::build_name(one))) chosen = one;
         }
-        for (const auto& [label, one] : ladder(*model)) {
-            if (!chosen && same(label)) chosen = one;
+        for (const discover::BuildRow& row : build_table(*model, "", false, 200).rows) {
+            if (!chosen && !row.tag.empty() && same(row.tag)) chosen = row.build;
         }
         for (const HubBuild& one : builds) {
             if (!chosen && contains_ci(one.file, build)) chosen = one;
@@ -721,12 +1139,15 @@ public:
     void run();
 
 private:
-    /// One line of the left side. A line without a model is a heading or a gap; `all` opens the whole day.
+    /// What a line without a model is: a heading (or a gap), words, words about something that went wrong, or what is waited for.
+    enum class Kind { Heading, Said, Warns, Waits };
+    /// One line of the left side; `all` opens the whole day.
     struct Line {
         std::string text;
         std::optional<Hit> hit = std::nullopt;
         std::string size = "", word = "";
-        bool all = false, said = false;
+        bool all = false;
+        Kind kind = Kind::Heading;
         bool stops() const { return hit || all; }
     };
     struct Spot {
@@ -744,12 +1165,16 @@ private:
     std::vector<Spot> back_;
     std::string open_, chosen_, typed_, note_, problem_, last_, job_, job_name_;
     bool typing_ = false, quit_ = false, leaving_ = false, reading_ = false;
-    int build_ = -1, right_ = 0, order_ = 0, frame_ = 0;
+    int build_ = -1, right_ = 0, order_ = 0;
     discover::Ask ask_;
     std::optional<std::vector<Model>> found_;
     CancelToken asking_;
     std::chrono::steady_clock::time_point asked_;
-    std::set<std::string> missing_, opening_;
+    /// Hugging Face is asked after a pause in the typing, or at once with Enter.
+    static constexpr std::chrono::milliseconds kPause{700};
+    std::optional<std::chrono::steady_clock::time_point> ask_at_;
+    /// Models Hugging Face doesn't have, those it didn't answer for, and the ones being read. By id in lower case.
+    std::set<std::string> missing_, unread_, opening_;
     std::vector<Line> rows_;
     std::vector<Model> alike_;
     std::vector<HubBuild> builds_;
@@ -758,16 +1183,16 @@ private:
         std::lock_guard<std::mutex> guard(inbox_lock_);
         inbox_.push_back(std::move(action));
     }
-    std::string spinner() const {
-        static const char* const marks[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-        return accent(marks[frame_ % 10]);
-    }
+    static std::string tries_again() { return accent("r") + dim(" tries again"); }
     std::optional<Model> model_of(const std::string& id) const;
-    void learn(std::vector<Model> models, size_t most);
+    void learn(std::vector<Model> models, size_t most, bool every = false, std::optional<std::chrono::milliseconds> longest = std::nullopt);
+    void learn_day();
     void read_day();
+    void watch_memory();
     void stop_asking() {
         if (asking_) asking_->store(true);
         asking_ = nullptr;
+        ask_at_.reset();
         problem_.clear();
     }
     void ask_hub();
@@ -784,6 +1209,7 @@ private:
     std::string key_of(size_t at) const { return std::to_string(at) + "|" + (rows_[at].all ? "all" : rows_[at].hit->model.id); }
     int at() const;
     std::optional<Model> current() const;
+    std::vector<std::string> fits(const Model& model, const Fit& fit, int width, bool alone);
     std::vector<std::string> about(const Model& model, const Hit* hit, int width);
     std::vector<std::string> more(const Model& model, int width);
     std::vector<std::string> left(int width, int height);
@@ -798,48 +1224,88 @@ void DiscoverTerminal::browse() {
     Browser(*this).run();
 }
 
+/// What was read whole counts before what something was missing of.
 std::optional<discover::Model> DiscoverTerminal::Browser::model_of(const std::string& id) const {
     const std::string key = to_lower(id);
-    if (const auto known = all_.opened_.find(key); known != all_.opened_.end()) return known->second;
-    for (const std::vector<Model>* models : {all_.day_ ? &std::as_const(all_.day_->models) : nullptr, found_ ? &std::as_const(*found_) : nullptr}) {
+    const auto opened = all_.opened_.find(key);
+    const Model* listed = nullptr;
+    for (const std::vector<Model>* models : {all_.day_ ? &std::as_const(all_.day_->models) : nullptr, found_ ? &std::as_const(*found_) : nullptr, all_.arriving_ ? &std::as_const(all_.arriving_->first) : nullptr}) {
         if (!models) continue;
         for (const Model& model : *models) {
-            if (to_lower(model.id) == key) return model;
+            if (!listed && to_lower(model.id) == key) listed = &model;
         }
     }
-    return std::nullopt;
+    if (opened != all_.opened_.end() && (!opened->second.missed || !listed || listed->missed)) return opened->second;
+    return listed ? std::optional(*listed) : std::nullopt;
 }
 
-void DiscoverTerminal::Browser::learn(std::vector<Model> models, size_t most) {
-    threads_.start([this, models = std::move(models), most](const CancelToken& stop) {
+void DiscoverTerminal::Browser::learn(std::vector<Model> models, size_t most, bool every, std::optional<std::chrono::milliseconds> longest) {
+    auto files = every ? all_.files_to_measure(models) : std::vector<FileToMeasure>{};
+    threads_.start([this, models = std::move(models), files = std::move(files), most, longest, builds = all_.builds_to_read(every)](const CancelToken& stop) {
         try {
-            all_.reader_.learn(models, most, [this] { later([this] { all_.fits_.clear(); }); }, stop);
+            all_.reader_.learn(models, most, [this] { later([this] { all_.fits_.clear(); }); }, stop, builds, longest);
+            all_.measure(files, stop);
+            if (!files.empty()) later([this] { all_.fits_.clear(); });
         } catch (const std::exception&) {
         }
     });
+}
+
+void DiscoverTerminal::Browser::learn_day() {
+    if (all_.day_) learn(all_.by_trend(), discover::kDayModels, false, std::chrono::minutes(1));
 }
 
 void DiscoverTerminal::Browser::read_day() {
     if (reading_) return;
     if (!all_.day_) all_.day_ = all_.reader_.saved();
     all_.problem_.clear();
-    if (!all_.day_is_old()) return learn(all_.by_trend(), discover::kDayModels);
+    const bool old = all_.day_is_old();
+    if (!old && !all_.day_missed()) return learn_day();
+    // An earlier list stays until the new one is whole; without one, models show as they arrive.
     reading_ = true;
-    threads_.start([this](const CancelToken& stop) {
+    if (!all_.day_) all_.arriving_.emplace();
+    threads_.start([this, old, before = all_.day_](const CancelToken& stop) {
+        const auto arrived = [this](const std::vector<Model>& models, size_t total) {
+            later([this, models, total] {
+                if (!all_.arriving_ || models.size() < all_.arriving_->first.size()) return;
+                all_.arriving_ = {models, total};
+                all_.fits_.clear();
+            });
+        };
         try {
-            later([this, day = all_.reader_.day(stop)] {
+            later([this, day = old ? all_.reader_.day(stop, before ? discover::Reader::Arrived() : arrived) : all_.reader_.mend(*before, stop)] {
                 all_.day_ = day;
+                all_.arriving_.reset();
                 reading_ = false;
                 all_.fits_.clear();
-                learn(all_.by_trend(), discover::kDayModels);
+                learn_day();
             });
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             later([this, words = trouble(error)] {
                 all_.problem_ = words;
+                all_.arriving_.reset();
                 reading_ = false;
-                if (all_.day_) learn(all_.by_trend(), discover::kDayModels);
+                all_.fits_.clear();
+                learn_day();
             });
+        }
+    });
+}
+
+/// What other programs hold changes while this is open.
+void DiscoverTerminal::Browser::watch_memory() {
+    threads_.start([this](const CancelToken& stop) {
+        while (!*stop) {
+            for (int i = 0; i < 40 && !*stop; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (*stop) return;
+            try {
+                later([this, now = read_memory()] {
+                    if (now.usable() && !still(all_.pc_.room.memory, now)) all_.set_rooms(now);
+                });
+            } catch (const std::exception&) {
+                // The reading in view stays.
+            }
         }
     });
 }
@@ -856,12 +1322,7 @@ void DiscoverTerminal::Browser::ask_hub() {
                 asking_ = nullptr;
                 found_ = answer;
                 all_.fits_.clear();
-                const discover::Results now = all_.hits(ask_, kOrders[order_].first, &*found_);
-                std::vector<Model> shown;
-                for (const auto* part : {&now.matches, &now.close}) {
-                    for (const Hit& hit : *part) shown.push_back(hit.model);
-                }
-                learn(std::move(shown), 6);
+                learn(all_.search_hits(ask_, kOrders[order_].first, &*found_).all(), 6);
             });
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
@@ -875,26 +1336,35 @@ void DiscoverTerminal::Browser::ask_hub() {
 }
 
 void DiscoverTerminal::Browser::read_model(const std::string& id) {
-    if (const auto known = model_of(id)) return learn({*known}, 1);
+    if (const auto known = model_of(id); known && !known->missed) return learn({*known}, 1, true);
     const std::string key = to_lower(id);
     if (!opening_.insert(key).second) return;
     missing_.erase(key);
+    unread_.erase(key);
     threads_.start([this, id, key](const CancelToken& stop) {
         std::optional<Model> model;
+        bool answered = true;
         try {
             model = all_.reader_.model(id, stop);
         } catch (const Cancelled&) {
             return;
         } catch (const std::exception&) {
+            answered = false;
         }
-        later([this, key, model] {
+        later([this, key, model, answered] {
             opening_.erase(key);
             if (!model) {
-                missing_.insert(key);
+                (answered ? missing_ : unread_).insert(key);
                 return;
             }
-            all_.opened_[key] = all_.opened_[to_lower(model->id)] = *model;
-            learn({*model}, 1);
+            // What was read better before stays.
+            if (const auto before = model_of(key); model->unread && before && !before->unread) return;
+            all_.opened_[key] = *model;
+            // A repository of builds that was asked for may be what couldn't be read, not the model's own.
+            if (const auto own = model_of(model->id); !(model->unread && own && !own->unread)) all_.opened_[to_lower(model->id)] = *model;
+            if (all_.day_ && to_lower(model->id) == key) all_.day_ = all_.reader_.with(*all_.day_, {*model});
+            all_.fits_.clear();
+            learn({*model}, 1, true);
         });
     });
 }
@@ -934,11 +1404,14 @@ void DiscoverTerminal::Browser::back() {
 }
 
 void DiscoverTerminal::Browser::typed() {
+    // New words end the search before them at once: an answer to other words is never shown.
     ask_ = discover::parse(typed_);
     found_.reset();
     chosen_.clear();
     right_ = 0;
     stop_asking();
+    // One letter is a search only when nothing on today's list has it.
+    if (!ask_.empty() && (trim(typed_).size() > 1 || all_.search_hits(ask_, discover::Order::BestMatch, nullptr).today.empty())) ask_at_ = std::chrono::steady_clock::now() + kPause;
     if (ask_.empty()) {
         if (sight_ == Sight::Search) home();
         return;
@@ -968,15 +1441,38 @@ void DiscoverTerminal::Browser::get(const Model& model, const HubBuild* build) {
 
 std::vector<DiscoverTerminal::Browser::Line> DiscoverTerminal::Browser::rows() {
     std::vector<Line> list;
-    if (sight_ == Sight::Home) {
-        if (!all_.day_) return list;
-        const std::vector<Hit> all = all_.day_hits();
+    const auto group = [&](const std::string& heads) {
+        if (!list.empty()) list.push_back({""});
+        list.push_back({heads});
+    };
+    const auto say = [&](const std::string& text, Kind kind = Kind::Said) {
+        Line line{text};
+        line.kind = kind;
+        list.push_back(std::move(line));
+    };
+    const auto names_of = [](const std::vector<const std::vector<Hit>*>& parts) {
         std::vector<std::string> ids;
-        for (const Hit& hit : all) ids.push_back(hit.model.id);
-        const auto names = discover::titles(ids);
+        for (const auto* part : parts) {
+            for (const Hit& hit : *part) ids.push_back(hit.model.id);
+        }
+        return discover::titles(ids);
+    };
+    const auto add = [&](const std::map<std::string, std::string>& names, const std::vector<Hit>& hits) {
+        for (const Hit& hit : hits) list.push_back({plain(names.at(hit.model.id)), hit, size_word(hit.fit), fit_word(hit.fit)});
+    };
+    if (sight_ == Sight::Home) {
+        if (!all_.day_) {
+            if (!all_.arriving_ || all_.arriving_->first.empty()) return list;
+            std::vector<Hit> here;
+            for (const Model& model : all_.arriving_->first) here.push_back({model, all_.fit_here(model)});
+            list.push_back({arriving_line(here.size(), all_.arriving_->second)});
+            add(names_of({&here}), here);
+            return list;
+        }
+        const std::vector<Hit> all = all_.day_hits();
+        const auto names = names_of({&all});
         for (const auto& [heads, hits] : all_.sections(all)) {
-            if (!list.empty()) list.push_back({""});
-            list.push_back({heads});
+            group(heads);
             for (const Row& row : hits) list.push_back({plain(names.at(row.hit.model.id)), row.hit, row.size, row.word});
             if (starts_with(heads, "Trending") && all.size() > hits.size()) {
                 Line whole{"All " + std::to_string(all.size()) + " trending"};
@@ -984,27 +1480,40 @@ std::vector<DiscoverTerminal::Browser::Line> DiscoverTerminal::Browser::rows() {
                 list.push_back(whole);
             }
         }
+        if (!all_.count_line().empty()) {
+            list.push_back({""});
+            for (const std::string& line : all_.alone_lines()) say(line);
+        }
         return list;
     }
-    const std::vector<Model>* from = found_ ? &*found_ : ask_.empty() && all_.day_ ? &all_.day_->models : nullptr;
-    const discover::Results now = all_.hits(ask_, kOrders[order_].first, from);
-    std::vector<std::string> ids;
-    for (const auto* part : {&now.matches, &now.close}) {
-        for (const Hit& hit : *part) ids.push_back(hit.model.id);
+    const Found now = all_.search_hits(ask_, kOrders[order_].first, found_ ? &*found_ : nullptr);
+    const auto names = names_of({&now.today, &now.more, &now.close});
+    const std::string more = "More on Hugging Face";
+    const bool waits = asking_ || ask_at_;
+    if (!now.today.empty()) {
+        group(ask_.empty() ? "All " + std::to_string(now.today.size()) + " trending" : "On today’s list");
+        add(names, now.today);
     }
-    const auto names = discover::titles(ids);
-    const auto row = [&](const Hit& hit) { return Line{plain(names.at(hit.model.id)), hit, size_word(hit.fit), fit_word(hit.fit)}; };
-    list.push_back({now.matches.size() == 1 ? "1 model" : std::to_string(now.matches.size()) + " models"});
-    if (now.matches.empty() && !asking_) {
-        Line none{now.close.empty() ? "Nothing matches that. Try fewer words." : "Nothing matches all of that."};
-        none.said = true;
-        list.push_back(none);
+    // Hugging Face's answer comes under it: nothing above moves.
+    if (waits) {
+        group(more);
+        say("Searching…", Kind::Waits);
+    } else if (!problem_.empty()) {
+        group(more);
+        say(problem_, Kind::Warns);
+        say(now.today.empty() ? "Mason couldn’t look any further than today’s list." : "There may be more than today’s list has.");
+        say("Press r to try again.");
+    } else if (!now.more.empty()) {
+        group(more);
+        add(names, now.more);
+    } else if (now.today.empty() && now.close.empty() && found_) {
+        const std::string called = !ask_.name.empty() ? ask_.name : ask_.repository;
+        list.push_back({called.empty() ? "No model has all of that." : "No model is called “" + plain(called) + "”."});
+        say(called.empty() ? "Mason looked at today’s list and what is trending on Hugging Face." : "Mason searched today’s list and all of Hugging Face.");
     }
-    for (const Hit& hit : now.matches) list.push_back(row(hit));
-    if (!now.close.empty()) {
-        list.push_back({""});
-        list.push_back({"Close to what you asked"});
-        for (const Hit& hit : now.close) list.push_back(row(hit));
+    if (!now.close.empty() && !waits) {
+        group("Close to what you asked");
+        add(names, now.close);
     }
     return list;
 }
@@ -1025,12 +1534,20 @@ int DiscoverTerminal::Browser::at() const {
 }
 
 std::optional<discover::Model> DiscoverTerminal::Browser::current() const {
-    if (sight_ == Sight::Model) return model_of(open_);
-    const int row = at();
-    return row >= 0 && rows_[static_cast<size_t>(row)].hit ? std::optional<Model>(rows_[static_cast<size_t>(row)].hit->model) : std::nullopt;
+    const int row = sight_ == Sight::Model ? -1 : at();
+    const std::optional<Model> model = sight_ == Sight::Model ? model_of(open_) : row >= 0 && rows_[static_cast<size_t>(row)].hit ? std::optional<Model>(rows_[static_cast<size_t>(row)].hit->model) : std::nullopt;
+    return model ? std::optional<Model>(all_.with_here(*model)) : std::nullopt;
 }
 
 // ---- drawing ----
+
+/// How it fits. Builds that couldn't be read are read again with r; meanwhile that is what is said.
+std::vector<std::string> DiscoverTerminal::Browser::fits(const Model& model, const Fit& fit, int width, bool alone) {
+    if (model.unread && (reading_ || opening_.count(to_lower(sight_ == Sight::Model ? open_ : model.id)))) return {spinner() + " Reading the builds on Hugging Face."};
+    std::vector<std::string> lines = all_.fit_lines(model, fit, width, alone, tries_again());
+    for (std::string& line : others_unread(model, fit, width, tries_again())) lines.push_back(std::move(line));
+    return lines;
+}
 
 std::vector<std::string> DiscoverTerminal::Browser::about(const Model& model, const Hit* hit, int width) {
     const discover::Ask* asked = sight_ == Sight::Search ? &ask_ : nullptr;
@@ -1047,16 +1564,17 @@ std::vector<std::string> DiscoverTerminal::Browser::about(const Model& model, co
         lines.push_back("");
     }
     if (const auto can = abilities(model); !can.empty()) {
-        if (const std::string one = join(can, "  "); term::columns(one) <= width) lines.push_back(one);
+        if (const std::string one = join(can, "  "); columns(one) <= width) lines.push_back(one);
         else add(can);
         lines.push_back("");
     }
-    add(all_.fit_lines(model, fit, all_.is_best(model, fit), width));
-    if (!fit.here.empty()) lines.push_back(paint(term::green, fit.here));
-    if (const auto steps = all_.ladder(model, asked); steps.size() > 1) {
+    const Table table = all_.build_table(model, fit.build ? fit.build->file : "", false, width, asked);
+    add(fits(model, fit, width, !table.two));
+    if (!fit.here.empty() && !model.unread) lines.push_back(paint(term::green, fit.here));
+    if (table.rows.size() > 1) {
         lines.push_back("");
-        lines.push_back(heading("Builds"));
-        for (const auto& [label, build] : steps) lines.push_back(all_.build_line(model, build, label, fit.build && build.file == fit.build->file, false));
+        if (!table.two) lines.push_back(heading("Builds"));
+        add(table.print());
     }
     lines.push_back("");
     const discover::Day* day = all_.day_ ? &*all_.day_ : nullptr;
@@ -1065,17 +1583,10 @@ std::vector<std::string> DiscoverTerminal::Browser::about(const Model& model, co
     } else {
         lines.push_back(dim("No coding score reported yet."));
     }
-    if (sight_ != Sight::Search || ask_.empty()) return lines;
-    std::vector<Hit> matches;
-    for (const Line& row : rows_) {
-        if (row.hit && row.hit->miss.empty()) matches.push_back(*row.hit);
-    }
-    const bool close = hit && !hit->miss.empty();
-    const std::string why = !matches.empty() && matches.front().model.id == model.id ? discover::why_first(matches.front(), matches, ask_, kOrders[order_].first, day, std::time(nullptr)) : close ? hit->miss + "." : "";
-    if (why.empty()) return lines;
+    if (sight_ != Sight::Search || !hit || hit->miss.empty()) return lines;
     lines.push_back("");
-    lines.push_back(heading(close ? "Why it’s only close" : "Why it’s first"));
-    add(term::wrap(plain(why), width));
+    lines.push_back(heading("Why it’s only close"));
+    add(term::wrap(plain(hit->miss) + ".", width));
     return lines;
 }
 
@@ -1086,7 +1597,7 @@ std::vector<std::string> DiscoverTerminal::Browser::more(const Model& model, int
     lines.push_back("");
     lines.push_back(heading("How it scores"));
     for (const std::string& line : all_.score_lines(model)) {
-        if (term::columns(line) <= width) lines.push_back(line);
+        if (columns(line) <= width) lines.push_back(line);
         else for (const std::string& part : term::wrap(term::bare(line), width)) lines.push_back(dim(part));
     }
     if (const std::string made = made_line(model); !made.empty()) {
@@ -1114,12 +1625,13 @@ std::vector<std::string> DiscoverTerminal::Browser::left(int width, int height) 
         for (const std::string& line : term::wrap(text, width)) lines.push_back(dim(line));
     };
     if (sight_ == Sight::Model) {
-        const auto model = model_of(open_);
+        const auto model = current();
         if (!model) {
-            const std::string name = plain(open_);
-            if (missing_.count(to_lower(open_)) == 0) return {spinner() + " Reading " + cut(name, width - 12)};
+            const std::string name = plain(open_), key = to_lower(open_);
+            if (unread_.count(key)) return {warn(kNoAnswer), tries_again()};
+            if (!missing_.count(key)) return {spinner() + " Reading " + cut(name, width - 12)};
             lines.push_back("Mason couldn’t find that model.");
-            dimmed(name + " isn’t on Hugging Face, or it didn’t answer.");
+            dimmed(name + " isn’t on Hugging Face.");
             return lines;
         }
         builds_ = discover::runnable(model->build);
@@ -1136,32 +1648,30 @@ std::vector<std::string> DiscoverTerminal::Browser::left(int width, int height) 
         dimmed(all_.about_line(*model, true));
         if (const auto can = abilities(*model); !can.empty()) lines.push_back(join(can, "  "));
         lines.push_back("");
-        const Fit fit = all_.fit_here(*model, chosen);
-        for (const std::string& line : all_.fit_lines(*model, fit, all_.is_best(*model, fit), width)) lines.push_back(line);
-        if (!fit.here.empty()) lines.push_back(paint(term::green, fit.here));
+        const Table table = all_.build_table(*model, chosen ? chosen->file : "", true, width);
+        for (const std::string& line : fits(*model, all_.fit_here(*model, chosen), width, !table.two)) lines.push_back(line);
         if (!chosen) return lines;
         lines.push_back("");
-        lines.push_back(heading(many == 1 ? "Its build" : "All " + std::to_string(many) + " builds") + dim(" from " + cut(all_.maker_name(model->build_maker()), 20)));
-        const auto steps = all_.ladder(*model);
-        const int room = std::max(3, height - static_cast<int>(lines.size())), from = std::clamp(build_ - room / 2, 0, std::max(0, many - room));
-        for (int i = from; i < std::min(many, from + room); i++) {
-            const HubBuild& build = builds_[static_cast<size_t>(i)];
-            std::string label;
-            for (const auto& [name, step] : steps) {
-                if (step.file == build.file) label = name;
-            }
-            const std::string line = all_.build_line(*model, build, label, i == build_, true);
+        lines.push_back(heading(many == 1 ? "Its build" : "All " + std::to_string(many) + " builds") + (model->build_maker().empty() ? "" : dim(" from " + cut(all_.maker_name(model->build_maker()), 20))));
+        if (!table.heads.empty()) lines.push_back(table.heads);
+        const int count = static_cast<int>(table.lines.size()), room = std::max(3, height - static_cast<int>(lines.size())), from = std::clamp(build_ - room / 2, 0, std::max(0, count - room));
+        for (int i = from; i < std::min(count, from + room); i++) {
+            const std::string& line = table.lines[static_cast<size_t>(i)];
             lines.push_back(i == build_ ? paint(term::selected, fill(term::bare(line), width)) : line);
         }
         return lines;
     }
-    const int cursor = at(), name = std::max(16, width - 25);
+    const int cursor = at(), name = std::max(16, width - 26);
     int focus = 0, first = -1;
     for (int i = 0; i < static_cast<int>(rows_.size()); i++) {
         const Line& row = rows_[static_cast<size_t>(i)];
-        if (i == cursor) focus = i;
+        if (i == cursor) focus = static_cast<int>(lines.size());
         if (!row.stops()) {
-            lines.push_back(row.text.empty() ? "" : row.said ? "  " + row.text : "  " + heading(row.text));
+            if (row.kind == Kind::Said || row.kind == Kind::Warns) {
+                for (const std::string& line : term::wrap(row.text, width - 2)) lines.push_back("  " + (row.kind == Kind::Warns ? warn(line) : dim(line)));
+            } else {
+                lines.push_back(row.text.empty() ? "" : row.kind == Kind::Waits ? "  " + spinner() + " " + dim(row.text) : "  " + heading(row.text));
+            }
             continue;
         }
         if (first < 0) first = i;
@@ -1183,29 +1693,25 @@ void DiscoverTerminal::Browser::draw(int width, int height) {
         for (int i = 0; i < times; i++) line += "─";
         return line;
     };
-    std::string top = all_.pc_line();
-    if (reading_) top += "   " + term::bare(spinner()) + " Reading what’s new on Hugging Face";
+    std::string top = all_.day_differs() ? model_card::free_line(all_.pc_.free) : all_.pc_line();
+    if (reading_) top += "   " + term::bare(spinner()) + " " + (all_.arriving_ && all_.arriving_->second > 0 ? arriving_line(all_.arriving_->first.size(), all_.arriving_->second) : "Reading today’s list on Hugging Face");
     else if (!all_.problem_.empty() && sight_ == Sight::Home) top += "   " + (all_.day_ ? "From " + term::short_date(all_.day_->at) + ". " : std::string()) + all_.problem_ + " Press r to try again.";
     edge(bold("Discover") + "   " + dim(top));
     const std::string& frame = typing_ ? term::accent : term::dim;
     page.push_back("  " + paint(frame, "╭" + ruled(inner - 2) + "╮"));
     std::string shown = plain(typed_);
-    while (term::columns(shown) > inner - 8) shown = shown.substr(utf8_prefix(shown, 1).size());
+    while (columns(shown) > inner - 8) shown = shown.substr(utf8_prefix(shown, 1).size());
     const std::string box = heading("/") + " " + (typed_.empty() && !typing_ ? dim("Type to search, or say what you need") : shown + (typing_ ? accent("▏") : ""));
-    page.push_back("  " + paint(frame, "│") + " " + fill(box, inner - 4) + " " + paint(frame, "│"));
+    page.push_back("  " + paint(frame, "│") + " " + fill(box, inner - 6) + " " + (asking_ ? spinner() : " ") + " " + paint(frame, "│"));
     page.push_back("  " + paint(frame, "╰" + ruled(inner - 2) + "╯"));
-    if (sight_ == Sight::Search) {
-        const std::string asked = all_.ask_line(ask_);
-        edge("  " + (asking_ ? spinner() + " Looking on Hugging Face" + dim("   " + asked) : !problem_.empty() ? warn(problem_ + " These are from today’s list. Press r to try again.") :
-                     dim((ask_.empty() ? "Every model of today’s list" : asked) + ", " + kOrders[order_].second + " first" + (!found_ && !ask_.empty() ? ask_.repository.empty() ? ". Enter looks on Hugging Face" : ". Enter opens it" : ""))));
-    }
+    if (sight_ == Sight::Search) edge("  " + dim((ask_.empty() ? "Every model of today’s list" : all_.ask_line(ask_)) + ", " + kOrders[order_].second + " first"));
     page.push_back("");
     const int body = height - static_cast<int>(page.size()) - 3;
     std::optional<Model> model;
-    if (sight_ == Sight::Home && !all_.day_) {
-        for (int i = 0; i < body; i++) edge(i != 1 ? "" : reading_ ? "Reading what’s new on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again.");
+    if (sight_ == Sight::Home && !all_.day_ && rows_.empty()) {
+        for (int i = 0; i < body; i++) edge(i != 1 ? "" : reading_ ? "Reading today’s list on Hugging Face. The first time takes a few seconds." : "There is no list yet. Press r to try again.");
     } else {
-        const int wide = std::clamp(inner * 48 / 100, 38, 62), side = inner - wide - 5;
+        const int wide = std::clamp(inner * 48 / 100, 38, sight_ == Sight::Model ? 72 : 62), side = inner - wide - 5;
         const std::vector<std::string> here = left(wide, body);
         model = current();
         std::vector<std::string> there;
@@ -1224,7 +1730,7 @@ void DiscoverTerminal::Browser::draw(int width, int height) {
     const std::optional<Job> going = job_.empty() ? std::nullopt : all_.job(job_);
     edge(!note_.empty() ? note_ : going ? fill("Getting " + cut(job_name_, 24), 34) + job_bar(*going, std::clamp(inner - 90, 10, 34)) : "");
     std::vector<std::string> keys;
-    if (typing_) keys = {hint("enter", "search"), hint("esc", "stop typing"), dim("reads images under 20 GB, new coding models, a name or a link")};
+    if (typing_) keys = {hint("enter", "search now"), hint("esc", "stop typing"), dim("reads images under 20 GB, new coding models, a name or a link")};
     else if (sight_ == Sight::Model) {
         keys = {hint("↑↓", "build"), hint("g", "get"), hint("o", "open its page")};
         if (!alike_.empty()) keys.push_back(hint(alike_.size() == 1 ? "1" : "1–" + std::to_string(alike_.size()), "like this"));
@@ -1254,7 +1760,7 @@ void DiscoverTerminal::Browser::press_typing(int key) {
             ask_ = {};
             if (sight_ == Sight::Search) home();
             go(Sight::Model, id);
-        } else if (!ask_.empty()) {
+        } else if (!ask_.empty() && !found_ && !asking_) {
             ask_hub();
         }
     } else if (key == 127 || key == 8 || key == 23 || key == 21) {
@@ -1407,6 +1913,7 @@ void DiscoverTerminal::Browser::run() {
         const Screen screen;
         term::drain_keys();
         read_day();
+        watch_memory();
         while (!quit_ && !all_.host_.ending()) {
             std::vector<std::function<void()>> arrived;
             {
@@ -1416,7 +1923,11 @@ void DiscoverTerminal::Browser::run() {
             for (const auto& action : arrived) action();
             if (asking_ && std::chrono::steady_clock::now() - asked_ > std::chrono::seconds(60)) {
                 stop_asking();
-                problem_ = "Hugging Face took too long to answer.";
+                problem_ = kTooLong;
+            }
+            if (ask_at_ && std::chrono::steady_clock::now() >= *ask_at_) {
+                ask_at_.reset();
+                if (sight_ == Sight::Search && !found_ && !ask_.empty()) ask_hub();
             }
             follow();
             if (sight_ == Sight::Home || sight_ == Sight::Search) rows_ = rows();
@@ -1430,7 +1941,6 @@ void DiscoverTerminal::Browser::run() {
             // Keys as they come; else the picture moves on eight times a second.
             pollfd input{0, POLLIN, 0};
             const int ready = poll(&input, 1, 120);
-            frame_++;
             if (ready > 0 && (input.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(input.revents & POLLIN)) break;
             while (ready > 0 && !quit_) {
                 const int key = term::read_key(true);

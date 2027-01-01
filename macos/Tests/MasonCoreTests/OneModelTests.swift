@@ -196,7 +196,7 @@ final class OneModelTests: XCTestCase {
         XCTAssertEqual(view.all.map(\.label), ["2K", "4K", "8K", "16K", "32K", "64K", "128K"], "every size, doubling from 2K")
         XCTAssertEqual(view.all.suffix(4).map(\.memory), ["10.5 GB", "12.5 GB", "16.5 GB", "24.5 GB"])
         XCTAssertEqual(view.all[0].line, floor > 2048 ? "Short chats only" : "Fits")
-        XCTAssertEqual(view.allTitle, "All 7 sizes"); XCTAssertTrue(view.hasMore)
+        XCTAssertEqual(view.allTitle, "All 7 context sizes"); XCTAssertTrue(view.hasMore)
         XCTAssertNil(view.question, "nothing is asked about a size that fits")
 
         let best = card(context: 65536).sizeView
@@ -218,7 +218,7 @@ final class OneModelTests: XCTestCase {
         let custom = card(context: 24576).sizeView
         XCTAssertEqual(custom.chips.map(\.label), ["16K", "24K", "64K", "128K"])
         XCTAssertEqual(custom.chips.map(\.selected), [false, true, false, false])
-        XCTAssertEqual(custom.allTitle, "All 8 sizes")
+        XCTAssertEqual(custom.allTitle, "All 8 context sizes")
 
         var ran = card()
         ran.profile.observations = [FitObservation(tokens: 16384, gib: 10, time: 1)]

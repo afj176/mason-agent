@@ -21,7 +21,19 @@ public sealed record LocalModel(string Name, string Path, string Source, string 
     /// <summary>Mason runs chat models. Every other file stays listed, and <see cref="Support"/> says why it doesn't run.</summary>
     public bool Launchable => Task == "Chat";
     public static string TaskFor(AgentRole role) => role switch { AgentRole.Implementer or AgentRole.Vision => "Chat", AgentRole.CodeSearch => "Embeddings", AgentRole.Reranker => "Reranking", AgentRole.Draft => "Draft", AgentRole.Adapter => "Adapter", AgentRole.Projector => "Projector", _ => "Inventory only" };
-    public string Size => Bytes >= 1L << 30 ? $"{Bytes / (double)(1L << 30):0.0} GiB" : Bytes>=1L<<20?$"{Bytes / 1048576d:0.0} MiB":$"{Bytes:N0} B";
+    /// <summary>The image reader that lies with a GGUF and loads with it, and its size; empty and 0 when there is none.</summary>
+    public string ImageReader {get;init;}="";
+    public long ImageReaderBytes {get;init;}
+    /// <summary>What the model takes on the disk: its own file and the image reader that goes with it. Every page shows this as its size.</summary>
+    public long OnDisk => Bytes + ImageReaderBytes;
+    /// <summary>What several take together. Builds of one model share an image reader, which counts once.</summary>
+    public static long Together(IEnumerable<LocalModel> models)
+    {
+        long all = 0; var readers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in models) all += m.Bytes + (m.ImageReaderBytes > 0 && readers.Add(m.ImageReader) ? m.ImageReaderBytes : 0);
+        return all;
+    }
+    public string Size => OnDisk >= 1L << 30 ? $"{OnDisk / (double)(1L << 30):0.0} GiB" : OnDisk>=1L<<20?$"{OnDisk / 1048576d:0.0} MiB":$"{OnDisk:N0} B";
     public override string ToString() => $"{Name}\n{Task} · {Format} · {Size} · {Source}\n{Support}";
 }
 public sealed record ModelInventory(LocalModel[] Models, string[] Notes, int FilesSeen, bool Limited, DateTimeOffset At)
@@ -130,7 +142,7 @@ public static partial class ModelDiscovery
             }
             if (limited && count >= maxEntries) break;
         }
-        return new(models.Values.OrderByDescending(x => x.Launchable).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(2000).ToArray(),
+        return new(models.Values.Select(WithReader).OrderByDescending(x => x.Launchable).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(2000).ToArray(),
             notes.Take(100).ToArray(), count, limited || models.Count > 2000, DateTimeOffset.UtcNow) { RedirectionBlocked = redirectionBlocked };
 
         void AddGguf(string path, string source, string name)
@@ -292,6 +304,14 @@ public static partial class ModelDiscovery
     // ERROR_UNTRUSTED_MOUNT_POINT (448); classify by code, independent of OS language.
     public static bool IsRedirectionBlocked(Exception error) => error is IOException && error.HResult == unchecked((int)0x800701C0);
     const string OllamaNote = " · uses GGUF settings, not Ollama template/parameter overrides";
+    /// <summary>The model with the image reader that is here now. Looked for every time: it can arrive after the model, or go.</summary>
+    static LocalModel WithReader(LocalModel m)
+    {
+        string? reader = null; long bytes = 0;
+        try { if (m.Launchable && m.Format == "GGUF" && (reader = ModelProjector.Find(m.Path)) != null) bytes = FileLength(reader); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reader = null; }
+        return m with { ImageReader = reader ?? "", ImageReaderBytes = bytes };
+    }
     static long FileLength(string path)
     {
         var file = new FileInfo(path); return (file.ResolveLinkTarget(true) as FileInfo ?? file).Length;

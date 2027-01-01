@@ -1,13 +1,15 @@
 import SwiftUI
 import MasonCore
 
-// The card on the Models page, top to bottom: the model, the size in view with the buttons beside it, one slim memory
-// bar, the other sizes, the fit question when the size is too big, and what Mason remembers. Every word, size and
-// number comes from MasonCore's ModelCard (docs/design/models-page.md).
+// The card on the Models page, top to bottom: the model and its build, the size in view with the buttons beside it, one slim
+// memory bar, the context sizes, the fit question when the size is too big, and what Mason remembers. Every word, size and
+// number comes from MasonCore's ModelCard (docs/design/models-page.md, docs/design/model-pages.md).
 
 struct ModelCardView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
+    /// What Discover read of the model's repository, for its other builds.
+    @ObservedObject var state: DiscoverState
     let item: LocalModel
 
     /// What the settings remembered for the model and its earlier starts depend on.
@@ -22,13 +24,13 @@ struct ModelCardView: View {
         let card = model.card(item)
         let sizes = card.sizeView
         VStack(alignment: .leading, spacing: 20) {
-            CardHead(page: page, item: item, card: card)
+            CardHead(page: page, state: state, item: item, card: card)
             if let off = model.loaded.file(item.path)?.readerNote { ReaderNotice(note: off) }
             HStack(alignment: .bottom, spacing: 28) {
                 CardSizeInView(sizes: sizes)
                 CardButtons(page: page, item: item, card: card)
             }
-            CardMemoryBar(card: card)
+            CardMemoryPart(card: card, alone: sizes.alone)
             CardOtherSizes(card: card, sizes: sizes, pick: { tokens in model.changeSetup(item) { $0 = card.choosing(tokens) } },
                            custom: { text in model.useCustomSize(item, card: card, text) })
             if let question = sizes.question {
@@ -39,7 +41,7 @@ struct ModelCardView: View {
         }
         .padding(.horizontal, 24).padding(.vertical, 20)
         .modelsCard(radius: 12)
-        .task(id: key(card)) { await model.readCard(item); await model.measureNeeds(item) }
+        .task(id: key(card)) { await model.readCard(item); await model.measureNeeds(item); await model.measureFiles() }
     }
 }
 
@@ -48,20 +50,22 @@ struct ModelCardView: View {
 struct HubCardView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
     let pick: HubPick
 
     var note: String { page.hubFailed.contains(pick.key) ? HubCardWords.failed : HubCardWords.reading }
 
     var body: some View {
+        let known = model.hubCard(pick)
         VStack(alignment: .leading, spacing: 20) {
-            HubCardHead(page: page, pick: pick)
-            if let card = model.hubCard(pick) {
+            HubCardHead(page: page, state: state, pick: pick, card: known)
+            if let card = known {
                 HubCardFacts(page: page, pick: pick, card: card)
             } else {
                 HStack(spacing: 28) {
                     Text(note).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    HubGetButton(page: page, row: pick.row, large: true)
+                    HubGetButton(page: page, row: pick.row, large: true).frame(width: CardButtons.width)
                 }
             }
         }
@@ -72,20 +76,21 @@ struct HubCardView: View {
 }
 
 struct HubCardHead: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
     let pick: HubPick
-
-    var facts: String {
-        let size = ModelsWords.gb(pick.build.bytes)
-        return pick.build.variant.isEmpty ? size : pick.build.variant + " · " + size
-    }
+    /// nil until its file was read.
+    let card: ModelCard?
 
     var body: some View {
+        let beside = card?.siblingNote != nil
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(HubCardWords.place(pick.repository.id)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.muted).lineLimit(1)
+                Text(card?.stateLine ?? HubCardWords.place(pick.repository.id)).font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(beside ? Brand.success : Brand.muted).lineLimit(1)
                 CardName(page: page, name: pick.row.name)
-                Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
+                CardBuildPart(page: page, state: state, builds: model.cardBuilds(pick))
                 if let file = page.hubFiles[pick.key] {
                     CardAbilities(page: page, marks: AbilityMarks.of(file.declared)).padding(.top, 2)
                 }
@@ -96,7 +101,7 @@ struct HubCardHead: View {
     }
 }
 
-/// The size in view, the bar, the other sizes and the fit question, as for a model on this Mac.
+/// The size in view, the bar, the context sizes and the fit question, as for a model on this Mac.
 struct HubCardFacts: View {
     @ObservedObject var page: ModelsPage
     let pick: HubPick
@@ -106,9 +111,16 @@ struct HubCardFacts: View {
         let sizes = card.sizeView
         HStack(alignment: .bottom, spacing: 28) {
             CardSizeInView(sizes: sizes)
-            HubGetButton(page: page, row: pick.row, large: true)
+            VStack(spacing: 8) {
+                HubGetButton(page: page, row: pick.row, large: true)
+                // Beside another build in use: the way back to it.
+                ForEach(card.buttons, id: \.title) { button in
+                    Button(button.title) { page.showInUse() }.buttonStyle(CardButtons.style)
+                }
+            }
+            .frame(width: CardButtons.width)
         }
-        CardMemoryBar(card: card)
+        CardMemoryPart(card: card, alone: sizes.alone)
         CardOtherSizes(card: card, sizes: sizes, pick: { tokens in page.change(pick.key, to: card.choosing(tokens)) },
                        custom: { text in useCustom(text) })
         if let question = sizes.question {
@@ -146,14 +158,17 @@ struct ReaderNotice: View {
     }
 }
 
-/// The state, the name that opens the list, what the model can do, and the bear.
+/// The state, the name that opens the list, the build that opens the others, what the model can do, and the bear.
 struct CardHead: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var page: ModelsPage
+    @ObservedObject var state: DiscoverState
     let item: LocalModel
     let card: ModelCard
 
     var tone: Color {
+        // Another build of it is in use.
+        if card.siblingNote != nil { return Brand.success }
         switch card.state {
         case .inUse: return Brand.success
         case .loading: return Brand.accent
@@ -161,16 +176,16 @@ struct CardHead: View {
         }
     }
 
-    var facts: String {
-        (item.quantization.isEmpty ? item.format : item.quantization) + " · " + ModelsWords.gb(item.bytes)
-    }
+    /// A Transformers folder has no builds to choose from.
+    var facts: String { (item.quantization.isEmpty ? item.format : item.quantization) + " · " + ModelsWords.gb(item.onDisk) }
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(card.stateLine(testingSpeed: page.measuring)).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
                 name
-                Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
+                if item.transformers { Text(facts).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted) }
+                else { CardBuildPart(page: page, state: state, builds: model.cardBuilds(item)) }
                 abilities.padding(.top, 2)
                 runtimeNeed
             }
@@ -313,9 +328,29 @@ struct CardLineView: View {
 
 // MARK: memory
 
+/// The bar and what is said under it: how the memory is shared, or what would fit with nothing else open; and that the build
+/// in use goes on running.
+struct CardMemoryPart: View {
+    let card: ModelCard
+    /// "256K context", when that is the best with nothing else open; empty when the answer is the same.
+    let alone: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CardMemoryBar(card: card, says: alone.isEmpty)
+            if !alone.isEmpty { AloneLines(apps: card.memory.appsLine, answer: alone) }
+            if let note = card.siblingNote {
+                Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 /// One slim bar, with a sentence under it only when there is something to say.
 struct CardMemoryBar: View {
     let card: ModelCard
+    /// Without the sentence, where other lines say what other apps hold.
+    var says = true
 
     var spoken: String { card.bar.map { $0.label + ", " + ModelsWords.gb($0.bytes) }.joined(separator: "; ") }
 
@@ -325,7 +360,7 @@ struct CardMemoryBar: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("How this Mac's memory is shared")
                 .accessibilityValue(spoken)
-            if let note = card.barNote {
+            if says, let note = card.barNote {
                 Text(note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -374,7 +409,7 @@ struct MemoryPart: View {
     }
 }
 
-// MARK: other sizes
+// MARK: the context sizes
 
 /// Four chips, and under them the list of every size and the box for a custom one.
 struct CardOtherSizes: View {
@@ -392,7 +427,7 @@ struct CardOtherSizes: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(ModelCard.otherSizes).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                Text(ModelCard.contextSizes).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
                 Spacer()
                 Text(sizes.floorNote).font(.system(size: 12)).foregroundStyle(Brand.muted)
             }
@@ -591,35 +626,38 @@ struct CardButtons: View {
     let item: LocalModel
     let card: ModelCard
 
-    static let style = ShellButtonStyle(height: 30, size: 13, padding: 14)
+    /// They are all as wide.
+    static let width: CGFloat = 200
+    static let style = ShellButtonStyle(height: 34, size: 13, padding: 14, wide: true)
 
     var ordered: [CardButton] { card.buttons.filter(\.primary) + card.buttons.filter { !$0.primary } }
     var loading: String { model.loadPercent.map { "Loading… \($0)%" } ?? "Loading…" }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 8) {
+        VStack(spacing: 8) {
             if card.loading {
-                Text(loading).font(.system(size: Size.ui)).foregroundStyle(Brand.accent)
+                Text(loading).font(.system(size: Size.ui)).foregroundStyle(Brand.accent).monospacedDigit()
                 Button("Cancel") { model.cancelModelWork() }.buttonStyle(CardButtons.style)
             } else {
                 ForEach(ordered, id: \.title) { button in action(button) }
             }
         }
-        .frame(maxWidth: 220, alignment: .trailing)
+        .frame(width: CardButtons.width)
     }
 
     func action(_ button: CardButton) -> some View {
         Button(button.action == .testSpeed && page.measuring ? "Testing…" : button.title) { model.press(button.action, item) }
-            .buttonStyle(ShellButtonStyle(primary: button.primary, height: 30, size: 13, padding: 14))
+            .buttonStyle(ShellButtonStyle(primary: button.primary, height: 34, size: 13, padding: 14, wide: true))
             .disabled(blocked(button.action))
     }
 
     func blocked(_ action: CardAction) -> Bool {
+        if action == .keep { return false }
         if model.modelBusy != nil { return true }
         switch action {
         case .testSpeed: return page.measuring || model.runWorking
         case .load, .loadAlongside, .switchTo: return !model.pickState(item).isSelectable
-        case .use, .reload, .unload: return false
+        case .use, .reload, .unload, .keep: return false
         }
     }
 }
